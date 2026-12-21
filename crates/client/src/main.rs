@@ -7,7 +7,7 @@ mod text;
 mod voice;
 mod worker;
 
-use std::{env, path::PathBuf, process::ExitCode, sync::mpsc::TryRecvError};
+use std::{env, path::PathBuf, process::ExitCode, sync::mpsc::TryRecvError, time::Duration};
 
 use eframe::egui::{self, Color32, Context, Response, RichText, TextEdit, Ui};
 use voice_protocol::JoinRequest;
@@ -98,6 +98,11 @@ struct Desktop {
     settings_load_failed: bool,
     device_lists: Option<crate::audio::DeviceLists>,
     call_devices: Option<(String, String)>,
+    mic_test: Option<audio::MicTest>,
+    mic_level: Option<tokio::sync::watch::Receiver<f32>>,
+    mic_error: Option<String>,
+    speaker_test: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+    speaker_error: Option<String>,
     form: JoinForm,
     voice: VoiceBar,
     navigation: NavigationState,
@@ -314,6 +319,11 @@ impl Desktop {
             settings_load_failed,
             device_lists: None,
             call_devices: None,
+            mic_test: None,
+            mic_level: None,
+            mic_error: None,
+            speaker_test: None,
+            speaker_error: None,
             form: JoinForm::default(),
             voice: VoiceBar::default(),
             navigation: NavigationState::default(),
@@ -794,6 +804,13 @@ impl Desktop {
         None
     }
 
+    fn stop_mic_test(&mut self) {
+        if let Some(mut test) = self.mic_test.take() {
+            test.stop();
+        }
+        self.mic_level = None;
+    }
+
     fn toggle_settings(&mut self) {
         self.show_settings = !self.show_settings;
         if self.show_settings {
@@ -866,6 +883,7 @@ impl Desktop {
                     {
                         self.audio_settings.input = choice;
                         changed = true;
+                        self.stop_mic_test();
                     }
                     ui.add_space(6.0);
                     if let Some(choice) = device_picker(
@@ -883,6 +901,77 @@ impl Desktop {
                             Command::SetAudioDevices(self.audio_settings.clone()),
                             ui.ctx(),
                         );
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Device tests").strong());
+                    let in_call = self.voice.target().is_some();
+                    if in_call {
+                        ui.small("Available outside a call.");
+                    }
+                    if let Some(error) = self.mic_test.as_ref().and_then(|test| test.error()) {
+                        self.stop_mic_test();
+                        self.mic_error = Some(error);
+                    }
+                    let mic_on = self.mic_test.is_some();
+                    if ui
+                        .add_enabled(
+                            !in_call,
+                            egui::Button::new(if mic_on {
+                                "Stop microphone test"
+                            } else {
+                                "Test microphone"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        if mic_on {
+                            self.stop_mic_test();
+                        } else {
+                            let (level_tx, level_rx) = tokio::sync::watch::channel(0.0_f32);
+                            match audio::MicTest::start(&self.audio_settings.input, level_tx) {
+                                Ok(test) => {
+                                    self.mic_test = Some(test);
+                                    self.mic_level = Some(level_rx);
+                                    self.mic_error = None;
+                                }
+                                Err(error) => self.mic_error = Some(error),
+                            }
+                        }
+                    }
+                    if let Some(level) = &self.mic_level {
+                        let value = *level.borrow();
+                        ui.add(
+                            egui::ProgressBar::new(value.clamp(0.0, 1.0))
+                                .desired_width(240.0)
+                                .text(format!("{:.0}%", value * 100.0)),
+                        );
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    }
+                    if let Some(error) = &self.mic_error {
+                        warning(ui, error);
+                    }
+                    let speaker_playing = self.speaker_test.is_some();
+                    if ui
+                        .add_enabled(
+                            !in_call && !speaker_playing,
+                            egui::Button::new(if speaker_playing {
+                                "Playing…"
+                            } else {
+                                "Test speakers"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        match audio::play_tone(&self.audio_settings.output) {
+                            Ok(rx) => {
+                                self.speaker_test = Some(rx);
+                                self.speaker_error = None;
+                            }
+                            Err(error) => self.speaker_error = Some(error),
+                        }
+                    }
+                    if let Some(error) = &self.speaker_error {
+                        warning(ui, error);
                     }
                     if self.voice.target().is_some() {
                         ui.separator();
@@ -969,6 +1058,25 @@ impl eframe::App for Desktop {
         self.receive(ctx);
         if self.voice.target().is_none() {
             self.call_devices = None;
+        }
+        if self.voice.target().is_some()
+            || !self.show_settings
+            || !matches!(self.screen, Screen::Ready)
+        {
+            self.stop_mic_test();
+        }
+        if let Some(mut rx) = self.speaker_test.take() {
+            match rx.try_recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.speaker_error = Some(error),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    self.speaker_test = Some(rx);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+            }
+        }
+        if self.speaker_test.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         let width = ctx.screen_rect().width();
         let wide = is_wide(width);

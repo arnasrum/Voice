@@ -310,6 +310,157 @@ fn frame_rms(frame: &[f32]) -> f32 {
     (frame.iter().map(|sample| sample * sample).sum::<f32>() / frame.len() as f32).sqrt()
 }
 
+fn test_error(message: String) -> String {
+    message.replace(" then rejoin.", " and try the test again.")
+}
+
+pub(crate) struct MicTest {
+    stopped: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MicTest {
+    pub(crate) fn start(choice: &DeviceChoice, level: watch::Sender<f32>) -> Result<Self, String> {
+        let (ready_tx, ready_rx) = ready_channel::sync_channel(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None));
+        let thread_error = Arc::clone(&error);
+        let thread_stopped = Arc::clone(&stopped);
+        let choice = choice.clone();
+        let thread = thread::Builder::new()
+            .name("voice-mic-test".to_owned())
+            .spawn(move || {
+                let host = cpal::default_host();
+                let mut input = match Input::open(&host, &choice) {
+                    Ok(input) => input,
+                    Err(message) => {
+                        let _ = ready_tx.send(Err(test_error(message)));
+                        return;
+                    }
+                };
+                if let Err(message) = input.start() {
+                    let _ = ready_tx.send(Err(test_error(message)));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(()));
+                let mut sum = 0.0_f64;
+                let mut count = 0usize;
+                let mut sent = Instant::now();
+                while !thread_stopped.load(Ordering::Acquire) {
+                    if let Some(message) = input.error() {
+                        *thread_error.lock().unwrap() = Some(message);
+                        break;
+                    }
+                    let mut got = false;
+                    input.samples.read(|batch| {
+                        while let Some(sample) = batch.pop() {
+                            sum += f64::from(sample * sample);
+                            count += 1;
+                            got = true;
+                        }
+                    });
+                    if count >= 1024 && sent.elapsed() >= Duration::from_millis(50) {
+                        level.send_replace(((sum / count as f64).sqrt() as f32).min(1.0));
+                        sum = 0.0;
+                        count = 0;
+                        sent = Instant::now();
+                    }
+                    if !got {
+                        thread::park_timeout(Duration::from_millis(4));
+                    }
+                }
+            })
+            .map_err(|error| format!("Could not start the microphone test: {error}"))?;
+        match ready_rx.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(())) => Ok(Self {
+                stopped,
+                error,
+                thread: Some(thread),
+            }),
+            Ok(Err(message)) => {
+                let _ = thread.join();
+                Err(message)
+            }
+            Err(ready_channel::RecvTimeoutError::Timeout) => {
+                stopped.store(true, Ordering::Release);
+                thread.thread().unpark();
+                thread::spawn(move || {
+                    let _ = thread.join();
+                });
+                Err("Opening the microphone timed out".to_owned())
+            }
+            Err(ready_channel::RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+                Err("The microphone test stopped unexpectedly".to_owned())
+            }
+        }
+    }
+
+    pub(crate) fn error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            thread::spawn(move || {
+                let _ = thread.join();
+            });
+        }
+    }
+}
+
+impl Drop for MicTest {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub(crate) fn play_tone(
+    choice: &DeviceChoice,
+) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let choice = choice.clone();
+    thread::Builder::new()
+        .name("voice-speaker-test".to_owned())
+        .spawn(move || {
+            let result = (|| {
+                let host = cpal::default_host();
+                let stopped = Arc::new(AtomicBool::new(false));
+                let mut output = Output::open(&host, stopped, &choice).map_err(test_error)?;
+                let rate = output.rate as f32;
+                let total = (rate * 0.8) as usize;
+                let mut produced = 0usize;
+                let mut phase = 0.0_f32;
+                while produced < total {
+                    if let Some(message) = output.error() {
+                        return Err(test_error(message));
+                    }
+                    if !output.needs_samples() {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    output.samples.write(|batch| {
+                        while produced < total && batch.push(0.5 * phase.sin()) {
+                            phase += 2.0 * std::f32::consts::PI * 660.0 / rate;
+                            produced += 1;
+                        }
+                    });
+                }
+                thread::sleep(Duration::from_millis(900));
+                match output.error() {
+                    Some(message) => Err(test_error(message)),
+                    None => Ok(()),
+                }
+            })();
+            let _ = tx.send(result);
+        })
+        .map_err(|error| format!("Could not start the speaker test: {error}"))?;
+    Ok(rx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SPEAKING_HANGOVER_FRAMES, SpeakingDetector, frame_rms};
