@@ -1,0 +1,26 @@
+services:
+  server:
+    build: .
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      VOICE_SERVER_NAME: ${VOICE_SERVER_NAME:-Voice}
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      VOICE_HOSTNAME: ${VOICE_HOSTNAME:?set VOICE_HOSTNAME in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - server
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:

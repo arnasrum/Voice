@@ -1,0 +1,179 @@
+use std::time::Duration;
+
+use reqwest::{
+    StatusCode,
+    blocking::{Client, Response},
+    redirect::Policy,
+};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use url::{Host, Url};
+use voice_protocol::{Home, JoinRequest};
+
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Origin(Url);
+
+pub const ORIGIN_ERROR: &str =
+    "Enter an HTTPS server address with a hostname and no path, such as https://voice.example.com.";
+
+impl Origin {
+    pub fn parse(input: &str) -> Option<Self> {
+        let input = input.trim();
+        let (scheme, authority) = input.split_once("://")?;
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
+        // Check the spelling before URL parsing, which can normalize paths and userinfo away.
+        if !scheme.eq_ignore_ascii_case("https")
+            || authority.contains(['/', '\\', '@', '?', '#'])
+            || authority
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return None;
+        }
+        let url = Url::parse(input).ok()?;
+        let Host::Domain(domain) = url.host()? else {
+            return None;
+        };
+        let hostname = domain.strip_suffix('.').unwrap_or(domain);
+        if hostname.len() > 253
+            || !hostname.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+        Some(Self(url))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    fn endpoint(&self, path: &str) -> Url {
+        let mut url = self.0.clone();
+        url.set_path(path);
+        url
+    }
+}
+
+impl<'de> Deserialize<'de> for Origin {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom(ORIGIN_ERROR))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ApiError {
+    SecureConnectionUnavailable,
+    ConnectionFailed,
+    TimedOut,
+    InvalidInput,
+    InviteUnusable,
+    NameTaken,
+    MembershipUnknown,
+    MembershipLost,
+    UnexpectedResponse,
+}
+
+impl ApiError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::SecureConnectionUnavailable => {
+                "Could not initialize secure connections. Check your system’s trusted certificates and try again."
+            }
+            Self::ConnectionFailed => {
+                "Could not reach the server securely. Check the server address, certificate, and your connection, then try again."
+            }
+            Self::TimedOut => "The server did not respond in time. Try again.",
+            Self::InvalidInput => {
+                "The server rejected the display name or invite code. Check both and try again."
+            }
+            Self::InviteUnusable => {
+                "This invite is invalid, expired, revoked, or already used. Ask the host for a new invite."
+            }
+            Self::NameTaken => "That display name is already in use. Choose another display name.",
+            Self::MembershipUnknown => {
+                "This profile has not joined the server. Enter an invite to join."
+            }
+            Self::MembershipLost => {
+                "The host removed this membership. Ask for a new invite to join again."
+            }
+            Self::UnexpectedResponse => "The server could not complete the request. Try again.",
+        }
+    }
+
+    fn transport(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::TimedOut
+        } else if error.is_decode() || error.is_builder() {
+            Self::UnexpectedResponse
+        } else {
+            Self::ConnectionFailed
+        }
+    }
+}
+
+pub struct Api(Client);
+
+impl Api {
+    pub fn new() -> Result<Self, ApiError> {
+        Client::builder()
+            .use_rustls_tls()
+            .https_only(true)
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map(Self)
+            .map_err(|_| ApiError::SecureConnectionUnavailable)
+    }
+
+    pub fn join(
+        &self,
+        origin: &Origin,
+        token: &str,
+        request: &JoinRequest,
+    ) -> Result<Home, ApiError> {
+        let response = self
+            .0
+            .post(origin.endpoint("/v1/memberships"))
+            .bearer_auth(token)
+            .json(request)
+            .send();
+        Self::read(response, StatusCode::CREATED)
+    }
+
+    pub fn home(&self, origin: &Origin, token: &str) -> Result<Home, ApiError> {
+        let response = self
+            .0
+            .get(origin.endpoint("/v1/home"))
+            .bearer_auth(token)
+            .send();
+        Self::read(response, StatusCode::OK)
+    }
+
+    fn read<T: DeserializeOwned>(
+        response: Result<Response, reqwest::Error>,
+        expected: StatusCode,
+    ) -> Result<T, ApiError> {
+        let response = response.map_err(ApiError::transport)?;
+        match (expected, response.status()) {
+            (expected, status) if status == expected => {
+                response.json().map_err(ApiError::transport)
+            }
+            (StatusCode::CREATED, StatusCode::BAD_REQUEST) => Err(ApiError::InvalidInput),
+            (StatusCode::CREATED, StatusCode::FORBIDDEN) => Err(ApiError::InviteUnusable),
+            (StatusCode::CREATED, StatusCode::CONFLICT) => Err(ApiError::NameTaken),
+            (StatusCode::OK, StatusCode::UNAUTHORIZED) => Err(ApiError::MembershipUnknown),
+            (StatusCode::OK, StatusCode::GONE) => Err(ApiError::MembershipLost),
+            _ => Err(ApiError::UnexpectedResponse),
+        }
+    }
+}
