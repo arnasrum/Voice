@@ -650,7 +650,13 @@ impl Chat {
                             ui.horizontal(|ui| {
                                 ui.add_space(10.0);
                                 avatar(ui, &participant.member_id, &participant.display_name, 20.0);
-                                ui.small(&participant.display_name);
+                                if participant.speaking {
+                                    ui.small(
+                                        egui::RichText::new(&participant.display_name).strong(),
+                                    );
+                                } else {
+                                    ui.small(&participant.display_name);
+                                }
                                 if participant.muted {
                                     ui.small("Muted");
                                 }

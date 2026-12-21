@@ -116,6 +116,7 @@ impl Session {
                 header
             });
         let (muted, mute_changes) = watch::channel(true);
+        let (speaking, speaking_changes) = watch::channel(false);
         let (stop, stopping) = oneshot::channel();
         let (events, updates) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
@@ -128,6 +129,8 @@ impl Session {
                 authorization,
                 channel_id,
                 mute_changes,
+                speaking,
+                speaking_changes,
                 stopping,
                 &events,
             )
@@ -165,6 +168,8 @@ async fn run(
     authorization: Option<HeaderValue>,
     channel_id: String,
     muted: watch::Receiver<bool>,
+    speaking: watch::Sender<bool>,
+    speaking_changes: watch::Receiver<bool>,
     mut stop: oneshot::Receiver<()>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> End {
@@ -221,11 +226,19 @@ async fn run(
             states,
             tracks,
             muted,
+            speaking,
         };
         tokio::select! {
             biased;
             _ = &mut stop => End::Left,
-            end = signaling(&mut socket, &peer, &uplink, channel_id, signaling_muted) => end,
+            end = signaling(
+                &mut socket,
+                &peer,
+                &uplink,
+                channel_id,
+                signaling_muted,
+                speaking_changes,
+            ) => end,
             end = media.run(updates, &mut starting_audio, &mut active_audio) => end,
         }
     };
@@ -316,6 +329,7 @@ async fn signaling(
     uplink: &RTCRtpTransceiver,
     channel_id: String,
     mut muted: watch::Receiver<bool>,
+    mut speaking: watch::Receiver<bool>,
 ) -> End {
     if let Err(end) = send(socket, VoiceRequest::Join { channel_id }).await {
         return end;
@@ -331,6 +345,18 @@ async fn signaling(
     {
         return end;
     }
+    let initial_speaking = *speaking.borrow();
+    if let Err(end) = send(
+        socket,
+        VoiceRequest::Speaking {
+            active: initial_speaking,
+        },
+    )
+    .await
+    {
+        return end;
+    }
+    let mut speaking_open = true;
     let mut answered = false;
     let offer_deadline = time::sleep(IO_TIMEOUT);
     tokio::pin!(offer_deadline);
@@ -354,6 +380,23 @@ async fn signaling(
                 let muted_now = *muted.borrow();
                 if let Err(end) = send(socket, VoiceRequest::SetMuted { muted: muted_now }).await {
                     return end;
+                }
+                if muted_now
+                    && let Err(end) = send(socket, VoiceRequest::Speaking { active: false }).await
+                {
+                    return end;
+                }
+            }
+            changed = speaking.changed(), if speaking_open => {
+                if changed.is_err() {
+                    // The audio thread owns the sender; its exit is reported
+                    // through Media errors, not as a signaling failure.
+                    speaking_open = false;
+                } else {
+                    let active = *speaking.borrow();
+                    if let Err(end) = send(socket, VoiceRequest::Speaking { active }).await {
+                        return end;
+                    }
                 }
             }
             frame = socket.next() => {
@@ -429,6 +472,7 @@ struct Media {
     states: mpsc::UnboundedReceiver<RTCPeerConnectionState>,
     tracks: mpsc::UnboundedReceiver<Arc<TrackRemote>>,
     muted: watch::Receiver<bool>,
+    speaking: watch::Sender<bool>,
 }
 
 impl Media {
@@ -444,6 +488,7 @@ impl Media {
             mut states,
             mut tracks,
             mut muted,
+            speaking,
         } = self;
         if !matches!(
             time::timeout(UDP_TIMEOUT, connected(&mut states)).await,
@@ -455,7 +500,7 @@ impl Media {
         let (report_error, mut errors) = mpsc::unbounded_channel();
         let audio = starting_audio
             .insert(tokio::task::spawn_blocking(move || {
-                audio::Session::start(outgoing, report_error)
+                audio::Session::start(outgoing, report_error, speaking)
             }))
             .await;
         *starting_audio = None;

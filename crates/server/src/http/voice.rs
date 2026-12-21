@@ -141,7 +141,9 @@ async fn serve_session(
         VoiceRequest::Join { channel_id } => Uuid::parse_str(&channel_id)
             .map_err(|_| End::Message("The voice channel ID is invalid."))?,
         VoiceRequest::Leave => return Ok(()),
-        VoiceRequest::Answer { .. } | VoiceRequest::SetMuted { .. } => {
+        VoiceRequest::Answer { .. }
+        | VoiceRequest::SetMuted { .. }
+        | VoiceRequest::Speaking { .. } => {
             return Err(End::Message(
                 "Join a voice channel to start a voice session.",
             ));
@@ -298,6 +300,7 @@ async fn read_answers(
         match read_request(input).await? {
             VoiceRequest::Leave => return Ok(()),
             VoiceRequest::SetMuted { muted } => participation.set_muted(muted),
+            VoiceRequest::Speaking { active } => participation.set_speaking(active),
             VoiceRequest::Answer { sdp } if awaiting_answer.swap(false, Ordering::Relaxed) => {
                 answers
                     .try_send(sdp)

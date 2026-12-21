@@ -40,6 +40,7 @@ pub(super) struct Source {
     pub(super) ready: CancellationToken,
     pub(super) stopped: CancellationToken,
     muted: AtomicBool,
+    speaking: AtomicBool,
 }
 
 pub(super) struct Participation<'a> {
@@ -91,6 +92,7 @@ impl Rooms {
             ready: CancellationToken::new(),
             stopped: current.archived.child_token(),
             muted: AtomicBool::new(true),
+            speaking: AtomicBool::new(false),
         });
         current.sources.insert(id, Arc::clone(&source));
         let participation = Participation {
@@ -126,10 +128,12 @@ fn snapshot(registry: &Registry) -> Vec<VoiceRoomPresence> {
                         .iter()
                         .find(|(_, (_, session))| session == id)?
                         .0;
+                    let muted = source.muted.load(Ordering::Relaxed);
                     Some(VoiceParticipant {
                         member_id: member_id.to_string(),
                         display_name: registry.names.get(id)?.clone(),
-                        muted: source.muted.load(Ordering::Relaxed),
+                        muted,
+                        speaking: !muted && source.speaking.load(Ordering::Relaxed),
                     })
                 })
                 .collect();
@@ -182,7 +186,16 @@ impl Participation<'_> {
     }
 
     pub(super) fn set_muted(&self, muted: bool) {
-        if self.source.muted.swap(muted, Ordering::Relaxed) != muted {
+        let changed = self.source.muted.swap(muted, Ordering::Relaxed) != muted;
+        let cleared = muted && self.source.speaking.swap(false, Ordering::Relaxed);
+        if changed || cleared {
+            publish(&self.rooms.presence);
+        }
+    }
+
+    pub(super) fn set_speaking(&self, active: bool) {
+        let active = active && !self.source.muted.load(Ordering::Relaxed);
+        if self.source.speaking.swap(active, Ordering::Relaxed) != active {
             publish(&self.rooms.presence);
         }
     }
@@ -253,7 +266,24 @@ mod tests {
 
         // Joining starts muted; an explicit unmute before connecting is kept.
         bob.set_muted(false);
+        bob.set_speaking(true);
         bob.activate();
+        let snapshot = rooms.presence_snapshot();
+        let bob_now = snapshot[0]
+            .participants
+            .iter()
+            .find(|p| p.display_name == "Bob")
+            .unwrap();
+        assert!(bob_now.speaking);
+        // Muted members are never shown as speaking, whatever they report.
+        ann.set_speaking(true);
+        let snapshot = rooms.presence_snapshot();
+        let ann_now = snapshot[0]
+            .participants
+            .iter()
+            .find(|p| p.display_name == "Ann")
+            .unwrap();
+        assert!(!ann_now.speaking);
         assert_eq!(
             names(&rooms.presence_snapshot()),
             vec![vec![("Ann", true), ("Bob", false)]]
@@ -264,6 +294,14 @@ mod tests {
             names(&rooms.presence_snapshot()),
             vec![vec![("Ann", false), ("Bob", false)]]
         );
+        // The clamped report from while muted does not resurface on unmute.
+        let snapshot = rooms.presence_snapshot();
+        let ann_now = snapshot[0]
+            .participants
+            .iter()
+            .find(|p| p.display_name == "Ann")
+            .unwrap();
+        assert!(!ann_now.speaking);
 
         drop(bob);
         assert_eq!(

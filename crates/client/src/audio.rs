@@ -8,7 +8,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use opus::{Application, Channels, Encoder};
-use tokio::sync::mpsc::{Sender, UnboundedSender};
+use tokio::sync::{
+    mpsc::{Sender, UnboundedSender},
+    watch,
+};
 
 use device::{Input, Output};
 use pcm::Resampler;
@@ -45,6 +48,7 @@ impl Session {
     pub(crate) fn start(
         outgoing: Sender<Packet>,
         errors: UnboundedSender<String>,
+        speaking: watch::Sender<bool>,
     ) -> Result<Self, String> {
         let setting = CaptureSetting {
             muted: true,
@@ -72,7 +76,7 @@ impl Session {
                 if ready_tx.send(Ok(())).is_err() {
                     return;
                 }
-                let result = run(&host, output, &owned, setting, &outgoing);
+                let result = run(&host, output, &owned, setting, &outgoing, &speaking);
                 owned.stopped.store(true, Ordering::Release);
                 if let Err(error) = result {
                     let _ = errors.send(error);
@@ -175,6 +179,7 @@ fn run(
     shared: &Shared,
     mut setting: CaptureSetting,
     outgoing: &Sender<Packet>,
+    speaking: &watch::Sender<bool>,
 ) -> Result<(), String> {
     let mut capture = None;
     let mut mixer = Mixer::default();
@@ -189,7 +194,7 @@ fn run(
             capture = None;
             setting = current;
             if !setting.muted {
-                let opened = Capture::open(host);
+                let opened = Capture::open(host, speaking.clone());
                 if shared.stopped.load(Ordering::Acquire)
                     || *shared.capture.lock().unwrap() != setting
                 {
@@ -223,27 +228,84 @@ fn run(
     Ok(())
 }
 
+const SPEAKING_THRESHOLD: f32 = 0.02;
+const SPEAKING_HANGOVER_FRAMES: u32 = 15;
+
+#[derive(Default)]
+struct SpeakingDetector {
+    active: bool,
+    silence: u32,
+}
+
+impl SpeakingDetector {
+    fn update(&mut self, rms: f32) -> bool {
+        if rms > SPEAKING_THRESHOLD {
+            self.active = true;
+            self.silence = 0;
+        } else if self.active {
+            self.silence += 1;
+            if self.silence > SPEAKING_HANGOVER_FRAMES {
+                self.active = false;
+            }
+        }
+        self.active
+    }
+}
+
+fn frame_rms(frame: &[f32]) -> f32 {
+    (frame.iter().map(|sample| sample * sample).sum::<f32>() / frame.len() as f32).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SPEAKING_HANGOVER_FRAMES, SpeakingDetector, frame_rms};
+
+    #[test]
+    fn detector_activates_on_level_and_clears_after_hangover() {
+        let mut detector = SpeakingDetector::default();
+        assert!(!detector.update(0.0));
+        assert!(detector.update(0.5));
+        for _ in 0..SPEAKING_HANGOVER_FRAMES {
+            assert!(detector.update(0.0));
+        }
+        assert!(!detector.update(0.0));
+        assert!(detector.update(0.5));
+    }
+
+    #[test]
+    fn rms_of_silence_and_constant_signal() {
+        assert_eq!(frame_rms(&[0.0; 960]), 0.0);
+        assert!((frame_rms(&[0.5; 960]) - 0.5).abs() < 1e-6);
+    }
+}
+
 struct Capture {
     input: Input,
     resampler: Resampler,
     encoder: Encoder,
     frame: [f32; FRAME_SAMPLES],
     filled: usize,
+    detector: SpeakingDetector,
+    speaking: watch::Sender<bool>,
 }
 
 impl Capture {
-    fn open(host: &cpal::Host) -> Result<Self, String> {
+    fn open(host: &cpal::Host, speaking: watch::Sender<bool>) -> Result<Self, String> {
         let input = Input::open(host)?;
         let resampler = Resampler::new(input.rate, OPUS_RATE);
         let encoder = Encoder::new(OPUS_RATE, Channels::Mono, Application::Voip)
             .map_err(|error| format!("Could not start the Opus encoder: {error}"))?;
-        Ok(Self {
+        let capture = Self {
             input,
             resampler,
             encoder,
             frame: [0.0; FRAME_SAMPLES],
             filled: 0,
-        })
+            detector: SpeakingDetector::default(),
+            speaking,
+        };
+        capture.speaking.send_replace(false);
+        Ok(capture)
     }
 
     fn send(
@@ -272,6 +334,10 @@ impl Capture {
                         return;
                     }
                     self.filled = 0;
+                    let active = self.detector.update(frame_rms(&self.frame));
+                    if *self.speaking.borrow() != active {
+                        self.speaking.send_replace(active);
+                    }
                     // Never stall capture or build up old Opus frames if the
                     // transport can't accept this frame.
                     if let Ok(permit) = outgoing.try_reserve() {

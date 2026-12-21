@@ -107,6 +107,7 @@ pub struct VoiceParticipant {
     pub member_id: String,
     pub display_name: String,
     pub muted: bool,
+    pub speaking: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +122,7 @@ pub enum VoiceRequest {
     Join { channel_id: String },
     Answer { sdp: String },
     SetMuted { muted: bool },
+    Speaking { active: bool },
     Leave,
 }
 
