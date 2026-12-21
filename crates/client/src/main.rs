@@ -518,8 +518,14 @@ impl Desktop {
                 self.joining = false;
                 self.form.invite = request.invite;
                 self.form.display_name = request.display_name;
+                self.form.username = request.username;
+                self.form.password = request.password;
                 let focus = match error {
                     worker::JoinFailure::Api(ApiError::NameTaken) => Field::DisplayName,
+                    worker::JoinFailure::Api(
+                        ApiError::UsernameTaken | ApiError::InvalidUsername,
+                    ) => Field::Username,
+                    worker::JoinFailure::Api(ApiError::InvalidPassword) => Field::Password,
                     worker::JoinFailure::Api(ApiError::InvalidInput | ApiError::InviteUnusable) => {
                         Field::Invite
                     }
@@ -1419,6 +1425,8 @@ enum Field {
     Origin,
     Invite,
     DisplayName,
+    Username,
+    Password,
     Submit,
 }
 
@@ -1427,6 +1435,8 @@ struct JoinForm {
     origin: String,
     invite: String,
     display_name: String,
+    username: String,
+    password: String,
     error: Option<&'static str>,
     focus: Option<Field>,
 }
@@ -1451,6 +1461,12 @@ impl JoinForm {
             "Display name",
             TextEdit::singleline(&mut self.display_name),
         );
+        let username = field(ui, "Username", TextEdit::singleline(&mut self.username));
+        let password = field(
+            ui,
+            "Password",
+            TextEdit::singleline(&mut self.password).password(true),
+        );
         ui.add_space(8.0);
         if let Some(error) = self.error {
             warning(ui, error);
@@ -1461,13 +1477,19 @@ impl JoinForm {
                 Field::Origin => &origin,
                 Field::Invite => &invite,
                 Field::DisplayName => &display_name,
+                Field::Username => &username,
+                Field::Password => &password,
                 Field::Submit => &submit,
             }
             .request_focus();
         }
 
         let entered_in_field = ui.input(|input| input.key_pressed(egui::Key::Enter))
-            && (origin.lost_focus() || invite.lost_focus() || display_name.lost_focus());
+            && (origin.lost_focus()
+                || invite.lost_focus()
+                || display_name.lost_focus()
+                || username.lost_focus()
+                || password.lost_focus());
         if !submit.clicked() && !entered_in_field {
             return None;
         }
@@ -1484,11 +1506,24 @@ impl JoinForm {
             self.show_error("Enter a display name.", Field::DisplayName);
             return None;
         }
+        if self.username.trim().is_empty() {
+            self.show_error("Enter a username.", Field::Username);
+            return None;
+        }
+        if !(8..=128).contains(&self.password.chars().count()) {
+            self.show_error(
+                "Use a password between 8 and 128 characters.",
+                Field::Password,
+            );
+            return None;
+        }
         Some(Command::Join(
             origin,
             JoinRequest {
                 invite: std::mem::take(&mut self.invite),
                 display_name: std::mem::take(&mut self.display_name),
+                username: self.username.trim().to_owned(),
+                password: std::mem::take(&mut self.password),
             },
         ))
     }

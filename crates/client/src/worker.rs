@@ -397,7 +397,7 @@ impl State {
         };
         self.join = Some(JoinAttempt::Posting(origin));
         self.network.spawn(async move {
-            let result = api.join(&saved.origin, &saved.token, &request).await;
+            let result = api.signup(&saved.origin, &saved.token, &request).await;
             NetworkReply::Join {
                 origin: saved.origin,
                 request,

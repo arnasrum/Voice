@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 pub struct JoinRequest {
     pub invite: String,
+    pub username: String,
+    pub password: String,
     pub display_name: String,
 }
 

@@ -22,7 +22,7 @@ use voice_protocol::{ErrorResponse, Home, JoinRequest};
 use crate::{
     name::{self, NameError},
     secret::{Digest, provided_digest},
-    store::{DatabaseError, HomeContents, JoinError, MembershipAccess, Store},
+    store::{DatabaseError, HomeContents, MembershipAccess, SignupError, Store},
 };
 
 const MAX_JOIN_BODY: usize = 4096;
@@ -32,6 +32,7 @@ struct AppState {
     server_name: String,
     text: text::TextState,
     voice: Option<voice::VoiceState>,
+    hash_slots: Arc<tokio::sync::Semaphore>,
 }
 
 pub(crate) struct MediaSettings {
@@ -79,11 +80,12 @@ pub(crate) async fn serve(
         server_name,
         text: text::TextState::new(retention_days, presence),
         voice,
+        hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
     });
     let app = Router::new()
         .route(
-            "/v1/memberships",
-            post(join).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+            "/v1/signup",
+            post(signup).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route("/v1/home", get(home))
         .route("/v1/text", get(text::upgrade))
@@ -113,7 +115,7 @@ pub(crate) async fn serve(
     result
 }
 
-async fn join(
+async fn signup(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     request: Result<Json<JoinRequest>, JsonRejection>,
@@ -122,12 +124,12 @@ async fn join(
         if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
             ApiError(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "The join request is too large.",
+                "The signup request is too large.",
             )
         } else {
             ApiError(
                 StatusCode::BAD_REQUEST,
-                "Send an invite code and display name as JSON.",
+                "Send an invite code, username, password, and display name as JSON.",
             )
         }
     })?;
@@ -141,34 +143,96 @@ async fn join(
             "Display names cannot contain control characters.",
         ),
     })?;
+    let username = request.username.trim();
+    if !valid_username(username) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Use a username of 3 to 32 characters: letters, numbers, dots, hyphens, or underscores.",
+        ));
+    }
+    if !valid_password(&request.password) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Use a password between 8 and 128 characters.",
+        ));
+    }
     let invite_digest = provided_digest(request.invite.trim()).ok_or(ApiError::UNUSABLE_INVITE)?;
     let display_name_key: String = display_name.nfd().default_case_fold().nfc().collect();
+    let username_key: String = username.nfd().default_case_fold().nfc().collect();
     let token_digest = bearer_digest(&headers).ok_or(ApiError(
         StatusCode::BAD_REQUEST,
         "Provide the installation credential as a bearer token.",
     ))?;
+    if !state
+        .store
+        .invite_usable(&invite_digest)
+        .await
+        .map_err(|error| ApiError::database("check an invite", error))?
+    {
+        return Err(ApiError::UNUSABLE_INVITE);
+    }
+    let _permit = state
+        .hash_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::INTERNAL)?;
+    let password = request.password.clone();
+    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password)).await;
+    let password_hash = password_hash.map_err(|_| ApiError::INTERNAL)??;
 
     let contents = state
         .store
-        .join(
+        .signup(
             &invite_digest,
             &token_digest,
             display_name,
             &display_name_key,
+            username.to_owned(),
+            &username_key,
+            password_hash,
         )
         .await
         .map_err(|error| match error {
-            JoinError::InviteUnusable => ApiError::UNUSABLE_INVITE,
-            JoinError::NameTaken => {
+            SignupError::InviteUnusable => ApiError::UNUSABLE_INVITE,
+            SignupError::NameTaken => {
                 ApiError(StatusCode::CONFLICT, "That display name is already in use.")
             }
-            JoinError::Database(error) => ApiError::database("admit a membership", error),
+            SignupError::UsernameTaken => {
+                ApiError(StatusCode::CONFLICT, "That username is already taken.")
+            }
+            SignupError::Database(error) => ApiError::database("create an account", error),
         })?;
     Ok((
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
         Json(state.home(contents)),
     ))
+}
+
+fn valid_username(username: &str) -> bool {
+    (3..=32).contains(&username.chars().count())
+        && username.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-')
+        })
+}
+
+fn valid_password(password: &str) -> bool {
+    (8..=128).contains(&password.chars().count())
+}
+
+fn hash_password(password: &str) -> Result<String, ApiError> {
+    use argon2::{
+        Argon2,
+        password_hash::{PasswordHasher, SaltString},
+    };
+    let mut salt = [0_u8; 16];
+    getrandom::fill(&mut salt).map_err(|_| ApiError::INTERNAL)?;
+    let salt = SaltString::encode_b64(&salt).map_err(|_| ApiError::INTERNAL)?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|_| ApiError::INTERNAL)
 }
 
 async fn home(
@@ -247,5 +311,39 @@ impl IntoResponse for ApiError {
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hash_password, valid_password, valid_username};
+
+    #[test]
+    fn usernames_follow_the_signup_rules() {
+        assert!(valid_username("isha"));
+        assert!(valid_username("a.b-c_d"));
+        assert!(!valid_username("ab"));
+        assert!(!valid_username("has space"));
+        assert!(!valid_username("bad!name"));
+        assert!(!valid_username(&"x".repeat(33)));
+    }
+
+    #[test]
+    fn passwords_need_eight_characters() {
+        assert!(!valid_password("short"));
+        assert!(valid_password("12345678"));
+        assert!(!valid_password(&"x".repeat(129)));
+    }
+
+    #[test]
+    fn password_hashes_are_argon2_and_salted() {
+        let first = hash_password("correct horse battery staple")
+            .ok()
+            .expect("password hashes");
+        let second = hash_password("correct horse battery staple")
+            .ok()
+            .expect("password hashes");
+        assert!(first.starts_with("$argon2id$"));
+        assert_ne!(first, second);
     }
 }

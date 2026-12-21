@@ -3,7 +3,7 @@ use std::time::Duration;
 use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
-use voice_protocol::{Home, JoinRequest};
+use voice_protocol::{ErrorResponse, Home, JoinRequest};
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
@@ -85,8 +85,11 @@ pub enum ApiError {
     ConnectionFailed,
     TimedOut,
     InvalidInput,
+    InvalidUsername,
+    InvalidPassword,
     InviteUnusable,
     NameTaken,
+    UsernameTaken,
     MembershipUnknown,
     MembershipLost,
     UnexpectedResponse,
@@ -108,7 +111,12 @@ impl ApiError {
             Self::InviteUnusable => {
                 "This invite is invalid, expired, revoked, or already used. Ask the host for a new invite."
             }
+            Self::InvalidUsername => {
+                "Use a username of 3 to 32 characters: letters, numbers, dots, hyphens, or underscores."
+            }
+            Self::InvalidPassword => "Use a password between 8 and 128 characters.",
             Self::NameTaken => "That display name is already in use. Choose another display name.",
+            Self::UsernameTaken => "That username is already taken. Choose another username.",
             Self::MembershipUnknown => {
                 "This profile has not joined the server. Enter an invite to join."
             }
@@ -145,7 +153,7 @@ impl Api {
             .map_err(|_| ApiError::SecureConnectionUnavailable)
     }
 
-    pub async fn join(
+    pub async fn signup(
         &self,
         origin: &Origin,
         token: &str,
@@ -153,7 +161,7 @@ impl Api {
     ) -> Result<Home, ApiError> {
         let response = self
             .0
-            .post(origin.endpoint("/v1/memberships"))
+            .post(origin.endpoint("/v1/signup"))
             .bearer_auth(token)
             .json(request)
             .send()
@@ -176,16 +184,31 @@ impl Api {
         expected: StatusCode,
     ) -> Result<T, ApiError> {
         let response = response.map_err(ApiError::transport)?;
-        match (expected, response.status()) {
-            (expected, status) if status == expected => {
-                response.json().await.map_err(ApiError::transport)
-            }
-            (StatusCode::CREATED, StatusCode::BAD_REQUEST) => Err(ApiError::InvalidInput),
-            (StatusCode::CREATED, StatusCode::FORBIDDEN) => Err(ApiError::InviteUnusable),
-            (StatusCode::CREATED, StatusCode::CONFLICT) => Err(ApiError::NameTaken),
-            (StatusCode::OK, StatusCode::UNAUTHORIZED) => Err(ApiError::MembershipUnknown),
-            (StatusCode::OK, StatusCode::GONE) => Err(ApiError::MembershipLost),
-            _ => Err(ApiError::UnexpectedResponse),
+        let status = response.status();
+        if status == expected {
+            return response.json().await.map_err(ApiError::transport);
         }
+        let message = response
+            .json::<ErrorResponse>()
+            .await
+            .map(|error| error.message)
+            .unwrap_or_default();
+        Err(match (expected, status) {
+            (StatusCode::CREATED, StatusCode::FORBIDDEN) => ApiError::InviteUnusable,
+            (StatusCode::CREATED, StatusCode::CONFLICT) if message.contains("username") => {
+                ApiError::UsernameTaken
+            }
+            (StatusCode::CREATED, StatusCode::CONFLICT) => ApiError::NameTaken,
+            (StatusCode::CREATED, StatusCode::BAD_REQUEST) if message.contains("username") => {
+                ApiError::InvalidUsername
+            }
+            (StatusCode::CREATED, StatusCode::BAD_REQUEST) if message.contains("password") => {
+                ApiError::InvalidPassword
+            }
+            (StatusCode::CREATED, StatusCode::BAD_REQUEST) => ApiError::InvalidInput,
+            (StatusCode::OK, StatusCode::UNAUTHORIZED) => ApiError::MembershipUnknown,
+            (StatusCode::OK, StatusCode::GONE) => ApiError::MembershipLost,
+            _ => ApiError::UnexpectedResponse,
+        })
     }
 }

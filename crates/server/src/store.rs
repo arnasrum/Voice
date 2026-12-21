@@ -31,13 +31,14 @@ pub(crate) enum VoiceAccess {
     ChannelArchived,
 }
 
-pub(crate) enum JoinError {
+pub(crate) enum SignupError {
     InviteUnusable,
     NameTaken,
+    UsernameTaken,
     Database(DatabaseError),
 }
 
-impl From<sqlx::Error> for JoinError {
+impl From<sqlx::Error> for SignupError {
     fn from(error: sqlx::Error) -> Self {
         Self::Database(error.into())
     }
@@ -114,15 +115,31 @@ impl Store {
         Ok(result.rows_affected() != 0)
     }
 
-    pub(crate) async fn join(
+    pub(crate) async fn invite_usable(
+        &self,
+        invite_digest: &Digest,
+    ) -> Result<bool, DatabaseError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM invites
+             WHERE code_digest = $1 AND revoked_at IS NULL AND redeemed_at IS NULL
+               AND expires_at > statement_timestamp())",
+        )
+        .bind(invite_digest.as_slice())
+        .fetch_one(&self.0)
+        .await?)
+    }
+
+    pub(crate) async fn signup(
         &self,
         invite_digest: &Digest,
         token_digest: &Digest,
         display_name: String,
         display_name_key: &str,
-    ) -> Result<HomeContents, JoinError> {
+        username: String,
+        username_key: &str,
+        password_hash: String,
+    ) -> Result<HomeContents, SignupError> {
         let mut transaction = self.0.begin().await?;
-        // Hold the invite row through admission so another join or a host revocation cannot win too.
         let invite_id = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM invites
              WHERE code_digest = $1 AND revoked_at IS NULL AND redeemed_at IS NULL
@@ -132,25 +149,59 @@ impl Store {
         .bind(invite_digest.as_slice())
         .fetch_optional(&mut *transaction)
         .await?
-        .ok_or(JoinError::InviteUnusable)?;
+        .ok_or(SignupError::InviteUnusable)?;
 
-        let id = sqlx::query_scalar::<_, Uuid>(
-            "INSERT INTO memberships (invite_id, token_digest, display_name, display_name_key)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (display_name_key) WHERE removed_at IS NULL DO NOTHING
+        let username_taken: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memberships WHERE username_key = $1)")
+                .bind(username_key)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if username_taken {
+            return Err(SignupError::UsernameTaken);
+        }
+        let name_taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM memberships
+             WHERE display_name_key = $1 AND removed_at IS NULL)",
+        )
+        .bind(display_name_key)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if name_taken {
+            return Err(SignupError::NameTaken);
+        }
+
+        let id = match sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO memberships
+                 (invite_id, token_digest, display_name, display_name_key,
+                  username, username_key, password_hash)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              RETURNING id",
         )
         .bind(invite_id)
         .bind(token_digest.as_slice())
         .bind(&display_name)
         .bind(display_name_key)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(JoinError::NameTaken)?;
+        .bind(&username)
+        .bind(username_key)
+        .bind(&password_hash)
+        .fetch_one(&mut *transaction)
+        .await
+        {
+            Ok(id) => id,
+            Err(sqlx::Error::Database(error))
+                if error.constraint() == Some("memberships_active_username") =>
+            {
+                return Err(SignupError::UsernameTaken);
+            }
+            Err(sqlx::Error::Database(error))
+                if error.constraint() == Some("memberships_active_display_name") =>
+            {
+                return Err(SignupError::NameTaken);
+            }
+            Err(error) => return Err(error.into()),
+        };
         let channels = channels(&mut transaction).await?;
 
-        // The name insert can wait for competing transactions. Check expiry again using the
-        // database clock before committing; failure rolls back the new membership as well.
         let result = sqlx::query(
             "UPDATE invites SET redeemed_at = statement_timestamp()
              WHERE id = $1 AND expires_at > statement_timestamp()",
@@ -159,7 +210,7 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         if result.rows_affected() == 0 {
-            return Err(JoinError::InviteUnusable);
+            return Err(SignupError::InviteUnusable);
         }
         transaction.commit().await?;
         Ok(HomeContents {
@@ -415,3 +466,78 @@ impl fmt::Debug for DatabaseError {
 }
 
 impl std::error::Error for DatabaseError {}
+
+#[cfg(test)]
+mod tests {
+    use caseless::Caseless;
+    use unicode_normalization::UnicodeNormalization;
+
+    use super::{HomeContents, SignupError, Store};
+    use crate::secret::{Digest, provided_digest};
+
+    fn key(value: &str) -> String {
+        value.nfd().default_case_fold().nfc().collect()
+    }
+
+    fn digest(code: &str) -> Digest {
+        provided_digest(code).expect("43-character test code")
+    }
+
+    async fn signup(
+        store: &Store,
+        invite: &str,
+        token: &str,
+        username: &str,
+        display_name: &str,
+    ) -> Result<HomeContents, SignupError> {
+        store
+            .signup(
+                &digest(invite),
+                &digest(token),
+                display_name.to_owned(),
+                &key(display_name),
+                username.to_owned(),
+                &key(username),
+                "$argon2id$test-hash".to_owned(),
+            )
+            .await
+    }
+
+    // These tests share the DATABASE_URL database, so they skip (pass) when it
+    // is unset and use distinct invites/usernames when it is set.
+    async fn test_store() -> Option<Store> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        Store::connect(&url).await.ok()
+    }
+
+    #[tokio::test]
+    async fn signup_consumes_the_invite() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let invite = "a".repeat(43);
+        store.create_invite(&digest(&invite), 24).await.unwrap();
+        assert!(
+            signup(&store, &invite, &"t".repeat(43), "isha", "Isha")
+                .await
+                .is_ok()
+        );
+        let reused = signup(&store, &invite, &"u".repeat(43), "other", "Other").await;
+        assert!(matches!(reused, Err(SignupError::InviteUnusable)));
+    }
+
+    #[tokio::test]
+    async fn rejected_signup_leaves_the_invite_usable() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let first = "b".repeat(43);
+        let second = "c".repeat(43);
+        store.create_invite(&digest(&first), 24).await.unwrap();
+        store.create_invite(&digest(&second), 24).await.unwrap();
+        assert!(signup(&store, &first, &"w".repeat(43), "misha", "Misha").await.is_ok());
+        let duplicate = signup(&store, &second, &"x".repeat(43), "MISHA", "Other").await;
+        assert!(matches!(duplicate, Err(SignupError::UsernameTaken)));
+        assert!(signup(&store, &second, &"y".repeat(43), "other2", "Other Two").await.is_ok());
+    }
+}
