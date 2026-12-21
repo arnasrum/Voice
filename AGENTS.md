@@ -11,3 +11,7 @@ Triage uses the five default role names. See `docs/agents/triage-labels.md` befo
 ### Domain docs
 
 This repo uses single-context domain docs. See `docs/agents/domain.md` before exploring the codebase.
+
+### Implementation workflow
+
+Before starting a ticket, read `docs/agents/workflow.md` for delegation, approval, review, verification, and commit rules.
