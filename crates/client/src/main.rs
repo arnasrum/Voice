@@ -1,5 +1,6 @@
 mod api;
 mod audio;
+mod call;
 mod chat;
 mod profile;
 mod text;
@@ -13,9 +14,10 @@ use voice_protocol::JoinRequest;
 
 use crate::{
     api::{ApiError, ORIGIN_ERROR, Origin},
+    call::VoiceBar,
     chat::Chat,
     profile::{Profile, ProfileError},
-    worker::{Command, Reply, Worker},
+    worker::{Command, ReadyServer, Reply, Worker},
 };
 
 fn main() -> ExitCode {
@@ -69,17 +71,41 @@ fn profile_directory() -> Result<PathBuf, &'static str> {
 struct Desktop {
     worker: Worker,
     screen: Screen,
+    servers: Vec<Server>,
+    selected: Option<usize>,
+    show_join: bool,
+    joining: bool,
     form: JoinForm,
+    voice: VoiceBar,
 }
 
 enum Screen {
     Loading,
     ProfileProblem(ProfileError),
-    Join,
-    Joining,
-    RestoreProblem(ApiError),
-    Home(Chat),
+    Ready,
     WorkerStopped,
+}
+
+struct Server {
+    origin: Origin,
+    state: ServerState,
+}
+
+enum ServerState {
+    Loading,
+    Home { chat: Chat, generation: u64 },
+    Unavailable(ApiError),
+    MembershipLost { cleared: bool },
+}
+
+impl Server {
+    fn label(&self) -> std::borrow::Cow<'_, str> {
+        let address = self.origin.as_str().trim_end_matches('/');
+        match &self.state {
+            ServerState::Home { chat, .. } => format!("{} · {address}", chat.server_name()).into(),
+            _ => address.into(),
+        }
+    }
 }
 
 impl Desktop {
@@ -89,7 +115,12 @@ impl Desktop {
         let mut app = Self {
             worker: Worker::start(profile, ctx.clone())?,
             screen: Screen::Loading,
+            servers: Vec::new(),
+            selected: None,
+            show_join: false,
+            joining: false,
             form: JoinForm::default(),
+            voice: VoiceBar::default(),
         };
         app.send(Command::OpenProfile, ctx);
         Ok(app)
@@ -116,30 +147,96 @@ impl Desktop {
         ctx.request_repaint();
     }
 
-    fn with_chat(&mut self, f: impl FnOnce(&mut Chat, &mut dyn FnMut(Command))) {
-        if let Screen::Home(chat) = &mut self.screen {
-            let mut stopped = false;
-            f(chat, &mut |command| {
-                stopped |= self.worker.commands.send(command).is_err();
-            });
-            if stopped {
-                self.screen = Screen::WorkerStopped;
+    fn server_index(&self, origin: &Origin) -> Option<usize> {
+        self.servers
+            .iter()
+            .position(|server| &server.origin == origin)
+    }
+
+    fn add_server(&mut self, origin: Origin, state: ServerState) -> usize {
+        let index = self.servers.len();
+        self.servers.push(Server { origin, state });
+        index
+    }
+
+    fn open_home(
+        &mut self,
+        origin: Origin,
+        ReadyServer { home, generation }: ReadyServer,
+    ) -> usize {
+        if let Some(index) = self.server_index(&origin) {
+            let state = &mut self.servers[index].state;
+            if !matches!(state, ServerState::Home { generation: current, .. } if *current == generation)
+            {
+                *state = ServerState::Home {
+                    chat: Chat::new(home),
+                    generation,
+                };
             }
+            index
+        } else {
+            self.add_server(
+                origin,
+                ServerState::Home {
+                    chat: Chat::new(home),
+                    generation,
+                },
+            )
+        }
+    }
+
+    fn remove_unrecognized(&mut self, origin: &Origin) {
+        self.voice.membership_ended(origin);
+        let Some(index) = self.server_index(origin) else {
+            return;
+        };
+        self.servers.remove(index);
+        match self.selected {
+            Some(selected) if selected == index => {
+                self.selected =
+                    (!self.servers.is_empty()).then(|| index.min(self.servers.len() - 1));
+                if !self.show_join && !self.joining {
+                    self.form = JoinForm {
+                        origin: origin.as_str().to_owned(),
+                        ..Default::default()
+                    };
+                    self.form
+                        .show_error(ApiError::MembershipUnknown.message(), Field::Invite);
+                }
+                self.show_join = true;
+            }
+            Some(selected) if selected > index => self.selected = Some(selected - 1),
+            _ => {}
         }
     }
 
     fn apply_reply(&mut self, reply: Reply) {
         match reply {
-            Reply::NewProfile => {
+            Reply::ProfileOpened(origins) => {
+                self.servers = origins
+                    .into_iter()
+                    .map(|origin| Server {
+                        origin,
+                        state: ServerState::Loading,
+                    })
+                    .collect();
+                self.selected = (!self.servers.is_empty()).then_some(0);
+                self.show_join = self.selected.is_none();
                 self.form.focus = Some(Field::Origin);
-                self.screen = Screen::Join;
+                self.screen = Screen::Ready;
             }
             Reply::ProfileReadFailed(error) => self.screen = Screen::ProfileProblem(error),
-            Reply::Joined(home) => {
+            Reply::Joined { origin, server } => {
+                let index = self.open_home(origin, server);
+                if self.show_join || self.selected.is_none() {
+                    self.selected = Some(index);
+                    self.show_join = false;
+                }
                 self.form = JoinForm::default();
-                self.screen = Screen::Home(Chat::new(home));
+                self.joining = false;
             }
             Reply::JoinFailed { request, error } => {
+                self.joining = false;
                 self.form.invite = request.invite;
                 self.form.display_name = request.display_name;
                 let focus = match error {
@@ -150,35 +247,89 @@ impl Desktop {
                     _ => Field::Submit,
                 };
                 self.form.show_error(error.message(), focus);
-                self.screen = Screen::Join;
             }
-            Reply::HomeLoaded(result) => {
-                self.screen = match result {
-                    Ok(home) => Screen::Home(Chat::new(home)),
-                    Err(error) => Screen::RestoreProblem(error),
-                };
+            Reply::HomeLoaded { origin, result } => match result {
+                Ok(server) => {
+                    let index = self.open_home(origin, server);
+                    if self.selected.is_none() {
+                        self.selected = Some(index);
+                        if !self.joining && self.form.origin.is_empty() {
+                            self.show_join = false;
+                        }
+                    }
+                }
+                Err(ApiError::MembershipUnknown) => self.remove_unrecognized(&origin),
+                Err(error) => {
+                    if let Some(index) = self.server_index(&origin) {
+                        self.servers[index].state = ServerState::Unavailable(error);
+                    } else {
+                        let index = self.add_server(origin, ServerState::Unavailable(error));
+                        if self.selected.is_none() {
+                            self.selected = Some(index);
+                            if !self.joining && self.form.origin.is_empty() {
+                                self.show_join = false;
+                            }
+                        }
+                    }
+                }
+            },
+            Reply::Text { origin, update } => {
+                if let Some(index) = self.server_index(&origin)
+                    && let ServerState::Home { chat, generation } = &mut self.servers[index].state
+                {
+                    let mut stopped = false;
+                    chat.update(update, &mut |request| {
+                        stopped |= self
+                            .worker
+                            .commands
+                            .send(Command::Text(origin.clone(), *generation, request))
+                            .is_err();
+                    });
+                    if stopped {
+                        self.screen = Screen::WorkerStopped;
+                    }
+                }
             }
-            Reply::Text(update) => self.with_chat(|chat, send| chat.update(update, send)),
-            Reply::Voice { id, update } => self.with_chat(|chat, _| chat.update_voice(id, update)),
-            Reply::NotJoined(origin) => {
-                self.form.origin = origin;
-                self.form
-                    .show_error(ApiError::MembershipUnknown.message(), Field::Invite);
-                self.screen = Screen::Join;
-            }
+            Reply::Voice { id, update } => self.voice.update(id, update),
             Reply::MembershipLost { origin, cleared } => {
-                self.form.origin = origin.as_str().to_owned();
-                self.form.clear_problem = !cleared;
-                self.form
-                    .show_error(ApiError::MembershipLost.message(), Field::Invite);
-                self.screen = Screen::Join;
+                self.voice.membership_ended(&origin);
+                if let Some(index) = self.server_index(&origin) {
+                    self.servers[index].state = ServerState::MembershipLost { cleared };
+                }
             }
         }
     }
 
+    fn servers_ui(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.show_join, egui::Button::new("Add server"))
+                .clicked()
+            {
+                self.show_join = true;
+                if self.form.error.is_none() && !self.joining {
+                    self.form.focus = Some(Field::Origin);
+                }
+            }
+            egui::ScrollArea::horizontal()
+                .id_salt("servers")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (index, server) in self.servers.iter().enumerate() {
+                            let selected = !self.show_join && self.selected == Some(index);
+                            if ui.selectable_label(selected, server.label()).clicked() {
+                                self.selected = Some(index);
+                                self.show_join = false;
+                            }
+                        }
+                    });
+                });
+        });
+    }
+
     fn ui(&mut self, ui: &mut Ui) -> Option<Command> {
         match &mut self.screen {
-            Screen::Loading => loading(ui, "Loading membership…"),
+            Screen::Loading => loading(ui, "Loading memberships…"),
             Screen::ProfileProblem(error) => {
                 ui.heading("Could not open this profile");
                 warning(ui, error.message());
@@ -187,40 +338,116 @@ impl Desktop {
                     return Some(Command::OpenProfile);
                 }
             }
-            Screen::Join => {
-                if let Some(command) = egui::ScrollArea::vertical()
+            Screen::Ready if self.show_join => {
+                if self.joining {
+                    loading(ui, "Joining server…");
+                } else if let Some(command) = egui::ScrollArea::vertical()
                     .show(ui, |ui| self.form.ui(ui))
                     .inner
                 {
-                    self.screen = Screen::Joining;
+                    self.joining = true;
                     return Some(command);
                 }
             }
-            Screen::Joining => loading(ui, "Joining server…"),
-            Screen::RestoreProblem(error) => {
-                ui.heading("Could not load your membership");
-                warning(ui, error.message());
-                ui.label("Your membership is still saved on this installation.");
-                if ui.button("Retry").clicked() {
-                    self.screen = Screen::Loading;
-                    return Some(Command::FetchHome);
-                }
-            }
-            Screen::Home(_) => self.with_chat(|chat, send| chat.ui(ui, send)),
+            Screen::Ready => return self.server_ui(ui),
             Screen::WorkerStopped => {
                 warning(ui, "Voice stopped working. Close and reopen the app.")
             }
         }
         None
     }
+
+    fn server_ui(&mut self, ui: &mut Ui) -> Option<Command> {
+        let index = self.selected?;
+        let Server { origin, state } = &mut self.servers[index];
+        ui.label(origin.as_str().trim_end_matches('/'));
+        match state {
+            ServerState::Loading => loading(ui, "Loading membership…"),
+            ServerState::Home { chat, generation } => {
+                let active = self
+                    .voice
+                    .target()
+                    .filter(|(owner, _)| *owner == origin)
+                    .map(|(_, channel)| channel);
+                let mut stopped = false;
+                let join = ui
+                    .push_id(origin.as_str(), |ui| {
+                        chat.ui(ui, active, &mut |request| {
+                            stopped |= self
+                                .worker
+                                .commands
+                                .send(Command::Text(origin.clone(), *generation, request))
+                                .is_err();
+                        })
+                    })
+                    .inner;
+                if stopped {
+                    self.screen = Screen::WorkerStopped;
+                } else if let Some(channel) = join {
+                    return Some(self.voice.join(
+                        origin.clone(),
+                        *generation,
+                        chat.server_name().to_owned(),
+                        channel,
+                    ));
+                }
+            }
+            ServerState::Unavailable(error) => {
+                ui.heading("Could not load your membership");
+                warning(ui, error.message());
+                if ui.button("Retry").clicked() {
+                    *state = ServerState::Loading;
+                    return Some(Command::FetchHome(origin.clone()));
+                }
+            }
+            ServerState::MembershipLost { cleared } => {
+                ui.heading("Membership removed");
+                warning(ui, ApiError::MembershipLost.message());
+                if !*cleared {
+                    warning(
+                        ui,
+                        "Could not remove the old membership from this profile. Check its permissions.",
+                    );
+                }
+                if ui.button("Join with an invite").clicked() {
+                    self.invite_for(index);
+                }
+            }
+        }
+        None
+    }
+
+    fn invite_for(&mut self, index: usize) {
+        self.show_join = true;
+        if !self.joining {
+            self.form = JoinForm {
+                origin: self.servers[index].origin.as_str().to_owned(),
+                focus: Some(Field::Invite),
+                ..Default::default()
+            };
+        }
+    }
 }
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
-        if matches!(self.screen, Screen::Home(_)) {
+        if matches!(self.screen, Screen::Ready) {
+            if !self.servers.is_empty() {
+                egui::TopBottomPanel::top("server-list").show(ctx, |ui| self.servers_ui(ui));
+            }
             egui::TopBottomPanel::bottom("voice-status").show(ctx, |ui| {
-                self.with_chat(|chat, send| chat.voice_bar(ui, send))
+                let servers = &self.servers;
+                let name = self.voice.target().and_then(|(origin, channel)| {
+                    let server = servers.iter().find(|server| &server.origin == origin)?;
+                    match &server.state {
+                        ServerState::Home { chat, .. } => chat.channel_name(channel),
+                        _ => None,
+                    }
+                });
+                if let Some(command) = self.voice.ui(ui, name) {
+                    self.send(command, ctx);
+                }
             });
         }
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -244,7 +471,6 @@ struct JoinForm {
     invite: String,
     display_name: String,
     error: Option<&'static str>,
-    clear_problem: bool,
     focus: Option<Field>,
 }
 
@@ -271,12 +497,6 @@ impl JoinForm {
         ui.add_space(8.0);
         if let Some(error) = self.error {
             warning(ui, error);
-        }
-        if self.clear_problem {
-            warning(
-                ui,
-                "Could not remove the old membership file. Check this profile’s permissions.",
-            );
         }
         let submit = ui.button("Join server");
         if let Some(focus) = self.focus.take() {

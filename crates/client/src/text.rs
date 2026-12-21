@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -19,7 +19,7 @@ use tokio_tungstenite::{
 use url::Url;
 use voice_protocol::{Channel, TextEvent, TextRequest};
 
-use crate::profile::SavedMembership;
+use crate::api::Origin;
 
 pub enum Command {
     Reconnect,
@@ -34,27 +34,43 @@ pub enum Update {
     MembershipLost,
 }
 
+pub struct Event {
+    pub origin: Arc<Origin>,
+    pub generation: u64,
+    pub update: Update,
+}
+
 pub struct Session {
+    pub generation: u64,
     commands: mpsc::UnboundedSender<Command>,
-    updates: mpsc::UnboundedReceiver<Update>,
     task: JoinHandle<()>,
 }
 
 impl Session {
-    pub fn start(membership: &SavedMembership) -> Self {
+    pub fn start(
+        origin: Arc<Origin>,
+        token: &str,
+        generation: u64,
+        events: mpsc::UnboundedSender<Event>,
+    ) -> Self {
         let (commands, requests) = mpsc::unbounded_channel();
-        let (events, updates) = mpsc::unbounded_channel();
-        let endpoint = membership.origin.text_endpoint();
-        let authorization = HeaderValue::try_from(format!("Bearer {}", membership.token))
-            .ok()
-            .map(|mut header| {
-                header.set_sensitive(true);
-                header
-            });
-        let task = tokio::spawn(run(endpoint, authorization, requests, events));
+        let endpoint = origin.text_endpoint();
+        let authorization =
+            HeaderValue::try_from(format!("Bearer {token}"))
+                .ok()
+                .map(|mut header| {
+                    header.set_sensitive(true);
+                    header
+                });
+        let updates = Updates {
+            origin,
+            generation,
+            events,
+        };
+        let task = tokio::spawn(run(endpoint, authorization, requests, updates));
         Self {
+            generation,
             commands,
-            updates,
             task,
         }
     }
@@ -62,15 +78,29 @@ impl Session {
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
     }
-
-    pub async fn receive(&mut self) -> Option<Update> {
-        self.updates.recv().await
-    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+struct Updates {
+    origin: Arc<Origin>,
+    generation: u64,
+    events: mpsc::UnboundedSender<Event>,
+}
+
+impl Updates {
+    fn send(&self, update: Update) -> bool {
+        self.events
+            .send(Event {
+                origin: Arc::clone(&self.origin),
+                generation: self.generation,
+                update,
+            })
+            .is_ok()
     }
 }
 
@@ -95,7 +125,7 @@ async fn run(
     endpoint: Url,
     authorization: Option<HeaderValue>,
     mut requests: mpsc::UnboundedReceiver<Command>,
-    updates: mpsc::UnboundedSender<Update>,
+    updates: Updates,
 ) {
     let mut epoch = 0;
     let mut backoff = BACKOFF_MIN;
@@ -104,7 +134,7 @@ async fn run(
         {
             Ok(Ok((mut socket, channels))) => {
                 epoch += 1;
-                if updates.send(Update::Connected { epoch, channels }).is_err() {
+                if !updates.send(Update::Connected { epoch, channels }) {
                     return;
                 }
                 let start = Instant::now();
@@ -131,7 +161,7 @@ async fn run(
                 return;
             }
         };
-        if updates.send(Update::Disconnected(message)).is_err() {
+        if !updates.send(Update::Disconnected(message)) {
             return;
         }
         let delay = time::sleep(backoff);
@@ -199,7 +229,7 @@ async fn exchange(
     socket: &mut Socket,
     epoch: u64,
     requests: &mut mpsc::UnboundedReceiver<Command>,
-    updates: &mpsc::UnboundedSender<Update>,
+    updates: &Updates,
 ) -> Option<Failure> {
     let mut heartbeat = time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -227,7 +257,7 @@ async fn exchange(
                 match frame {
                     Some(Ok(Message::Text(text))) => match decode(&text) {
                         Ok(TextEvent::MembershipRemoved) => return Some(Failure::MembershipLost),
-                        Ok(event) => if updates.send(Update::Event(event)).is_err() { return None; },
+                        Ok(event) => if !updates.send(Update::Event(event)) { return None; },
                         Err(failure) => return Some(failure),
                     },
                     Some(Ok(Message::Ping(_))) => match time::timeout(IO_TIMEOUT, socket.flush()).await {

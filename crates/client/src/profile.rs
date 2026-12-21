@@ -1,5 +1,6 @@
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError},
+    collections::HashSet,
+    fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError},
     io::{self, BufReader},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
@@ -10,10 +11,30 @@ use tempfile::NamedTempFile;
 
 use crate::api::Origin;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct SavedMembership {
     pub origin: Origin,
     pub token: String,
+    pub joined: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum StoredProfile {
+    Current { memberships: Vec<SavedMembership> },
+    Legacy { origin: Origin, token: String },
+}
+
+#[derive(Serialize)]
+struct ProfileContents<'a> {
+    memberships: &'a [SavedMembership],
+}
+
+fn has_duplicate_origins(memberships: &[SavedMembership]) -> bool {
+    let mut origins = HashSet::with_capacity(memberships.len());
+    memberships
+        .iter()
+        .any(|membership| !origins.insert(&membership.origin))
 }
 
 pub enum ProfileError {
@@ -37,6 +58,7 @@ impl ProfileError {
 pub struct Profile {
     directory: PathBuf,
     lock: Option<File>,
+    loaded: bool,
 }
 
 impl Profile {
@@ -44,10 +66,12 @@ impl Profile {
         Self {
             directory,
             lock: None,
+            loaded: false,
         }
     }
 
-    pub fn load(&mut self) -> Result<Option<SavedMembership>, ProfileError> {
+    pub fn load(&mut self) -> Result<Vec<SavedMembership>, ProfileError> {
+        self.loaded = false;
         if self.lock.is_none() {
             DirBuilder::new()
                 .recursive(true)
@@ -67,35 +91,140 @@ impl Profile {
             })?;
             self.lock = Some(lock);
         }
-        match File::open(self.directory.join("membership.json")) {
-            Ok(file) => serde_json::from_reader(BufReader::new(file))
-                .map(Some)
-                .map_err(|error| {
+        let memberships = match File::open(self.directory.join("membership.json")) {
+            Ok(file) => {
+                let stored = serde_json::from_reader(BufReader::new(file)).map_err(|error| {
                     if error.is_io() {
                         ProfileError::Read
                     } else {
                         ProfileError::Invalid
                     }
-                }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(ProfileError::Read),
+                })?;
+                match stored {
+                    StoredProfile::Current { memberships } => memberships,
+                    StoredProfile::Legacy { origin, token } => vec![SavedMembership {
+                        origin,
+                        token,
+                        joined: true,
+                    }],
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return Err(ProfileError::Read),
+        };
+        if has_duplicate_origins(&memberships) {
+            return Err(ProfileError::Invalid);
         }
+        self.loaded = true;
+        Ok(memberships)
     }
 
-    pub fn save(&self, membership: &SavedMembership) -> io::Result<()> {
+    pub fn save(&self, memberships: &[SavedMembership]) -> io::Result<()> {
+        if !self.loaded {
+            return Err(io::Error::other("Profile must be loaded before saving"));
+        }
+        if has_duplicate_origins(memberships) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Profile contains duplicate server origins",
+            ));
+        }
+
         let mut file = NamedTempFile::new_in(&self.directory)?;
         file.as_file()
             .set_permissions(Permissions::from_mode(0o600))?;
-        serde_json::to_writer(file.as_file_mut(), membership)?;
+        serde_json::to_writer(file.as_file_mut(), &ProfileContents { memberships })?;
         file.as_file().sync_all()?;
         file.persist(self.directory.join("membership.json"))?;
         Ok(())
     }
+}
 
-    pub fn clear(&self) -> io::Result<()> {
-        match fs::remove_file(self.directory.join("membership.json")) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn reads_legacy_membership_as_joined() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("membership.json"),
+            r#"{"origin":"https://legacy.example","token":"legacy-token"}"#,
+        )
+        .unwrap();
+
+        let mut profile = Profile::new(directory.path().to_owned());
+        let memberships = profile
+            .load()
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        let [membership] = memberships.as_slice() else {
+            panic!("expected one legacy membership");
+        };
+        assert_eq!(membership.origin.as_str(), "https://legacy.example/");
+        assert_eq!(membership.token, "legacy-token");
+        assert!(membership.joined);
+    }
+
+    #[test]
+    fn preserves_membership_order_and_join_state_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(directory.path().to_owned());
+        let mut memberships = profile
+            .load()
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        memberships.extend([
+            SavedMembership {
+                origin: Origin::parse("https://second.example").unwrap(),
+                token: "second-token".to_owned(),
+                joined: true,
+            },
+            SavedMembership {
+                origin: Origin::parse("https://first.example").unwrap(),
+                token: "first-token".to_owned(),
+                joined: false,
+            },
+        ]);
+        profile.save(&memberships).unwrap();
+        drop(profile);
+
+        let mut reopened = Profile::new(directory.path().to_owned());
+        let memberships = reopened
+            .load()
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        let records: Vec<_> = memberships
+            .iter()
+            .map(|membership| {
+                (
+                    membership.origin.as_str(),
+                    membership.token.as_str(),
+                    membership.joined,
+                )
+            })
+            .collect();
+        assert_eq!(
+            records,
+            [
+                ("https://second.example/", "second-token", true),
+                ("https://first.example/", "first-token", false),
+            ],
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_canonical_origins_without_overwriting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("membership.json");
+        let contents = r#"{"memberships":[
+            {"origin":"https://VOICE.example:443","token":"token-a","joined":true},
+            {"origin":"https://voice.example/","token":"token-b","joined":false}
+        ]}"#;
+        fs::write(&path, contents).unwrap();
+
+        let mut profile = Profile::new(directory.path().to_owned());
+        assert!(matches!(profile.load(), Err(ProfileError::Invalid)));
+        assert!(profile.save(&[]).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), contents);
     }
 }

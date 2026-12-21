@@ -1,7 +1,11 @@
 use std::{
+    collections::HashMap,
     future::pending,
     io,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
     thread,
 };
 
@@ -10,6 +14,7 @@ use eframe::egui::Context;
 use tokio::{
     runtime,
     sync::mpsc::{UnboundedSender, unbounded_channel},
+    task::{AbortHandle, JoinSet},
 };
 use uuid::Uuid;
 use voice_protocol::{Home, JoinRequest};
@@ -17,37 +22,49 @@ use voice_protocol::{Home, JoinRequest};
 use crate::{
     api::{Api, ApiError, Origin},
     profile::{Profile, ProfileError, SavedMembership},
-    text::{self, Session},
-    voice,
+    text, voice,
 };
 
 pub enum Command {
     OpenProfile,
     Join(Origin, JoinRequest),
-    FetchHome,
-    Text(text::Command),
-    Voice(voice::Command),
+    FetchHome(Origin),
+    Text(Origin, u64, text::Command),
+    Voice(Origin, u64, voice::Command),
 }
 
 pub enum Reply {
-    NewProfile,
+    ProfileOpened(Vec<Origin>),
     ProfileReadFailed(ProfileError),
-    Joined(Home),
+    Joined {
+        origin: Origin,
+        server: ReadyServer,
+    },
     JoinFailed {
         request: JoinRequest,
         error: JoinFailure,
     },
-    HomeLoaded(Result<Home, ApiError>),
-    Text(text::Update),
+    HomeLoaded {
+        origin: Origin,
+        result: Result<ReadyServer, ApiError>,
+    },
+    Text {
+        origin: Origin,
+        update: text::Update,
+    },
     Voice {
         id: Uuid,
         update: voice::Update,
     },
-    NotJoined(String),
     MembershipLost {
         origin: Origin,
         cleared: bool,
     },
+}
+
+pub struct ReadyServer {
+    pub home: Home,
+    pub generation: u64,
 }
 
 pub enum JoinFailure {
@@ -90,31 +107,45 @@ impl Worker {
             .name("voice-membership".into())
             .spawn(move || {
                 runtime.block_on(async move {
+                    let (text_events, mut text_updates) = unbounded_channel();
                     let mut state = State {
                         profile,
                         api: None,
-                        membership: None,
-                        text: None,
+                        memberships: Vec::new(),
+                        network: JoinSet::new(),
+                        homes: HashMap::new(),
+                        join: None,
+                        text: HashMap::new(),
+                        text_events,
+                        text_generation: 0,
                         voice: None,
+                        responses,
+                        ctx,
                     };
                     loop {
-                        let reply = tokio::select! {
+                        tokio::select! {
                             request = requests.recv() => {
                                 let Some(request) = request else { break };
-                                state.handle(request).await
+                                state.handle(request);
                             }
-                            Some(update) = text_update(&mut state.text) => Some(match update {
-                                text::Update::MembershipUnknown => state.not_joined(),
-                                text::Update::MembershipLost => state.membership_lost(),
-                                update => Reply::Text(update),
-                            }),
-                            Some(update) = voice_update(&mut state.voice) => state.voice_reply(update),
-                        };
-                        if let Some(reply) = reply {
-                            if responses.send(reply).is_err() {
-                                break;
+                            result = state.network.join_next_with_id(), if !state.network.is_empty() => {
+                                let Some(Ok((id, result))) = result else { continue };
+                                match result {
+                                    NetworkReply::Home { origin, result } => {
+                                        // Aborting an already completed request does not discard its result.
+                                        if state.homes.get(&origin).is_some_and(|task| task.id() == id) {
+                                            state.homes.remove(&origin);
+                                            state.home_result(origin, result);
+                                        }
+                                    }
+                                    NetworkReply::Join { origin, request, result } => {
+                                        state.join = None;
+                                        state.join_result(origin, request, result);
+                                    }
+                                }
                             }
-                            ctx.request_repaint();
+                            Some(event) = text_updates.recv() => state.text_update(event),
+                            Some(update) = voice_update(&mut state.voice) => state.voice_update(update),
                         }
                     }
                 })
@@ -123,188 +154,453 @@ impl Worker {
     }
 }
 
-async fn text_update(session: &mut Option<Session>) -> Option<text::Update> {
-    match session {
-        Some(session) => session.receive().await,
+struct ActiveVoice {
+    origin: Origin,
+    session: voice::Session,
+}
+
+async fn voice_update(voice: &mut Option<ActiveVoice>) -> Option<voice::Update> {
+    match voice {
+        Some(voice) => voice.session.receive().await,
         None => pending().await,
     }
 }
 
-async fn voice_update(session: &mut Option<voice::Session>) -> Option<voice::Update> {
-    match session {
-        Some(session) => session.receive().await,
-        None => pending().await,
-    }
+// A join checks for an existing membership before submitting the invite. Only one
+// of these phases can own the same origin's HTTP traffic at a time.
+enum JoinAttempt {
+    Checking {
+        origin: Origin,
+        request: JoinRequest,
+    },
+    Posting(Origin),
+}
+
+enum NetworkReply {
+    Home {
+        origin: Origin,
+        result: Result<Home, ApiError>,
+    },
+    Join {
+        origin: Origin,
+        request: JoinRequest,
+        result: Result<Home, ApiError>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum MembershipFailure {
+    Unknown,
+    Lost,
 }
 
 struct State {
     profile: Profile,
-    api: Option<Api>,
-    membership: Option<SavedMembership>,
-    text: Option<Session>,
-    voice: Option<voice::Session>,
+    api: Option<Arc<Api>>,
+    memberships: Vec<SavedMembership>,
+    network: JoinSet<NetworkReply>,
+    homes: HashMap<Origin, AbortHandle>,
+    join: Option<JoinAttempt>,
+    text: HashMap<Arc<Origin>, text::Session>,
+    text_events: UnboundedSender<text::Event>,
+    text_generation: u64,
+    voice: Option<ActiveVoice>,
+    responses: mpsc::Sender<Reply>,
+    ctx: Context,
 }
 
 impl State {
-    async fn handle(&mut self, command: Command) -> Option<Reply> {
-        Some(match command {
-            Command::OpenProfile => match self.profile.load() {
-                Ok(Some(membership)) => {
-                    self.membership = Some(membership);
-                    self.fetch_home().await
-                }
-                Ok(None) => Reply::NewProfile,
-                Err(error) => Reply::ProfileReadFailed(error),
-            },
-            Command::Join(origin, request) => match self.admit(origin, &request).await {
-                Ok(home) => {
-                    self.start_text();
-                    Reply::Joined(home)
-                }
-                Err(error) => Reply::JoinFailed { request, error },
-            },
-            Command::FetchHome => self.fetch_home().await,
-            Command::Text(request) => {
-                if let Some(session) = &self.text {
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::OpenProfile => self.open_profile(),
+            Command::Join(origin, request) => self.join(origin, request),
+            Command::FetchHome(origin) => self.fetch_home(origin),
+            Command::Text(origin, generation, request) => {
+                if let Some(session) = self
+                    .text
+                    .get(&origin)
+                    .filter(|session| session.generation == generation)
+                {
                     session.send(request);
                 }
-                return None;
             }
-            Command::Voice(command) => {
-                match command {
-                    voice::Command::Join { id, channel_id } => {
-                        if let Some(membership) = &self.membership {
-                            self.voice = Some(voice::Session::start(
-                                membership,
-                                id,
-                                channel_id,
-                                self.voice.take(),
-                            ));
-                        }
-                    }
-                    voice::Command::SetMuted { id, muted } => {
-                        if let Some(session) = self.voice.as_ref().filter(|s| s.id == id) {
-                            session.set_muted(muted);
-                        }
-                    }
-                    voice::Command::Leave { id } => {
-                        if let Some(session) = self.voice.as_mut().filter(|s| s.id == id) {
-                            session.stop();
-                        }
-                    }
-                }
-                return None;
+            Command::Voice(origin, generation, command) => {
+                self.voice_command(origin, generation, command)
             }
-        })
-    }
-
-    fn voice_reply(&mut self, update: voice::Update) -> Option<Reply> {
-        let session = self.voice.as_ref().expect("voice session sent an update");
-        let id = session.id;
-        let stopping = session.is_stopping();
-        if matches!(update, voice::Update::Ended(_)) {
-            self.voice = None;
-        }
-        if stopping {
-            return None;
-        }
-        Some(match update {
-            voice::Update::Ended(voice::End::MembershipUnknown) => self.not_joined(),
-            voice::Update::Ended(voice::End::MembershipLost) => self.membership_lost(),
-            update => Reply::Voice { id, update },
-        })
-    }
-
-    fn stop_voice(&mut self) {
-        if let Some(session) = &mut self.voice {
-            session.stop();
         }
     }
 
-    async fn admit(&mut self, origin: Origin, request: &JoinRequest) -> Result<Home, JoinFailure> {
-        let api = api(&mut self.api)?;
-        if let Some(saved) = self
-            .membership
-            .as_ref()
-            .filter(|saved| saved.origin == origin)
+    fn reply(&self, reply: Reply) {
+        if self.responses.send(reply).is_ok() {
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn open_profile(&mut self) {
+        match self.profile.load() {
+            Ok(memberships) => self.memberships = memberships,
+            Err(error) => return self.reply(Reply::ProfileReadFailed(error)),
+        }
+        let origins = self
+            .memberships
+            .iter()
+            .filter(|saved| saved.joined)
+            .map(|saved| saved.origin.clone())
+            .collect();
+        self.reply(Reply::ProfileOpened(origins));
+        for index in 0..self.memberships.len() {
+            self.fetch_home(self.memberships[index].origin.clone());
+        }
+    }
+
+    fn membership(&self, origin: &Origin) -> Option<&SavedMembership> {
+        self.memberships
+            .iter()
+            .find(|saved| &saved.origin == origin)
+    }
+
+    fn api(&mut self) -> Result<Arc<Api>, ApiError> {
+        if self.api.is_none() {
+            self.api = Some(Arc::new(Api::new()?));
+        }
+        Ok(Arc::clone(self.api.as_ref().expect("client initialized")))
+    }
+
+    fn fetch_home(&mut self, origin: Origin) {
+        if self.homes.contains_key(&origin)
+            || matches!(&self.join, Some(JoinAttempt::Posting(posting)) if *posting == origin)
         {
-            match api.home(&saved.origin, &saved.token).await {
-                // A previous join may have committed even if its response never arrived.
-                Ok(home) => return Ok(home),
-                Err(ApiError::MembershipUnknown) => {}
-                Err(ApiError::MembershipLost) => self.membership = None,
-                Err(error) => return Err(error.into()),
-            }
+            return;
         }
-
-        if self
-            .membership
-            .as_ref()
-            .is_none_or(|saved| saved.origin != origin)
-        {
-            let mut token = [0; 32];
-            getrandom::fill(&mut token).map_err(|_| JoinFailure::Generate)?;
-            let saved = SavedMembership {
-                origin,
-                token: URL_SAFE_NO_PAD.encode(token),
-            };
-            // The credential must survive a lost response or an exit mid-request.
-            self.profile.save(&saved).map_err(|_| JoinFailure::Save)?;
-            self.membership = Some(saved);
-        }
-
-        let saved = self.membership.as_ref().expect("join credential saved");
-        Ok(api.join(&saved.origin, &saved.token, request).await?)
-    }
-
-    async fn fetch_home(&mut self) -> Reply {
-        let membership = self
-            .membership
-            .as_ref()
-            .expect("fetch requires a saved membership");
-        let result = match api(&mut self.api) {
-            Ok(api) => api.home(&membership.origin, &membership.token).await,
-            Err(error) => Err(error),
+        let Some(saved) = self.membership(&origin).cloned() else {
+            return;
         };
-        match result {
-            Err(ApiError::MembershipUnknown) => self.not_joined(),
-            Err(ApiError::MembershipLost) => self.membership_lost(),
-            Ok(home) => {
-                self.start_text();
-                Reply::HomeLoaded(Ok(home))
+        let api = match self.api() {
+            Ok(api) => api,
+            Err(error) => return self.home_result(origin, Err(error)),
+        };
+        let task = self.network.spawn(async move {
+            let result = api.home(&saved.origin, &saved.token).await;
+            NetworkReply::Home {
+                origin: saved.origin,
+                result,
             }
-            Err(error) => Reply::HomeLoaded(Err(error)),
+        });
+        self.homes.insert(origin, task);
+    }
+
+    fn join(&mut self, origin: Origin, request: JoinRequest) {
+        assert!(
+            self.join.is_none(),
+            "the client submits one invite at a time"
+        );
+        if self.membership(&origin).is_some() {
+            self.join = Some(JoinAttempt::Checking {
+                origin: origin.clone(),
+                request,
+            });
+            self.fetch_home(origin);
+        } else {
+            self.post_join(origin, request);
         }
     }
 
-    fn start_text(&mut self) {
-        if self.text.is_none() {
-            let saved = self.membership.as_ref().expect("admission was saved");
-            self.text = Some(Session::start(saved));
+    fn checking_join(&self, origin: &Origin) -> bool {
+        matches!(&self.join, Some(JoinAttempt::Checking { origin: checking, .. }) if checking == origin)
+    }
+
+    fn take_checked_invite(&mut self, origin: &Origin) -> Option<JoinRequest> {
+        if self.checking_join(origin)
+            && let Some(JoinAttempt::Checking { request, .. }) = self.join.take()
+        {
+            Some(request)
+        } else {
+            None
         }
     }
 
-    fn not_joined(&mut self) -> Reply {
-        self.text = None;
-        self.stop_voice();
-        let saved = self.membership.as_ref().expect("membership was saved");
-        Reply::NotJoined(saved.origin.as_str().to_owned())
+    fn prepare_join(
+        &mut self,
+        origin: &Origin,
+    ) -> Result<(Arc<Api>, SavedMembership), JoinFailure> {
+        let api = self.api()?;
+        if let Some(saved) = self.membership(origin) {
+            return Ok((api, saved.clone()));
+        }
+        let mut token = [0; 32];
+        getrandom::fill(&mut token).map_err(|_| JoinFailure::Generate)?;
+        let saved = SavedMembership {
+            origin: origin.clone(),
+            token: URL_SAFE_NO_PAD.encode(token),
+            joined: false,
+        };
+        // Keep the credential even if this request is rejected or its response is lost.
+        self.memberships.push(saved.clone());
+        if self.profile.save(&self.memberships).is_err() {
+            self.memberships.pop();
+            return Err(JoinFailure::Save);
+        }
+        Ok((api, saved))
     }
 
-    fn membership_lost(&mut self) -> Reply {
-        self.text = None;
-        self.stop_voice();
-        let saved = self.membership.take().expect("membership was saved");
-        Reply::MembershipLost {
-            origin: saved.origin,
-            cleared: self.profile.clear().is_ok(),
+    fn post_join(&mut self, origin: Origin, request: JoinRequest) {
+        let (api, saved) = match self.prepare_join(&origin) {
+            Ok(prepared) => prepared,
+            Err(error) => return self.reply(Reply::JoinFailed { request, error }),
+        };
+        self.join = Some(JoinAttempt::Posting(origin));
+        self.network.spawn(async move {
+            let result = api.join(&saved.origin, &saved.token, &request).await;
+            NetworkReply::Join {
+                origin: saved.origin,
+                request,
+                result,
+            }
+        });
+    }
+
+    fn home_result(&mut self, origin: Origin, result: Result<Home, ApiError>) {
+        let invite = self.take_checked_invite(&origin);
+        match result {
+            Ok(home) => {
+                let server = self.admitted(&origin, home);
+                // A prior join can have committed even when its response was lost.
+                self.reply(if invite.is_some() {
+                    Reply::Joined { origin, server }
+                } else {
+                    Reply::HomeLoaded {
+                        origin,
+                        result: Ok(server),
+                    }
+                });
+            }
+            Err(ApiError::MembershipUnknown) => {
+                self.membership_failed(&origin, MembershipFailure::Unknown);
+                if let Some(request) = invite {
+                    self.post_join(origin, request);
+                }
+            }
+            Err(ApiError::MembershipLost) => {
+                self.membership_failed(&origin, MembershipFailure::Lost);
+                if let Some(request) = invite {
+                    self.post_join(origin, request);
+                }
+            }
+            Err(error) => {
+                if let Some(request) = invite {
+                    self.reply(Reply::JoinFailed {
+                        request,
+                        error: error.into(),
+                    });
+                }
+                if !self.text.contains_key(&origin) {
+                    // A pending credential may already have been admitted. Keep it
+                    // reachable for a retry until the host can confirm otherwise.
+                    self.reply(Reply::HomeLoaded {
+                        origin,
+                        result: Err(error),
+                    });
+                }
+            }
         }
     }
-}
 
-fn api(client: &mut Option<Api>) -> Result<&Api, ApiError> {
-    if client.is_none() {
-        *client = Some(Api::new()?);
+    fn join_result(
+        &mut self,
+        origin: Origin,
+        request: JoinRequest,
+        result: Result<Home, ApiError>,
+    ) {
+        match result {
+            Ok(home) => {
+                let server = self.admitted(&origin, home);
+                self.reply(Reply::Joined { origin, server });
+            }
+            Err(error) => self.reply(Reply::JoinFailed {
+                request,
+                error: error.into(),
+            }),
+        }
     }
-    Ok(client.as_ref().expect("client initialized"))
+
+    fn admitted(&mut self, origin: &Origin, home: Home) -> ReadyServer {
+        let saved = self
+            .memberships
+            .iter_mut()
+            .find(|saved| &saved.origin == origin)
+            .expect("admitted credential is saved");
+        let newly_joined = !saved.joined;
+        saved.joined = true;
+        let generation = if let Some(session) = self.text.get(origin) {
+            session.generation
+        } else {
+            self.text_generation += 1;
+            let origin = Arc::new(origin.clone());
+            let session = text::Session::start(
+                Arc::clone(&origin),
+                &saved.token,
+                self.text_generation,
+                self.text_events.clone(),
+            );
+            self.text.insert(origin, session);
+            self.text_generation
+        };
+        if newly_joined {
+            // If promotion cannot be written, the durable pending credential still
+            // recovers this admission on the next startup.
+            let _ = self.profile.save(&self.memberships);
+        }
+        ReadyServer { home, generation }
+    }
+
+    fn text_update(&mut self, event: text::Event) {
+        if self
+            .text
+            .get(&event.origin)
+            .is_none_or(|session| session.generation != event.generation)
+        {
+            return;
+        }
+        let origin = (*event.origin).clone();
+        match event.update {
+            text::Update::MembershipUnknown => {
+                self.live_membership_failed(origin, MembershipFailure::Unknown);
+            }
+            text::Update::MembershipLost => {
+                self.live_membership_failed(origin, MembershipFailure::Lost);
+            }
+            update => self.reply(Reply::Text { origin, update }),
+        }
+    }
+
+    fn live_membership_failed(&mut self, origin: Origin, failure: MembershipFailure) {
+        if let Some(task) = self.homes.remove(&origin) {
+            task.abort();
+        }
+        self.membership_failed(&origin, failure);
+        match failure {
+            MembershipFailure::Unknown => {
+                if self.checking_join(&origin) {
+                    self.fetch_home(origin);
+                }
+            }
+            MembershipFailure::Lost => {
+                if let Some(request) = self.take_checked_invite(&origin) {
+                    self.post_join(origin, request);
+                }
+            }
+        }
+    }
+
+    fn membership_failed(&mut self, origin: &Origin, failure: MembershipFailure) {
+        self.text.remove(origin);
+        if let Some(voice) = self.voice.as_mut().filter(|voice| &voice.origin == origin) {
+            voice.session.stop();
+        }
+        match failure {
+            MembershipFailure::Unknown => {
+                if let Some(saved) = self
+                    .memberships
+                    .iter_mut()
+                    .find(|saved| &saved.origin == origin)
+                    && std::mem::replace(&mut saved.joined, false)
+                {
+                    let _ = self.profile.save(&self.memberships);
+                }
+                self.reply(Reply::HomeLoaded {
+                    origin: origin.clone(),
+                    result: Err(ApiError::MembershipUnknown),
+                });
+            }
+            MembershipFailure::Lost => {
+                let index = self
+                    .memberships
+                    .iter()
+                    .position(|saved| &saved.origin == origin)
+                    .expect("rejected credential is saved");
+                let saved = self.memberships.remove(index);
+                let cleared = self.profile.save(&self.memberships).is_ok();
+                if saved.joined {
+                    self.reply(Reply::MembershipLost {
+                        origin: saved.origin,
+                        cleared,
+                    });
+                }
+            }
+        }
+    }
+
+    fn voice_command(&mut self, origin: Origin, generation: u64, command: voice::Command) {
+        match command {
+            voice::Command::Join { id, channel_id } => {
+                if self
+                    .text
+                    .get(&origin)
+                    .is_none_or(|session| session.generation != generation)
+                {
+                    if let Some(voice) = &mut self.voice {
+                        voice.session.stop();
+                    }
+                    self.reply(Reply::Voice {
+                        id,
+                        update: voice::Update::Ended(voice::End::MembershipUnknown),
+                    });
+                    return;
+                }
+                let previous = self.voice.take().map(|voice| voice.session);
+                let saved = self
+                    .membership(&origin)
+                    .expect("authenticated credential is saved");
+                let session = voice::Session::start(saved, id, channel_id, previous);
+                self.voice = Some(ActiveVoice { origin, session });
+            }
+            voice::Command::SetMuted { id, muted } => {
+                if let Some(voice) = self
+                    .voice
+                    .as_ref()
+                    .filter(|voice| voice.origin == origin && voice.session.id == id)
+                {
+                    voice.session.set_muted(muted);
+                }
+            }
+            voice::Command::Leave { id } => {
+                if let Some(voice) = self
+                    .voice
+                    .as_mut()
+                    .filter(|voice| voice.origin == origin && voice.session.id == id)
+                {
+                    voice.session.stop();
+                }
+            }
+        }
+    }
+
+    fn voice_update(&mut self, update: voice::Update) {
+        match update {
+            voice::Update::Connected => {
+                let voice = self.voice.as_ref().expect("voice session sent an update");
+                if !voice.session.is_stopping() {
+                    self.reply(Reply::Voice {
+                        id: voice.session.id,
+                        update,
+                    });
+                }
+            }
+            voice::Update::Ended(end) => {
+                let voice = self.voice.take().expect("voice session sent an update");
+                let failure = match end {
+                    voice::End::MembershipUnknown => Some(MembershipFailure::Unknown),
+                    voice::End::MembershipLost => Some(MembershipFailure::Lost),
+                    _ => None,
+                };
+                self.reply(Reply::Voice {
+                    id: voice.session.id,
+                    update: voice::Update::Ended(end),
+                });
+                if let Some(failure) = failure.filter(|_| !voice.session.is_stopping()) {
+                    self.live_membership_failed(voice.origin, failure);
+                }
+            }
+        }
+    }
 }

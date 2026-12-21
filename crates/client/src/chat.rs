@@ -7,11 +7,11 @@ use eframe::egui::{self, Context, TextEdit, Ui};
 use uuid::Uuid;
 use voice_protocol::{Channel, ChannelKind, Home, TextEvent, TextMessage, TextRequest};
 
-use crate::{text, voice, warning, worker::Command};
+use crate::{text, warning};
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONCILE_BATCH: usize = 256;
-type Dispatch<'a> = &'a mut dyn FnMut(Command);
+type Dispatch<'a> = &'a mut dyn FnMut(text::Command);
 
 pub struct Chat {
     home: Home,
@@ -25,16 +25,11 @@ pub struct Chat {
     focus_composer: bool,
     warning: Option<String>,
     notice: Option<&'static str>,
-    voice: Option<VoiceSession>,
-    voice_notice: Option<voice::End>,
 }
 
-struct VoiceSession {
-    id: Uuid,
-    channel_id: String,
-    channel_name: String,
-    connected: bool,
-    muted: bool,
+pub struct VoiceChannel {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Copy)]
@@ -121,14 +116,14 @@ enum SendStatus {
 impl PendingSend {
     fn submit(&mut self, epoch: u64, send: Dispatch<'_>) {
         self.status = SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT);
-        send(Command::Text(text::Command::Request {
+        send(text::Command::Request {
             epoch,
             request: TextRequest::Send {
                 channel_id: self.channel_id.clone(),
                 send_id: self.id.clone(),
                 body: self.body.clone(),
             },
-        }));
+        });
     }
 }
 
@@ -146,8 +141,6 @@ impl Chat {
             focus_composer: false,
             warning: None,
             notice: None,
-            voice: None,
-            voice_notice: None,
         };
         chat.conversation = chat.first_channel().map(|channel| Conversation {
             channel_id: channel.id.clone(),
@@ -272,91 +265,24 @@ impl Chat {
         }
     }
 
-    pub fn update_voice(&mut self, id: Uuid, update: voice::Update) {
-        let Some(session) = self.voice.as_mut().filter(|session| session.id == id) else {
-            return;
-        };
-        match update {
-            voice::Update::Connected => session.connected = true,
-            voice::Update::Ended(end) => {
-                self.voice = None;
-                self.voice_notice = Some(end);
-            }
-        }
+    pub fn server_name(&self) -> &str {
+        &self.home.server_name
     }
 
-    pub fn voice_bar(&mut self, ui: &mut Ui, send: Dispatch<'_>) {
-        let Some(session) = &mut self.voice else {
-            if let Some(end) = &self.voice_notice {
-                match end {
-                    voice::End::Unavailable(message) => {
-                        ui.strong("Voice unavailable");
-                        warning(ui, message);
-                    }
-                    voice::End::Server(message) => {
-                        ui.strong("Voice session ended");
-                        warning(ui, message);
-                    }
-                    voice::End::Left
-                    | voice::End::MembershipLost
-                    | voice::End::MembershipUnknown => {
-                        ui.label("Not in a voice channel");
-                    }
-                }
-            } else {
-                ui.label("Not in a voice channel");
-            }
-            return;
-        };
-        let channel = self
-            .home
+    pub fn channel_name(&self, id: &str) -> Option<&str> {
+        self.home
             .channels
             .iter()
-            .find(|channel| channel.id == session.channel_id)
-            .map_or(session.channel_name.as_str(), |channel| {
-                channel.name.as_str()
-            });
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(if session.connected {
-                "Voice connected"
-            } else {
-                "Joining voice…"
-            });
-            ui.label(format!("{} / {channel}", self.home.server_name));
-        });
-        let leave = ui
-            .horizontal_wrapped(|ui| {
-                ui.label(if session.muted {
-                    "Microphone muted"
-                } else {
-                    "Microphone unmuted"
-                });
-                let mute = if session.muted {
-                    "Unmute microphone"
-                } else {
-                    "Mute microphone"
-                };
-                if ui
-                    .add_enabled(session.connected, egui::Button::new(mute))
-                    .clicked()
-                {
-                    session.muted = !session.muted;
-                    send(Command::Voice(voice::Command::SetMuted {
-                        id: session.id,
-                        muted: session.muted,
-                    }));
-                }
-                ui.button("Leave voice").clicked()
-            })
-            .inner;
-        if leave {
-            send(Command::Voice(voice::Command::Leave { id: session.id }));
-            self.voice = None;
-            self.voice_notice = None;
-        }
+            .find(|channel| channel.id == id)
+            .map(|channel| channel.name.as_str())
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, send: Dispatch<'_>) {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        active_voice_channel: Option<&str>,
+        send: Dispatch<'_>,
+    ) -> Option<VoiceChannel> {
         self.expire_pending(ui.ctx(), send);
         ui.heading(&self.home.server_name);
         ui.horizontal_wrapped(|ui| {
@@ -365,6 +291,11 @@ impl Chat {
         });
         self.connection_ui(ui, send);
         self.channels_ui(ui, send);
+        let join_voice = if self.archive {
+            None
+        } else {
+            self.voice_channels_ui(ui, active_voice_channel)
+        };
         ui.separator();
         let Some(channel_id) = self.selected_id() else {
             ui.label(if self.archive {
@@ -372,7 +303,7 @@ impl Chat {
             } else {
                 "No active text channels."
             });
-            return;
+            return join_voice;
         };
         let name = &self
             .home
@@ -392,6 +323,7 @@ impl Chat {
             ui.label(*message);
         }
         self.conversation_ui(ui, send);
+        join_voice
     }
 
     fn connection_ui(&mut self, ui: &mut Ui, send: Dispatch<'_>) {
@@ -410,7 +342,7 @@ impl Chat {
                     warning(ui, "Text disconnected — reconnecting automatically");
                     if ui.button("Reconnect now").clicked() {
                         self.connection = Connection::Connecting;
-                        send(Command::Text(text::Command::Reconnect));
+                        send(text::Command::Reconnect);
                     }
                 });
                 ui.label(message);
@@ -468,12 +400,9 @@ impl Chat {
                 self.select(Some(id), send);
             }
         }
-        if !self.archive {
-            self.voice_channels_ui(ui, send);
-        }
     }
 
-    fn voice_channels_ui(&mut self, ui: &mut Ui, send: Dispatch<'_>) {
+    fn voice_channels_ui(&self, ui: &mut Ui, active: Option<&str>) -> Option<VoiceChannel> {
         let channel = egui::ScrollArea::vertical()
             .id_salt("voice-channel-list")
             .max_height(64.0)
@@ -490,10 +419,7 @@ impl Chat {
                         ui.label("None");
                     }
                     for channel in channels {
-                        let already_joining_or_joined = self
-                            .voice
-                            .as_ref()
-                            .is_some_and(|session| session.channel_id == channel.id);
+                        let already_joining_or_joined = active == Some(channel.id.as_str());
                         if ui
                             .push_id(&channel.id, |ui| {
                                 ui.add_enabled(
@@ -512,21 +438,10 @@ impl Chat {
                 .inner
             })
             .inner;
-        if let Some(channel) = channel {
-            let id = Uuid::new_v4();
-            self.voice = Some(VoiceSession {
-                id,
-                channel_id: channel.id.clone(),
-                channel_name: channel.name.clone(),
-                connected: false,
-                muted: true,
-            });
-            self.voice_notice = None;
-            send(Command::Voice(voice::Command::Join {
-                id,
-                channel_id: channel.id.clone(),
-            }));
-        }
+        channel.map(|channel| VoiceChannel {
+            id: channel.id.clone(),
+            name: channel.name.clone(),
+        })
     }
 
     fn conversation_ui(&mut self, ui: &mut Ui, send: Dispatch<'_>) {
@@ -738,7 +653,7 @@ impl Chat {
             }
             self.expected.push_back(Expected::History(self.next_read));
             self.warning = None;
-            send(Command::Text(text::Command::Request {
+            send(text::Command::Request {
                 epoch,
                 request: TextRequest::Read {
                     channel_id: conversation.channel_id.clone(),
@@ -747,12 +662,12 @@ impl Chat {
                         Page::Older(id) => Some(id),
                     },
                 },
-            }));
+            });
         } else {
-            send(Command::Text(text::Command::Request {
+            send(text::Command::Request {
                 epoch,
                 request: TextRequest::ClearSelection,
-            }));
+            });
         }
     }
 
@@ -784,10 +699,10 @@ impl Chat {
                 break;
             }
             self.expected.push_back(Expected::Reconcile);
-            send(Command::Text(text::Command::Request {
+            send(text::Command::Request {
                 epoch,
                 request: TextRequest::Reconcile { send_ids },
-            }));
+            });
         }
     }
 
