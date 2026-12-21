@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque},
     time::{Duration, Instant},
 };
@@ -64,6 +63,7 @@ struct Conversation {
 struct VisibleMessage {
     message: TextMessage,
     timestamp: Option<String>,
+    short_timestamp: Option<String>,
     expires_at: Option<Instant>,
 }
 
@@ -73,9 +73,11 @@ impl From<TextMessage> for VisibleMessage {
             .expires_in_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64));
         let timestamp = message.sent_at_unix_ms.and_then(format_timestamp);
+        let short_timestamp = timestamp.as_ref().map(|t| t[11..16].to_string());
         Self {
             message,
             timestamp,
+            short_timestamp,
             expires_at,
         }
     }
@@ -147,6 +149,75 @@ impl PendingSend {
             },
         });
     }
+}
+
+fn row_button(
+    ui: &mut Ui,
+    label: &str,
+    status: Option<&str>,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+    let style = ui.style();
+    let interact = style.visuals.widgets.inactive;
+    let (fill, stroke) = if selected {
+        (
+            style.visuals.selection.bg_fill,
+            style.visuals.selection.stroke,
+        )
+    } else if !enabled {
+        (interact.weak_bg_fill, interact.bg_stroke)
+    } else if response.hovered() {
+        (
+            style.visuals.widgets.hovered.weak_bg_fill,
+            style.visuals.widgets.hovered.bg_stroke,
+        )
+    } else {
+        (interact.weak_bg_fill, interact.bg_stroke)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect.expand(interact.expansion),
+        interact.corner_radius,
+        fill,
+        egui::Stroke::NONE,
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        rect.expand(interact.expansion),
+        interact.corner_radius,
+        if response.has_focus() {
+            style.visuals.selection.stroke
+        } else {
+            stroke
+        },
+        egui::StrokeKind::Inside,
+    );
+    let font = egui::FontId::proportional(15.0);
+    let color = if enabled {
+        interact.text_color()
+    } else {
+        egui::Color32::from_rgb(120, 130, 150)
+    };
+    painter.text(
+        rect.left_top() + egui::vec2(10.0, rect.height() * 0.5),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font.clone(),
+        color,
+    );
+    if let Some(status) = status {
+        painter.text(
+            rect.right_bottom() + egui::vec2(-10.0, -rect.height() * 0.5),
+            egui::Align2::RIGHT_CENTER,
+            status,
+            egui::FontId::proportional(12.0),
+            egui::Color32::from_rgb(148, 163, 184),
+        );
+    }
+    response
 }
 
 impl Chat {
@@ -311,10 +382,14 @@ impl Chat {
     pub fn navigation(
         &mut self,
         ui: &mut Ui,
+        address: &str,
         active_voice_channel: Option<&str>,
         focus_selected: bool,
         send: Dispatch<'_>,
     ) -> Navigation {
+        ui.strong(&self.home.server_name);
+        ui.small(address.trim_end_matches('/'));
+        ui.add_space(4.0);
         let mut picked_archive = self.archive;
         ui.horizontal_wrapped(|ui| {
             for (archive, label) in [(false, "Text channels"), (true, "Archive")] {
@@ -335,22 +410,27 @@ impl Chat {
             self.select(self.first_channel().map(|c| c.id.clone()), send);
         }
 
+        ui.add_space(6.0);
+        ui.small(
+            egui::RichText::new(if self.archive {
+                "ARCHIVED CHANNELS"
+            } else {
+                "TEXT CHANNELS"
+            })
+            .color(egui::Color32::from_rgb(148, 163, 184)),
+        );
         let selected_id = self.selected_id();
         let mut activated = None;
         for channel in self.home.channels.iter().filter(|c| self.in_view(c)) {
             let selected = selected_id == Some(channel.id.as_str());
-            let label = if selected {
-                Cow::Owned(format!("✓ {}", channel.name))
-            } else {
-                Cow::Borrowed(channel.name.as_str())
-            };
             let response = ui
                 .push_id(&channel.id, |ui| {
-                    ui.add(
-                        egui::Button::new(label.as_ref())
-                            .selected(selected)
-                            .wrap()
-                            .min_size(egui::vec2(ui.available_width(), 0.0)),
+                    row_button(
+                        ui,
+                        &format!("# {}", channel.name),
+                        selected.then_some("Selected"),
+                        selected,
+                        true,
                     )
                 })
                 .inner;
@@ -385,20 +465,27 @@ impl Chat {
 
     pub fn conversation(&mut self, ui: &mut Ui, address: &str, send: Dispatch<'_>) {
         self.expire_pending(ui.ctx(), send);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(&self.home.server_name);
-            ui.label(address.trim_end_matches('/'));
+        ui.horizontal(|ui| {
+            ui.small(format!(
+                "{} · {}",
+                self.home.server_name,
+                address.trim_end_matches('/')
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.small(if self.archive {
+                    "Archived channel"
+                } else {
+                    "Text channel"
+                });
+            });
         });
         if let Some(channel_id) = self.selected_id() {
-            ui.heading(
+            ui.heading(format!(
+                "# {}",
                 self.channel_name(channel_id)
-                    .expect("selected channel exists"),
-            );
+                    .expect("selected channel exists")
+            ));
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Display name:");
-            ui.strong(&self.home.membership.display_name);
-        });
         self.connection_ui(ui, send);
         let Some(conversation) = &self.conversation else {
             self.empty_channels_ui(ui);
@@ -447,9 +534,7 @@ impl Chat {
                     ui.label("Connecting to text…");
                 });
             }
-            Connection::Online(_) => {
-                ui.label("Text connected");
-            }
+            Connection::Online(_) => {}
             Connection::Offline(message) => {
                 ui.horizontal_wrapped(|ui| {
                     warning(ui, "Text disconnected — reconnecting automatically");
@@ -463,7 +548,10 @@ impl Chat {
     }
 
     fn voice_channels_ui(&self, ui: &mut Ui, active: Option<&str>) -> Option<VoiceChannel> {
-        ui.strong("Voice channels");
+        ui.add_space(6.0);
+        ui.small(
+            egui::RichText::new("VOICE CHANNELS").color(egui::Color32::from_rgb(148, 163, 184)),
+        );
         let mut channels = self
             .home
             .channels
@@ -476,18 +564,24 @@ impl Chat {
         let mut activated = None;
         for channel in channels {
             let already_joining_or_joined = active == Some(channel.id.as_str());
-            if ui
+            let clicked = ui
                 .push_id(&channel.id, |ui| {
-                    ui.add_enabled(
+                    row_button(
+                        ui,
+                        &channel.name,
+                        Some(if already_joining_or_joined {
+                            "In call"
+                        } else {
+                            "Join"
+                        }),
+                        false,
                         !already_joining_or_joined,
-                        egui::Button::new(format!("Join voice: {}", channel.name))
-                            .wrap()
-                            .min_size(egui::vec2(ui.available_width(), 0.0)),
                     )
                 })
                 .inner
                 .clicked()
-            {
+                && !already_joining_or_joined;
+            if clicked {
                 activated = Some(VoiceChannel {
                     id: channel.id.clone(),
                     name: channel.name.clone(),
@@ -558,16 +652,25 @@ impl Chat {
                     for visible in conversation.messages.values() {
                         let message = &visible.message;
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(&message.author_name);
-                            ui.small(&message.author_id);
+                            let name = ui.strong(&message.author_name);
+                            match &visible.timestamp {
+                                Some(full) => {
+                                    name.on_hover_text(format!("{} · {full}", message.author_id));
+                                }
+                                None => {
+                                    name.on_hover_text(&message.author_id);
+                                }
+                            }
                             if message.author_id == self.home.membership.id {
                                 ui.small("(You)");
                             }
-                            if let Some(timestamp) = &visible.timestamp {
-                                ui.small(timestamp);
+                            if let Some(short) = &visible.short_timestamp {
+                                ui.small(short);
                             }
                         });
                         ui.label(&message.body);
+                        ui.add_space(2.0);
+                        ui.separator();
                         ui.add_space(6.0);
                     }
                     for item in self
@@ -619,6 +722,11 @@ impl Chat {
             Connection::Online(epoch) => Some(epoch),
             _ => None,
         };
+        let channel_name = self
+            .selected_id()
+            .and_then(|id| self.channel_name(id))
+            .unwrap_or_default()
+            .to_owned();
         let conversation = self.conversation.as_mut().expect("channel selected");
         let channel_id = &conversation.channel_id;
         let draft = &mut conversation.draft;
@@ -629,7 +737,7 @@ impl Chat {
             egui::TextStyle::Button,
         );
         let button_size = button.size() + 2.0 * ui.spacing().button_padding;
-        let editor_margin = egui::Margin::symmetric(4, 2);
+        let editor_margin = egui::Margin::symmetric(10, 7);
         let row_height = ui.text_style_height(&egui::TextStyle::Body) + editor_margin.sum().y;
         let row_height = row_height
             .max(button_size.y)
@@ -643,7 +751,7 @@ impl Chat {
                     let editor = ui.add_sized(
                         egui::vec2(width.max(0.0), row_height),
                         TextEdit::singleline(&mut *draft)
-                            .hint_text("Type a message")
+                            .hint_text(format!("Message #{channel_name}"))
                             .desired_width(f32::INFINITY)
                             .id(ui.make_persistent_id(("composer", channel_id)))
                             .margin(editor_margin)
@@ -680,7 +788,6 @@ impl Chat {
             self.focus_composer = false;
             editor.request_focus();
         }
-        editor.labelled_by(ui.label("Message").id);
     }
 
     fn in_view(&self, channel: &Channel) -> bool {

@@ -34,3 +34,15 @@ A membership's active participation in a voice channel.
 
 **Archived channel**:
 A channel removed from active use without being deleted. An archived text channel remains readable while its messages are retained; an archived voice channel cannot be joined.
+
+**Server thumbnail**:
+The image a host sets to represent a server.
+_Avoid_: Server icon, server avatar
+
+**Member thumbnail**:
+The image a member sets to represent their membership on one server. It is visible only to that server's members.
+_Avoid_: Avatar, profile picture
+
+**Server theme**:
+The look a server serves for itself — its colors and related styling — applied by the client while that server is selected.
+_Avoid_: Skin, theme pack

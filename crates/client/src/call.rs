@@ -171,27 +171,28 @@ fn call_info(
     other_server: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(
-            egui::Color32::from_rgb(143, 223, 186),
-            if connected {
-                "Voice connected"
+        ui.label(
+            egui::RichText::new(if connected {
+                "VOICE CONNECTED"
             } else {
-                "Joining voice…"
-            },
+                "JOINING VOICE…"
+            })
+            .strong()
+            .size(11.0)
+            .color(egui::Color32::from_rgb(143, 223, 186)),
         );
         ui.strong(format!("{server_name} / {channel_name}"));
     });
-    ui.horizontal_wrapped(|ui| {
-        ui.small(address);
-        ui.small(if muted {
-            "Microphone muted"
-        } else {
-            "Microphone unmuted"
-        });
-        if other_server {
-            ui.small("Other server");
-        }
-    });
+    let mic = if muted {
+        "Microphone muted"
+    } else {
+        "Microphone unmuted"
+    };
+    let mut line = format!("{address} · {mic}");
+    if other_server {
+        line.push_str(" · Other server");
+    }
+    ui.small(line);
 }
 
 fn call_controls(ui: &mut Ui, connected: bool, muted: bool, leave_first: bool) -> (bool, bool) {

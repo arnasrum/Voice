@@ -31,4 +31,8 @@ Build the desktop layout alongside voice room presence and audio setup. Use a co
   - Uploads belong to the addressed text channel and are available only to members with access to that channel. Hosts can set upload and storage limits. Attachments follow message retention; audio and video never autoplay.
   - Link previews show the destination domain and page title when available. Opening a chat must not automatically contact external sites from a reader's client. A link remains usable when no preview is available.
 - **0.4 — Server accounts and host controls:** Use the same desktop layout for [sign-in, invite signup, password reset, and host tools](../.scratch/server-accounts/spec.md). Keep the target server visible on all account screens.
+- **0.5 — Server appearance:** Let a host give a server its own look. The server serves a thumbnail and a theme; the client applies that server's theme only while it is selected and falls back to the default theme otherwise. Each member can also set a thumbnail for their membership on that server.
+  - A server thumbnail identifies the server in the rail and sidebar; a member thumbnail appears beside their messages and in voice rosters. Without a thumbnail, the initial letter stands in.
+  - A member thumbnail belongs to that membership on that server and is visible only to that server's members, like everything else on a self-hosted server.
+  - Themes never get to hide state: selected, offline, and keyboard-focus indicators stay legible and never depend on color alone, whatever palette a server serves.
 - **Later — Screen sharing:** Let a participant share a screen or window with their current voice channel.

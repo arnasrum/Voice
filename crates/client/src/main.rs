@@ -20,12 +20,13 @@ use crate::{
     worker::{Command, ReadyServer, Reply, Worker},
 };
 
-const RAIL_WIDTH: f32 = 100.0;
+const RAIL_WIDTH: f32 = 64.0;
 const CHANNEL_WIDTH: f32 = 230.0;
 const MIN_CONVERSATION_WIDTH: f32 = 430.0;
 const NAV_FILL: Color32 = Color32::from_rgb(21, 27, 42);
 const CALL_FILL: Color32 = Color32::from_rgb(22, 41, 38);
 const ACCENT: Color32 = Color32::from_rgb(174, 174, 255);
+const OUTLINE: Color32 = Color32::from_rgb(58, 67, 88);
 
 fn is_wide(width: f32) -> bool {
     width - 2.0 * f32::from(gutter(width)) >= RAIL_WIDTH + CHANNEL_WIDTH + MIN_CONVERSATION_WIDTH
@@ -167,10 +168,21 @@ fn layout_style(ctx: &Context) {
     style.visuals.extreme_bg_color = Color32::from_rgb(16, 21, 33);
     style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 44, 65);
     style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(52, 64, 94);
+    let outline = egui::Stroke::new(1.0_f32, OUTLINE);
+    for widgets in [
+        &mut style.visuals.widgets.inactive,
+        &mut style.visuals.widgets.hovered,
+        &mut style.visuals.widgets.active,
+        &mut style.visuals.widgets.open,
+    ] {
+        widgets.corner_radius = egui::CornerRadius::same(8);
+        widgets.bg_stroke = outline;
+    }
     style.visuals.selection.bg_fill = Color32::from_rgb(46, 57, 94);
-    style.visuals.selection.stroke.color = ACCENT;
+    style.visuals.selection.stroke = egui::Stroke::new(1.5_f32, ACCENT);
     style.visuals.widgets.active.fg_stroke.color = ACCENT;
     style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.button_padding = egui::vec2(10.0, 6.0);
     style
         .text_styles
         .insert(egui::TextStyle::Heading, egui::FontId::proportional(22.0));
@@ -424,14 +436,25 @@ impl Desktop {
             .navigation
             .take_focus(NavFocus::Selection(Chooser::Servers));
         if rail {
-            ui.label(RichText::new("Voice").strong().color(ACCENT));
+            ui.label(RichText::new("V").strong().color(ACCENT).size(18.0));
+            ui.add_space(4.0);
         }
-        let add = ui.add_enabled(
-            !self.show_join,
-            egui::Button::new("Add server")
-                .wrap()
-                .min_size(egui::vec2(ui.available_width(), 0.0)),
-        );
+        let add = if rail {
+            ui.add_enabled(
+                !self.show_join,
+                egui::Button::new(RichText::new("+").size(18.0))
+                    .wrap()
+                    .min_size(egui::vec2(ui.available_width(), 44.0)),
+            )
+            .on_hover_text("Add server")
+        } else {
+            ui.add_enabled(
+                !self.show_join,
+                egui::Button::new("Add server")
+                    .wrap()
+                    .min_size(egui::vec2(ui.available_width(), 0.0)),
+            )
+        };
         if add.clicked() {
             self.show_join = true;
             self.navigation = NavigationState::default();
@@ -460,19 +483,36 @@ impl Desktop {
                         label.push('\n');
                         label.push_str(status);
                     }
-                    let caption = if rail {
+                    let caption: egui::WidgetText = if rail {
                         let initial = name.and_then(|value| value.chars().next()).unwrap_or('#');
-                        let mut caption = format!("{initial}{}", index + 1);
-                        if selected {
-                            caption.push_str("\nSelected");
-                        }
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            &initial.to_string(),
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(17.0),
+                                ..Default::default()
+                            },
+                        );
                         if let Some(status) = status {
-                            caption.push('\n');
-                            caption.push_str(status);
+                            let short = match status {
+                                "Text offline" | "Offline" => "Off",
+                                other => other,
+                            };
+                            job.append("\n", 0.0, Default::default());
+                            job.append(
+                                short,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::proportional(9.0),
+                                    color: Color32::from_rgb(148, 163, 184),
+                                    ..Default::default()
+                                },
+                            );
                         }
-                        caption
+                        egui::WidgetText::from(job)
                     } else {
-                        label.clone()
+                        egui::WidgetText::from(label.clone())
                     };
                     let response = ui
                         .push_id(&server.origin, |ui| {
@@ -563,7 +603,7 @@ impl Desktop {
                     .id_salt("channel-sidebar")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        chat.navigation(ui, active, focus, &mut |request| {
+                        chat.navigation(ui, origin.as_str(), active, focus, &mut |request| {
                             stopped |= self
                                 .worker
                                 .commands
@@ -794,6 +834,7 @@ impl eframe::App for Desktop {
                 if wide {
                     let panel = egui::Frame::new()
                         .fill(NAV_FILL)
+                        .stroke(egui::Stroke::new(1.0_f32, OUTLINE))
                         .inner_margin(egui::Margin::symmetric(10, 12));
                     egui::SidePanel::left("server-rail")
                         .resizable(false)
