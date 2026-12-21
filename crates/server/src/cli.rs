@@ -1,12 +1,14 @@
 use std::{
     env,
     io::{self, Write},
+    net::{IpAddr, SocketAddr},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use uuid::Uuid;
+use voice_protocol::ChannelKind;
 
 use crate::{
     http,
@@ -36,7 +38,7 @@ enum Command {
         #[command(subcommand)]
         command: MemberCommand,
     },
-    /// Manage text channels.
+    /// Manage text and voice channels.
     Channel {
         #[command(subcommand)]
         command: ChannelCommand,
@@ -65,16 +67,38 @@ enum MemberCommand {
 
 #[derive(Subcommand)]
 enum ChannelCommand {
-    /// List active and archived text channels as JSON.
-    List,
-    /// Create an active text channel and print its record as JSON.
-    Create { name: String },
-    /// Rename a text channel by ID.
+    /// List active and archived channels of the chosen kind as JSON.
+    List {
+        #[arg(long, value_enum, default_value = "text")]
+        kind: ChannelKindArg,
+    },
+    /// Create an active channel and print its record as JSON.
+    Create {
+        name: String,
+        #[arg(long, value_enum, default_value = "text")]
+        kind: ChannelKindArg,
+    },
+    /// Rename a channel by ID.
     Rename { id: Uuid, name: String },
-    /// Archive a text channel by ID without deleting its history.
+    /// Archive a channel by ID without deleting its history.
     Archive { id: Uuid },
-    /// Restore an archived text channel by ID.
+    /// Restore an archived channel by ID.
     Restore { id: Uuid },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ChannelKindArg {
+    Text,
+    Voice,
+}
+
+impl From<ChannelKindArg> for ChannelKind {
+    fn from(kind: ChannelKindArg) -> Self {
+        match kind {
+            ChannelKindArg::Text => Self::Text,
+            ChannelKindArg::Voice => Self::Voice,
+        }
+    }
 }
 
 pub(crate) async fn run() -> Result<()> {
@@ -91,7 +115,14 @@ pub(crate) async fn run() -> Result<()> {
             let listen = setting("VOICE_LISTEN", "0.0.0.0:8080")?;
             let server_name = setting("VOICE_SERVER_NAME", "Voice")?;
             let retention_days = text_retention_days()?;
-            http::serve(store, &listen, server_name, retention_days).await
+            http::serve(
+                store,
+                &listen,
+                server_name,
+                retention_days,
+                media_settings(),
+            )
+            .await
         }
         Command::Invite { command } => match command {
             InviteCommand::Create { hours } => {
@@ -139,29 +170,29 @@ pub(crate) async fn run() -> Result<()> {
             }
         },
         Command::Channel { command } => match command {
-            ChannelCommand::List => {
+            ChannelCommand::List { kind } => {
                 let channels = store
-                    .list_text_channels()
+                    .list_channels(kind.into())
                     .await
-                    .context("Could not list text channels")?;
+                    .context("Could not list channels")?;
                 print_json(&channels)
             }
-            ChannelCommand::Create { name } => {
+            ChannelCommand::Create { name, kind } => {
                 let name = channel_name(&name)?;
                 let channel = store
-                    .create_text_channel(&name)
+                    .create_channel(&name, kind.into())
                     .await
-                    .context("Could not create the text channel")?;
+                    .context("Could not create the channel")?;
                 print_json(&channel)
             }
             ChannelCommand::Rename { id, name } => {
                 let name = channel_name(&name)?;
                 if !store
-                    .rename_text_channel(id, &name)
+                    .rename_channel(id, &name)
                     .await
-                    .context("Could not rename the text channel")?
+                    .context("Could not rename the channel")?
                 {
-                    bail!("No text channel has that ID.");
+                    bail!("No channel has that ID.");
                 }
                 Ok(())
             }
@@ -175,6 +206,27 @@ pub(crate) async fn run() -> Result<()> {
 struct CreatedInvite {
     id: Uuid,
     code: String,
+}
+
+fn media_settings() -> Result<http::MediaSettings> {
+    let listen = setting("VOICE_MEDIA_LISTEN", "0.0.0.0:8444")?
+        .parse::<SocketAddr>()
+        .context("VOICE_MEDIA_LISTEN must be an IP address and UDP port")?;
+    let advertise = setting("VOICE_MEDIA_IP", "")?;
+    let advertise = if advertise.is_empty() {
+        None
+    } else {
+        let ip = advertise
+            .parse::<IpAddr>()
+            .context("VOICE_MEDIA_IP must be an IP address")?;
+        if ip.is_unspecified() || ip.is_multicast() || ip.is_ipv4() != listen.is_ipv4() {
+            bail!(
+                "VOICE_MEDIA_IP must be a unicast address in the VOICE_MEDIA_LISTEN address family."
+            );
+        }
+        Some(ip)
+    };
+    Ok(http::MediaSettings { listen, advertise })
 }
 
 fn text_retention_days() -> Result<Option<i32>> {
@@ -202,11 +254,11 @@ fn channel_name(input: &str) -> Result<String> {
 async fn set_archived(store: &Store, id: Uuid, archived: bool) -> Result<()> {
     let operation = if archived { "archive" } else { "restore" };
     if !store
-        .set_text_channel_archived(id, archived)
+        .set_channel_archived(id, archived)
         .await
-        .with_context(|| format!("Could not {operation} the text channel"))?
+        .with_context(|| format!("Could not {operation} the channel"))?
     {
-        bail!("No text channel has that ID.");
+        bail!("No channel has that ID.");
     }
     Ok(())
 }

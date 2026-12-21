@@ -1,7 +1,9 @@
 mod api;
+mod audio;
 mod chat;
 mod profile;
 mod text;
+mod voice;
 mod worker;
 
 use std::{env, path::PathBuf, process::ExitCode, sync::mpsc::TryRecvError};
@@ -114,11 +116,11 @@ impl Desktop {
         ctx.request_repaint();
     }
 
-    fn with_chat(&mut self, f: impl FnOnce(&mut Chat, &mut dyn FnMut(text::Command))) {
+    fn with_chat(&mut self, f: impl FnOnce(&mut Chat, &mut dyn FnMut(Command))) {
         if let Screen::Home(chat) = &mut self.screen {
             let mut stopped = false;
             f(chat, &mut |command| {
-                stopped |= self.worker.commands.send(Command::Text(command)).is_err();
+                stopped |= self.worker.commands.send(command).is_err();
             });
             if stopped {
                 self.screen = Screen::WorkerStopped;
@@ -157,6 +159,7 @@ impl Desktop {
                 };
             }
             Reply::Text(update) => self.with_chat(|chat, send| chat.update(update, send)),
+            Reply::Voice { id, update } => self.with_chat(|chat, _| chat.update_voice(id, update)),
             Reply::NotJoined(origin) => {
                 self.form.origin = origin;
                 self.form
@@ -215,6 +218,11 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        if matches!(self.screen, Screen::Home(_)) {
+            egui::TopBottomPanel::bottom("voice-status").show(ctx, |ui| {
+                self.with_chat(|chat, send| chat.voice_bar(ui, send))
+            });
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(command) = self.ui(ui) {
                 self.send(command, ctx);

@@ -52,7 +52,15 @@ impl Origin {
     }
 
     pub fn text_endpoint(&self) -> Url {
-        let mut url = self.endpoint("/v1/text");
+        self.websocket_endpoint("/v1/text")
+    }
+
+    pub fn voice_endpoint(&self) -> Url {
+        self.websocket_endpoint("/v1/voice")
+    }
+
+    fn websocket_endpoint(&self, path: &str) -> Url {
+        let mut url = self.endpoint(path);
         url.set_scheme("wss").expect("HTTPS maps to WSS");
         url
     }

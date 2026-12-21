@@ -1,6 +1,10 @@
 mod text;
+mod voice;
 
-use std::sync::Arc;
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use anyhow::Context;
 use axum::{
@@ -27,6 +31,12 @@ struct AppState {
     store: Store,
     server_name: String,
     text: text::TextState,
+    voice: Option<voice::VoiceState>,
+}
+
+pub(crate) struct MediaSettings {
+    pub(crate) listen: SocketAddr,
+    pub(crate) advertise: Option<IpAddr>,
 }
 
 impl AppState {
@@ -44,6 +54,7 @@ pub(crate) async fn serve(
     listen: &str,
     server_name: String,
     retention_days: Option<i32>,
+    media: anyhow::Result<MediaSettings>,
 ) -> anyhow::Result<()> {
     if let Some(days) = retention_days {
         store
@@ -55,10 +66,18 @@ pub(crate) async fn serve(
         .listen_text()
         .await
         .context("Could not listen for committed text")?;
+    let voice = match async { voice::VoiceState::start(media?).await }.await {
+        Ok(state) => Some(state),
+        Err(error) => {
+            eprintln!("Voice media is unavailable: {error:#}");
+            None
+        }
+    };
     let state = Arc::new(AppState {
         store,
         server_name,
         text: text::TextState::new(retention_days),
+        voice,
     });
     let app = Router::new()
         .route(
@@ -67,6 +86,7 @@ pub(crate) async fn serve(
         )
         .route("/v1/home", get(home))
         .route("/v1/text", get(text::upgrade))
+        .route("/v1/voice", get(voice::upgrade))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "This endpoint does not exist.") })
         .method_not_allowed_fallback(|| async {
             ApiError(

@@ -96,3 +96,18 @@ pub enum TextEvent {
     },
     MembershipRemoved,
 }
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VoiceRequest {
+    Join { channel_id: String },
+    Answer { sdp: String },
+    Leave,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VoiceEvent {
+    Offer { sdp: String },
+    Ended { message: String },
+}

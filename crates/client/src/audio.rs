@@ -1,0 +1,299 @@
+mod device;
+mod pcm;
+mod playback;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak, mpsc as ready_channel};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use opus::{Application, Channels, Encoder};
+use tokio::sync::mpsc::{Sender, UnboundedSender};
+
+use device::{Input, Output};
+use pcm::Resampler;
+use playback::{Inbox, Mixer};
+
+const OPUS_RATE: u32 = 48_000;
+const FRAME_SAMPLES: usize = OPUS_RATE as usize / 50;
+const OWNER_INTERVAL: Duration = Duration::from_millis(4);
+const START_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(crate) struct Packet {
+    pub(crate) encoded: Vec<u8>,
+    pub(crate) captured_at: Instant,
+}
+
+pub(crate) struct Session {
+    shared: Arc<Shared>,
+    owner: Option<JoinHandle<()>>,
+}
+
+struct Shared {
+    stopped: Arc<AtomicBool>,
+    capture: Mutex<CaptureSetting>,
+    inbox: Mutex<Inbox>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CaptureSetting {
+    muted: bool,
+    revision: u64,
+}
+
+impl Session {
+    pub(crate) fn start(
+        outgoing: Sender<Packet>,
+        errors: UnboundedSender<String>,
+    ) -> Result<Self, String> {
+        let setting = CaptureSetting {
+            muted: true,
+            revision: 0,
+        };
+        let shared = Arc::new(Shared {
+            stopped: Arc::new(AtomicBool::new(false)),
+            capture: Mutex::new(setting),
+            inbox: Mutex::new(Inbox::default()),
+        });
+        let (ready_tx, ready_rx) = ready_channel::sync_channel(1);
+        let owned = shared.clone();
+        // CPAL streams are opened, played and dropped only on this thread.
+        let worker = thread::Builder::new()
+            .name("voice-audio".into())
+            .spawn(move || {
+                let host = cpal::default_host();
+                let output = match Output::open(&host, owned.stopped.clone()) {
+                    Ok(output) => output,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                if ready_tx.send(Ok(())).is_err() {
+                    return;
+                }
+                let result = run(&host, output, &owned, setting, &outgoing);
+                owned.stopped.store(true, Ordering::Release);
+                if let Err(error) = result {
+                    let _ = errors.send(error);
+                }
+            })
+            .map_err(|error| format!("Could not start the audio worker: {error}"))?;
+        let session = Self {
+            shared,
+            owner: Some(worker),
+        };
+        match ready_rx.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(())) => Ok(session),
+            result => {
+                session.finish();
+                Err(match result {
+                    Ok(Err(message)) => message,
+                    Err(ready_channel::RecvTimeoutError::Timeout) => {
+                        "Opening the default audio output timed out".to_owned()
+                    }
+                    _ => "The audio worker stopped unexpectedly".to_owned(),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn set_muted(&self, muted: bool) {
+        {
+            // Fence outgoing packets before returning; opening/closing the
+            // device is asynchronous and never done under this lock.
+            let mut setting = self.shared.capture.lock().unwrap();
+            if setting.muted == muted {
+                return;
+            }
+            setting.muted = muted;
+            setting.revision = setting.revision.wrapping_add(1);
+        }
+        if let Some(owner) = &self.owner {
+            owner.thread().unpark();
+        }
+    }
+
+    pub(crate) async fn shutdown(self) {
+        self.stop();
+        let _ = tokio::task::spawn_blocking(move || self.finish()).await;
+    }
+
+    fn finish(mut self) {
+        self.stop();
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.shared.stopped.store(true, Ordering::Release);
+        if let Some(owner) = &self.owner {
+            owner.thread().unpark();
+        }
+    }
+
+    pub(crate) fn playback(&self) -> Playback {
+        Playback {
+            shared: Arc::downgrade(&self.shared),
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Silence the output callback immediately without waiting for any OS
+        // audio calls. The owner wakes to drop and release both streams.
+        self.stop();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Playback {
+    shared: Weak<Shared>,
+}
+
+impl Playback {
+    pub(crate) fn push(&self, stream: u32, sequence: u16, opus: Vec<u8>) {
+        if let Some(shared) = self.shared.upgrade()
+            && !shared.stopped.load(Ordering::Acquire)
+        {
+            shared.inbox.lock().unwrap().push(stream, sequence, opus);
+        }
+    }
+
+    pub(crate) fn remove(&self, stream: u32) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.inbox.lock().unwrap().remove(stream);
+        }
+    }
+}
+
+fn run(
+    host: &cpal::Host,
+    mut output: Output,
+    shared: &Shared,
+    mut setting: CaptureSetting,
+    outgoing: &Sender<Packet>,
+) -> Result<(), String> {
+    let mut capture = None;
+    let mut mixer = Mixer::default();
+    let mut resampler = Resampler::new(OPUS_RATE, output.rate);
+    let mut mixed = [0.0; FRAME_SAMPLES];
+    while !shared.stopped.load(Ordering::Acquire) && !outgoing.is_closed() {
+        if let Some(error) = output.error() {
+            return Err(error);
+        }
+        let current = *shared.capture.lock().unwrap();
+        if current != setting {
+            capture = None;
+            setting = current;
+            if !setting.muted {
+                let opened = Capture::open(host);
+                if shared.stopped.load(Ordering::Acquire)
+                    || *shared.capture.lock().unwrap() != setting
+                {
+                    continue;
+                }
+                let opened = opened?;
+                opened.input.start()?;
+                if shared.stopped.load(Ordering::Acquire)
+                    || *shared.capture.lock().unwrap() != setting
+                {
+                    continue;
+                }
+                capture = Some(opened);
+            }
+        }
+        if let Some(capture) = &mut capture {
+            capture.send(shared, setting, outgoing)?;
+        }
+        mixer.receive(&mut shared.inbox.lock().unwrap());
+        while output.needs_samples() && mixer.mix(&mut mixed)? {
+            output.samples.write(|batch| {
+                for sample in mixed.iter().copied() {
+                    resampler.push(sample, |sample| {
+                        batch.push(sample);
+                    });
+                }
+            });
+        }
+        thread::park_timeout(OWNER_INTERVAL);
+    }
+    Ok(())
+}
+
+struct Capture {
+    input: Input,
+    resampler: Resampler,
+    encoder: Encoder,
+    frame: [f32; FRAME_SAMPLES],
+    filled: usize,
+}
+
+impl Capture {
+    fn open(host: &cpal::Host) -> Result<Self, String> {
+        let input = Input::open(host)?;
+        let resampler = Resampler::new(input.rate, OPUS_RATE);
+        let encoder = Encoder::new(OPUS_RATE, Channels::Mono, Application::Voip)
+            .map_err(|error| format!("Could not start the Opus encoder: {error}"))?;
+        Ok(Self {
+            input,
+            resampler,
+            encoder,
+            frame: [0.0; FRAME_SAMPLES],
+            filled: 0,
+        })
+    }
+
+    fn send(
+        &mut self,
+        shared: &Shared,
+        setting: CaptureSetting,
+        outgoing: &Sender<Packet>,
+    ) -> Result<(), String> {
+        if let Some(error) = self.input.error() {
+            return Err(error);
+        }
+        if self.input.samples.take_overflow() {
+            self.input.samples.read(|reader| reader.discard());
+            self.resampler.reset();
+            self.filled = 0;
+            return Ok(());
+        }
+        let mut result = Ok(());
+        self.input.samples.read(|batch| {
+            while result.is_ok() {
+                let Some(sample) = batch.pop() else { break };
+                self.resampler.push(sample, |sample| {
+                    self.frame[self.filled] = sample;
+                    self.filled += 1;
+                    if self.filled != FRAME_SAMPLES {
+                        return;
+                    }
+                    self.filled = 0;
+                    // Never stall capture or build up old Opus frames if the
+                    // transport can't accept this frame.
+                    if let Ok(permit) = outgoing.try_reserve() {
+                        let mut packet = [0; 1276];
+                        match self.encoder.encode_float(&self.frame, &mut packet) {
+                            Ok(size) => {
+                                let current = shared.capture.lock().unwrap();
+                                if *current == setting && !shared.stopped.load(Ordering::Acquire) {
+                                    permit.send(Packet {
+                                        encoded: packet[..size].to_vec(),
+                                        captured_at: Instant::now(),
+                                    });
+                                }
+                            }
+                            Err(error) => {
+                                result = Err(format!("Could not encode microphone audio: {error}"))
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        result
+    }
+}

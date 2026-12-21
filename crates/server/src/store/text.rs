@@ -34,55 +34,6 @@ impl Store {
         Ok(listener)
     }
 
-    pub(crate) async fn list_text_channels(&self) -> Result<Vec<Channel>, DatabaseError> {
-        Ok(sqlx::query_as::<_, ChannelRow>(
-            "SELECT id, name, kind, archived FROM channels WHERE kind = 'text' ORDER BY name, id",
-        )
-        .fetch_all(&self.0)
-        .await?
-        .into_iter()
-        .map(Channel::from)
-        .collect())
-    }
-
-    pub(crate) async fn create_text_channel(&self, name: &str) -> Result<Channel, DatabaseError> {
-        Ok(sqlx::query_as::<_, ChannelRow>(
-            "INSERT INTO channels (name, kind) VALUES ($1, 'text')
-             RETURNING id, name, kind, archived",
-        )
-        .bind(name)
-        .fetch_one(&self.0)
-        .await?
-        .into())
-    }
-
-    pub(crate) async fn rename_text_channel(
-        &self,
-        id: Uuid,
-        name: &str,
-    ) -> Result<bool, DatabaseError> {
-        let result = sqlx::query("UPDATE channels SET name = $2 WHERE id = $1 AND kind = 'text'")
-            .bind(id)
-            .bind(name)
-            .execute(&self.0)
-            .await?;
-        Ok(result.rows_affected() != 0)
-    }
-
-    pub(crate) async fn set_text_channel_archived(
-        &self,
-        id: Uuid,
-        archived: bool,
-    ) -> Result<bool, DatabaseError> {
-        let result =
-            sqlx::query("UPDATE channels SET archived = $2 WHERE id = $1 AND kind = 'text'")
-                .bind(id)
-                .bind(archived)
-                .execute(&self.0)
-                .await?;
-        Ok(result.rows_affected() != 0)
-    }
-
     pub(crate) async fn channels_for_text_member(
         &self,
         member_id: Uuid,

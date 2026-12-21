@@ -5,6 +5,10 @@ services:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
       VOICE_SERVER_NAME: ${VOICE_SERVER_NAME:-Voice}
       VOICE_TEXT_RETENTION_DAYS: ${VOICE_TEXT_RETENTION_DAYS:-}
+      VOICE_MEDIA_IP: ${VOICE_MEDIA_IP:?set VOICE_MEDIA_IP in .env}
+      VOICE_MEDIA_LISTEN: 0.0.0.0:${VOICE_MEDIA_PORT:-8444}
+    ports:
+      - "${VOICE_MEDIA_PORT:-8444}:${VOICE_MEDIA_PORT:-8444}/udp"
     restart: unless-stopped
 
   caddy:

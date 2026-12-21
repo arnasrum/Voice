@@ -11,12 +11,14 @@ use tokio::{
     runtime,
     sync::mpsc::{UnboundedSender, unbounded_channel},
 };
+use uuid::Uuid;
 use voice_protocol::{Home, JoinRequest};
 
 use crate::{
     api::{Api, ApiError, Origin},
     profile::{Profile, ProfileError, SavedMembership},
     text::{self, Session},
+    voice,
 };
 
 pub enum Command {
@@ -24,6 +26,7 @@ pub enum Command {
     Join(Origin, JoinRequest),
     FetchHome,
     Text(text::Command),
+    Voice(voice::Command),
 }
 
 pub enum Reply {
@@ -36,6 +39,10 @@ pub enum Reply {
     },
     HomeLoaded(Result<Home, ApiError>),
     Text(text::Update),
+    Voice {
+        id: Uuid,
+        update: voice::Update,
+    },
     NotJoined(String),
     MembershipLost {
         origin: Origin,
@@ -88,6 +95,7 @@ impl Worker {
                         api: None,
                         membership: None,
                         text: None,
+                        voice: None,
                     };
                     loop {
                         let reply = tokio::select! {
@@ -100,6 +108,7 @@ impl Worker {
                                 text::Update::MembershipLost => state.membership_lost(),
                                 update => Reply::Text(update),
                             }),
+                            Some(update) = voice_update(&mut state.voice) => state.voice_reply(update),
                         };
                         if let Some(reply) = reply {
                             if responses.send(reply).is_err() {
@@ -121,11 +130,19 @@ async fn text_update(session: &mut Option<Session>) -> Option<text::Update> {
     }
 }
 
+async fn voice_update(session: &mut Option<voice::Session>) -> Option<voice::Update> {
+    match session {
+        Some(session) => session.receive().await,
+        None => pending().await,
+    }
+}
+
 struct State {
     profile: Profile,
     api: Option<Api>,
     membership: Option<SavedMembership>,
     text: Option<Session>,
+    voice: Option<voice::Session>,
 }
 
 impl State {
@@ -153,7 +170,55 @@ impl State {
                 }
                 return None;
             }
+            Command::Voice(command) => {
+                match command {
+                    voice::Command::Join { id, channel_id } => {
+                        if let Some(membership) = &self.membership {
+                            self.voice = Some(voice::Session::start(
+                                membership,
+                                id,
+                                channel_id,
+                                self.voice.take(),
+                            ));
+                        }
+                    }
+                    voice::Command::SetMuted { id, muted } => {
+                        if let Some(session) = self.voice.as_ref().filter(|s| s.id == id) {
+                            session.set_muted(muted);
+                        }
+                    }
+                    voice::Command::Leave { id } => {
+                        if let Some(session) = self.voice.as_mut().filter(|s| s.id == id) {
+                            session.stop();
+                        }
+                    }
+                }
+                return None;
+            }
         })
+    }
+
+    fn voice_reply(&mut self, update: voice::Update) -> Option<Reply> {
+        let session = self.voice.as_ref().expect("voice session sent an update");
+        let id = session.id;
+        let stopping = session.is_stopping();
+        if matches!(update, voice::Update::Ended(_)) {
+            self.voice = None;
+        }
+        if stopping {
+            return None;
+        }
+        Some(match update {
+            voice::Update::Ended(voice::End::MembershipUnknown) => self.not_joined(),
+            voice::Update::Ended(voice::End::MembershipLost) => self.membership_lost(),
+            update => Reply::Voice { id, update },
+        })
+    }
+
+    fn stop_voice(&mut self) {
+        if let Some(session) = &mut self.voice {
+            session.stop();
+        }
     }
 
     async fn admit(&mut self, origin: Origin, request: &JoinRequest) -> Result<Home, JoinFailure> {
@@ -221,12 +286,14 @@ impl State {
 
     fn not_joined(&mut self) -> Reply {
         self.text = None;
+        self.stop_voice();
         let saved = self.membership.as_ref().expect("membership was saved");
         Reply::NotJoined(saved.origin.as_str().to_owned())
     }
 
     fn membership_lost(&mut self) -> Reply {
         self.text = None;
+        self.stop_voice();
         let saved = self.membership.take().expect("membership was saved");
         Reply::MembershipLost {
             origin: saved.origin,

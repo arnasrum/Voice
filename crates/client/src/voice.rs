@@ -1,0 +1,554 @@
+use std::{sync::Arc, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc, oneshot, watch},
+    task::{JoinHandle, JoinSet},
+    time::{self, Instant},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{
+        Error, Message,
+        client::IntoClientRequest,
+        http::{HeaderValue, StatusCode, header::AUTHORIZATION},
+        protocol::WebSocketConfig,
+    },
+};
+use url::Url;
+use uuid::Uuid;
+use voice_protocol::{VoiceEvent, VoiceRequest};
+use webrtc::{
+    api::{
+        APIBuilder,
+        interceptor_registry::configure_rtcp_reports,
+        media_engine::{MIME_TYPE_OPUS, MediaEngine},
+        setting_engine::SettingEngine,
+    },
+    ice::{mdns::MulticastDnsMode, network_type::NetworkType},
+    interceptor::registry::Registry,
+    media::Sample,
+    peer_connection::{
+        RTCPeerConnection, configuration::RTCConfiguration,
+        peer_connection_state::RTCPeerConnectionState,
+        sdp::session_description::RTCSessionDescription,
+    },
+    rtp_transceiver::{
+        RTCRtpTransceiver, RTCRtpTransceiverInit,
+        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
+        rtp_sender::RTCRtpSender,
+        rtp_transceiver_direction::RTCRtpTransceiverDirection,
+    },
+    track::{
+        track_local::track_local_static_sample::TrackLocalStaticSample, track_remote::TrackRemote,
+    },
+};
+
+use crate::{audio, profile::SavedMembership};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const UDP_TIMEOUT: Duration = Duration::from_secs(12);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const PING_INTERVAL: Duration = Duration::from_secs(8);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const PACKET_DURATION: Duration = Duration::from_millis(20);
+const MAX_CAPTURE_AGE: Duration = Duration::from_millis(100);
+const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+const RTC_SETUP: &str = "Could not set up WebRTC voice with this server.";
+const SIGNAL_CLOSED: &str = "The voice connection closed. Join a voice channel to try again.";
+const SIGNAL_STALLED: &str = "The server did not respond to voice signaling in time.";
+const SIGNAL_UNEXPECTED: &str = "The server sent an unexpected voice response.";
+const UDP_UNAVAILABLE: &str = "Could not establish voice over UDP. Check your network or ask the host to check the server’s UDP media port.";
+const UDP_LOST: &str = "The UDP voice connection was lost. Join a voice channel to try again.";
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type AudioStartup = JoinHandle<Result<audio::Session, String>>;
+
+pub enum Command {
+    Join { id: Uuid, channel_id: String },
+    SetMuted { id: Uuid, muted: bool },
+    Leave { id: Uuid },
+}
+
+pub enum Update {
+    Connected,
+    Ended(End),
+}
+
+pub enum End {
+    Left,
+    Unavailable(String),
+    Server(String),
+    MembershipUnknown,
+    MembershipLost,
+}
+
+impl End {
+    fn unavailable(message: &'static str) -> Self {
+        Self::Unavailable(message.to_owned())
+    }
+}
+
+pub struct Session {
+    pub id: Uuid,
+    muted: watch::Sender<bool>,
+    stop: Option<oneshot::Sender<()>>,
+    updates: mpsc::UnboundedReceiver<Update>,
+    task: JoinHandle<()>,
+}
+
+impl Session {
+    pub fn start(
+        membership: &SavedMembership,
+        id: Uuid,
+        channel_id: String,
+        mut previous: Option<Self>,
+    ) -> Self {
+        if let Some(previous) = &mut previous {
+            previous.stop();
+        }
+        let endpoint = membership.origin.voice_endpoint();
+        let authorization = HeaderValue::try_from(format!("Bearer {}", membership.token))
+            .ok()
+            .map(|mut header| {
+                header.set_sensitive(true);
+                header
+            });
+        let (muted, mute_changes) = watch::channel(true);
+        let (stop, stopping) = oneshot::channel();
+        let (events, updates) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            // The previous peer and audio owner must be closed before joining another room.
+            if let Some(previous) = previous {
+                let _ = previous.task.await;
+            }
+            let end = run(
+                endpoint,
+                authorization,
+                channel_id,
+                mute_changes,
+                stopping,
+                &events,
+            )
+            .await;
+            let _ = events.send(Update::Ended(end));
+        });
+        Self {
+            id,
+            muted,
+            stop: Some(stop),
+            updates,
+            task,
+        }
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.send_replace(muted);
+    }
+
+    pub fn stop(&mut self) {
+        drop(self.stop.take());
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stop.is_none()
+    }
+
+    pub async fn receive(&mut self) -> Option<Update> {
+        self.updates.recv().await
+    }
+}
+
+async fn run(
+    endpoint: Url,
+    authorization: Option<HeaderValue>,
+    channel_id: String,
+    muted: watch::Receiver<bool>,
+    mut stop: oneshot::Receiver<()>,
+    updates: &mpsc::UnboundedSender<Update>,
+) -> End {
+    let open = time::timeout(IO_TIMEOUT, open(endpoint, authorization));
+    let mut socket = tokio::select! {
+        biased;
+        _ = &mut stop => return End::Left,
+        result = open => match result {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(end)) => return end,
+            Err(_) => return End::unavailable(SIGNAL_STALLED),
+        },
+    };
+    let (peer, track) = match new_peer().await {
+        Ok(media) => media,
+        Err(_) => return End::unavailable(RTC_SETUP),
+    };
+    // Bind the sole sending track before applying the offer so the answerer matches it
+    // to the server's receive-only audio transceiver rather than adding a new m-line.
+    let uplink = match peer
+        .add_transceiver_from_track(
+            track.clone(),
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Sendonly,
+                send_encodings: vec![],
+            }),
+        )
+        .await
+    {
+        Ok(uplink) => uplink,
+        Err(_) => {
+            let _ = peer.close().await;
+            return End::unavailable(RTC_SETUP);
+        }
+    };
+    let (state_tx, states) = mpsc::unbounded_channel();
+    peer.on_peer_connection_state_change(Box::new(move |state| {
+        let _ = state_tx.send(state);
+        Box::pin(async {})
+    }));
+    let (track_tx, tracks) = mpsc::unbounded_channel();
+    peer.on_track(Box::new(move |track, _, _| {
+        let _ = track_tx.send(track);
+        Box::pin(async {})
+    }));
+    let sender = uplink.sender().await;
+    let mut starting_audio = None;
+    let mut active_audio = None;
+    let end = {
+        let media = Media {
+            track,
+            sender,
+            states,
+            tracks,
+            muted,
+        };
+        tokio::select! {
+            biased;
+            _ = &mut stop => End::Left,
+            end = signaling(&mut socket, &peer, &uplink, channel_id) => end,
+            end = media.run(updates, &mut starting_audio, &mut active_audio) => end,
+        }
+    };
+    if let Some(audio) = &active_audio {
+        audio.stop();
+    }
+    if matches!(end, End::Left) {
+        let _ = time::timeout(SHUTDOWN_TIMEOUT, send(&mut socket, VoiceRequest::Leave)).await;
+    }
+    drop(socket);
+    let _ = peer.close().await;
+    if let Some(audio) = active_audio {
+        audio.shutdown().await;
+    }
+    if let Some(starting_audio) = starting_audio
+        && let Ok(Ok(audio)) = starting_audio.await
+    {
+        audio.shutdown().await;
+    }
+    end
+}
+
+async fn open(endpoint: Url, authorization: Option<HeaderValue>) -> Result<Socket, End> {
+    let mut request = endpoint
+        .as_str()
+        .into_client_request()
+        .map_err(|_| End::unavailable(SIGNAL_UNEXPECTED))?;
+    request.headers_mut().insert(
+        AUTHORIZATION,
+        authorization.ok_or_else(|| End::unavailable(SIGNAL_UNEXPECTED))?,
+    );
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(1024 * 1024))
+        .max_frame_size(Some(1024 * 1024));
+    // Like text, voice upgrades against native certificate roots without following redirects.
+    match connect_async_with_config(request, Some(config), false).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(Error::Http(response)) => Err(match response.status() {
+            StatusCode::UNAUTHORIZED => End::MembershipUnknown,
+            StatusCode::GONE => End::MembershipLost,
+            _ => End::unavailable("The server refused the voice connection."),
+        }),
+        Err(_) => Err(End::unavailable(
+            "Could not connect to voice securely. Check the server address, certificate, and your connection.",
+        )),
+    }
+}
+
+async fn new_peer() -> webrtc::error::Result<(RTCPeerConnection, Arc<TrackLocalStaticSample>)> {
+    let codec = RTCRtpCodecCapability {
+        mime_type: MIME_TYPE_OPUS.to_owned(),
+        clock_rate: 48000,
+        channels: 2,
+        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+        ..Default::default()
+    };
+    let mut engine = MediaEngine::default();
+    engine.register_codec(
+        RTCRtpCodecParameters {
+            capability: codec.clone(),
+            payload_type: 111,
+            ..Default::default()
+        },
+        RTPCodecType::Audio,
+    )?;
+    let mut settings = SettingEngine::default();
+    settings.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
+    settings.set_include_loopback_candidate(true);
+    settings.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+    let peer = APIBuilder::new()
+        .with_setting_engine(settings)
+        .with_media_engine(engine)
+        .with_interceptor_registry(configure_rtcp_reports(Registry::new()))
+        .build()
+        .new_peer_connection(RTCConfiguration::default())
+        .await?;
+    let track = Arc::new(TrackLocalStaticSample::new(
+        codec,
+        "microphone".into(),
+        "voice".into(),
+    ));
+    Ok((peer, track))
+}
+
+async fn signaling(
+    socket: &mut Socket,
+    peer: &RTCPeerConnection,
+    uplink: &RTCRtpTransceiver,
+    channel_id: String,
+) -> End {
+    if let Err(end) = send(socket, VoiceRequest::Join { channel_id }).await {
+        return end;
+    }
+    let mut answered = false;
+    let offer_deadline = time::sleep(IO_TIMEOUT);
+    tokio::pin!(offer_deadline);
+    let idle = time::sleep(IDLE_TIMEOUT);
+    tokio::pin!(idle);
+    let mut heartbeat = time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = &mut offer_deadline, if !answered => return End::unavailable(SIGNAL_STALLED),
+            _ = &mut idle => return End::unavailable(SIGNAL_STALLED),
+            _ = heartbeat.tick() => {
+                if let Err(end) = write(socket, Message::Ping(Default::default())).await {
+                    return end;
+                }
+            }
+            frame = socket.next() => {
+                idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
+                match frame {
+                    Some(Ok(Message::Text(body))) => match serde_json::from_str(&body) {
+                        Ok(VoiceEvent::Offer { sdp }) => {
+                            let sdp = match time::timeout(IO_TIMEOUT, answer(peer, uplink, sdp)).await {
+                                Ok(Ok(sdp)) => sdp,
+                                _ => return End::unavailable(RTC_SETUP),
+                            };
+                            if let Err(end) = send(socket, VoiceRequest::Answer { sdp }).await {
+                                return end;
+                            }
+                            answered = true;
+                        }
+                        Ok(VoiceEvent::Ended { message }) => return End::Server(message),
+                        Err(_) => return End::unavailable(SIGNAL_UNEXPECTED),
+                    },
+                    Some(Ok(Message::Ping(_))) => {
+                        match time::timeout(IO_TIMEOUT, socket.flush()).await {
+                            Ok(Ok(())) => {},
+                            Ok(Err(_)) => return End::unavailable(SIGNAL_CLOSED),
+                            Err(_) => return End::unavailable(SIGNAL_STALLED),
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {},
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        return End::unavailable(SIGNAL_CLOSED);
+                    }
+                    Some(Ok(_)) => return End::unavailable(SIGNAL_UNEXPECTED),
+                }
+            }
+        }
+    }
+}
+
+async fn answer(
+    peer: &RTCPeerConnection,
+    uplink: &RTCRtpTransceiver,
+    sdp: String,
+) -> Result<String, ()> {
+    let offer = RTCSessionDescription::offer(sdp).map_err(|_| ())?;
+    peer.set_remote_description(offer).await.map_err(|_| ())?;
+    let answer = peer.create_answer(None).await.map_err(|_| ())?;
+    let mut gathered = peer.gathering_complete_promise().await;
+    peer.set_local_description(answer).await.map_err(|_| ())?;
+    if uplink.current_direction() != RTCRtpTransceiverDirection::Sendonly {
+        return Err(());
+    }
+    gathered.recv().await;
+    peer.local_description()
+        .await
+        .map(|desc| desc.sdp)
+        .ok_or(())
+}
+
+async fn send(socket: &mut Socket, request: VoiceRequest) -> Result<(), End> {
+    let body = serde_json::to_string(&request).map_err(|_| End::unavailable(SIGNAL_UNEXPECTED))?;
+    write(socket, Message::Text(body.into())).await
+}
+
+async fn write(socket: &mut Socket, frame: Message) -> Result<(), End> {
+    time::timeout(IO_TIMEOUT, socket.send(frame))
+        .await
+        .map_err(|_| End::unavailable(SIGNAL_STALLED))?
+        .map_err(|_| End::unavailable(SIGNAL_CLOSED))
+}
+
+struct Media {
+    track: Arc<TrackLocalStaticSample>,
+    sender: Arc<RTCRtpSender>,
+    states: mpsc::UnboundedReceiver<RTCPeerConnectionState>,
+    tracks: mpsc::UnboundedReceiver<Arc<TrackRemote>>,
+    muted: watch::Receiver<bool>,
+}
+
+impl Media {
+    async fn run(
+        self,
+        updates: &mpsc::UnboundedSender<Update>,
+        starting_audio: &mut Option<AudioStartup>,
+        active_audio: &mut Option<audio::Session>,
+    ) -> End {
+        let Self {
+            track,
+            sender,
+            mut states,
+            mut tracks,
+            mut muted,
+        } = self;
+        if !matches!(
+            time::timeout(UDP_TIMEOUT, connected(&mut states)).await,
+            Ok(true)
+        ) {
+            return End::unavailable(UDP_UNAVAILABLE);
+        }
+        let (outgoing, mut packets) = mpsc::channel(4);
+        let (report_error, mut errors) = mpsc::unbounded_channel();
+        let audio = starting_audio
+            .insert(tokio::task::spawn_blocking(move || {
+                audio::Session::start(outgoing, report_error)
+            }))
+            .await;
+        *starting_audio = None;
+        let audio = match audio {
+            Ok(Ok(audio)) => audio,
+            Ok(Err(message)) => return End::Unavailable(message),
+            Err(_) => return End::unavailable("Could not initialize the audio devices."),
+        };
+        let audio = active_audio.insert(audio);
+        if updates.send(Update::Connected).is_err() {
+            return End::Left;
+        }
+        let playback = audio.playback();
+        let mut listeners = JoinSet::new();
+        let rtcp = drain_rtcp(sender);
+        tokio::pin!(rtcp);
+        loop {
+            tokio::select! {
+                biased;
+                state = states.recv() => {
+                    if connection_lost(state) {
+                        return End::unavailable(UDP_LOST);
+                    }
+                }
+                error = errors.recv() => {
+                    return End::Unavailable(error.unwrap_or_else(|| "The audio devices disconnected.".to_owned()));
+                }
+                change = muted.changed() => {
+                    if change.is_err() {
+                        return End::Left;
+                    }
+                    apply_mute(audio, &mut muted, &mut packets);
+                }
+                _ = &mut rtcp => return End::unavailable(UDP_LOST),
+                remote = tracks.recv() => if let Some(remote) = remote {
+                    listeners.spawn(play_track(remote, playback.clone()));
+                },
+                _ = listeners.join_next(), if !listeners.is_empty() => {},
+                packet = packets.recv() => {
+                    let Some(packet) = packet else {
+                        return End::unavailable("The audio devices disconnected.");
+                    };
+                    if !*muted.borrow() && packet.captured_at.elapsed() <= MAX_CAPTURE_AGE {
+                        let sample = Sample {
+                            data: packet.encoded.into(),
+                            duration: PACKET_DURATION,
+                            ..Default::default()
+                        };
+                        tokio::select! {
+                            biased;
+                            change = muted.changed() => {
+                                if change.is_err() {
+                                    return End::Left;
+                                }
+                                apply_mute(audio, &mut muted, &mut packets);
+                            }
+                            written = time::timeout(AUDIO_WRITE_TIMEOUT, track.write_sample(&sample)) => {
+                                if !matches!(written, Ok(Ok(()))) {
+                                    return End::unavailable(UDP_LOST);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_mute(
+    audio: &audio::Session,
+    muted: &mut watch::Receiver<bool>,
+    packets: &mut mpsc::Receiver<audio::Packet>,
+) {
+    // Fence the producer and discard old packets even if a mute and unmute were
+    // both enqueued while a write was in progress and the watch coalesced them.
+    audio.set_muted(true);
+    while packets.try_recv().is_ok() {}
+    if !*muted.borrow_and_update() {
+        audio.set_muted(false);
+    }
+}
+
+async fn connected(states: &mut mpsc::UnboundedReceiver<RTCPeerConnectionState>) -> bool {
+    loop {
+        let state = states.recv().await;
+        if state == Some(RTCPeerConnectionState::Connected) {
+            return true;
+        }
+        if connection_lost(state) {
+            return false;
+        }
+    }
+}
+
+fn connection_lost(state: Option<RTCPeerConnectionState>) -> bool {
+    matches!(
+        state,
+        None | Some(
+            RTCPeerConnectionState::Disconnected
+                | RTCPeerConnectionState::Failed
+                | RTCPeerConnectionState::Closed
+        )
+    )
+}
+
+async fn drain_rtcp(sender: Arc<RTCRtpSender>) {
+    let mut buffer = [0; 1500];
+    while sender.read(&mut buffer).await.is_ok() {}
+}
+
+async fn play_track(track: Arc<TrackRemote>, playback: audio::Playback) {
+    let ssrc = track.ssrc();
+    while let Ok((packet, _)) = track.read_rtp().await {
+        playback.push(ssrc, packet.header.sequence_number, packet.payload.to_vec());
+    }
+    playback.remove(ssrc);
+}

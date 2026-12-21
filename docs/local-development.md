@@ -1,6 +1,8 @@
 # Test Voice locally
 
-From the repository root, with Docker Compose running and a Rust toolchain installed:
+Install Docker Compose and Rust. For the desktop audio build, install `opus` and `pkg-config` on macOS (for example, with Homebrew), or `libopus-dev`, `libasound2-dev`, and `pkg-config` on Debian or Ubuntu. macOS may ask for microphone permission the first time you unmute.
+
+From the repository root:
 
 ```sh
 docker compose -f compose.dev.yaml up --build --wait
@@ -8,7 +10,7 @@ docker compose -f compose.dev.yaml exec -T server voice-server invite create
 ./scripts/dev-client
 ```
 
-In the desktop client, enter `https://localhost:8443`, the invite's `code`, and a display name. Select a text channel to test messaging. The stack includes PostgreSQL and Caddy; it needs no `.env`, domain, or public certificate. Only the local HTTPS port is published. The launcher trusts Caddy's development CA for the client process only and uses `.dev/client` instead of your regular profile.
+In the desktop client, enter `https://localhost:8443`, the invite's `code`, and a display name. Select a text channel to test messaging, or join a voice channel and unmute to speak. The stack includes PostgreSQL and Caddy; it needs no `.env`, domain, or public certificate. HTTPS (TCP 8443) and voice (UDP 8444) are bound to loopback only. The launcher trusts Caddy's development CA for the client process only and uses `.dev/client` instead of your regular profile.
 
 For a second client, create another invite with the command above, then open a separate profile:
 
@@ -16,4 +18,4 @@ For a second client, create another invite with the command above, then open a s
 ./scripts/dev-client --profile .dev/client-b
 ```
 
-Use a different display name. Test data and the local CA survive `docker compose -f compose.dev.yaml down`; run `up --build --wait` again to resume. Use the [self-hosting guide](self-hosting.md) for public deployments.
+Use a different display name. When testing voice between two clients on the same machine, use headphones or keep all but one microphone muted to avoid feedback. Test data and the local CA survive `docker compose -f compose.dev.yaml down`; run `up --build --wait` again to resume. Use the [self-hosting guide](self-hosting.md) for public deployments.

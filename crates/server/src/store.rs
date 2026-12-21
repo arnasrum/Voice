@@ -24,6 +24,13 @@ pub(crate) enum MembershipAccess<T> {
     Removed,
 }
 
+pub(crate) enum VoiceAccess {
+    Active(i64),
+    MembershipRemoved,
+    ChannelMissing,
+    ChannelArchived,
+}
+
 pub(crate) enum JoinError {
     InviteUnusable,
     NameTaken,
@@ -185,6 +192,119 @@ impl Store {
         let mut connection = self.0.acquire().await?;
         Ok(member_for_digest(&mut connection, digest).await?)
     }
+
+    pub(crate) async fn list_channels(
+        &self,
+        kind: ChannelKind,
+    ) -> Result<Vec<Channel>, DatabaseError> {
+        Ok(sqlx::query_as::<_, ChannelRow>(
+            "SELECT id, name, kind, archived FROM channels WHERE kind = $1 ORDER BY name, id",
+        )
+        .bind(StoredChannelKind::from(kind))
+        .fetch_all(&self.0)
+        .await?
+        .into_iter()
+        .map(Channel::from)
+        .collect())
+    }
+
+    pub(crate) async fn create_channel(
+        &self,
+        name: &str,
+        kind: ChannelKind,
+    ) -> Result<Channel, DatabaseError> {
+        Ok(sqlx::query_as::<_, ChannelRow>(
+            "INSERT INTO channels (name, kind) VALUES ($1, $2)
+             RETURNING id, name, kind, archived",
+        )
+        .bind(name)
+        .bind(StoredChannelKind::from(kind))
+        .fetch_one(&self.0)
+        .await?
+        .into())
+    }
+
+    pub(crate) async fn rename_channel(&self, id: Uuid, name: &str) -> Result<bool, DatabaseError> {
+        let result = sqlx::query("UPDATE channels SET name = $2 WHERE id = $1")
+            .bind(id)
+            .bind(name)
+            .execute(&self.0)
+            .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    pub(crate) async fn set_channel_archived(
+        &self,
+        id: Uuid,
+        archived: bool,
+    ) -> Result<bool, DatabaseError> {
+        let result = sqlx::query("UPDATE channels SET archived = $2 WHERE id = $1")
+            .bind(id)
+            .bind(archived)
+            .execute(&self.0)
+            .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    pub(crate) async fn admit_voice<T>(
+        &self,
+        member_id: Uuid,
+        channel_id: Uuid,
+        expected_revision: i64,
+        register: impl FnOnce() -> T,
+    ) -> Result<Result<T, VoiceAccess>, DatabaseError> {
+        let mut transaction = self.0.begin().await?;
+        let member = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM memberships WHERE id = $1 AND removed_at IS NULL FOR SHARE",
+        )
+        .bind(member_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if member.is_none() {
+            return Ok(Err(VoiceAccess::MembershipRemoved));
+        }
+        let channel = sqlx::query_as::<_, (i64, bool)>(
+            "SELECT archive_revision, archived FROM channels WHERE id = $1 AND kind = 'voice' FOR SHARE",
+        )
+        .bind(channel_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        match channel {
+            None => Ok(Err(VoiceAccess::ChannelMissing)),
+            Some((revision, false)) if revision == expected_revision => {
+                // Registration is synchronous and ordered against member removal and archiving.
+                let participation = register();
+                transaction.commit().await?;
+                Ok(Ok(participation))
+            }
+            Some(_) => Ok(Err(VoiceAccess::ChannelArchived)),
+        }
+    }
+
+    pub(crate) async fn voice_access(
+        &self,
+        member_id: Uuid,
+        channel_id: Uuid,
+    ) -> Result<VoiceAccess, DatabaseError> {
+        let (active, revision, archived) = sqlx::query_as::<_, (bool, Option<i64>, Option<bool>)>(
+            "SELECT access.active, c.archive_revision, c.archived
+                 FROM (SELECT EXISTS (
+                     SELECT 1 FROM memberships WHERE id = $1 AND removed_at IS NULL
+                 ) AS active) AS access
+                 LEFT JOIN channels AS c ON c.id = $2 AND c.kind = 'voice'",
+        )
+        .bind(member_id)
+        .bind(channel_id)
+        .fetch_one(&self.0)
+        .await?;
+
+        Ok(match (active, revision, archived) {
+            (false, _, _) => VoiceAccess::MembershipRemoved,
+            (true, _, Some(true)) => VoiceAccess::ChannelArchived,
+            (true, Some(revision), _) => VoiceAccess::Active(revision),
+            _ => VoiceAccess::ChannelMissing,
+        })
+    }
 }
 
 async fn member_for_digest(
@@ -217,6 +337,15 @@ fn membership(id: Uuid, display_name: String) -> Membership {
 enum StoredChannelKind {
     Text,
     Voice,
+}
+
+impl From<ChannelKind> for StoredChannelKind {
+    fn from(kind: ChannelKind) -> Self {
+        match kind {
+            ChannelKind::Text => Self::Text,
+            ChannelKind::Voice => Self::Voice,
+        }
+    }
 }
 
 #[derive(sqlx::FromRow)]

@@ -5,7 +5,7 @@ To test on your own machine without a public hostname, use the [local developmen
 ## Prepare a Linux VPS
 
 - Install Docker with the Compose plugin.
-- Point a public DNS hostname at the VPS. Allow inbound TCP ports 80 and 443 for certificate validation, HTTPS, and secure WebSocket connections. Keep the application port 8080 off the public interface.
+- Point a public DNS hostname at the VPS. Allow inbound TCP ports 80 and 443 for certificate validation, HTTPS, and secure WebSocket connections, and UDP port 8444 for WebRTC voice. Keep the application port 8080 off the public interface. If you are behind NAT, forward UDP 8444 to the same port on the host.
 - Provision an empty PostgreSQL database and a login that can create and update objects in it. Use an address reachable **from the server container** over a private network or Docker network. A PostgreSQL instance listening on the VPS loopback only is not reachable from the container. Use TLS with server verification for a remote database. Connect directly or through a session-mode pooler so the server can receive PostgreSQL notifications.
 
 ## Start the server
@@ -15,10 +15,11 @@ From the repository root, create a private `.env` file with your connection stri
 ```dotenv
 VOICE_HOSTNAME=voice.example.com
 VOICE_SERVER_NAME=Friday Games
+VOICE_MEDIA_IP=203.0.113.4
 DATABASE_URL='postgresql://voice:your-password@db.example.com/voice?sslmode=verify-full'
 ```
 
-Restrict access to `.env` (for example, `chmod 600 .env`) and percent-encode any reserved URL characters in the PostgreSQL credentials. Do not share the database connection string with members. If PostgreSQL uses a private CA, add this `compose.override.yaml` and append `&sslrootcert=/run/voice/postgres-ca.pem` to the connection URL. Mount the CA certificate only, not its private key.
+Set `VOICE_MEDIA_IP` to the public IP that receives UDP 8444. If that port is already in use, set `VOICE_MEDIA_PORT` to an available UDP port and use it in your firewall or port forwarding rules. Voice connects directly to that endpoint; if UDP is blocked, text still works. Restrict access to `.env` (for example, `chmod 600 .env`) and percent-encode any reserved URL characters in the PostgreSQL credentials. Do not share the database connection string with members. If PostgreSQL uses a private CA, add this `compose.override.yaml` and append `&sslrootcert=/run/voice/postgres-ca.pem` to the connection URL. Mount the CA certificate only, not its private key.
 
 ```yaml
 services:
@@ -59,6 +60,15 @@ docker compose run --rm --no-deps server channel restore CHANNEL_ID
 
 Use the UUID from the list or create output. All members can send in active text channels without joining them. Archiving moves a channel to the desktop archive view: members can read retained messages there but cannot send until the host restores it.
 
+## Manage voice channels
+
+```sh
+docker compose run --rm --no-deps server channel list --kind voice
+docker compose run --rm --no-deps server channel create --kind voice "Game room"
+```
+
+Rename, archive, and restore voice channels by UUID using the same commands as for text channels. Archiving a voice channel ends its calls. Restoring it lets members join again without reopening a previous call.
+
 ## Retain and back up history
 
 The server keeps text messages indefinitely by default. To expire older messages in both active and archived channels, set `VOICE_TEXT_RETENTION_DAYS` to a whole number from 1 to 36,500 in `.env` and apply the change with `docker compose up -d`. Back up the database before enabling or shortening retention. Expiration removes message content; send IDs are retained so reconnecting clients cannot accidentally recreate expired messages.
@@ -77,11 +87,11 @@ pg_restore --exit-on-error --no-owner --no-acl --dbname=service=voice-restore vo
 
 ## Join from the desktop client
 
-Build on Apple Silicon macOS or x86-64 Linux with a current Rust toolchain and the platform's native build tools. On Linux the desktop needs its normal X11 or Wayland, OpenGL, and keyboard libraries.
+Build on Apple Silicon macOS or x86-64 Linux with a current Rust toolchain and the platform's native build tools. See the [local development guide](local-development.md) for audio build dependencies. On Linux the desktop also needs its normal X11 or Wayland, OpenGL, and keyboard libraries.
 
 ```sh
 cargo build --locked --release -p voice-client
 ./target/release/voice-client
 ```
 
-Enter the server's HTTPS URL, the invite code, and an unused display name. Select a text channel to read or send messages. If a send is unconfirmed, the client checks its history on reconnect; use the retry control if the send is still unconfirmed. The client remembers the membership when reopened. An independent installation needs its own invite; to exercise this on one machine, launch the client with `--profile /path/to/another/profile`.
+Enter the server's HTTPS URL, the invite code, and an unused display name. Select a text channel to read or send messages. If a send is unconfirmed, the client checks its history on reconnect; use the retry control if the send is still unconfirmed. Join a voice channel explicitly; the microphone starts muted, and text remains usable during the call. The client remembers the membership when reopened but never automatically rejoins voice. An independent installation needs its own invite; to exercise this on one machine, launch the client with `--profile /path/to/another/profile`.
