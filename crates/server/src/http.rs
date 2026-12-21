@@ -17,7 +17,7 @@ use axum::{
 use caseless::Caseless;
 use tokio::{net::TcpListener, sync::broadcast};
 use unicode_normalization::UnicodeNormalization;
-use voice_protocol::{ErrorResponse, Home, JoinRequest};
+use voice_protocol::{ErrorResponse, Home, JoinRequest, SignInRequest};
 
 use crate::{
     name::{self, NameError},
@@ -33,6 +33,7 @@ struct AppState {
     text: text::TextState,
     voice: Option<voice::VoiceState>,
     hash_slots: Arc<tokio::sync::Semaphore>,
+    dummy_hash: String,
 }
 
 pub(crate) struct MediaSettings {
@@ -81,11 +82,17 @@ pub(crate) async fn serve(
         text: text::TextState::new(retention_days, presence),
         voice,
         hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        dummy_hash: hash_password("voice-dummy-password-for-timing")
+            .map_err(|_| anyhow::anyhow!("Could not initialize password verifier"))?,
     });
     let app = Router::new()
         .route(
             "/v1/signup",
             post(signup).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
+        .route(
+            "/v1/signin",
+            post(signin).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route("/v1/home", get(home))
         .route("/v1/text", get(text::upgrade))
@@ -201,6 +208,10 @@ async fn signup(
             SignupError::UsernameTaken => {
                 ApiError(StatusCode::CONFLICT, "That username is already taken.")
             }
+            SignupError::TokenInUse => ApiError(
+                StatusCode::CONFLICT,
+                "This credential is already registered to another account.",
+            ),
             SignupError::Database(error) => ApiError::database("create an account", error),
         })?;
     Ok((
@@ -233,6 +244,76 @@ fn hash_password(password: &str) -> Result<String, ApiError> {
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
         .map_err(|_| ApiError::INTERNAL)
+}
+
+async fn signin(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    request: Result<Json<SignInRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    const INVALID: ApiError = ApiError(StatusCode::UNAUTHORIZED, "Invalid username or password.");
+    let Ok(Json(request)) = request else {
+        return Err(INVALID);
+    };
+    let username_key: String = request
+        .username
+        .trim()
+        .nfd()
+        .default_case_fold()
+        .nfc()
+        .collect();
+    let account = state
+        .store
+        .password_account(&username_key)
+        .await
+        .map_err(|error| ApiError::database("look up an account", error))?;
+    let (membership_id, stored_hash, removed) = match account {
+        Some((id, hash, removed)) => (id, hash, removed),
+        None => (uuid::Uuid::nil(), None, true),
+    };
+    let _permit = state
+        .hash_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::INTERNAL)?;
+    let verify_hash = stored_hash
+        .clone()
+        .filter(|_| !removed)
+        .unwrap_or_else(|| state.dummy_hash.clone());
+    let password = request.password.clone();
+    let valid = tokio::task::spawn_blocking(move || verify_password(&password, &verify_hash))
+        .await
+        .map_err(|_| ApiError::INTERNAL)?;
+    if !valid || removed || stored_hash.is_none() {
+        return Err(INVALID);
+    }
+    let token_digest = bearer_digest(&headers).ok_or(INVALID)?;
+    let bound = state
+        .store
+        .create_session(&token_digest, membership_id)
+        .await
+        .map_err(|error| ApiError::database("create a session", error))?;
+    if !bound {
+        return Err(INVALID);
+    }
+    let contents = state
+        .store
+        .home(&token_digest)
+        .await
+        .map_err(|error| ApiError::database("load home", error))?;
+    let contents = ApiError::require_membership(contents).map_err(|_| INVALID)?;
+    Ok(Json(state.home(contents)))
+}
+
+fn verify_password(password: &str, hash: &str) -> bool {
+    use argon2::{Argon2, PasswordVerifier, password_hash::PasswordHash};
+    let Ok(parsed) = PasswordHash::new(hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
 }
 
 async fn home(

@@ -10,7 +10,7 @@ mod worker;
 use std::{env, path::PathBuf, process::ExitCode, sync::mpsc::TryRecvError, time::Duration};
 
 use eframe::egui::{self, Color32, Context, Response, RichText, TextEdit, Ui};
-use voice_protocol::JoinRequest;
+use voice_protocol::{JoinRequest, SignInRequest};
 
 use crate::{
     api::{ApiError, ORIGIN_ERROR, Origin},
@@ -529,6 +529,21 @@ impl Desktop {
                     worker::JoinFailure::Api(ApiError::InvalidInput | ApiError::InviteUnusable) => {
                         Field::Invite
                     }
+                    _ => Field::Submit,
+                };
+                self.form.show_error(error.message(), focus);
+            }
+            Reply::SignInFailed {
+                username,
+                password,
+                error,
+            } => {
+                self.joining = false;
+                self.form.mode = JoinMode::SignIn;
+                self.form.username = username;
+                self.form.password = password;
+                let focus = match error {
+                    worker::SignInFailure::InvalidCredentials => Field::Password,
                     _ => Field::Submit,
                 };
                 self.form.show_error(error.message(), focus);
@@ -1421,6 +1436,13 @@ impl eframe::App for Desktop {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum JoinMode {
+    #[default]
+    Join,
+    SignIn,
+}
+
 enum Field {
     Origin,
     Invite,
@@ -1432,6 +1454,7 @@ enum Field {
 
 #[derive(Default)]
 struct JoinForm {
+    mode: JoinMode,
     origin: String,
     invite: String,
     display_name: String,
@@ -1443,24 +1466,47 @@ struct JoinForm {
 
 impl JoinForm {
     fn ui(&mut self, ui: &mut Ui) -> Option<Command> {
-        ui.heading("Join a server");
-        ui.label("Use the server address and invite code from your host.");
+        let joining = self.mode == JoinMode::Join;
+        ui.heading(if joining { "Join a server" } else { "Sign in" });
+        ui.label(if joining {
+            "Use the server address and invite code from your host."
+        } else {
+            "Use your username and password for this server."
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.selectable_label(!joining, "Sign in").clicked() {
+                self.mode = JoinMode::SignIn;
+                self.error = None;
+            }
+            if ui
+                .selectable_label(joining, "Join with an invite")
+                .clicked()
+            {
+                self.mode = JoinMode::Join;
+                self.error = None;
+            }
+        });
         ui.add_space(8.0);
         let origin = field(
             ui,
             "Server address",
             TextEdit::singleline(&mut self.origin).hint_text("https://voice.example.com"),
         );
-        let invite = field(
-            ui,
-            "Invite code",
-            TextEdit::singleline(&mut self.invite).password(true),
-        );
-        let display_name = field(
-            ui,
-            "Display name",
-            TextEdit::singleline(&mut self.display_name),
-        );
+        let invite = joining.then(|| {
+            field(
+                ui,
+                "Invite code",
+                TextEdit::singleline(&mut self.invite).password(true),
+            )
+        });
+        let display_name = joining.then(|| {
+            field(
+                ui,
+                "Display name",
+                TextEdit::singleline(&mut self.display_name),
+            )
+        });
         let username = field(ui, "Username", TextEdit::singleline(&mut self.username));
         let password = field(
             ui,
@@ -1471,25 +1517,34 @@ impl JoinForm {
         if let Some(error) = self.error {
             warning(ui, error);
         }
-        let submit = ui.button("Join server");
+        let submit = ui.button(if joining { "Join server" } else { "Sign in" });
         if let Some(focus) = self.focus.take() {
             match focus {
-                Field::Origin => &origin,
-                Field::Invite => &invite,
-                Field::DisplayName => &display_name,
-                Field::Username => &username,
-                Field::Password => &password,
-                Field::Submit => &submit,
+                Field::Origin => origin.request_focus(),
+                Field::Invite => {
+                    if let Some(invite) = &invite {
+                        invite.request_focus();
+                    }
+                }
+                Field::DisplayName => {
+                    if let Some(display_name) = &display_name {
+                        display_name.request_focus();
+                    }
+                }
+                Field::Username => username.request_focus(),
+                Field::Password => password.request_focus(),
+                Field::Submit => submit.request_focus(),
             }
-            .request_focus();
         }
 
         let entered_in_field = ui.input(|input| input.key_pressed(egui::Key::Enter))
             && (origin.lost_focus()
-                || invite.lost_focus()
-                || display_name.lost_focus()
                 || username.lost_focus()
-                || password.lost_focus());
+                || password.lost_focus()
+                || invite.as_ref().is_some_and(|field| field.lost_focus())
+                || display_name
+                    .as_ref()
+                    .is_some_and(|field| field.lost_focus()));
         if !submit.clicked() && !entered_in_field {
             return None;
         }
@@ -1498,6 +1553,23 @@ impl JoinForm {
             self.show_error(ORIGIN_ERROR, Field::Origin);
             return None;
         };
+        if self.mode == JoinMode::SignIn {
+            if self.username.trim().is_empty() {
+                self.show_error("Enter a username.", Field::Username);
+                return None;
+            }
+            if self.password.is_empty() {
+                self.show_error("Enter your password.", Field::Password);
+                return None;
+            }
+            return Some(Command::SignIn(
+                origin,
+                SignInRequest {
+                    username: self.username.trim().to_owned(),
+                    password: std::mem::take(&mut self.password),
+                },
+            ));
+        }
         if self.invite.trim().is_empty() {
             self.show_error("Enter an invite code from your host.", Field::Invite);
             return None;

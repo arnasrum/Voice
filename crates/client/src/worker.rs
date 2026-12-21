@@ -22,7 +22,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 use uuid::Uuid;
-use voice_protocol::{Home, JoinRequest};
+use voice_protocol::{Home, JoinRequest, SignInRequest};
 
 use crate::{
     api::{Api, ApiError, Origin},
@@ -34,6 +34,7 @@ use crate::{
 pub enum Command {
     OpenProfile,
     Join(Origin, JoinRequest),
+    SignIn(Origin, SignInRequest),
     FetchHome(Origin),
     SetAudioDevices(AudioSettings),
     Text(Origin, u64, text::Command),
@@ -50,6 +51,11 @@ pub enum Reply {
     JoinFailed {
         request: JoinRequest,
         error: JoinFailure,
+    },
+    SignInFailed {
+        username: String,
+        password: String,
+        error: SignInFailure,
     },
     HomeLoaded {
         origin: Origin,
@@ -68,6 +74,45 @@ pub enum Reply {
         cleared: bool,
     },
     AudioSettingsSaveFailed,
+}
+
+pub enum SignInFailure {
+    InvalidCredentials,
+    Api(ApiError),
+    Generate,
+    Save,
+}
+
+impl SignInFailure {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::InvalidCredentials => "Invalid username or password. Check both and try again.",
+            Self::Api(error) => error.message(),
+            Self::Generate => "Could not generate an installation credential. Try again.",
+            Self::Save => {
+                "Could not save this profile. Check its directory and permissions before joining."
+            }
+        }
+    }
+}
+
+impl From<JoinFailure> for SignInFailure {
+    fn from(error: JoinFailure) -> Self {
+        match error {
+            JoinFailure::Api(api_error) => api_error.into(),
+            JoinFailure::Generate => Self::Generate,
+            JoinFailure::Save => Self::Save,
+        }
+    }
+}
+
+impl From<ApiError> for SignInFailure {
+    fn from(error: ApiError) -> Self {
+        match error {
+            ApiError::MembershipUnknown => Self::InvalidCredentials,
+            other => Self::Api(other),
+        }
+    }
 }
 
 pub struct ReadyServer {
@@ -152,6 +197,10 @@ impl Worker {
                                         state.join = None;
                                         state.join_result(origin, request, result);
                                     }
+                                    NetworkReply::SignIn { origin, username, password, result } => {
+                                        state.join = None;
+                                        state.signin_result(origin, username, password, result);
+                                    }
                                 }
                             }
                             Some(event) = text_updates.recv() => state.text_update(event),
@@ -205,6 +254,12 @@ enum NetworkReply {
         request: JoinRequest,
         result: Result<Home, ApiError>,
     },
+    SignIn {
+        origin: Origin,
+        username: String,
+        password: String,
+        result: Result<Home, ApiError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +290,7 @@ impl State {
         match command {
             Command::OpenProfile => self.open_profile(),
             Command::Join(origin, request) => self.join(origin, request),
+            Command::SignIn(origin, request) => self.signin(origin, request),
             Command::FetchHome(origin) => self.fetch_home(origin),
             Command::SetAudioDevices(settings) => {
                 self.noise_suppression
@@ -451,6 +507,53 @@ impl State {
                     self.start_home(origin, retry);
                 }
             }
+        }
+    }
+
+    fn signin(&mut self, origin: Origin, request: SignInRequest) {
+        assert!(
+            self.join.is_none(),
+            "the client submits one invite at a time"
+        );
+        let (api, saved) = match self.prepare_join(&origin) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return self.reply(Reply::SignInFailed {
+                    username: request.username,
+                    password: request.password,
+                    error: error.into(),
+                });
+            }
+        };
+        self.join = Some(JoinAttempt::Posting(origin));
+        self.network.spawn(async move {
+            let result = api.signin(&saved.origin, &saved.token, &request).await;
+            NetworkReply::SignIn {
+                origin: saved.origin,
+                username: request.username,
+                password: request.password,
+                result,
+            }
+        });
+    }
+
+    fn signin_result(
+        &mut self,
+        origin: Origin,
+        username: String,
+        password: String,
+        result: Result<Home, ApiError>,
+    ) {
+        match result {
+            Ok(home) => {
+                let server = self.admitted(&origin, home);
+                self.reply(Reply::Joined { origin, server });
+            }
+            Err(error) => self.reply(Reply::SignInFailed {
+                username,
+                password,
+                error: error.into(),
+            }),
         }
     }
 

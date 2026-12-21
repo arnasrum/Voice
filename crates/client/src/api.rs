@@ -3,7 +3,7 @@ use std::time::Duration;
 use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
-use voice_protocol::{ErrorResponse, Home, JoinRequest};
+use voice_protocol::{ErrorResponse, Home, JoinRequest, SignInRequest};
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
@@ -167,6 +167,22 @@ impl Api {
             .send()
             .await;
         Self::read(response, StatusCode::CREATED).await
+    }
+
+    pub async fn signin(
+        &self,
+        origin: &Origin,
+        token: &str,
+        request: &SignInRequest,
+    ) -> Result<Home, ApiError> {
+        let response = self
+            .0
+            .post(origin.endpoint("/v1/signin"))
+            .bearer_auth(token)
+            .json(request)
+            .send()
+            .await;
+        Self::read(response, StatusCode::OK).await
     }
 
     pub async fn home(&self, origin: &Origin, token: &str) -> Result<Home, ApiError> {

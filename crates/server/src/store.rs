@@ -35,6 +35,7 @@ pub(crate) enum SignupError {
     InviteUnusable,
     NameTaken,
     UsernameTaken,
+    TokenInUse,
     Database(DatabaseError),
 }
 
@@ -79,6 +80,54 @@ impl Store {
         .bind(hours)
         .fetch_one(&self.0)
         .await?)
+    }
+
+    pub(crate) async fn password_account(
+        &self,
+        username_key: &str,
+    ) -> Result<Option<(Uuid, Option<String>, bool)>, DatabaseError> {
+        Ok(sqlx::query_as(
+            "SELECT id, password_hash, removed_at IS NOT NULL FROM memberships
+             WHERE username_key = $1",
+        )
+        .bind(username_key)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    pub(crate) async fn create_session(
+        &self,
+        token_digest: &Digest,
+        membership_id: Uuid,
+    ) -> Result<bool, DatabaseError> {
+        let mut transaction = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(encode($1, 'hex'), 0))")
+            .bind(token_digest.as_slice())
+            .execute(&mut *transaction)
+            .await?;
+        let installation_owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM memberships WHERE token_digest = $1")
+                .bind(token_digest.as_slice())
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if installation_owner.is_some_and(|owner| owner != membership_id) {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO sessions (token_digest, membership_id) VALUES ($1, $2)
+             ON CONFLICT (token_digest) DO NOTHING",
+        )
+        .bind(token_digest.as_slice())
+        .bind(membership_id)
+        .execute(&mut *transaction)
+        .await?;
+        let bound: Option<Uuid> =
+            sqlx::query_scalar("SELECT membership_id FROM sessions WHERE token_digest = $1")
+                .bind(token_digest.as_slice())
+                .fetch_optional(&mut *transaction)
+                .await?;
+        transaction.commit().await?;
+        Ok(bound == Some(membership_id))
     }
 
     pub(crate) async fn revoke_invite(&self, id: Uuid) -> Result<bool, DatabaseError> {
@@ -140,6 +189,18 @@ impl Store {
         password_hash: String,
     ) -> Result<HomeContents, SignupError> {
         let mut transaction = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(encode($1, 'hex'), 0))")
+            .bind(token_digest.as_slice())
+            .execute(&mut *transaction)
+            .await?;
+        let session_bound: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE token_digest = $1)")
+                .bind(token_digest.as_slice())
+                .fetch_one(&mut *transaction)
+                .await?;
+        if session_bound {
+            return Err(SignupError::TokenInUse);
+        }
         let invite_id = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM invites
              WHERE code_digest = $1 AND revoked_at IS NULL AND redeemed_at IS NULL
@@ -363,8 +424,14 @@ async fn member_for_digest(
     digest: &Digest,
 ) -> Result<MembershipAccess<(Uuid, String)>, sqlx::Error> {
     let member = sqlx::query_as::<_, (Uuid, String, bool)>(
-        "SELECT id, display_name, removed_at IS NOT NULL FROM memberships
-         WHERE token_digest = $1",
+        "SELECT id, display_name, removed FROM (
+             SELECT id, display_name, removed_at IS NOT NULL AS removed
+             FROM memberships WHERE token_digest = $1
+             UNION ALL
+             SELECT m.id, m.display_name, m.removed_at IS NOT NULL
+             FROM sessions s JOIN memberships m ON m.id = s.membership_id
+             WHERE s.token_digest = $1
+         ) matched ORDER BY removed LIMIT 1",
     )
     .bind(digest.as_slice())
     .fetch_optional(connection)
@@ -483,6 +550,28 @@ mod tests {
         provided_digest(code).expect("43-character test code")
     }
 
+    fn unique_code() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let value = nanos
+            .wrapping_mul(1_000_003)
+            .wrapping_add(u128::from(sequence));
+        format!("{:0>43}", value)
+    }
+
+    fn unique_name(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        format!("{tag}{}", nanos % 1_000_000)
+    }
+
     async fn signup(
         store: &Store,
         invite: &str,
@@ -515,14 +604,23 @@ mod tests {
         let Some(store) = test_store().await else {
             return;
         };
-        let invite = "a".repeat(43);
+        let invite = unique_code();
+        let username = unique_name("isha");
+        let display = unique_name("Isha");
         store.create_invite(&digest(&invite), 24).await.unwrap();
         assert!(
-            signup(&store, &invite, &"t".repeat(43), "isha", "Isha")
+            signup(&store, &invite, &unique_code(), &username, &display)
                 .await
                 .is_ok()
         );
-        let reused = signup(&store, &invite, &"u".repeat(43), "other", "Other").await;
+        let reused = signup(
+            &store,
+            &invite,
+            &unique_code(),
+            &unique_name("other"),
+            &unique_name("Other"),
+        )
+        .await;
         assert!(matches!(reused, Err(SignupError::InviteUnusable)));
     }
 
@@ -531,13 +629,120 @@ mod tests {
         let Some(store) = test_store().await else {
             return;
         };
-        let first = "b".repeat(43);
-        let second = "c".repeat(43);
+        let first = unique_code();
+        let second = unique_code();
+        let username = unique_name("misha");
         store.create_invite(&digest(&first), 24).await.unwrap();
         store.create_invite(&digest(&second), 24).await.unwrap();
-        assert!(signup(&store, &first, &"w".repeat(43), "misha", "Misha").await.is_ok());
-        let duplicate = signup(&store, &second, &"x".repeat(43), "MISHA", "Other").await;
+        assert!(
+            signup(
+                &store,
+                &first,
+                &unique_code(),
+                &username,
+                &unique_name("Misha")
+            )
+            .await
+            .is_ok()
+        );
+        let duplicate = signup(
+            &store,
+            &second,
+            &unique_code(),
+            &username.to_uppercase(),
+            &unique_name("Other"),
+        )
+        .await;
         assert!(matches!(duplicate, Err(SignupError::UsernameTaken)));
-        assert!(signup(&store, &second, &"y".repeat(43), "other2", "Other Two").await.is_ok());
+        assert!(
+            signup(
+                &store,
+                &second,
+                &unique_code(),
+                &unique_name("other"),
+                &unique_name("OtherTwo")
+            )
+            .await
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_coexist_with_the_installation_token() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let invite = unique_code();
+        let installation = unique_code();
+        let username = unique_name("sessionuser");
+        store.create_invite(&digest(&invite), 24).await.unwrap();
+        let created = signup(
+            &store,
+            &invite,
+            &installation,
+            &username,
+            &unique_name("SessionUser"),
+        )
+        .await;
+        let created = created.ok().expect("signup succeeds");
+        let (membership_id, _, _) = store
+            .password_account(&key(&username))
+            .await
+            .unwrap()
+            .expect("account exists");
+        assert_eq!(created.membership.id, membership_id.to_string());
+
+        let second_installation = unique_code();
+        assert!(
+            store
+                .create_session(&digest(&second_installation), membership_id)
+                .await
+                .unwrap()
+        );
+        for token in [&installation, &second_installation] {
+            let access = store.home(&digest(token)).await.unwrap();
+            assert!(matches!(
+                &access,
+                super::MembershipAccess::Active(contents)
+                    if contents.membership.id == membership_id.to_string()
+            ));
+        }
+        assert!(
+            !store
+                .create_session(&digest(&second_installation), uuid::Uuid::new_v4())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .create_session(&digest(&installation), uuid::Uuid::new_v4())
+                .await
+                .unwrap(),
+            "an installation token bound to another membership cannot become its session"
+        );
+
+        let invite = unique_code();
+        store.create_invite(&digest(&invite), 24).await.unwrap();
+        let bound = signup(
+            &store,
+            &invite,
+            &second_installation,
+            &unique_name("bounduser"),
+            &unique_name("BoundUser"),
+        )
+        .await;
+        assert!(matches!(bound, Err(SignupError::TokenInUse)));
+        assert!(
+            signup(
+                &store,
+                &invite,
+                &unique_code(),
+                &unique_name("bounduser"),
+                &unique_name("BoundUser")
+            )
+            .await
+            .is_ok(),
+            "the invite stays usable after a token-bound rejection"
+        );
     }
 }

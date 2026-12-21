@@ -8,6 +8,12 @@ pub struct JoinRequest {
     pub display_name: String,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct SignInRequest {
+    pub username: String,
+    pub password: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Home {
     pub server_name: String,
