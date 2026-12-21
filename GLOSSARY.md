@@ -11,7 +11,10 @@ An independently hosted space for a group's text and voice conversations. It con
 The person who operates a server and decides who can join it.
 
 **Membership**:
-The admission and identity of one client installation on one server. The same person can hold separate memberships on different servers or installations.
+A member’s admission and identity on one server. In the first release each membership is tied to one client installation; the planned server account can retain that membership across installations.
+
+**Server account**:
+A sign-in identity on one server that lets a member return to the same membership from another client installation.
 _Avoid_: Global account
 
 **Invite**:

@@ -16,6 +16,19 @@ Start with friends who want a place to chat between games and talk while playing
 
 A friend hosts a server and invites the group. They join it from the same client they already use for other servers, use text chat to organize a game, then join voice chat to talk while playing. None of that requires a project-operated account or service.
 
-## Later
+## Better voice and a better desktop layout — 0.2
 
-Live video streaming remains part of the longer-term vision, but is out of scope for the first release.
+Build the desktop layout alongside voice room presence and audio setup. Use a compact server rail, a sidebar that separates text and voice channels, and a main chat pane. Keep the active call pinned outside the selected server's chat pane so its server, channel, mute, and leave controls stay visible when the member switches servers. See the [0.2 release spec](../.scratch/desktop-voice/spec.md).
+
+- **Make chat easier to read.** Give messages, timestamps, and authors a clear hierarchy. Keep the channel title and composer visible while reading history. Show pending, failed, and unconfirmed sends directly beside the message.
+- **Make voice easier to find and use.** Show who's in each room before joining. Use distinct states for joining, listening muted, speaking, and disconnected. Put device selection, a microphone test, and optional noise suppression in one audio settings screen. Let members compare suppression off and on without transmitting audio.
+- **Make the interface feel consistent.** Use a restrained visual style with readable type, consistent spacing, and clear selected, offline, and keyboard-focus states. Don't rely on color alone. Collapse navigation on narrow windows without hiding the active call.
+- **Validate the layout first.** Prototype the server and channel navigation, chat, and call controls. Then test those flows with both keyboard and mouse on Apple Silicon macOS and x86-64 Linux before building later features on top.
+
+## Later releases
+
+- **0.3 — Better text and media:** Put unread markers and mentions in the channel sidebar, and show replies in context. Add inline image attachments, link preview cards, and audio and video uploads with on-demand playback. Ship conversation improvements, media attachments, and link previews as separate slices.
+  - Uploads belong to the addressed text channel and are available only to members with access to that channel. Hosts can set upload and storage limits. Attachments follow message retention; audio and video never autoplay.
+  - Link previews show the destination domain and page title when available. Opening a chat must not automatically contact external sites from a reader's client. A link remains usable when no preview is available.
+- **0.4 — Server accounts and host controls:** Use the same desktop layout for [sign-in, invite signup, password reset, and host tools](../.scratch/server-accounts/spec.md). Keep the target server visible on all account screens.
+- **Later — Screen sharing:** Let a participant share a screen or window with their current voice channel.
