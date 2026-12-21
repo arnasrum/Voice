@@ -1,6 +1,6 @@
 # Product vision
 
-Build a fully self-hostable alternative to TeamSpeak and Discord in Rust. Start with text and voice chat inside servers. People should be able to host a server for their own group and join multiple independently hosted servers from one client.
+Build a fully self-hostable alternative to TeamSpeak and Discord in Rust. Start with separate text and voice channels inside servers. People should be able to host a server for their own group and join multiple independently hosted servers from one client.
 
 ## Who it's for
 
@@ -10,7 +10,7 @@ Start with friends who want a place to chat between games and talk while playing
 
 - **Run it yourself.** A group can host and use its own server without depending on a service operated by the project.
 - **Use one client for many servers.** Joining a new server doesn't mean leaving the others or switching to a separate client.
-- **Chat by text or voice.** Send messages when a call isn't needed, then join voice chat in the same server when it's time to talk.
+- **Use text and voice independently.** Write in a text channel without joining it. Talk in a voice channel while reading or writing in other text channels, including on another server.
 
 ## What success looks like
 

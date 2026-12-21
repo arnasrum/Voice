@@ -1,6 +1,6 @@
 # 01: Host a server and join by invite
 
-**What to build:** A host follows the release instructions to start a Rust server at a reachable address and create an invite. Friends open the shipped Rust client and use the invite to join that server, without signing up for an account operated by the project.
+**What to build:** A host runs the Rust server on a Linux VPS, issues an invite per friend, and controls admission without an account operated by the project. Friends join from the native Rust desktop client.
 
 **Blocked by:** None (can start immediately).
 
@@ -8,7 +8,8 @@
 
 Spec: [First release](../spec.md#release-acceptance-criteria), criterion 1.
 
-- [ ] Document how to run the server on one supported deployment target, publish its reachable address, and create an invite. Provide a runnable client build for one supported target.
-- [ ] Two separate client profiles use a valid invite to join the same server and see that they are members. Reopening either client lets that member return without another invite.
-- [ ] An invalid invite does not create a membership. A client that only knows the server address is not admitted.
-- [ ] The client authenticates the server and encrypts the join and member traffic in transit using established libraries. Joining needs no project-operated account, directory, or service.
+- [ ] Document Compose on a Linux VPS, host-provisioned PostgreSQL, DNS and required ports, and automatic publicly trusted certificate issuance and renewal. Client builds on Apple Silicon macOS and x86-64 Linux verify the hostname normally.
+- [ ] Two client installations use separate valid invites to join the same server and see its initial text and voice channels. Reopening either client lets that membership return without another invite; a new installation needs a new invite.
+- [ ] Host commands issue single-use invites with a 24-hour default and configurable expiry, revoke unused invites, and remove memberships. Invalid, expired, revoked, or redeemed invites cannot admit a client; the server address alone does not grant access.
+- [ ] Display names are unique among active memberships. Removing a membership prevents access and frees its display name without transferring its identity to a new membership.
+- [ ] Joining works over HTTPS without a project-operated account, directory, or service.

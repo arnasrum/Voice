@@ -1,0 +1,33 @@
+# Self-hosted chat
+
+Groups meet on independently hosted servers for text and voice chat. One client can join multiple servers without sharing an identity across them.
+
+## Language
+
+**Server**:
+An independently hosted space for a group's text and voice conversations. It controls its own memberships and chat history.
+
+**Host**:
+The person who operates a server and decides who can join it.
+
+**Membership**:
+The admission and identity of one client installation on one server. The same person can hold separate memberships on different servers or installations.
+_Avoid_: Global account
+
+**Invite**:
+A time-limited, single-use grant from a host to create a membership on that host's server.
+
+**Display name**:
+The name shown for a membership. It is distinct from the author's identity, so reusing a name does not transfer authorship.
+
+**Text channel**:
+A named conversation on a server. Unlike a voice channel, it has no live join step before a member can send a message.
+
+**Voice channel**:
+A named live conversation on a server that members explicitly join and leave. Participating does not change which text channel a member can use.
+
+**Voice session**:
+A membership's active participation in a voice channel.
+
+**Archived channel**:
+A channel removed from active use without being deleted. An archived text channel remains readable while its messages are retained; an archived voice channel cannot be joined.
