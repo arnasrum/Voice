@@ -25,6 +25,13 @@ pub struct Home {
 pub struct Membership {
     pub id: String,
     pub display_name: String,
+    pub username: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UpgradeRequest {
+    pub username: String,
+    pub password: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

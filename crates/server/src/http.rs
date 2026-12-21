@@ -17,12 +17,12 @@ use axum::{
 use caseless::Caseless;
 use tokio::{net::TcpListener, sync::broadcast};
 use unicode_normalization::UnicodeNormalization;
-use voice_protocol::{ErrorResponse, Home, JoinRequest, SignInRequest};
+use voice_protocol::{ErrorResponse, Home, JoinRequest, SignInRequest, UpgradeRequest};
 
 use crate::{
     name::{self, NameError},
     secret::{Digest, provided_digest},
-    store::{DatabaseError, HomeContents, MembershipAccess, SignupError, Store},
+    store::{DatabaseError, HomeContents, MembershipAccess, SignupError, Store, UpgradeOutcome},
 };
 
 const MAX_JOIN_BODY: usize = 4096;
@@ -93,6 +93,10 @@ pub(crate) async fn serve(
         .route(
             "/v1/signin",
             post(signin).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
+        .route(
+            "/v1/account/upgrade",
+            post(upgrade_account).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route("/v1/home", get(home))
         .route("/v1/text", get(text::upgrade))
@@ -314,6 +318,104 @@ fn verify_password(password: &str, hash: &str) -> bool {
     Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok()
+}
+
+async fn upgrade_account(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    request: Result<Json<UpgradeRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(request) = request.map_err(|_| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "Send a username and password as JSON.",
+        )
+    })?;
+    let digest = bearer_digest(&headers).ok_or(ApiError::UNAUTHORIZED)?;
+    let (membership_id, _) = ApiError::require_membership(
+        state
+            .store
+            .authenticate(&digest)
+            .await
+            .map_err(|error| ApiError::database("load a membership", error))?,
+    )?;
+    let username = request.username.trim();
+    if !valid_username(username) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Use a username of 3 to 32 characters: letters, numbers, dots, hyphens, or underscores.",
+        ));
+    }
+    if !valid_password(&request.password) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Use a password between 8 and 128 characters.",
+        ));
+    }
+    let username_key: String = username.nfd().default_case_fold().nfc().collect();
+    if state
+        .store
+        .username_taken(&username_key, Some(membership_id))
+        .await
+        .map_err(|error| ApiError::database("check a username", error))?
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "That username is already taken.",
+        ));
+    }
+    let _permit = state
+        .hash_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::INTERNAL)?;
+    let password = request.password.clone();
+    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|_| ApiError::INTERNAL)??;
+    match state
+        .store
+        .upgrade_account(
+            membership_id,
+            username.to_owned(),
+            &username_key,
+            password_hash,
+        )
+        .await
+        .map_err(|error| ApiError::database("upgrade an account", error))?
+    {
+        UpgradeOutcome::Upgraded(_) => {}
+        UpgradeOutcome::UsernameTaken => {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "That username is already taken.",
+            ));
+        }
+        UpgradeOutcome::AlreadyUpgraded => {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "This membership already has a username. Sign in with it instead.",
+            ));
+        }
+        UpgradeOutcome::Removed => {
+            return Err(ApiError(
+                StatusCode::GONE,
+                "The host removed this membership.",
+            ));
+        }
+    }
+    let contents = ApiError::require_membership(
+        state
+            .store
+            .home(&digest)
+            .await
+            .map_err(|error| ApiError::database("load home", error))?,
+    )?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.home(contents)),
+    ))
 }
 
 async fn home(

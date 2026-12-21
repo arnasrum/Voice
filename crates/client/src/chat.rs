@@ -458,6 +458,14 @@ impl Chat {
         &self.home.membership.display_name
     }
 
+    pub fn username(&self) -> Option<&str> {
+        self.home.membership.username.as_deref()
+    }
+
+    pub fn apply_membership(&mut self, membership: voice_protocol::Membership) {
+        self.home.membership = membership;
+    }
+
     pub fn is_text_offline(&self) -> bool {
         matches!(self.connection, Connection::Offline(_))
     }

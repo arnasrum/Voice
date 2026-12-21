@@ -10,7 +10,7 @@ mod worker;
 use std::{env, path::PathBuf, process::ExitCode, sync::mpsc::TryRecvError, time::Duration};
 
 use eframe::egui::{self, Color32, Context, Response, RichText, TextEdit, Ui};
-use voice_protocol::{JoinRequest, SignInRequest};
+use voice_protocol::{JoinRequest, SignInRequest, UpgradeRequest};
 
 use crate::{
     api::{ApiError, ORIGIN_ERROR, Origin},
@@ -104,6 +104,7 @@ struct Desktop {
     test_playback: Option<audio::LocalPlayback>,
     playback_error: Option<String>,
     settings_tab: SettingsTab,
+    upgrade_form: Option<UpgradeForm>,
     form: JoinForm,
     voice: VoiceBar,
     navigation: NavigationState,
@@ -396,6 +397,7 @@ impl Desktop {
             test_playback: None,
             playback_error: None,
             settings_tab: SettingsTab::default(),
+            upgrade_form: None,
             form: JoinForm::default(),
             voice: VoiceBar::default(),
             navigation: NavigationState::default(),
@@ -414,7 +416,7 @@ impl Desktop {
     fn receive(&mut self, ctx: &Context) {
         for _ in 0..128 {
             match self.worker.replies.try_recv() {
-                Ok(reply) => self.apply_reply(reply),
+                Ok(reply) => self.apply_reply(reply, ctx),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     self.screen = Screen::WorkerStopped;
@@ -444,12 +446,19 @@ impl Desktop {
     ) -> usize {
         if let Some(index) = self.server_index(&origin) {
             let state = &mut self.servers[index].state;
-            if !matches!(state, ServerState::Home { generation: current, .. } if *current == generation)
-            {
-                *state = ServerState::Home {
-                    chat: Chat::new(home),
-                    generation,
-                };
+            match state {
+                ServerState::Home {
+                    chat,
+                    generation: current,
+                } if *current == generation => {
+                    chat.apply_membership(home.membership);
+                }
+                _ => {
+                    *state = ServerState::Home {
+                        chat: Chat::new(home),
+                        generation,
+                    };
+                }
             }
             index
         } else {
@@ -488,7 +497,7 @@ impl Desktop {
         }
     }
 
-    fn apply_reply(&mut self, reply: Reply) {
+    fn apply_reply(&mut self, reply: Reply, ctx: &Context) {
         match reply {
             Reply::ProfileOpened(origins) => {
                 self.servers = origins
@@ -547,6 +556,43 @@ impl Desktop {
                     _ => Field::Submit,
                 };
                 self.form.show_error(error.message(), focus);
+            }
+            Reply::AccountUpgraded { origin, server, .. } => {
+                let form_matches = self
+                    .upgrade_form
+                    .as_ref()
+                    .is_some_and(|form| form.origin == origin);
+                self.open_home(origin, server);
+                if form_matches {
+                    self.upgrade_form = None;
+                }
+            }
+            Reply::AccountUpgradeFailed {
+                origin,
+                username,
+                password,
+                error,
+            } => {
+                if error == ApiError::AccountAlreadyUpgraded {
+                    self.send(Command::FetchHome(origin.clone()), ctx);
+                }
+                if self
+                    .upgrade_form
+                    .as_ref()
+                    .is_some_and(|form| form.origin == origin)
+                {
+                    let form = self.upgrade_form.as_mut().expect("checked above");
+                    form.username = username;
+                    form.password = password;
+                    form.error = Some(error.message().to_owned());
+                    form.focus = match error {
+                        ApiError::UsernameTaken | ApiError::InvalidUsername => {
+                            Some(UpgradeField::Username)
+                        }
+                        ApiError::InvalidPassword => Some(UpgradeField::Password),
+                        _ => None,
+                    };
+                }
             }
             Reply::HomeLoaded { origin, result } => match result {
                 Ok(server) => {
@@ -1029,6 +1075,15 @@ impl Desktop {
                 ui.label("No servers joined yet. Use + to join a server.");
                 return;
             }
+            let selected_info = self
+                .selected
+                .and_then(|index| self.servers.get(index))
+                .and_then(|server| match &server.state {
+                    ServerState::Home { chat, .. } => {
+                        Some((server.origin.clone(), chat.username().map(str::to_owned)))
+                    }
+                    _ => None,
+                });
             for (index, server) in self.servers.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.strong(server.name().unwrap_or_else(|| server.address()));
@@ -1044,6 +1099,87 @@ impl Desktop {
                     ui.small(status);
                 }
                 ui.add_space(6.0);
+            }
+            if let Some((origin, username)) = selected_info {
+                ui.separator();
+                ui.label(RichText::new("Membership").strong());
+                match username {
+                    Some(username) => {
+                        ui.small(format!("Username: @{username}"));
+                    }
+                    None => {
+                        ui.small(
+                            "Add a username and password so you can sign in on another device.",
+                        );
+                        if self
+                            .upgrade_form
+                            .as_ref()
+                            .is_none_or(|form| form.origin != origin)
+                        {
+                            self.upgrade_form = Some(UpgradeForm {
+                                origin: origin.clone(),
+                                username: String::new(),
+                                password: String::new(),
+                                error: None,
+                                focus: None,
+                            });
+                        }
+                        let command = {
+                            let form = self
+                                .upgrade_form
+                                .as_mut()
+                                .expect("upgrade form scoped above");
+                            ui.label("Username");
+                            let username_response = ui.add(
+                                TextEdit::singleline(&mut form.username)
+                                    .desired_width(ui.available_width()),
+                            );
+                            ui.label("Password");
+                            let password_response = ui.add(
+                                TextEdit::singleline(&mut form.password)
+                                    .password(true)
+                                    .desired_width(ui.available_width()),
+                            );
+                            if let Some(error) = &form.error {
+                                warning(ui, error);
+                            }
+                            let submit = ui.button("Add username and password");
+                            if let Some(focus) = form.focus.take() {
+                                match focus {
+                                    UpgradeField::Username => username_response.request_focus(),
+                                    UpgradeField::Password => password_response.request_focus(),
+                                }
+                            }
+                            let entered = ui.input(|input| input.key_pressed(egui::Key::Enter))
+                                && (username_response.lost_focus()
+                                    || password_response.lost_focus());
+                            if submit.clicked() || entered {
+                                if form.username.trim().is_empty() {
+                                    form.error = Some("Enter a username.".to_owned());
+                                    form.focus = Some(UpgradeField::Username);
+                                    None
+                                } else if !(8..=128).contains(&form.password.chars().count()) {
+                                    form.error = Some(
+                                        "Use a password between 8 and 128 characters.".to_owned(),
+                                    );
+                                    form.focus = Some(UpgradeField::Password);
+                                    None
+                                } else {
+                                    form.error = None;
+                                    Some(UpgradeRequest {
+                                        username: form.username.trim().to_owned(),
+                                        password: std::mem::take(&mut form.password),
+                                    })
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(request) = command {
+                            self.send(Command::UpgradeAccount(origin, request), ui.ctx());
+                        }
+                    }
+                }
             }
         });
     }
@@ -1441,6 +1577,20 @@ enum JoinMode {
     #[default]
     Join,
     SignIn,
+}
+
+#[derive(Clone, Copy)]
+enum UpgradeField {
+    Username,
+    Password,
+}
+
+struct UpgradeForm {
+    origin: Origin,
+    username: String,
+    password: String,
+    error: Option<String>,
+    focus: Option<UpgradeField>,
 }
 
 enum Field {

@@ -142,14 +142,14 @@ impl Store {
     }
 
     pub(crate) async fn list_members(&self) -> Result<Vec<Membership>, DatabaseError> {
-        Ok(sqlx::query_as::<_, (Uuid, String)>(
-            "SELECT id, display_name FROM memberships
+        Ok(sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+            "SELECT id, display_name, username FROM memberships
              WHERE removed_at IS NULL ORDER BY display_name_key",
         )
         .fetch_all(&self.0)
         .await?
         .into_iter()
-        .map(|(id, display_name)| membership(id, display_name))
+        .map(|(id, display_name, username)| membership(id, display_name, username))
         .collect())
     }
 
@@ -275,7 +275,7 @@ impl Store {
         }
         transaction.commit().await?;
         Ok(HomeContents {
-            membership: membership(id, display_name),
+            membership: membership(id, display_name, Some(username)),
             channels,
         })
     }
@@ -288,9 +288,9 @@ impl Store {
         match member_for_digest(&mut connection, digest).await? {
             MembershipAccess::Unknown => Ok(MembershipAccess::Unknown),
             MembershipAccess::Removed => Ok(MembershipAccess::Removed),
-            MembershipAccess::Active((id, display_name)) => {
+            MembershipAccess::Active((id, display_name, username)) => {
                 Ok(MembershipAccess::Active(HomeContents {
-                    membership: membership(id, display_name),
+                    membership: membership(id, display_name, username),
                     channels: channels(&mut connection).await?,
                 }))
             }
@@ -302,7 +302,81 @@ impl Store {
         digest: &Digest,
     ) -> Result<MembershipAccess<(Uuid, String)>, DatabaseError> {
         let mut connection = self.0.acquire().await?;
-        Ok(member_for_digest(&mut connection, digest).await?)
+        Ok(match member_for_digest(&mut connection, digest).await? {
+            MembershipAccess::Active((id, display_name, _)) => {
+                MembershipAccess::Active((id, display_name))
+            }
+            MembershipAccess::Unknown => MembershipAccess::Unknown,
+            MembershipAccess::Removed => MembershipAccess::Removed,
+        })
+    }
+
+    pub(crate) async fn username_taken(
+        &self,
+        username_key: &str,
+        except: Option<Uuid>,
+    ) -> Result<bool, DatabaseError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM memberships
+             WHERE username_key = $1 AND ($2::uuid IS NULL OR id <> $2))",
+        )
+        .bind(username_key)
+        .bind(except)
+        .fetch_one(&self.0)
+        .await?)
+    }
+
+    pub(crate) async fn upgrade_account(
+        &self,
+        membership_id: Uuid,
+        username: String,
+        username_key: &str,
+        password_hash: String,
+    ) -> Result<UpgradeOutcome, DatabaseError> {
+        let mut transaction = self.0.begin().await?;
+        let updated = match sqlx::query(
+            "UPDATE memberships
+             SET username = $2, username_key = $3, password_hash = $4
+             WHERE id = $1 AND password_hash IS NULL AND removed_at IS NULL",
+        )
+        .bind(membership_id)
+        .bind(&username)
+        .bind(username_key)
+        .bind(&password_hash)
+        .execute(&mut *transaction)
+        .await
+        {
+            Ok(result) => result.rows_affected() == 1,
+            Err(sqlx::Error::Database(error))
+                if error.constraint() == Some("memberships_username") =>
+            {
+                return Ok(UpgradeOutcome::UsernameTaken);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !updated {
+            let removed: bool =
+                sqlx::query_scalar("SELECT removed_at IS NOT NULL FROM memberships WHERE id = $1")
+                    .bind(membership_id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+            return Ok(if removed {
+                UpgradeOutcome::Removed
+            } else {
+                UpgradeOutcome::AlreadyUpgraded
+            });
+        }
+        let display_name: String =
+            sqlx::query_scalar("SELECT display_name FROM memberships WHERE id = $1")
+                .bind(membership_id)
+                .fetch_one(&mut *transaction)
+                .await?;
+        transaction.commit().await?;
+        Ok(UpgradeOutcome::Upgraded(membership(
+            membership_id,
+            display_name,
+            Some(username),
+        )))
     }
 
     pub(crate) async fn list_channels(
@@ -422,13 +496,13 @@ impl Store {
 async fn member_for_digest(
     connection: &mut PgConnection,
     digest: &Digest,
-) -> Result<MembershipAccess<(Uuid, String)>, sqlx::Error> {
-    let member = sqlx::query_as::<_, (Uuid, String, bool)>(
-        "SELECT id, display_name, removed FROM (
-             SELECT id, display_name, removed_at IS NOT NULL AS removed
+) -> Result<MembershipAccess<(Uuid, String, Option<String>)>, sqlx::Error> {
+    let member = sqlx::query_as::<_, (Uuid, String, Option<String>, bool)>(
+        "SELECT id, display_name, username, removed FROM (
+             SELECT id, display_name, username, removed_at IS NOT NULL AS removed
              FROM memberships WHERE token_digest = $1
              UNION ALL
-             SELECT m.id, m.display_name, m.removed_at IS NOT NULL
+             SELECT m.id, m.display_name, m.username, m.removed_at IS NOT NULL
              FROM sessions s JOIN memberships m ON m.id = s.membership_id
              WHERE s.token_digest = $1
          ) matched ORDER BY removed LIMIT 1",
@@ -438,16 +512,28 @@ async fn member_for_digest(
     .await?;
     Ok(match member {
         None => MembershipAccess::Unknown,
-        Some((_, _, true)) => MembershipAccess::Removed,
-        Some((id, display_name, false)) => MembershipAccess::Active((id, display_name)),
+        Some((_, _, _, true)) => MembershipAccess::Removed,
+        Some((id, display_name, username, false)) => {
+            MembershipAccess::Active((id, display_name, username))
+        }
     })
 }
 
-fn membership(id: Uuid, display_name: String) -> Membership {
+fn membership(id: Uuid, display_name: String, username: Option<String>) -> Membership {
     Membership {
         id: id.to_string(),
         display_name,
+        username,
     }
+}
+
+pub(crate) enum UpgradeOutcome {
+    // The membership payload is used by tests; the handler reloads home.
+    #[allow(dead_code)]
+    Upgraded(Membership),
+    UsernameTaken,
+    AlreadyUpgraded,
+    Removed,
 }
 
 #[derive(sqlx::Type)]
@@ -744,5 +830,170 @@ mod tests {
             .is_ok(),
             "the invite stays usable after a token-bound rejection"
         );
+    }
+
+    #[tokio::test]
+    async fn upgrade_preserves_identity_and_rejects_duplicates() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        async fn legacy_member(store: &Store, token: &str, display: &str) -> uuid::Uuid {
+            let invite_id: uuid::Uuid = sqlx::query_scalar(
+                "INSERT INTO invites (code_digest, expires_at)
+                 VALUES ($1, statement_timestamp() + interval '1 day') RETURNING id",
+            )
+            .bind(digest(token).as_slice())
+            .fetch_one(&store.0)
+            .await
+            .unwrap();
+            sqlx::query_scalar(
+                "INSERT INTO memberships (invite_id, token_digest, display_name, display_name_key)
+                 VALUES ($1, $2, $3, $4) RETURNING id",
+            )
+            .bind(invite_id)
+            .bind(digest(token).as_slice())
+            .bind(display)
+            .bind(key(display))
+            .fetch_one(&store.0)
+            .await
+            .unwrap()
+        }
+        let display = unique_name("Legacy");
+        let id = legacy_member(&store, &unique_code(), &display).await;
+        let channel_id: uuid::Uuid =
+            sqlx::query_scalar("SELECT id FROM channels WHERE kind = 'text' ORDER BY id LIMIT 1")
+                .fetch_one(&store.0)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO text_messages (channel_id, author_id, author_name, body)
+             VALUES ($1, $2, $3, 'before upgrade')",
+        )
+        .bind(channel_id)
+        .bind(id)
+        .bind(&display)
+        .execute(&store.0)
+        .await
+        .unwrap();
+        let username = unique_name("upgraded");
+        let upgraded = store
+            .upgrade_account(
+                id,
+                username.clone(),
+                &key(&username),
+                "$argon2id$hash".into(),
+            )
+            .await
+            .unwrap();
+        let super::UpgradeOutcome::Upgraded(member) = upgraded else {
+            panic!("first upgrade succeeds");
+        };
+        assert_eq!(member.id, id.to_string());
+        assert_eq!(member.username.as_deref(), Some(username.as_str()));
+
+        let again = store
+            .upgrade_account(
+                id,
+                unique_name("second"),
+                &key("second-upgrade-unused"),
+                "$argon2id$hash".into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(again, super::UpgradeOutcome::AlreadyUpgraded));
+
+        let other_display = unique_name("LegacyOther");
+        let other = legacy_member(&store, &unique_code(), &other_display).await;
+        let duplicate = store
+            .upgrade_account(
+                other,
+                username.clone(),
+                &key(&username),
+                "$argon2id$hash".into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(duplicate, super::UpgradeOutcome::UsernameTaken));
+        assert!(
+            store
+                .username_taken(&key(&username), Some(id))
+                .await
+                .unwrap()
+                == false
+        );
+        assert!(store.username_taken(&key(&username), None).await.unwrap());
+
+        // Authorship and identity survive: a second installation signs in
+        // after the upgrade and the pre-upgrade message keeps its author.
+        let second_installation = unique_code();
+        assert!(
+            store
+                .create_session(&digest(&second_installation), id)
+                .await
+                .unwrap()
+        );
+        let access = store.home(&digest(&second_installation)).await.unwrap();
+        assert!(matches!(
+            &access,
+            super::MembershipAccess::Active(contents)
+                if contents.membership.id == id.to_string()
+                    && contents.membership.display_name == display
+                    && contents.membership.username.as_deref() == Some(username.as_str())
+        ));
+        let author: (uuid::Uuid, String) = sqlx::query_as(
+            "SELECT m.id, m.display_name FROM text_messages t
+             JOIN memberships m ON m.id = t.author_id WHERE t.author_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&store.0)
+        .await
+        .unwrap();
+        assert_eq!(author, (id, display.clone()));
+
+        // A removed member's username stays reserved.
+        let removed_display = unique_name("LegacyGone");
+        let removed = legacy_member(&store, &unique_code(), &removed_display).await;
+        let removed_username = unique_name("goneuser");
+        let upgraded_removed = store
+            .upgrade_account(
+                removed,
+                removed_username.clone(),
+                &key(&removed_username),
+                "$argon2id$hash".into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            upgraded_removed,
+            super::UpgradeOutcome::Upgraded(_)
+        ));
+        assert!(store.remove_member(removed).await.unwrap());
+        let late_display = unique_name("LegacyLate");
+        let late = legacy_member(&store, &unique_code(), &late_display).await;
+        let duplicate_removed = store
+            .upgrade_account(
+                late,
+                removed_username.clone(),
+                &key(&removed_username),
+                "$argon2id$hash".into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            duplicate_removed,
+            super::UpgradeOutcome::UsernameTaken
+        ));
+
+        assert!(store.remove_member(late).await.unwrap());
+        let removed_upgrade = store
+            .upgrade_account(
+                late,
+                unique_name("lateuser"),
+                &key("lateuser-unused-key"),
+                "$argon2id$hash".into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(removed_upgrade, super::UpgradeOutcome::Removed));
     }
 }

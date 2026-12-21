@@ -22,7 +22,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 use uuid::Uuid;
-use voice_protocol::{Home, JoinRequest, SignInRequest};
+use voice_protocol::{Home, JoinRequest, SignInRequest, UpgradeRequest};
 
 use crate::{
     api::{Api, ApiError, Origin},
@@ -35,6 +35,7 @@ pub enum Command {
     OpenProfile,
     Join(Origin, JoinRequest),
     SignIn(Origin, SignInRequest),
+    UpgradeAccount(Origin, UpgradeRequest),
     FetchHome(Origin),
     SetAudioDevices(AudioSettings),
     Text(Origin, u64, text::Command),
@@ -56,6 +57,16 @@ pub enum Reply {
         username: String,
         password: String,
         error: SignInFailure,
+    },
+    AccountUpgraded {
+        origin: Origin,
+        server: ReadyServer,
+    },
+    AccountUpgradeFailed {
+        origin: Origin,
+        username: String,
+        password: String,
+        error: ApiError,
     },
     HomeLoaded {
         origin: Origin,
@@ -201,6 +212,9 @@ impl Worker {
                                         state.join = None;
                                         state.signin_result(origin, username, password, result);
                                     }
+                                    NetworkReply::Upgrade { origin, username, password, result } => {
+                                        state.upgrade_result(origin, username, password, result);
+                                    }
                                 }
                             }
                             Some(event) = text_updates.recv() => state.text_update(event),
@@ -260,6 +274,12 @@ enum NetworkReply {
         password: String,
         result: Result<Home, ApiError>,
     },
+    Upgrade {
+        origin: Origin,
+        username: String,
+        password: String,
+        result: Result<Home, ApiError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -291,6 +311,7 @@ impl State {
             Command::OpenProfile => self.open_profile(),
             Command::Join(origin, request) => self.join(origin, request),
             Command::SignIn(origin, request) => self.signin(origin, request),
+            Command::UpgradeAccount(origin, request) => self.upgrade_account(origin, request),
             Command::FetchHome(origin) => self.fetch_home(origin),
             Command::SetAudioDevices(settings) => {
                 self.noise_suppression
@@ -535,6 +556,60 @@ impl State {
                 result,
             }
         });
+    }
+
+    fn upgrade_account(&mut self, origin: Origin, request: UpgradeRequest) {
+        let Some(saved) = self.membership(&origin).cloned() else {
+            return self.reply(Reply::AccountUpgradeFailed {
+                origin,
+                username: request.username,
+                password: request.password,
+                error: ApiError::MembershipUnknown,
+            });
+        };
+        let api = match self.api() {
+            Ok(api) => api,
+            Err(error) => {
+                return self.reply(Reply::AccountUpgradeFailed {
+                    origin,
+                    username: request.username,
+                    password: request.password,
+                    error,
+                });
+            }
+        };
+        self.network.spawn(async move {
+            let result = api
+                .upgrade_account(&saved.origin, &saved.token, &request)
+                .await;
+            NetworkReply::Upgrade {
+                origin: saved.origin,
+                username: request.username,
+                password: request.password,
+                result,
+            }
+        });
+    }
+
+    fn upgrade_result(
+        &mut self,
+        origin: Origin,
+        username: String,
+        password: String,
+        result: Result<Home, ApiError>,
+    ) {
+        match result {
+            Ok(home) => {
+                let server = self.admitted(&origin, home);
+                self.reply(Reply::AccountUpgraded { origin, server });
+            }
+            Err(error) => self.reply(Reply::AccountUpgradeFailed {
+                origin,
+                username,
+                password,
+                error,
+            }),
+        }
     }
 
     fn signin_result(

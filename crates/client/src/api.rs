@@ -3,7 +3,7 @@ use std::time::Duration;
 use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
-use voice_protocol::{ErrorResponse, Home, JoinRequest, SignInRequest};
+use voice_protocol::{ErrorResponse, Home, JoinRequest, SignInRequest, UpgradeRequest};
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
@@ -79,7 +79,7 @@ impl<'de> Deserialize<'de> for Origin {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ApiError {
     SecureConnectionUnavailable,
     ConnectionFailed,
@@ -92,6 +92,7 @@ pub enum ApiError {
     UsernameTaken,
     MembershipUnknown,
     MembershipLost,
+    AccountAlreadyUpgraded,
     UnexpectedResponse,
 }
 
@@ -119,6 +120,9 @@ impl ApiError {
             Self::UsernameTaken => "That username is already taken. Choose another username.",
             Self::MembershipUnknown => {
                 "This profile has not joined the server. Enter an invite to join."
+            }
+            Self::AccountAlreadyUpgraded => {
+                "This membership already has a username. Sign in with it instead."
             }
             Self::MembershipLost => {
                 "The host removed this membership. Ask for a new invite to join again."
@@ -185,6 +189,22 @@ impl Api {
         Self::read(response, StatusCode::OK).await
     }
 
+    pub async fn upgrade_account(
+        &self,
+        origin: &Origin,
+        token: &str,
+        request: &UpgradeRequest,
+    ) -> Result<Home, ApiError> {
+        let response = self
+            .0
+            .post(origin.endpoint("/v1/account/upgrade"))
+            .bearer_auth(token)
+            .json(request)
+            .send()
+            .await;
+        Self::read(response, StatusCode::OK).await
+    }
+
     pub async fn home(&self, origin: &Origin, token: &str) -> Result<Home, ApiError> {
         let response = self
             .0
@@ -222,6 +242,19 @@ impl Api {
                 ApiError::InvalidPassword
             }
             (StatusCode::CREATED, StatusCode::BAD_REQUEST) => ApiError::InvalidInput,
+            (StatusCode::OK, StatusCode::BAD_REQUEST) if message.contains("username") => {
+                ApiError::InvalidUsername
+            }
+            (StatusCode::OK, StatusCode::BAD_REQUEST) if message.contains("password") => {
+                ApiError::InvalidPassword
+            }
+            (StatusCode::OK, StatusCode::BAD_REQUEST) => ApiError::InvalidInput,
+            (StatusCode::OK, StatusCode::CONFLICT) if message.contains("already has") => {
+                ApiError::AccountAlreadyUpgraded
+            }
+            (StatusCode::OK, StatusCode::CONFLICT) if message.contains("username") => {
+                ApiError::UsernameTaken
+            }
             (StatusCode::OK, StatusCode::UNAUTHORIZED) => ApiError::MembershipUnknown,
             (StatusCode::OK, StatusCode::GONE) => ApiError::MembershipLost,
             _ => ApiError::UnexpectedResponse,
