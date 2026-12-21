@@ -45,7 +45,10 @@ use webrtc::{
     },
 };
 
-use crate::{audio, profile::SavedMembership};
+use crate::{
+    audio::{self, AudioSettings},
+    profile::SavedMembership,
+};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_TIMEOUT: Duration = Duration::from_secs(12);
@@ -104,6 +107,7 @@ impl Session {
         id: Uuid,
         channel_id: String,
         mut previous: Option<Self>,
+        devices: AudioSettings,
     ) -> Self {
         if let Some(previous) = &mut previous {
             previous.stop();
@@ -131,6 +135,7 @@ impl Session {
                 mute_changes,
                 speaking,
                 speaking_changes,
+                devices,
                 stopping,
                 &events,
             )
@@ -170,6 +175,7 @@ async fn run(
     muted: watch::Receiver<bool>,
     speaking: watch::Sender<bool>,
     speaking_changes: watch::Receiver<bool>,
+    devices: AudioSettings,
     mut stop: oneshot::Receiver<()>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> End {
@@ -227,6 +233,7 @@ async fn run(
             tracks,
             muted,
             speaking,
+            devices,
         };
         tokio::select! {
             biased;
@@ -473,6 +480,7 @@ struct Media {
     tracks: mpsc::UnboundedReceiver<Arc<TrackRemote>>,
     muted: watch::Receiver<bool>,
     speaking: watch::Sender<bool>,
+    devices: AudioSettings,
 }
 
 impl Media {
@@ -489,6 +497,7 @@ impl Media {
             mut tracks,
             mut muted,
             speaking,
+            devices,
         } = self;
         if !matches!(
             time::timeout(UDP_TIMEOUT, connected(&mut states)).await,
@@ -500,7 +509,7 @@ impl Media {
         let (report_error, mut errors) = mpsc::unbounded_channel();
         let audio = starting_audio
             .insert(tokio::task::spawn_blocking(move || {
-                audio::Session::start(outgoing, report_error, speaking)
+                audio::Session::start(outgoing, report_error, speaking, devices)
             }))
             .await;
         *starting_audio = None;

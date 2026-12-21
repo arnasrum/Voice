@@ -9,7 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::api::Origin;
+use crate::{api::Origin, audio::AudioSettings};
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SavedMembership {
@@ -138,6 +138,30 @@ impl Profile {
         file.persist(self.directory.join("membership.json"))?;
         Ok(())
     }
+
+    pub fn load_audio_settings(&self) -> Result<AudioSettings, ProfileError> {
+        let file = match File::open(self.directory.join("settings.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(AudioSettings::default());
+            }
+            Err(_) => return Err(ProfileError::Read),
+        };
+        serde_json::from_reader(BufReader::new(file)).map_err(|_| ProfileError::Invalid)
+    }
+
+    pub fn save_audio_settings(&self, settings: &AudioSettings) -> io::Result<()> {
+        if !self.loaded {
+            return Err(io::Error::other("Profile must be loaded before saving"));
+        }
+        let mut file = NamedTempFile::new_in(&self.directory)?;
+        file.as_file()
+            .set_permissions(Permissions::from_mode(0o600))?;
+        serde_json::to_writer(file.as_file_mut(), settings)?;
+        file.as_file().sync_all()?;
+        file.persist(self.directory.join("settings.json"))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -226,5 +250,25 @@ mod tests {
         assert!(matches!(profile.load(), Err(ProfileError::Invalid)));
         assert!(profile.save(&[]).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), contents);
+    }
+
+    #[test]
+    fn audio_settings_survive_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(directory.path().to_owned());
+        assert!(profile.load().is_ok());
+        let settings = AudioSettings {
+            input: crate::audio::DeviceChoice::Named("USB Mic".to_owned()),
+            output: crate::audio::DeviceChoice::SystemDefault,
+        };
+        profile.save_audio_settings(&settings).unwrap();
+        let reopened = Profile::new(directory.path().to_owned());
+        assert_eq!(reopened.load_audio_settings().unwrap_or_default(), settings);
+        assert_eq!(
+            Profile::new(directory.path().join("missing"))
+                .load_audio_settings()
+                .unwrap_or_default(),
+            AudioSettings::default()
+        );
     }
 }

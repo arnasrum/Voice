@@ -25,6 +25,7 @@ use voice_protocol::{Home, JoinRequest};
 
 use crate::{
     api::{Api, ApiError, Origin},
+    audio::AudioSettings,
     profile::{Profile, ProfileError, SavedMembership},
     text, voice,
 };
@@ -33,6 +34,7 @@ pub enum Command {
     OpenProfile,
     Join(Origin, JoinRequest),
     FetchHome(Origin),
+    SetAudioDevices(AudioSettings),
     Text(Origin, u64, text::Command),
     Voice(Origin, u64, voice::Command),
 }
@@ -64,6 +66,7 @@ pub enum Reply {
         origin: Origin,
         cleared: bool,
     },
+    AudioSettingsSaveFailed,
 }
 
 pub struct ReadyServer {
@@ -101,7 +104,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(profile: Profile, ctx: Context) -> io::Result<Self> {
+    pub fn start(profile: Profile, audio: AudioSettings, ctx: Context) -> io::Result<Self> {
         let runtime = runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -114,6 +117,7 @@ impl Worker {
                     let (text_events, mut text_updates) = unbounded_channel();
                     let mut state = State {
                         profile,
+                        audio,
                         api: None,
                         memberships: Vec::new(),
                         network: JoinSet::new(),
@@ -209,6 +213,7 @@ enum MembershipFailure {
 
 struct State {
     profile: Profile,
+    audio: AudioSettings,
     api: Option<Arc<Api>>,
     memberships: Vec<SavedMembership>,
     network: JoinSet<NetworkReply>,
@@ -228,6 +233,12 @@ impl State {
             Command::OpenProfile => self.open_profile(),
             Command::Join(origin, request) => self.join(origin, request),
             Command::FetchHome(origin) => self.fetch_home(origin),
+            Command::SetAudioDevices(settings) => {
+                self.audio = settings.clone();
+                if self.profile.save_audio_settings(&settings).is_err() {
+                    self.reply(Reply::AudioSettingsSaveFailed);
+                }
+            }
             Command::Text(origin, generation, request) => {
                 if let Some(session) = self
                     .text
@@ -582,7 +593,8 @@ impl State {
                 let saved = self
                     .membership(&origin)
                     .expect("authenticated credential is saved");
-                let session = voice::Session::start(saved, id, channel_id, previous);
+                let session =
+                    voice::Session::start(saved, id, channel_id, previous, self.audio.clone());
                 self.voice = Some(ActiveVoice { origin, session });
             }
             voice::Command::SetMuted { id, muted } => {

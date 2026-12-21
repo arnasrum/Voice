@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, Weak, mpsc as ready_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use cpal::traits::{DeviceTrait, HostTrait};
 use opus::{Application, Channels, Encoder};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{
     mpsc::{Sender, UnboundedSender},
     watch,
@@ -21,6 +23,44 @@ const OPUS_RATE: u32 = 48_000;
 const FRAME_SAMPLES: usize = OPUS_RATE as usize / 50;
 const OWNER_INTERVAL: Duration = Duration::from_millis(4);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum DeviceChoice {
+    #[default]
+    SystemDefault,
+    Named(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AudioSettings {
+    pub input: DeviceChoice,
+    pub output: DeviceChoice,
+}
+
+#[derive(Clone)]
+pub(crate) struct DeviceLists {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub default_input: Option<String>,
+    pub default_output: Option<String>,
+}
+
+pub(crate) fn list_devices() -> DeviceLists {
+    let host = cpal::default_host();
+    fn names(devices: impl Iterator<Item = cpal::Device>) -> Vec<String> {
+        devices.filter_map(|device| device.name().ok()).collect()
+    }
+    DeviceLists {
+        inputs: host.input_devices().map(names).unwrap_or_default(),
+        outputs: host.output_devices().map(names).unwrap_or_default(),
+        default_input: host
+            .default_input_device()
+            .and_then(|device| device.name().ok()),
+        default_output: host
+            .default_output_device()
+            .and_then(|device| device.name().ok()),
+    }
+}
 
 pub(crate) struct Packet {
     pub(crate) encoded: Vec<u8>,
@@ -49,6 +89,7 @@ impl Session {
         outgoing: Sender<Packet>,
         errors: UnboundedSender<String>,
         speaking: watch::Sender<bool>,
+        devices: AudioSettings,
     ) -> Result<Self, String> {
         let setting = CaptureSetting {
             muted: true,
@@ -59,6 +100,10 @@ impl Session {
             capture: Mutex::new(setting),
             inbox: Mutex::new(Inbox::default()),
         });
+        let output_label = match &devices.output {
+            DeviceChoice::SystemDefault => "default audio output".to_owned(),
+            DeviceChoice::Named(name) => format!("playback device \"{name}\""),
+        };
         let (ready_tx, ready_rx) = ready_channel::sync_channel(1);
         let owned = shared.clone();
         // CPAL streams are opened, played and dropped only on this thread.
@@ -66,7 +111,7 @@ impl Session {
             .name("voice-audio".into())
             .spawn(move || {
                 let host = cpal::default_host();
-                let output = match Output::open(&host, owned.stopped.clone()) {
+                let output = match Output::open(&host, owned.stopped.clone(), &devices.output) {
                     Ok(output) => output,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
@@ -76,7 +121,15 @@ impl Session {
                 if ready_tx.send(Ok(())).is_err() {
                     return;
                 }
-                let result = run(&host, output, &owned, setting, &outgoing, &speaking);
+                let result = run(
+                    &host,
+                    output,
+                    &owned,
+                    setting,
+                    &outgoing,
+                    &speaking,
+                    &devices.input,
+                );
                 owned.stopped.store(true, Ordering::Release);
                 if let Err(error) = result {
                     let _ = errors.send(error);
@@ -94,7 +147,7 @@ impl Session {
                 Err(match result {
                     Ok(Err(message)) => message,
                     Err(ready_channel::RecvTimeoutError::Timeout) => {
-                        "Opening the default audio output timed out".to_owned()
+                        format!("Opening the {output_label} timed out")
                     }
                     _ => "The audio worker stopped unexpectedly".to_owned(),
                 })
@@ -180,6 +233,7 @@ fn run(
     mut setting: CaptureSetting,
     outgoing: &Sender<Packet>,
     speaking: &watch::Sender<bool>,
+    input_choice: &DeviceChoice,
 ) -> Result<(), String> {
     let mut capture = None;
     let mut mixer = Mixer::default();
@@ -194,7 +248,7 @@ fn run(
             capture = None;
             setting = current;
             if !setting.muted {
-                let opened = Capture::open(host, speaking.clone());
+                let opened = Capture::open(host, speaking.clone(), input_choice);
                 if shared.stopped.load(Ordering::Acquire)
                     || *shared.capture.lock().unwrap() != setting
                 {
@@ -290,8 +344,12 @@ struct Capture {
 }
 
 impl Capture {
-    fn open(host: &cpal::Host, speaking: watch::Sender<bool>) -> Result<Self, String> {
-        let input = Input::open(host)?;
+    fn open(
+        host: &cpal::Host,
+        speaking: watch::Sender<bool>,
+        input_choice: &DeviceChoice,
+    ) -> Result<Self, String> {
+        let input = Input::open(host, input_choice)?;
         let resampler = Resampler::new(input.rate, OPUS_RATE);
         let encoder = Encoder::new(OPUS_RATE, Channels::Mono, Application::Voip)
             .map_err(|error| format!("Could not start the Opus encoder: {error}"))?;

@@ -14,6 +14,7 @@ use voice_protocol::JoinRequest;
 
 use crate::{
     api::{ApiError, ORIGIN_ERROR, Origin},
+    audio::{AudioSettings, DeviceChoice},
     call::VoiceBar,
     chat::Chat,
     profile::{Profile, ProfileError},
@@ -91,6 +92,12 @@ struct Desktop {
     selected: Option<usize>,
     show_join: bool,
     joining: bool,
+    show_settings: bool,
+    audio_settings: AudioSettings,
+    audio_save_failed: bool,
+    settings_load_failed: bool,
+    device_lists: Option<crate::audio::DeviceLists>,
+    call_devices: Option<(String, String)>,
     form: JoinForm,
     voice: VoiceBar,
     navigation: NavigationState,
@@ -237,18 +244,76 @@ impl Server {
     }
 }
 
+fn device_picker(
+    ui: &mut Ui,
+    label: &str,
+    current: &DeviceChoice,
+    names: &[String],
+) -> Option<DeviceChoice> {
+    ui.label(label);
+    let missing = match current {
+        DeviceChoice::Named(name) if !names.contains(name) => {
+            Some(format!("{name} (not available)"))
+        }
+        _ => None,
+    };
+    let selected = match current {
+        DeviceChoice::SystemDefault => "System default".to_owned(),
+        DeviceChoice::Named(name) => missing.clone().unwrap_or_else(|| name.clone()),
+    };
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt(label)
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(
+                    matches!(current, DeviceChoice::SystemDefault),
+                    "System default",
+                )
+                .clicked()
+            {
+                chosen = Some(DeviceChoice::SystemDefault);
+            }
+            for name in names {
+                if ui
+                    .selectable_label(
+                        matches!(current, DeviceChoice::Named(selected) if selected == name),
+                        name,
+                    )
+                    .clicked()
+                {
+                    chosen = Some(DeviceChoice::Named(name.clone()));
+                }
+            }
+            if let Some(missing) = &missing {
+                let _ = ui.selectable_label(true, missing);
+            }
+        });
+    chosen
+}
+
 impl Desktop {
     fn new(profile: Profile, ctx: &Context) -> std::io::Result<Self> {
         // Tungstenite traces the serialized upgrade request, including sensitive headers.
         log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
         layout_style(ctx);
+        let (audio_settings, settings_load_failed) = match profile.load_audio_settings() {
+            Ok(settings) => (settings, false),
+            Err(_) => (AudioSettings::default(), true),
+        };
         let mut app = Self {
-            worker: Worker::start(profile, ctx.clone())?,
+            worker: Worker::start(profile, audio_settings.clone(), ctx.clone())?,
             screen: Screen::Loading,
             servers: Vec::new(),
             selected: None,
             show_join: false,
             joining: false,
+            show_settings: false,
+            audio_settings,
+            audio_save_failed: false,
+            settings_load_failed,
+            device_lists: None,
+            call_devices: None,
             form: JoinForm::default(),
             voice: VoiceBar::default(),
             navigation: NavigationState::default(),
@@ -357,6 +422,7 @@ impl Desktop {
                 self.screen = Screen::Ready;
             }
             Reply::ProfileReadFailed(error) => self.screen = Screen::ProfileProblem(error),
+            Reply::AudioSettingsSaveFailed => self.audio_save_failed = true,
             Reply::Joined { origin, server } => {
                 let index = self.open_home(origin, server);
                 if self.show_join || self.selected.is_none() {
@@ -457,11 +523,24 @@ impl Desktop {
         };
         if add.clicked() {
             self.show_join = true;
+            self.show_settings = false;
             self.navigation = NavigationState::default();
             if self.form.error.is_none() && !self.joining {
                 self.form.focus = Some(Field::Origin);
             }
             return true;
+        }
+        if rail
+            && ui
+                .add_enabled(
+                    !self.show_join,
+                    egui::Button::new(RichText::new("Audio").size(9.0))
+                        .min_size(egui::vec2(ui.available_width(), 0.0)),
+                )
+                .on_hover_text("Audio settings")
+                .clicked()
+        {
+            self.toggle_settings();
         }
         ui.separator();
         let clicked = egui::ScrollArea::vertical()
@@ -625,6 +704,7 @@ impl Desktop {
                 chat.server_name().to_owned(),
                 channel,
             );
+            self.call_devices = Some(self.resolve_call_devices());
             self.send(command, ui.ctx());
             return true;
         }
@@ -703,12 +783,122 @@ impl Desktop {
                     return Some(command);
                 }
             }
+            Screen::Ready if self.show_settings => {
+                self.settings_ui(ui);
+            }
             Screen::Ready => return self.server_ui(ui),
             Screen::WorkerStopped => {
                 warning(ui, "Voice stopped working. Close and reopen the app.")
             }
         }
         None
+    }
+
+    fn toggle_settings(&mut self) {
+        self.show_settings = !self.show_settings;
+        if self.show_settings {
+            self.show_join = false;
+            self.device_lists = Some(audio::list_devices());
+        }
+    }
+
+    fn resolve_call_devices(&self) -> (String, String) {
+        let lists = audio::list_devices();
+        let describe =
+            |choice: &DeviceChoice, default_name: &Option<String>, available: &[String]| {
+                match choice {
+                    DeviceChoice::SystemDefault => match default_name {
+                        Some(name) => format!("System default ({name})"),
+                        None => "System default".to_owned(),
+                    },
+                    DeviceChoice::Named(name) => {
+                        if available.contains(name) {
+                            name.clone()
+                        } else {
+                            format!("{name} (not available)")
+                        }
+                    }
+                }
+            };
+        (
+            describe(
+                &self.audio_settings.input,
+                &lists.default_input,
+                &lists.inputs,
+            ),
+            describe(
+                &self.audio_settings.output,
+                &lists.default_output,
+                &lists.outputs,
+            ),
+        )
+    }
+
+    fn settings_ui(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let width = ui.available_width().min(560.0);
+            let inset = ((ui.available_width() - width) * 0.5).max(0.0);
+            ui.horizontal_top(|ui| {
+                if inset > 0.0 {
+                    ui.add_space(inset);
+                }
+                ui.vertical(|ui| {
+                    ui.set_max_width(width);
+                    ui.heading("Audio settings");
+                    ui.small("Selections apply on the next call and persist on this device.");
+                    if self.settings_load_failed {
+                        warning(
+                            ui,
+                            "Saved device selections could not be read; system defaults are in use.",
+                        );
+                    }
+                    if self.audio_save_failed {
+                        warning(ui, "Could not save device selections on this device.");
+                    }
+                    ui.add_space(8.0);
+                    if self.device_lists.is_none() {
+                        self.device_lists = Some(audio::list_devices());
+                    }
+                    let lists = self.device_lists.clone().expect("populated above");
+                    let mut changed = false;
+                    if let Some(choice) =
+                        device_picker(ui, "Microphone", &self.audio_settings.input, &lists.inputs)
+                    {
+                        self.audio_settings.input = choice;
+                        changed = true;
+                    }
+                    ui.add_space(6.0);
+                    if let Some(choice) = device_picker(
+                        ui,
+                        "Playback device",
+                        &self.audio_settings.output,
+                        &lists.outputs,
+                    ) {
+                        self.audio_settings.output = choice;
+                        changed = true;
+                    }
+                    if changed {
+                        self.audio_save_failed = false;
+                        self.send(
+                            Command::SetAudioDevices(self.audio_settings.clone()),
+                            ui.ctx(),
+                        );
+                    }
+                    if self.voice.target().is_some() {
+                        ui.separator();
+                        ui.label("In use now");
+                        if let Some((input, output)) = &self.call_devices {
+                            ui.label(format!("Microphone: {input}"));
+                            ui.label(format!("Playback: {output}"));
+                        }
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("Close").clicked() {
+                        self.show_settings = false;
+                    }
+                });
+            });
+        });
     }
 
     fn server_ui(&mut self, ui: &mut Ui) -> Option<Command> {
@@ -777,6 +967,9 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        if self.voice.target().is_none() {
+            self.call_devices = None;
+        }
         let width = ctx.screen_rect().width();
         let wide = is_wide(width);
         let gutter = gutter(width);
@@ -864,6 +1057,9 @@ impl eframe::App for Desktop {
                                 self.navigation.picker(ui, Chooser::Servers);
                                 if self.can_browse_channels() {
                                     self.navigation.picker(ui, Chooser::Channels);
+                                }
+                                if ui.button("Audio settings").clicked() {
+                                    self.toggle_settings();
                                 }
                             });
                         });

@@ -4,7 +4,10 @@ use std::sync::{Arc, OnceLock};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 
-use super::pcm::{self, Consumer, Producer};
+use super::{
+    DeviceChoice,
+    pcm::{self, Consumer, Producer},
+};
 
 type Failure = Arc<OnceLock<cpal::StreamError>>;
 
@@ -26,21 +29,54 @@ macro_rules! build_stream {
     };
 }
 
+fn find_named(
+    devices: impl Iterator<Item = Device>,
+    name: &str,
+    kind: &str,
+    noun: &str,
+) -> Result<Device, String> {
+    devices
+        .into_iter()
+        .find(|device| device.name().ok().as_deref() == Some(name))
+        .ok_or_else(|| {
+            format!("{kind} \"{name}\" is not available. Choose another {noun} in Audio settings, then rejoin.")
+        })
+}
+
 pub(super) struct Input {
     stream: Stream,
     failure: Failure,
     pub(super) samples: Consumer,
     pub(super) rate: u32,
+    label: String,
 }
 
 impl Input {
-    pub(super) fn open(host: &Host) -> Result<Self, String> {
-        let device = host
-            .default_input_device()
-            .ok_or("No default microphone is available")?;
+    pub(super) fn open(host: &Host, choice: &DeviceChoice) -> Result<Self, String> {
+        let (device, label) = match choice {
+            DeviceChoice::SystemDefault => (
+                host.default_input_device()
+                    .ok_or("No default microphone is available")?,
+                "Default microphone".to_owned(),
+            ),
+            DeviceChoice::Named(name) => {
+                let devices = host
+                    .input_devices()
+                    .map_err(|error| format!("Could not list microphones: {error}"))?;
+                (
+                    find_named(devices, name, "Microphone", "microphone")?,
+                    format!("Microphone \"{name}\""),
+                )
+            }
+        };
+        let hint = |message: String| {
+            format!(
+                "{message}. Check microphone permission for Voice in system settings, then rejoin."
+            )
+        };
         let default = device
             .default_input_config()
-            .map_err(|error| format!("Could not configure the default microphone: {error}"))?;
+            .map_err(|error| hint(format!("Could not configure {label}: {error}")))?;
         let config = default.config();
         let rate = config.sample_rate.0;
         let (writer, samples) = pcm::ring(rate as usize / 10);
@@ -49,25 +85,29 @@ impl Input {
             default.sample_format(),
             input_stream(&device, &config, writer, failure.clone())
         )
-        .map_err(|error| format!("Could not open the default microphone: {error}"))?;
+        .map_err(|error| hint(format!("Could not open {label}: {error}")))?;
         Ok(Self {
             stream,
             failure,
             samples,
             rate,
+            label,
         })
     }
 
     pub(super) fn start(&self) -> Result<(), String> {
-        self.stream
-            .play()
-            .map_err(|error| format!("Could not start the default microphone: {error}"))
+        self.stream.play().map_err(|error| {
+            format!(
+                "Could not start {}: {error}. Check microphone permission for Voice in system settings, then rejoin.",
+                self.label
+            )
+        })
     }
 
     pub(super) fn error(&self) -> Option<String> {
         self.failure
             .get()
-            .map(|error| format!("Microphone stream failed: {error}"))
+            .map(|error| format!("{} stream failed: {error}", self.label))
     }
 }
 
@@ -112,16 +152,34 @@ pub(super) struct Output {
     demand: Arc<AtomicUsize>,
     pub(super) samples: Producer,
     pub(super) rate: u32,
+    label: String,
 }
 
 impl Output {
-    pub(super) fn open(host: &Host, stopped: Arc<AtomicBool>) -> Result<Self, String> {
-        let device = host
-            .default_output_device()
-            .ok_or("No default audio output is available")?;
+    pub(super) fn open(
+        host: &Host,
+        stopped: Arc<AtomicBool>,
+        choice: &DeviceChoice,
+    ) -> Result<Self, String> {
+        let (device, label) = match choice {
+            DeviceChoice::SystemDefault => (
+                host.default_output_device()
+                    .ok_or("No default audio output is available")?,
+                "Default audio output".to_owned(),
+            ),
+            DeviceChoice::Named(name) => {
+                let devices = host
+                    .output_devices()
+                    .map_err(|error| format!("Could not list output devices: {error}"))?;
+                (
+                    find_named(devices, name, "Playback device", "output device")?,
+                    format!("Playback device \"{name}\""),
+                )
+            }
+        };
         let default = device
             .default_output_config()
-            .map_err(|error| format!("Could not configure the default audio output: {error}"))?;
+            .map_err(|error| format!("Could not configure {label}: {error}"))?;
         let config = default.config();
         let rate = config.sample_rate.0;
         let (samples, reader) = pcm::ring(rate as usize / 5);
@@ -138,23 +196,24 @@ impl Output {
                 stopped,
             )
         )
-        .map_err(|error| format!("Could not open the default audio output: {error}"))?;
+        .map_err(|error| format!("Could not open {label}: {error}"))?;
         stream
             .play()
-            .map_err(|error| format!("Could not start the default audio output: {error}"))?;
+            .map_err(|error| format!("Could not start {label}: {error}"))?;
         Ok(Self {
             _stream: stream,
             failure,
             demand,
             samples,
             rate,
+            label,
         })
     }
 
     pub(super) fn error(&self) -> Option<String> {
         self.failure
             .get()
-            .map(|error| format!("Audio output stream failed: {error}"))
+            .map(|error| format!("{} stream failed: {error}", self.label))
     }
 
     pub(super) fn needs_samples(&self) -> bool {
