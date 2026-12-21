@@ -21,3 +21,5 @@ For a second client, create another invite with the command above, then open a s
 ```
 
 Use a different display name. When testing voice between two clients on the same machine, use headphones or keep all but one microphone muted to avoid feedback. Test data and the local CA survive `docker compose -f compose.dev.yaml down`; run `up --build --wait` again to resume. Use the [self-hosting guide](self-hosting.md) for public deployments.
++
++In **Settings → Audio**, **Noise suppression** starts off and can be changed during a call. To compare it outside a call, start the microphone test, record a three-second sample, then play it with and without suppression. The sample stays in memory and is discarded when the test closes. Use headphones for this check: an unmuted microphone on another client can still pick up sound from your speakers.

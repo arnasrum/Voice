@@ -4,6 +4,7 @@ use std::{
     io,
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
@@ -117,6 +118,7 @@ impl Worker {
                     let (text_events, mut text_updates) = unbounded_channel();
                     let mut state = State {
                         profile,
+                        noise_suppression: Arc::new(AtomicBool::new(audio.noise_suppression)),
                         audio,
                         api: None,
                         memberships: Vec::new(),
@@ -214,6 +216,7 @@ enum MembershipFailure {
 struct State {
     profile: Profile,
     audio: AudioSettings,
+    noise_suppression: Arc<AtomicBool>,
     api: Option<Arc<Api>>,
     memberships: Vec<SavedMembership>,
     network: JoinSet<NetworkReply>,
@@ -234,8 +237,10 @@ impl State {
             Command::Join(origin, request) => self.join(origin, request),
             Command::FetchHome(origin) => self.fetch_home(origin),
             Command::SetAudioDevices(settings) => {
-                self.audio = settings.clone();
-                if self.profile.save_audio_settings(&settings).is_err() {
+                self.noise_suppression
+                    .store(settings.noise_suppression, Ordering::Relaxed);
+                self.audio = settings;
+                if self.profile.save_audio_settings(&self.audio).is_err() {
                     self.reply(Reply::AudioSettingsSaveFailed);
                 }
             }
@@ -593,8 +598,14 @@ impl State {
                 let saved = self
                     .membership(&origin)
                     .expect("authenticated credential is saved");
-                let session =
-                    voice::Session::start(saved, id, channel_id, previous, self.audio.clone());
+                let session = voice::Session::start(
+                    saved,
+                    id,
+                    channel_id,
+                    previous,
+                    self.audio.clone(),
+                    self.noise_suppression.clone(),
+                );
                 self.voice = Some(ActiveVoice { origin, session });
             }
             voice::Command::SetMuted { id, muted } => {

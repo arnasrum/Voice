@@ -101,8 +101,8 @@ struct Desktop {
     mic_test: Option<audio::MicTest>,
     mic_level: Option<tokio::sync::watch::Receiver<f32>>,
     mic_error: Option<String>,
-    speaker_test: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
-    speaker_error: Option<String>,
+    test_playback: Option<audio::LocalPlayback>,
+    playback_error: Option<String>,
     settings_tab: SettingsTab,
     form: JoinForm,
     voice: VoiceBar,
@@ -393,8 +393,8 @@ impl Desktop {
             mic_test: None,
             mic_level: None,
             mic_error: None,
-            speaker_test: None,
-            speaker_error: None,
+            test_playback: None,
+            playback_error: None,
             settings_tab: SettingsTab::default(),
             form: JoinForm::default(),
             voice: VoiceBar::default(),
@@ -617,7 +617,7 @@ impl Desktop {
         };
         if add.clicked() {
             self.show_join = true;
-            self.show_settings = false;
+            self.close_settings();
             self.navigation = NavigationState::default();
             if self.form.error.is_none() && !self.joining {
                 self.form.focus = Some(Field::Origin);
@@ -817,6 +817,7 @@ impl Desktop {
                 chat.server_name().to_owned(),
                 channel,
             );
+            self.stop_device_tests();
             self.call_devices = Some(self.resolve_call_devices());
             self.send(command, ui.ctx());
             return true;
@@ -908,15 +909,27 @@ impl Desktop {
     }
 
     fn stop_mic_test(&mut self) {
-        if let Some(mut test) = self.mic_test.take() {
-            test.stop();
+        if self.mic_test.take().is_some() {
+            self.test_playback = None;
         }
         self.mic_level = None;
     }
 
+    fn stop_device_tests(&mut self) {
+        self.stop_mic_test();
+        self.test_playback = None;
+    }
+
+    fn close_settings(&mut self) {
+        self.show_settings = false;
+        self.stop_device_tests();
+    }
+
     fn toggle_settings(&mut self) {
-        self.show_settings = !self.show_settings;
         if self.show_settings {
+            self.close_settings();
+        } else {
+            self.show_settings = true;
             self.show_join = false;
             self.device_lists = Some(audio::list_devices());
         }
@@ -971,6 +984,7 @@ impl Desktop {
                         .clicked()
                     {
                         self.settings_tab = SettingsTab::Account;
+                        self.stop_device_tests();
                     }
                     if ui
                         .selectable_label(self.settings_tab == SettingsTab::Audio, "Audio")
@@ -1024,15 +1038,15 @@ impl Desktop {
                 ui.vertical(|ui| {
                     ui.set_max_width(width);
                     ui.heading("Audio settings");
-                    ui.small("Selections apply on the next call and persist on this device.");
+                    ui.small("Device selections apply on the next call. Settings are saved on this device.");
                     if self.settings_load_failed {
                         warning(
                             ui,
-                            "Saved device selections could not be read; system defaults are in use.",
+                            "Saved audio settings could not be read; defaults are in use.",
                         );
                     }
                     if self.audio_save_failed {
-                        warning(ui, "Could not save device selections on this device.");
+                        warning(ui, "Could not save audio settings on this device.");
                     }
                     ui.add_space(8.0);
                     if self.device_lists.is_none() {
@@ -1055,8 +1069,14 @@ impl Desktop {
                         &lists.outputs,
                     ) {
                         self.audio_settings.output = choice;
+                        self.test_playback = None;
                         changed = true;
                     }
+                    ui.add_space(6.0);
+                    changed |= ui
+                        .checkbox(&mut self.audio_settings.noise_suppression, "Noise suppression")
+                        .on_hover_text("Reduce steady background noise in outgoing microphone audio. Applies immediately.")
+                        .changed();
                     if changed {
                         self.audio_save_failed = false;
                         self.send(
@@ -1112,28 +1132,8 @@ impl Desktop {
                     if let Some(error) = &self.mic_error {
                         warning(ui, error);
                     }
-                    let speaker_playing = self.speaker_test.is_some();
-                    if ui
-                        .add_enabled(
-                            !in_call && !speaker_playing,
-                            egui::Button::new(if speaker_playing {
-                                "Playing…"
-                            } else {
-                                "Test speakers"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        match audio::play_tone(&self.audio_settings.output) {
-                            Ok(rx) => {
-                                self.speaker_test = Some(rx);
-                                self.speaker_error = None;
-                            }
-                            Err(error) => self.speaker_error = Some(error),
-                        }
-                    }
-                    if let Some(error) = &self.speaker_error {
-                        warning(ui, error);
+                    if !in_call {
+                        self.local_playback_ui(ui);
                     }
                     if self.voice.target().is_some() {
                         ui.separator();
@@ -1145,11 +1145,71 @@ impl Desktop {
                     }
                     ui.add_space(8.0);
                     if ui.button("Close").clicked() {
-                        self.show_settings = false;
+                        self.close_settings();
                     }
                 });
             });
         });
+    }
+
+    fn local_playback_ui(&mut self, ui: &mut Ui) {
+        use audio::SampleState;
+
+        let playing = self.test_playback.is_some();
+        let mut recording = false;
+        let mut playback = None;
+        if let Some(test) = &self.mic_test {
+            let state = test.sample_state();
+            recording = state == SampleState::Recording;
+            ui.small("Compare the same 3-second sample. It stays on this device and is discarded when the test closes.");
+            if ui
+                .add_enabled(!playing && !recording, egui::Button::new("Record sample"))
+                .clicked()
+            {
+                test.record();
+                recording = true;
+            }
+            if recording {
+                ui.label("Recording…");
+            } else if state == SampleState::Ready {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, suppressed) in [
+                        ("Play without suppression", false),
+                        ("Play with suppression", true),
+                    ] {
+                        if ui.add_enabled(!playing, egui::Button::new(label)).clicked() {
+                            playback =
+                                Some(test.play_sample(&self.audio_settings.output, suppressed));
+                        }
+                    }
+                });
+            }
+        }
+        if ui
+            .add_enabled(!playing && !recording, egui::Button::new("Test speakers"))
+            .clicked()
+        {
+            playback = Some(audio::play_tone(&self.audio_settings.output));
+        }
+        if let Some(result) = playback {
+            self.playback_error = None;
+            match result {
+                Ok(handle) => self.test_playback = Some(handle),
+                Err(error) => self.playback_error = Some(error),
+            }
+        }
+        if self.test_playback.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("Playing local audio…");
+                if ui.button("Stop playback").clicked() {
+                    self.test_playback = None;
+                }
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        if let Some(error) = &self.playback_error {
+            warning(ui, error);
+        }
     }
 
     fn server_ui(&mut self, ui: &mut Ui) -> Option<Command> {
@@ -1223,23 +1283,19 @@ impl eframe::App for Desktop {
         }
         if self.voice.target().is_some()
             || !self.show_settings
+            || self.show_join
             || self.settings_tab != SettingsTab::Audio
             || !matches!(self.screen, Screen::Ready)
         {
-            self.stop_mic_test();
+            self.stop_device_tests();
         }
-        if let Some(mut rx) = self.speaker_test.take() {
-            match rx.try_recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => self.speaker_error = Some(error),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                    self.speaker_test = Some(rx);
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
-            }
-        }
-        if self.speaker_test.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        if let Some(result) = self
+            .test_playback
+            .as_mut()
+            .and_then(audio::LocalPlayback::poll)
+        {
+            self.test_playback = None;
+            self.playback_error = result.err();
         }
         let width = ctx.screen_rect().width();
         let wide = is_wide(width);

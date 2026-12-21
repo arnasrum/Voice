@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -108,6 +111,7 @@ impl Session {
         channel_id: String,
         mut previous: Option<Self>,
         devices: AudioSettings,
+        noise_suppression: Arc<AtomicBool>,
     ) -> Self {
         if let Some(previous) = &mut previous {
             previous.stop();
@@ -136,6 +140,7 @@ impl Session {
                 speaking,
                 speaking_changes,
                 devices,
+                noise_suppression,
                 stopping,
                 &events,
             )
@@ -176,6 +181,7 @@ async fn run(
     speaking: watch::Sender<bool>,
     speaking_changes: watch::Receiver<bool>,
     devices: AudioSettings,
+    noise_suppression: Arc<AtomicBool>,
     mut stop: oneshot::Receiver<()>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> End {
@@ -234,6 +240,7 @@ async fn run(
             muted,
             speaking,
             devices,
+            noise_suppression,
         };
         tokio::select! {
             biased;
@@ -481,6 +488,7 @@ struct Media {
     muted: watch::Receiver<bool>,
     speaking: watch::Sender<bool>,
     devices: AudioSettings,
+    noise_suppression: Arc<AtomicBool>,
 }
 
 impl Media {
@@ -498,6 +506,7 @@ impl Media {
             mut muted,
             speaking,
             devices,
+            noise_suppression,
         } = self;
         if !matches!(
             time::timeout(UDP_TIMEOUT, connected(&mut states)).await,
@@ -509,7 +518,7 @@ impl Media {
         let (report_error, mut errors) = mpsc::unbounded_channel();
         let audio = starting_audio
             .insert(tokio::task::spawn_blocking(move || {
-                audio::Session::start(outgoing, report_error, speaking, devices)
+                audio::Session::start(outgoing, report_error, speaking, devices, noise_suppression)
             }))
             .await;
         *starting_audio = None;

@@ -253,6 +253,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_audio_settings_leave_noise_suppression_off() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("settings.json"),
+            r#"{"input":{"Named":"USB Mic"},"output":"SystemDefault"}"#,
+        )
+        .unwrap();
+        let profile = Profile::new(directory.path().to_owned());
+        let settings = profile
+            .load_audio_settings()
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        assert!(!settings.noise_suppression);
+    }
+
+    #[test]
     fn audio_settings_survive_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let mut profile = Profile::new(directory.path().to_owned());
@@ -260,10 +275,17 @@ mod tests {
         let settings = AudioSettings {
             input: crate::audio::DeviceChoice::Named("USB Mic".to_owned()),
             output: crate::audio::DeviceChoice::SystemDefault,
+            noise_suppression: true,
         };
         profile.save_audio_settings(&settings).unwrap();
+        drop(profile);
         let reopened = Profile::new(directory.path().to_owned());
-        assert_eq!(reopened.load_audio_settings().unwrap_or_default(), settings);
+        assert_eq!(
+            reopened
+                .load_audio_settings()
+                .unwrap_or_else(|error| panic!("{}", error.message())),
+            settings
+        );
         assert_eq!(
             Profile::new(directory.path().join("missing"))
                 .load_audio_settings()

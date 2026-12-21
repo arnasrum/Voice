@@ -8,7 +8,15 @@
 
 Spec: [0.2](../spec.md#release-acceptance-criteria), criterion 5.
 
-- [ ] Apply suppression on the client before encoding. Switching it on or off does not move the current call, change microphone mute, or interrupt incoming audio.
-- [ ] In the local mic test, explicitly record a short sample and listen to the same sample with suppression off and on. Keep it only in memory, discard it on closing the test, and never send it to a server.
+- [x] Apply suppression on the client before encoding. Switching it on or off does not move the current call, change microphone mute, or interrupt incoming audio.
+- [x] In the local mic test, explicitly record a short sample and listen to the same sample with suppression off and on. Keep it only in memory, discard it on closing the test, and never send it to a server.
 - [ ] On Apple Silicon macOS and x86-64 Linux, compare the same speech and fan-noise signal off and on. Verify noise during pauses falls, quiet speech remains intelligible, and a live call gains no noticeable delay. Toggle while muted and verify the microphone stays silent while playback continues.
-- [ ] No nearby-voice removal, echo cancellation, or call recording.
+- [x] No nearby-voice removal, echo cancellation, or call recording.
++
++## Verification
++
++- `cargo fmt -p voice-client -- --check`, `cargo test --locked -p voice-client --bin voice-client` (12 passed), and `cargo build --locked -p voice-client` passed. Tests cover steady-noise attenuation, continuity at live toggles, comparison duration and alignment, the recording limit, and settings persistence including older profiles.
+- Apple Silicon macOS: recorded known speech through the microphone, ran both playback variants, and confirmed that switching to Account stopped the test and returning to Audio required recording a new sample. Joining from the test opened a muted call, and toggling suppression on and back off left it connected and muted.
+- Spec and quality review complete. Live bypass and suppression now share the same 10 ms lookahead to avoid skipping or repeating samples on toggles; local playback retains the speaker test's 900 ms drain allowance.
++- The user confirmed suppression worked in their noisy environment.
+- Still open: matched speech and fan-noise listening checks for quiet speech and live latency, independent verification of audio at the receiving client during the muted toggle, and the x86-64 Linux hardware check. The prerequisite's Linux check was waived for starting this work, not for closing either ticket.
