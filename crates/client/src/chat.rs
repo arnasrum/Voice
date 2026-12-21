@@ -14,7 +14,6 @@ use crate::{text, warning};
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONCILE_BATCH: usize = 256;
-const MESSAGE_COLUMN_WIDTH: f32 = 680.0;
 type Dispatch<'a> = &'a mut dyn FnMut(text::Command);
 
 pub struct Chat {
@@ -193,24 +192,33 @@ fn avatar(ui: &mut Ui, member_id: &str, display_name: &str, size: f32) -> egui::
     response.on_hover_text(member_id.to_owned())
 }
 
+fn mic_off_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    static TEXTURE: std::sync::LazyLock<std::sync::Mutex<Option<egui::TextureHandle>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+    let mut texture = TEXTURE.lock().unwrap();
+    if texture.is_none() {
+        *texture = image::load_from_memory(include_bytes!("../assets/mic-off.png"))
+            .ok()
+            .and_then(|image| {
+                let image = image.to_rgba8();
+                let size = [image.width() as usize, image.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+                Some(ctx.load_texture("mic-off", color, egui::TextureOptions::LINEAR))
+            });
+    }
+    texture.clone()
+}
+
 fn mute_icon(ui: &mut Ui, size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    let painter = ui.painter();
-    let center = rect.center();
-    painter.text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        "\u{1F3A4}",
-        egui::FontId::proportional(size * 0.9),
-        egui::Color32::from_rgb(148, 163, 184),
-    );
-    painter.line_segment(
-        [
-            center + egui::vec2(-size * 0.42, -size * 0.42),
-            center + egui::vec2(size * 0.42, size * 0.42),
-        ],
-        egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(224, 93, 93)),
-    );
+    if let Some(texture) = mic_off_texture(ui.ctx()) {
+        ui.painter().image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::from_rgb(148, 163, 184),
+        );
+    }
     let response = response.on_hover_text("Muted");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Muted"));
     response
@@ -739,92 +747,70 @@ impl Chat {
             scroll = scroll.vertical_scroll_offset(0.0).stick_to_bottom(false);
         }
         scroll.show(ui, |ui| {
-            let width = ui.available_width();
-            let spacing = ui.spacing().item_spacing.x;
-            let column = width.min(MESSAGE_COLUMN_WIDTH);
-            let inset = if column + spacing < width {
-                (width - column) * 0.5 - spacing
-            } else {
-                0.0
-            };
-            ui.horizontal_top(|ui| {
-                if inset > 0.0 {
-                    ui.add_space(inset);
-                }
-                ui.vertical(|ui| {
-                    ui.set_max_width(column);
-                    if conversation.loaded && conversation.messages.is_empty() {
-                        ui.label("No messages yet.");
-                    }
-                    for visible in conversation.messages.values() {
-                        let message = &visible.message;
-                        ui.horizontal_top(|ui| {
-                            avatar(ui, &message.author_id, &message.author_name, 28.0);
-                            ui.vertical(|ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    let name = ui.strong(&message.author_name);
-                                    match &visible.timestamp {
-                                        Some(full) => {
-                                            name.on_hover_text(format!(
-                                                "{} · {full}",
-                                                message.author_id
-                                            ));
-                                        }
-                                        None => {
-                                            name.on_hover_text(&message.author_id);
-                                        }
-                                    }
-                                    if message.author_id == self.home.membership.id {
-                                        ui.small("(You)");
-                                    }
-                                    if let Some(short) = &visible.short_timestamp {
-                                        ui.small(short);
-                                    }
-                                });
-                                ui.label(&message.body);
-                            });
-                        });
-                        ui.add_space(2.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                    }
-                    for item in self
-                        .pending
-                        .iter_mut()
-                        .filter(|item| item.channel_id == conversation.channel_id)
-                    {
-                        ui.push_id(egui::Id::new(&item.id), |ui| {
-                            ui.strong(&self.home.membership.display_name);
-                            ui.label(&item.body);
-                            match &item.status {
-                                SendStatus::Pending(_) => {
-                                    ui.label("Pending — waiting for confirmation");
+            if conversation.loaded && conversation.messages.is_empty() {
+                ui.label("No messages yet.");
+            }
+            for visible in conversation.messages.values() {
+                let message = &visible.message;
+                ui.horizontal_top(|ui| {
+                    avatar(ui, &message.author_id, &message.author_name, 28.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let name = ui.strong(&message.author_name);
+                            match &visible.timestamp {
+                                Some(full) => {
+                                    name.on_hover_text(format!("{} · {full}", message.author_id));
                                 }
-                                SendStatus::Unconfirmed => {
-                                    warning(ui, "Unconfirmed — not yet confirmed");
-                                }
-                                SendStatus::Failed(message) => {
-                                    warning(ui, &format!("Failed — {message}"));
+                                None => {
+                                    name.on_hover_text(&message.author_id);
                                 }
                             }
-                            if !self.archive
-                                && !matches!(item.status, SendStatus::Pending(_))
-                                && ui
-                                    .add_enabled(
-                                        connected.is_some(),
-                                        egui::Button::new("Retry message"),
-                                    )
-                                    .clicked()
-                                && let Some(epoch) = connected
-                            {
-                                item.submit(epoch, send);
-                                ui.ctx().request_repaint_after(CONFIRM_TIMEOUT);
+                            if message.author_id == self.home.membership.id {
+                                ui.small("(You)");
                             }
-                            ui.add_space(6.0);
+                            if let Some(short) = &visible.short_timestamp {
+                                ui.small(short);
+                            }
                         });
-                    }
+                        ui.label(&message.body);
+                    });
                 });
-            });
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(6.0);
+            }
+            for item in self
+                .pending
+                .iter_mut()
+                .filter(|item| item.channel_id == conversation.channel_id)
+            {
+                ui.push_id(egui::Id::new(&item.id), |ui| {
+                    ui.strong(&self.home.membership.display_name);
+                    ui.label(&item.body);
+                    match &item.status {
+                        SendStatus::Pending(_) => {
+                            ui.label("Pending — waiting for confirmation");
+                        }
+                        SendStatus::Unconfirmed => {
+                            warning(ui, "Unconfirmed — not yet confirmed");
+                        }
+                        SendStatus::Failed(message) => {
+                            warning(ui, &format!("Failed — {message}"));
+                        }
+                    }
+                    if !self.archive
+                        && !matches!(item.status, SendStatus::Pending(_))
+                        && ui
+                            .add_enabled(connected.is_some(), egui::Button::new("Retry message"))
+                            .clicked()
+                        && let Some(epoch) = connected
+                    {
+                        item.submit(epoch, send);
+                        ui.ctx().request_repaint_after(CONFIRM_TIMEOUT);
+                    }
+                    ui.add_space(6.0);
+                });
+            }
         });
         if let Some(page) = page {
             self.read(page, send);
