@@ -462,6 +462,14 @@ impl Chat {
         self.home.membership.username.as_deref()
     }
 
+    pub fn is_admin(&self) -> bool {
+        self.home.membership.is_admin
+    }
+
+    pub fn membership_id(&self) -> &str {
+        &self.home.membership.id
+    }
+
     pub fn apply_membership(&mut self, membership: voice_protocol::Membership) {
         self.home.membership = membership;
     }

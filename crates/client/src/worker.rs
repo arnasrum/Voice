@@ -22,7 +22,10 @@ use tokio::{
     task::{AbortHandle, JoinSet},
 };
 use uuid::Uuid;
-use voice_protocol::{Home, JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest};
+use voice_protocol::{
+    AdminGrantRequest, AdminResetTokenRequest, Home, JoinRequest, Membership, ResetPasswordRequest,
+    SignInRequest, UpgradeRequest,
+};
 
 use crate::{
     api::{Api, ApiError, Origin},
@@ -31,11 +34,26 @@ use crate::{
     text, voice,
 };
 
+pub enum AdminAction {
+    Members,
+    ResetToken(String),
+    SetAdmin(String, bool),
+    Remove(String),
+}
+
+pub enum AdminData {
+    Members(Vec<Membership>),
+    ResetToken(String),
+    Changed(String, bool),
+    Removed(String),
+}
+
 pub enum Command {
     OpenProfile,
     Join(Origin, JoinRequest),
     SignIn(Origin, SignInRequest),
     ResetPassword(Origin, ResetPasswordRequest),
+    Admin(Origin, AdminAction),
     UpgradeAccount(Origin, UpgradeRequest),
     FetchHome(Origin),
     SetAudioDevices(AudioSettings),
@@ -64,6 +82,14 @@ pub enum Reply {
         reset_token: String,
         password: String,
         error: ResetPasswordFailure,
+    },
+    AdminUpdated {
+        origin: Origin,
+        data: AdminData,
+    },
+    AdminFailed {
+        origin: Origin,
+        error: ApiError,
     },
     AccountUpgraded {
         origin: Origin,
@@ -267,6 +293,9 @@ impl Worker {
                                         state.join = None;
                                         state.reset_result(origin, username, reset_token, password, result);
                                     }
+                                    NetworkReply::Admin { origin, members_request, result } => {
+                                        state.admin_result(origin, members_request, result);
+                                    }
                                 }
                             }
                             Some(event) = text_updates.recv() => state.text_update(event),
@@ -339,6 +368,11 @@ enum NetworkReply {
         password: String,
         result: Result<Home, ApiError>,
     },
+    Admin {
+        origin: Origin,
+        members_request: bool,
+        result: Result<AdminData, ApiError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -371,6 +405,7 @@ impl State {
             Command::Join(origin, request) => self.join(origin, request),
             Command::SignIn(origin, request) => self.signin(origin, request),
             Command::ResetPassword(origin, request) => self.reset_password(origin, request),
+            Command::Admin(origin, action) => self.admin(origin, action),
             Command::UpgradeAccount(origin, request) => self.upgrade_account(origin, request),
             Command::FetchHome(origin) => self.fetch_home(origin),
             Command::SetAudioDevices(settings) => {
@@ -669,6 +704,78 @@ impl State {
                 password,
                 error,
             }),
+        }
+    }
+
+    fn admin(&mut self, origin: Origin, action: AdminAction) {
+        let members_request = matches!(action, AdminAction::Members);
+        let Some(saved) = self.membership(&origin).cloned() else {
+            return self.reply(Reply::AdminFailed {
+                origin,
+                error: ApiError::MembershipUnknown,
+            });
+        };
+        let api = match self.api() {
+            Ok(api) => api,
+            Err(error) => return self.reply(Reply::AdminFailed { origin, error }),
+        };
+        self.network.spawn(async move {
+            let result = match &action {
+                AdminAction::Members => api
+                    .admin_members(&saved.origin, &saved.token)
+                    .await
+                    .map(AdminData::Members),
+                AdminAction::ResetToken(membership_id) => api
+                    .admin_reset_token(
+                        &saved.origin,
+                        &saved.token,
+                        &AdminResetTokenRequest {
+                            membership_id: membership_id.clone(),
+                        },
+                    )
+                    .await
+                    .map(|response| AdminData::ResetToken(response.token)),
+                AdminAction::SetAdmin(membership_id, is_admin) => api
+                    .admin_set(
+                        &saved.origin,
+                        &saved.token,
+                        membership_id,
+                        &AdminGrantRequest {
+                            is_admin: *is_admin,
+                        },
+                    )
+                    .await
+                    .map(|_| AdminData::Changed(membership_id.clone(), *is_admin)),
+                AdminAction::Remove(membership_id) => api
+                    .admin_remove(&saved.origin, &saved.token, membership_id)
+                    .await
+                    .map(|_| AdminData::Removed(membership_id.clone())),
+            };
+            NetworkReply::Admin {
+                origin: saved.origin,
+                members_request,
+                result,
+            }
+        });
+    }
+
+    fn admin_result(
+        &mut self,
+        origin: Origin,
+        members_request: bool,
+        result: Result<AdminData, ApiError>,
+    ) {
+        match result {
+            Ok(data) => self.reply(Reply::AdminUpdated { origin, data }),
+            Err(error) => {
+                self.reply(Reply::AdminFailed {
+                    origin: origin.clone(),
+                    error,
+                });
+                if !members_request {
+                    self.admin(origin, AdminAction::Members);
+                }
+            }
         }
     }
 

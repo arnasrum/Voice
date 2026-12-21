@@ -204,8 +204,8 @@ impl Store {
             .bind(session_token.as_slice())
             .execute(&mut *transaction)
             .await?;
-        let account = sqlx::query_as::<_, (Uuid, String, Option<String>)>(
-            "SELECT m.id, m.display_name, m.username FROM password_resets r
+        let account = sqlx::query_as::<_, (Uuid, String, Option<String>, bool)>(
+            "SELECT m.id, m.display_name, m.username, m.is_admin FROM password_resets r
              JOIN memberships m ON m.id = r.membership_id
              WHERE r.token_digest = $1 AND m.username_key = $2
                AND r.expires_at > statement_timestamp()
@@ -216,7 +216,7 @@ impl Store {
         .bind(username_key)
         .fetch_optional(&mut *transaction)
         .await?;
-        let Some((membership_id, display_name, username)) = account else {
+        let Some((membership_id, display_name, username, is_admin)) = account else {
             return Ok(ResetOutcome::Invalid);
         };
         let installation_owner: Option<Uuid> =
@@ -270,9 +270,83 @@ impl Store {
         let channels = channels(&mut transaction).await?;
         transaction.commit().await?;
         Ok(ResetOutcome::Reset(HomeContents {
-            membership: membership(membership_id, display_name, username),
+            membership: membership(membership_id, display_name, username, is_admin),
             channels,
         }))
+    }
+
+    pub(crate) async fn require_admin(&self, membership_id: Uuid) -> Result<bool, DatabaseError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM memberships
+             WHERE id = $1 AND removed_at IS NULL AND is_admin)",
+        )
+        .bind(membership_id)
+        .fetch_one(&self.0)
+        .await?)
+    }
+
+    pub(crate) async fn set_admin_by_username(
+        &self,
+        username_key: &str,
+        admin: bool,
+    ) -> Result<AdminOutcome, DatabaseError> {
+        let account = sqlx::query_as::<_, (Uuid, Option<String>, bool, bool)>(
+            "SELECT id, password_hash, is_admin, removed_at IS NOT NULL FROM memberships
+             WHERE username_key = $1",
+        )
+        .bind(username_key)
+        .fetch_optional(&self.0)
+        .await?;
+        let Some((id, password_hash, is_admin, removed)) = account else {
+            return Ok(AdminOutcome::UnknownAccount);
+        };
+        if removed {
+            return Ok(AdminOutcome::Removed);
+        }
+        if password_hash.is_none() {
+            return Ok(AdminOutcome::NotAnAccount);
+        }
+        if !admin && !is_admin {
+            return Ok(AdminOutcome::NotAdmin);
+        }
+        sqlx::query("UPDATE memberships SET is_admin = $1 WHERE id = $2")
+            .bind(admin)
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(AdminOutcome::Done)
+    }
+
+    pub(crate) async fn set_admin_by_id(
+        &self,
+        membership_id: Uuid,
+        admin: bool,
+    ) -> Result<AdminOutcome, DatabaseError> {
+        let account = sqlx::query_as::<_, (Option<String>, bool, bool)>(
+            "SELECT password_hash, is_admin, removed_at IS NOT NULL FROM memberships
+             WHERE id = $1",
+        )
+        .bind(membership_id)
+        .fetch_optional(&self.0)
+        .await?;
+        let Some((password_hash, is_admin, removed)) = account else {
+            return Ok(AdminOutcome::Removed);
+        };
+        if removed {
+            return Ok(AdminOutcome::Removed);
+        }
+        if password_hash.is_none() {
+            return Ok(AdminOutcome::NotAnAccount);
+        }
+        if !admin && !is_admin {
+            return Ok(AdminOutcome::NotAdmin);
+        }
+        sqlx::query("UPDATE memberships SET is_admin = $1 WHERE id = $2")
+            .bind(admin)
+            .bind(membership_id)
+            .execute(&self.0)
+            .await?;
+        Ok(AdminOutcome::Done)
     }
 
     pub(crate) async fn revoke_invite(&self, id: Uuid) -> Result<bool, DatabaseError> {
@@ -287,14 +361,16 @@ impl Store {
     }
 
     pub(crate) async fn list_members(&self) -> Result<Vec<Membership>, DatabaseError> {
-        Ok(sqlx::query_as::<_, (Uuid, String, Option<String>)>(
-            "SELECT id, display_name, username FROM memberships
+        Ok(sqlx::query_as::<_, (Uuid, String, Option<String>, bool)>(
+            "SELECT id, display_name, username, is_admin FROM memberships
              WHERE removed_at IS NULL ORDER BY display_name_key",
         )
         .fetch_all(&self.0)
         .await?
         .into_iter()
-        .map(|(id, display_name, username)| membership(id, display_name, username))
+        .map(|(id, display_name, username, is_admin)| {
+            membership(id, display_name, username, is_admin)
+        })
         .collect())
     }
 
@@ -420,7 +496,7 @@ impl Store {
         }
         transaction.commit().await?;
         Ok(HomeContents {
-            membership: membership(id, display_name, Some(username)),
+            membership: membership(id, display_name, Some(username), false),
             channels,
         })
     }
@@ -433,9 +509,9 @@ impl Store {
         match member_for_digest(&mut connection, digest).await? {
             MembershipAccess::Unknown => Ok(MembershipAccess::Unknown),
             MembershipAccess::Removed => Ok(MembershipAccess::Removed),
-            MembershipAccess::Active((id, display_name, username)) => {
+            MembershipAccess::Active((id, display_name, username, is_admin)) => {
                 Ok(MembershipAccess::Active(HomeContents {
-                    membership: membership(id, display_name, username),
+                    membership: membership(id, display_name, username, is_admin),
                     channels: channels(&mut connection).await?,
                 }))
             }
@@ -448,7 +524,7 @@ impl Store {
     ) -> Result<MembershipAccess<Uuid>, DatabaseError> {
         let mut connection = self.0.acquire().await?;
         Ok(match member_for_digest(&mut connection, digest).await? {
-            MembershipAccess::Active((id, _, _)) => MembershipAccess::Active(id),
+            MembershipAccess::Active((id, _, _, _)) => MembershipAccess::Active(id),
             MembershipAccess::Unknown => MembershipAccess::Unknown,
             MembershipAccess::Removed => MembershipAccess::Removed,
         })
@@ -460,7 +536,7 @@ impl Store {
     ) -> Result<MembershipAccess<(Uuid, String)>, DatabaseError> {
         let mut connection = self.0.acquire().await?;
         Ok(match member_for_digest(&mut connection, digest).await? {
-            MembershipAccess::Active((id, display_name, _)) => {
+            MembershipAccess::Active((id, display_name, _, _)) => {
                 MembershipAccess::Active((id, display_name))
             }
             MembershipAccess::Unknown => MembershipAccess::Unknown,
@@ -533,6 +609,7 @@ impl Store {
             membership_id,
             display_name,
             Some(username),
+            false,
         )))
     }
 
@@ -653,13 +730,13 @@ impl Store {
 async fn member_for_digest(
     connection: &mut PgConnection,
     digest: &Digest,
-) -> Result<MembershipAccess<(Uuid, String, Option<String>)>, sqlx::Error> {
-    let member = sqlx::query_as::<_, (Uuid, String, Option<String>, bool)>(
-        "SELECT id, display_name, username, removed FROM (
-             SELECT id, display_name, username, removed_at IS NOT NULL AS removed
+) -> Result<MembershipAccess<(Uuid, String, Option<String>, bool)>, sqlx::Error> {
+    let member = sqlx::query_as::<_, (Uuid, String, Option<String>, bool, bool)>(
+        "SELECT id, display_name, username, is_admin, removed FROM (
+             SELECT id, display_name, username, is_admin, removed_at IS NOT NULL AS removed
              FROM memberships WHERE token_digest = $1
              UNION ALL
-             SELECT m.id, m.display_name, m.username, m.removed_at IS NOT NULL
+             SELECT m.id, m.display_name, m.username, m.is_admin, m.removed_at IS NOT NULL
              FROM sessions s JOIN memberships m ON m.id = s.membership_id
              WHERE s.token_digest = $1
          ) matched ORDER BY removed LIMIT 1",
@@ -669,19 +746,33 @@ async fn member_for_digest(
     .await?;
     Ok(match member {
         None => MembershipAccess::Unknown,
-        Some((_, _, _, true)) => MembershipAccess::Removed,
-        Some((id, display_name, username, false)) => {
-            MembershipAccess::Active((id, display_name, username))
+        Some((_, _, _, _, true)) => MembershipAccess::Removed,
+        Some((id, display_name, username, is_admin, false)) => {
+            MembershipAccess::Active((id, display_name, username, is_admin))
         }
     })
 }
 
-fn membership(id: Uuid, display_name: String, username: Option<String>) -> Membership {
+fn membership(
+    id: Uuid,
+    display_name: String,
+    username: Option<String>,
+    is_admin: bool,
+) -> Membership {
     Membership {
         id: id.to_string(),
         display_name,
         username,
+        is_admin,
     }
+}
+
+pub(crate) enum AdminOutcome {
+    Done,
+    UnknownAccount,
+    NotAnAccount,
+    NotAdmin,
+    Removed,
 }
 
 pub(crate) enum UpgradeOutcome {
@@ -1345,5 +1436,94 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(expired, super::ResetOutcome::Invalid));
+    }
+
+    #[tokio::test]
+    async fn admin_grant_revoke_and_require() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let invite = unique_code();
+        let username = unique_name("adminuser");
+        let display = unique_name("AdminUser");
+        store.create_invite(&digest(&invite), 24).await.unwrap();
+        assert!(
+            signup(&store, &invite, &unique_code(), &username, &display)
+                .await
+                .is_ok()
+        );
+        let (id, _, _) = store
+            .password_account(&key(&username))
+            .await
+            .unwrap()
+            .expect("account exists");
+        assert!(!store.require_admin(id).await.unwrap());
+
+        let not_admin = store
+            .set_admin_by_username(&key(&username), false)
+            .await
+            .unwrap();
+        assert!(matches!(not_admin, super::AdminOutcome::NotAdmin));
+
+        assert!(matches!(
+            store
+                .set_admin_by_username(&key(&username), true)
+                .await
+                .unwrap(),
+            super::AdminOutcome::Done
+        ));
+        assert!(store.require_admin(id).await.unwrap());
+
+        assert!(matches!(
+            store.set_admin_by_id(id, false).await.unwrap(),
+            super::AdminOutcome::Done
+        ));
+        assert!(!store.require_admin(id).await.unwrap());
+
+        // The host CLI grant recovers a server with no administrators.
+        assert!(matches!(
+            store
+                .set_admin_by_username(&key(&username), true)
+                .await
+                .unwrap(),
+            super::AdminOutcome::Done
+        ));
+        assert!(store.require_admin(id).await.unwrap());
+
+        assert!(matches!(
+            store
+                .set_admin_by_username(&key(&unique_name("ghost")), true)
+                .await
+                .unwrap(),
+            super::AdminOutcome::UnknownAccount
+        ));
+
+        let legacy_display = unique_name("LegacyNoAdmin");
+        let legacy_id: uuid::Uuid = {
+            let invite_id: uuid::Uuid = sqlx::query_scalar(
+                "INSERT INTO invites (code_digest, expires_at)
+                 VALUES ($1, statement_timestamp() + interval '1 day') RETURNING id",
+            )
+            .bind(digest(&unique_code()).as_slice())
+            .fetch_one(&store.0)
+            .await
+            .unwrap();
+            sqlx::query_scalar(
+                "INSERT INTO memberships (invite_id, token_digest, display_name, display_name_key)
+                 VALUES ($1, $2, $3, $4) RETURNING id",
+            )
+            .bind(invite_id)
+            .bind(digest(&unique_code()).as_slice())
+            .bind(&legacy_display)
+            .bind(key(&legacy_display))
+            .fetch_one(&store.0)
+            .await
+            .unwrap()
+        };
+        assert!(matches!(
+            store.set_admin_by_id(legacy_id, true).await.unwrap(),
+            super::AdminOutcome::NotAnAccount
+        ));
+        assert!(!store.require_admin(legacy_id).await.unwrap());
     }
 }

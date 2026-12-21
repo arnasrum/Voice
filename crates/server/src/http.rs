@@ -18,15 +18,16 @@ use caseless::Caseless;
 use tokio::{net::TcpListener, sync::broadcast};
 use unicode_normalization::UnicodeNormalization;
 use voice_protocol::{
-    ErrorResponse, Home, JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest,
+    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, ErrorResponse, Home,
+    JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest,
 };
 
 use crate::{
     name::{self, NameError},
-    secret::{Digest, provided_digest},
+    secret::{Digest, Secret, provided_digest},
     store::{
-        DatabaseError, HomeContents, MembershipAccess, ResetOutcome, SignupError, Store,
-        UpgradeOutcome,
+        AdminOutcome, DatabaseError, HomeContents, MembershipAccess, ResetOutcome, SignupError,
+        Store, UpgradeOutcome,
     },
 };
 
@@ -106,6 +107,19 @@ pub(crate) async fn serve(
         .route(
             "/v1/password-reset",
             post(reset_password).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
+        .route("/v1/admin/members", get(admin_members))
+        .route(
+            "/v1/admin/reset-token",
+            post(admin_reset_token).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
+        .route(
+            "/v1/admin/members/{id}/admin",
+            post(admin_set).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
+        .route(
+            "/v1/admin/members/{id}",
+            axum::routing::delete(admin_remove),
         )
         .route("/v1/home", get(home))
         .route("/v1/text", get(text::upgrade))
@@ -485,6 +499,121 @@ async fn reset_password(
         ResetOutcome::Reset(contents) => Ok(Json(state.home(contents))),
         ResetOutcome::Invalid => Err(INVALID),
     }
+}
+
+async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<uuid::Uuid, ApiError> {
+    let digest = bearer_digest(headers).ok_or(ApiError::UNAUTHORIZED)?;
+    let (membership_id, _) = ApiError::require_membership(
+        state
+            .store
+            .authenticate(&digest)
+            .await
+            .map_err(|error| ApiError::database("authorize admin access", error))?,
+    )?;
+    if !state
+        .store
+        .require_admin(membership_id)
+        .await
+        .map_err(|error| ApiError::database("check administrator access", error))?
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Administrator access is required.",
+        ));
+    }
+    Ok(membership_id)
+}
+
+async fn admin_members(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&state, &headers).await?;
+    let members = state
+        .store
+        .list_members()
+        .await
+        .map_err(|error| ApiError::database("list memberships", error))?;
+    Ok(Json(members))
+}
+
+async fn admin_reset_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    request: Result<Json<AdminResetTokenRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&state, &headers).await?;
+    let Json(request) =
+        request.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Send a membership ID as JSON."))?;
+    let membership_id = uuid::Uuid::parse_str(&request.membership_id)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid membership ID."))?;
+    let secret = Secret::generate().map_err(|_| ApiError::INTERNAL)?;
+    if !state
+        .store
+        .issue_password_reset(membership_id, &secret.digest, 1)
+        .await
+        .map_err(|error| ApiError::database("create a reset token", error))?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "No active account has that membership.",
+        ));
+    }
+    Ok(Json(AdminResetTokenResponse {
+        token: secret.value,
+        expires_in_hours: 1,
+    }))
+}
+
+async fn admin_set(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+    request: Result<Json<AdminGrantRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&state, &headers).await?;
+    let Json(request) = request
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Send an is_admin value as JSON."))?;
+    match state
+        .store
+        .set_admin_by_id(id, request.is_admin)
+        .await
+        .map_err(|error| ApiError::database("change administrator access", error))?
+    {
+        AdminOutcome::Done => Ok(Json(request)),
+        AdminOutcome::Removed | AdminOutcome::UnknownAccount => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "No active membership has that ID.",
+        )),
+        AdminOutcome::NotAnAccount => Err(ApiError(
+            StatusCode::CONFLICT,
+            "That membership has no account username yet.",
+        )),
+        AdminOutcome::NotAdmin => Err(ApiError(
+            StatusCode::CONFLICT,
+            "That account is not an administrator.",
+        )),
+    }
+}
+
+async fn admin_remove(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers).await?;
+    if !state
+        .store
+        .remove_member(id)
+        .await
+        .map_err(|error| ApiError::database("remove a membership", error))?
+    {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "No active membership has that ID.",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn home(

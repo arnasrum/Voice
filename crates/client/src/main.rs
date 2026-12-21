@@ -10,7 +10,9 @@ mod worker;
 use std::{env, path::PathBuf, process::ExitCode, sync::mpsc::TryRecvError, time::Duration};
 
 use eframe::egui::{self, Color32, Context, Response, RichText, TextEdit, Ui};
-use voice_protocol::{JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest};
+use voice_protocol::{
+    JoinRequest, Membership, ResetPasswordRequest, SignInRequest, UpgradeRequest,
+};
 
 use crate::{
     api::{ApiError, ORIGIN_ERROR, Origin},
@@ -105,6 +107,11 @@ struct Desktop {
     playback_error: Option<String>,
     settings_tab: SettingsTab,
     upgrade_form: Option<UpgradeForm>,
+    admin_origin: Option<Origin>,
+    admin_members: Vec<Membership>,
+    admin_token: Option<String>,
+    admin_error: Option<String>,
+    account_checked_origin: Option<Origin>,
     form: JoinForm,
     voice: VoiceBar,
     navigation: NavigationState,
@@ -398,6 +405,11 @@ impl Desktop {
             playback_error: None,
             settings_tab: SettingsTab::default(),
             upgrade_form: None,
+            admin_origin: None,
+            admin_members: Vec::new(),
+            admin_token: None,
+            admin_error: None,
+            account_checked_origin: None,
             form: JoinForm::default(),
             voice: VoiceBar::default(),
             navigation: NavigationState::default(),
@@ -575,6 +587,36 @@ impl Desktop {
                     _ => Field::Submit,
                 };
                 self.form.show_error(error.message(), focus);
+            }
+            Reply::AdminUpdated { origin, data } => {
+                if self.admin_origin.as_ref() == Some(&origin) {
+                    match data {
+                        worker::AdminData::Members(members) => self.admin_members = members,
+                        worker::AdminData::ResetToken(token) => self.admin_token = Some(token),
+                        worker::AdminData::Changed(id, is_admin) => {
+                            for member in &mut self.admin_members {
+                                if member.id == id {
+                                    member.is_admin = is_admin;
+                                }
+                            }
+                        }
+                        worker::AdminData::Removed(id) => {
+                            self.admin_members.retain(|member| member.id != id);
+                        }
+                    }
+                    self.admin_error = None;
+                }
+            }
+            Reply::AdminFailed { origin, error } => {
+                if self.admin_origin.as_ref() == Some(&origin) {
+                    self.admin_error = Some(error.message().to_owned());
+                    if error == ApiError::AdminRequired {
+                        self.admin_origin = None;
+                        self.admin_token = None;
+                        self.admin_members.clear();
+                        self.send(Command::FetchHome(origin), ctx);
+                    }
+                }
             }
             Reply::AccountUpgraded { origin, server, .. } => {
                 let form_matches = self
@@ -1017,6 +1059,7 @@ impl Desktop {
         } else {
             self.show_settings = true;
             self.show_join = false;
+            self.account_checked_origin = None;
             self.device_lists = Some(audio::list_devices());
         }
     }
@@ -1098,9 +1141,12 @@ impl Desktop {
                 .selected
                 .and_then(|index| self.servers.get(index))
                 .and_then(|server| match &server.state {
-                    ServerState::Home { chat, .. } => {
-                        Some((server.origin.clone(), chat.username().map(str::to_owned)))
-                    }
+                    ServerState::Home { chat, .. } => Some((
+                        server.origin.clone(),
+                        chat.username().map(str::to_owned),
+                        chat.is_admin(),
+                        chat.membership_id().to_owned(),
+                    )),
                     _ => None,
                 });
             for (index, server) in self.servers.iter().enumerate() {
@@ -1119,7 +1165,27 @@ impl Desktop {
                 }
                 ui.add_space(6.0);
             }
-            if let Some((origin, username)) = selected_info {
+            if let Some((origin, _, _, _)) = &selected_info
+                && self.account_checked_origin.as_ref() != Some(origin)
+            {
+                self.account_checked_origin = Some(origin.clone());
+                self.send(Command::FetchHome(origin.clone()), ui.ctx());
+            }
+            let admin_origin = selected_info
+                .as_ref()
+                .filter(|(_, _, is_admin, _)| *is_admin)
+                .map(|(origin, _, _, _)| origin.clone());
+            if self.admin_origin.is_some() && self.admin_origin.as_ref() != admin_origin.as_ref() {
+                self.admin_origin = None;
+                self.admin_members.clear();
+                self.admin_token = None;
+                self.admin_error = None;
+            }
+            let own_id = selected_info
+                .as_ref()
+                .map(|(_, _, _, id)| id.clone())
+                .unwrap_or_default();
+            if let Some((origin, username, _, _)) = selected_info {
                 ui.separator();
                 ui.label(RichText::new("Membership").strong());
                 match username {
@@ -1198,6 +1264,85 @@ impl Desktop {
                             self.send(Command::UpgradeAccount(origin, request), ui.ctx());
                         }
                     }
+                }
+            }
+            if let Some(origin) = admin_origin {
+                ui.separator();
+                ui.label(RichText::new("Administrator").strong());
+                if self.admin_origin.as_ref() != Some(&origin) {
+                    self.admin_origin = Some(origin.clone());
+                    self.admin_members.clear();
+                    self.admin_token = None;
+                    self.admin_error = None;
+                    self.send(
+                        Command::Admin(origin.clone(), worker::AdminAction::Members),
+                        ui.ctx(),
+                    );
+                }
+                if let Some(error) = &self.admin_error {
+                    warning(ui, error);
+                }
+                if let Some(token) = &self.admin_token {
+                    ui.label("Reset token — share it privately (valid 1 hour):");
+                    ui.label(RichText::new(token).text_style(egui::TextStyle::Monospace));
+                    if ui.button("Done").clicked() {
+                        self.admin_token = None;
+                    }
+                }
+                let mut action = None;
+                for member in &self.admin_members {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&member.display_name);
+                        match &member.username {
+                            Some(username) => {
+                                ui.small(format!("@{username}"));
+                            }
+                            None => {
+                                ui.small("no username");
+                            }
+                        }
+                        if member.is_admin {
+                            ui.small("(administrator)");
+                        }
+                        let own = member.id == own_id;
+                        if ui
+                            .add_enabled(
+                                !own && member.username.is_some(),
+                                egui::Button::new("Reset password"),
+                            )
+                            .clicked()
+                        {
+                            action = Some(worker::AdminAction::ResetToken(member.id.clone()));
+                        }
+                        if ui
+                            .add_enabled(
+                                !own && member.username.is_some(),
+                                egui::Button::new(if member.is_admin {
+                                    "Revoke admin"
+                                } else {
+                                    "Make admin"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            action = Some(worker::AdminAction::SetAdmin(
+                                member.id.clone(),
+                                !member.is_admin,
+                            ));
+                        }
+                        if ui.add_enabled(!own, egui::Button::new("Remove")).clicked() {
+                            action = Some(worker::AdminAction::Remove(member.id.clone()));
+                        }
+                    });
+                }
+                if self.admin_members.is_empty() && self.admin_error.is_none() {
+                    ui.small("No members loaded.");
+                }
+                if ui.button("Refresh members").clicked() {
+                    self.admin_origin = None;
+                }
+                if let Some(action) = action {
+                    self.send(Command::Admin(origin, action), ui.ctx());
                 }
             }
         });

@@ -33,6 +33,23 @@ pub struct Membership {
     pub id: String,
     pub display_name: String,
     pub username: Option<String>,
+    pub is_admin: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AdminGrantRequest {
+    pub is_admin: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AdminResetTokenRequest {
+    pub membership_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AdminResetTokenResponse {
+    pub token: String,
+    pub expires_in_hours: i32,
 }
 
 #[derive(Serialize, Deserialize)]

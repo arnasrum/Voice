@@ -8,8 +8,15 @@
 
 Spec: [0.4](../spec.md#decisions-before-implementation), [Desktop account screens](../spec.md#desktop-account-screens).
 
-- [ ] Admin flag on the account/membership; CLI grant/revoke works with no admin present and recovers a locked-out only administrator.
-- [ ] In-app administrator section under the selected server's settings, visible only to administrators of that server: member list, generate reset token, grant/revoke admin, remove member.
-- [ ] Non-admin members cannot see or use administrator controls; the CLI paths keep working for hosts.
-- [ ] Removing a member or revoking admin takes effect for existing sessions per existing membership-removal behavior.
-- [ ] Tests/manual checks cover: CLI grant on a zero-admin server, admin-only visibility of the settings section, reset-token generation from the app.
+- [x] Admin flag on the account/membership; CLI grant/revoke works with no admin present and recovers a locked-out only administrator.
+- [x] In-app administrator section under the selected server's settings, visible only to administrators of that server: member list, generate reset token, grant/revoke admin, remove member.
+- [x] Non-admin members cannot see or use administrator controls; the CLI paths keep working for hosts.
+- [x] Removing a member or revoking admin takes effect for existing sessions per existing membership-removal behavior.
+- [x] Tests/manual checks cover: CLI grant on a zero-admin server, admin-only visibility of the settings section, reset-token generation from the app.
+
+## Verification
+
+- `cargo fmt --all -- --check`, `cargo check --workspace --all-targets` (0 warnings), `cargo test --locked --workspace` (22 passed), and database-backed server tests against a throwaway Postgres (10 passed; env-guarded). The admin store test covers grant/revoke/require, zero-admin recovery grant, unknown and password-less membership rejection.
+- Rebuilt dev server API scenarios (18/18): CLI grant on a zero-admin server, non-admin 403 with the administrator message, admin member list, app-issued reset token redeeming successfully, API grant visible in the member list, CLI revoke taking effect immediately on the existing session (403), CLI re-grant recovering access, unknown-username grant failing, and API member removal.
+- Desktop (Apple Silicon macOS): signed-in admin sees the Administrator section in Settings → Account with the member list, own-row controls disabled, and in-app reset-token generation displaying the token; a non-admin profile shows no section; a CLI grant made while the client was open appeared after reopening Settings → Account without restarting the app.
+- Independent spec and quality reviews complete. Fixes from review: a revoked admin's client clears admin state and refetches home so the section disappears, panel state is cleared when the selected server changes, and entering the Account tab refetches membership so grants/demotions apply without restart.

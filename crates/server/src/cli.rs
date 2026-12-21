@@ -30,6 +30,11 @@ struct Cli {
 enum Command {
     /// Start the server.
     Serve,
+    /// Grant or revoke administrator access by account username.
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommand,
+    },
     /// Manage single-use invites.
     Invite {
         #[command(subcommand)]
@@ -57,6 +62,14 @@ enum InviteCommand {
     },
     /// Revoke an unused invite by ID.
     Revoke { id: Uuid },
+}
+
+#[derive(Subcommand)]
+enum AdminCommand {
+    /// Grant administrator access to an account.
+    Grant { username: String },
+    /// Revoke administrator access from an account.
+    Revoke { username: String },
 }
 
 #[derive(Subcommand)]
@@ -120,6 +133,35 @@ pub(crate) async fn run() -> Result<()> {
     };
 
     match cli.command {
+        Command::Admin { command } => {
+            let (username, admin) = match command {
+                AdminCommand::Grant { username } => (username, true),
+                AdminCommand::Revoke { username } => (username, false),
+            };
+            let username_key: String = username.trim().nfd().default_case_fold().nfc().collect();
+            match store
+                .set_admin_by_username(&username_key, admin)
+                .await
+                .context("Could not change administrator access")?
+            {
+                crate::store::AdminOutcome::Done => print_json(&AdminGrantResult {
+                    username: username.trim().to_owned(),
+                    is_admin: admin,
+                }),
+                crate::store::AdminOutcome::UnknownAccount => {
+                    bail!("No account has that username.")
+                }
+                crate::store::AdminOutcome::NotAnAccount => {
+                    bail!("That membership has no account username or password.")
+                }
+                crate::store::AdminOutcome::Removed => {
+                    bail!("That account was removed.")
+                }
+                crate::store::AdminOutcome::NotAdmin => {
+                    bail!("That account is not an administrator.")
+                }
+            }
+        }
         Command::Serve => {
             let listen = setting("VOICE_LISTEN", "0.0.0.0:8080")?;
             let server_name = setting("VOICE_SERVER_NAME", "Voice")?;
@@ -243,6 +285,12 @@ pub(crate) async fn run() -> Result<()> {
 struct CreatedInvite {
     id: Uuid,
     code: String,
+}
+
+#[derive(Serialize)]
+struct AdminGrantResult {
+    username: String,
+    is_admin: bool,
 }
 
 #[derive(Serialize)]

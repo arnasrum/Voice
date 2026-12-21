@@ -4,7 +4,8 @@ use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
 use voice_protocol::{
-    ErrorResponse, Home, JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest,
+    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, ErrorResponse, Home,
+    JoinRequest, Membership, ResetPasswordRequest, SignInRequest, UpgradeRequest,
 };
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
@@ -96,6 +97,7 @@ pub enum ApiError {
     MembershipLost,
     AccountAlreadyUpgraded,
     InvalidPasswordReset,
+    AdminRequired,
     UnexpectedResponse,
 }
 
@@ -127,6 +129,7 @@ impl ApiError {
             Self::AccountAlreadyUpgraded => {
                 "This membership already has a username. Sign in with it instead."
             }
+            Self::AdminRequired => "Administrator access is required for this server.",
             Self::InvalidPasswordReset => {
                 "That reset token is invalid, expired, already used, or for a different account. Ask an administrator for a new token."
             }
@@ -211,6 +214,83 @@ impl Api {
         Self::read(response, StatusCode::OK).await
     }
 
+    pub async fn admin_members(
+        &self,
+        origin: &Origin,
+        token: &str,
+    ) -> Result<Vec<Membership>, ApiError> {
+        let response = self
+            .0
+            .get(origin.endpoint("/v1/admin/members"))
+            .bearer_auth(token)
+            .send()
+            .await;
+        Self::read(response, StatusCode::OK).await
+    }
+
+    pub async fn admin_reset_token(
+        &self,
+        origin: &Origin,
+        token: &str,
+        request: &AdminResetTokenRequest,
+    ) -> Result<AdminResetTokenResponse, ApiError> {
+        let response = self
+            .0
+            .post(origin.endpoint("/v1/admin/reset-token"))
+            .bearer_auth(token)
+            .json(request)
+            .send()
+            .await;
+        Self::read(response, StatusCode::OK).await
+    }
+
+    pub async fn admin_set(
+        &self,
+        origin: &Origin,
+        token: &str,
+        membership_id: &str,
+        request: &AdminGrantRequest,
+    ) -> Result<AdminGrantRequest, ApiError> {
+        let response = self
+            .0
+            .post(origin.endpoint(&format!("/v1/admin/members/{membership_id}/admin")))
+            .bearer_auth(token)
+            .json(request)
+            .send()
+            .await;
+        Self::read(response, StatusCode::OK).await
+    }
+
+    pub async fn admin_remove(
+        &self,
+        origin: &Origin,
+        token: &str,
+        membership_id: &str,
+    ) -> Result<(), ApiError> {
+        let response = self
+            .0
+            .delete(origin.endpoint(&format!("/v1/admin/members/{membership_id}")))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(ApiError::transport)?;
+        let status = response.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        let message = response
+            .json::<ErrorResponse>()
+            .await
+            .map(|error| error.message)
+            .unwrap_or_default();
+        Err(match status {
+            StatusCode::FORBIDDEN if message.contains("Administrator") => ApiError::AdminRequired,
+            StatusCode::UNAUTHORIZED => ApiError::MembershipUnknown,
+            StatusCode::GONE => ApiError::MembershipLost,
+            _ => ApiError::UnexpectedResponse,
+        })
+    }
+
     pub async fn upgrade_account(
         &self,
         origin: &Origin,
@@ -276,6 +356,9 @@ impl Api {
             }
             (StatusCode::OK, StatusCode::CONFLICT) if message.contains("username") => {
                 ApiError::UsernameTaken
+            }
+            (StatusCode::OK, StatusCode::FORBIDDEN) if message.contains("Administrator") => {
+                ApiError::AdminRequired
             }
             (StatusCode::OK, StatusCode::UNAUTHORIZED) if message.contains("reset token") => {
                 ApiError::InvalidPasswordReset
