@@ -30,5 +30,8 @@ Opening a server shows **Sign in** and **Join with an invite** as separate paths
 
 ## Decisions before implementation
 
-- How to verify identity if a first-release member loses access to their only signed-in client before upgrading.
-- How to grant the first administrator role and which host controls to ship alongside accounts.
+- **First administrator:** granted by the host CLI (`voice-server admin grant <username>`). A fresh server starts with zero admins; the CLI grant is also the lockout recovery path for the only administrator.
+- **Lost-client identity:** no recovery in 0.4. A first-release member who loses their only signed-in client before upgrading is removed by the host and rejoins as a new identity.
+- **Host controls:** CLI (invite create, member remove, reset-token generation, admin grant) plus an in-app administrator section under the server's settings.
+
+Tickets: [01](issues/01-signup-with-invite-and-password.md), [02](issues/02-sign-in-on-client.md), [03](issues/03-upgrade-membership-in-place.md), [04](issues/04-admin-assisted-password-reset.md), [05](issues/05-admin-role-and-host-controls.md), [06](issues/06-verify-server-accounts.md).
