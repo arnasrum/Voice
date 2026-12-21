@@ -31,6 +31,11 @@ pub(crate) enum VoiceAccess {
     ChannelArchived,
 }
 
+pub(crate) enum ResetOutcome {
+    Reset(HomeContents),
+    Invalid,
+}
+
 pub(crate) enum SignupError {
     InviteUnusable,
     NameTaken,
@@ -99,12 +104,25 @@ impl Store {
         &self,
         token_digest: &Digest,
         membership_id: Uuid,
+        expected_password_hash: Option<&str>,
     ) -> Result<bool, DatabaseError> {
         let mut transaction = self.0.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(encode($1, 'hex'), 0))")
             .bind(token_digest.as_slice())
             .execute(&mut *transaction)
             .await?;
+        if let Some(expected) = expected_password_hash {
+            // FOR SHARE waits out a concurrent password reset's row update, so
+            // a session verified against the old hash cannot be created after it.
+            let current: Option<String> =
+                sqlx::query_scalar("SELECT password_hash FROM memberships WHERE id = $1 FOR SHARE")
+                    .bind(membership_id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+            if current.as_deref() != Some(expected) {
+                return Ok(false);
+            }
+        }
         let installation_owner: Option<Uuid> =
             sqlx::query_scalar("SELECT id FROM memberships WHERE token_digest = $1")
                 .bind(token_digest.as_slice())
@@ -128,6 +146,133 @@ impl Store {
                 .await?;
         transaction.commit().await?;
         Ok(bound == Some(membership_id))
+    }
+
+    pub(crate) async fn issue_password_reset(
+        &self,
+        membership_id: Uuid,
+        token_digest: &Digest,
+        hours: i32,
+    ) -> Result<bool, DatabaseError> {
+        let result = sqlx::query(
+            "WITH eligible AS (
+                 SELECT id FROM memberships
+                 WHERE id = $2 AND removed_at IS NULL AND password_hash IS NOT NULL
+             )
+             INSERT INTO password_resets (token_digest, membership_id, expires_at)
+             SELECT $1, id, statement_timestamp() + make_interval(hours => $3) FROM eligible
+             ON CONFLICT (membership_id) DO UPDATE SET
+                 token_digest = EXCLUDED.token_digest,
+                 expires_at = EXCLUDED.expires_at,
+                 created_at = statement_timestamp()",
+        )
+        .bind(token_digest.as_slice())
+        .bind(membership_id)
+        .bind(hours)
+        .execute(&self.0)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn password_reset_account(
+        &self,
+        username_key: &str,
+        token_digest: &Digest,
+    ) -> Result<Option<Uuid>, DatabaseError> {
+        Ok(sqlx::query_scalar(
+            "SELECT m.id FROM password_resets r
+             JOIN memberships m ON m.id = r.membership_id
+             WHERE r.token_digest = $1 AND m.username_key = $2
+               AND r.expires_at > statement_timestamp()
+               AND m.removed_at IS NULL AND m.password_hash IS NOT NULL",
+        )
+        .bind(token_digest.as_slice())
+        .bind(username_key)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    pub(crate) async fn reset_password(
+        &self,
+        username_key: &str,
+        reset_digest: &Digest,
+        password_hash: String,
+        session_token: &Digest,
+    ) -> Result<ResetOutcome, DatabaseError> {
+        let mut transaction = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(encode($1, 'hex'), 0))")
+            .bind(session_token.as_slice())
+            .execute(&mut *transaction)
+            .await?;
+        let account = sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+            "SELECT m.id, m.display_name, m.username FROM password_resets r
+             JOIN memberships m ON m.id = r.membership_id
+             WHERE r.token_digest = $1 AND m.username_key = $2
+               AND r.expires_at > statement_timestamp()
+               AND m.removed_at IS NULL AND m.password_hash IS NOT NULL
+             FOR UPDATE OF r",
+        )
+        .bind(reset_digest.as_slice())
+        .bind(username_key)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some((membership_id, display_name, username)) = account else {
+            return Ok(ResetOutcome::Invalid);
+        };
+        let installation_owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM memberships WHERE token_digest = $1")
+                .bind(session_token.as_slice())
+                .fetch_optional(&mut *transaction)
+                .await?;
+        let session_owner: Option<Uuid> =
+            sqlx::query_scalar("SELECT membership_id FROM sessions WHERE token_digest = $1")
+                .bind(session_token.as_slice())
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if installation_owner.is_some_and(|owner| owner != membership_id)
+            || session_owner.is_some_and(|owner| owner != membership_id)
+        {
+            return Ok(ResetOutcome::Invalid);
+        }
+        let mut rotated_credential = [0_u8; 32];
+        getrandom::fill(&mut rotated_credential)
+            .map_err(|_| sqlx::Error::Configuration("random generation failed".into()))?;
+        sqlx::query("UPDATE memberships SET password_hash = $1, token_digest = $2 WHERE id = $3")
+            .bind(password_hash)
+            .bind(rotated_credential.as_slice())
+            .bind(membership_id)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM sessions WHERE membership_id = $1")
+            .bind(membership_id)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DELETE FROM password_resets WHERE membership_id = $1")
+            .bind(membership_id)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query(
+            "INSERT INTO sessions (token_digest, membership_id) VALUES ($1, $2)
+             ON CONFLICT (token_digest) DO NOTHING",
+        )
+        .bind(session_token.as_slice())
+        .bind(membership_id)
+        .execute(&mut *transaction)
+        .await?;
+        let bound: Option<Uuid> =
+            sqlx::query_scalar("SELECT membership_id FROM sessions WHERE token_digest = $1")
+                .bind(session_token.as_slice())
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if bound != Some(membership_id) {
+            return Ok(ResetOutcome::Invalid);
+        }
+        let channels = channels(&mut transaction).await?;
+        transaction.commit().await?;
+        Ok(ResetOutcome::Reset(HomeContents {
+            membership: membership(membership_id, display_name, username),
+            channels,
+        }))
     }
 
     pub(crate) async fn revoke_invite(&self, id: Uuid) -> Result<bool, DatabaseError> {
@@ -295,6 +440,18 @@ impl Store {
                 }))
             }
         }
+    }
+
+    pub(crate) async fn credential_member(
+        &self,
+        digest: &Digest,
+    ) -> Result<MembershipAccess<Uuid>, DatabaseError> {
+        let mut connection = self.0.acquire().await?;
+        Ok(match member_for_digest(&mut connection, digest).await? {
+            MembershipAccess::Active((id, _, _)) => MembershipAccess::Active(id),
+            MembershipAccess::Unknown => MembershipAccess::Unknown,
+            MembershipAccess::Removed => MembershipAccess::Removed,
+        })
     }
 
     pub(crate) async fn authenticate(
@@ -781,7 +938,7 @@ mod tests {
         let second_installation = unique_code();
         assert!(
             store
-                .create_session(&digest(&second_installation), membership_id)
+                .create_session(&digest(&second_installation), membership_id, None)
                 .await
                 .unwrap()
         );
@@ -795,13 +952,13 @@ mod tests {
         }
         assert!(
             !store
-                .create_session(&digest(&second_installation), uuid::Uuid::new_v4())
+                .create_session(&digest(&second_installation), uuid::Uuid::new_v4(), None)
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .create_session(&digest(&installation), uuid::Uuid::new_v4())
+                .create_session(&digest(&installation), uuid::Uuid::new_v4(), None)
                 .await
                 .unwrap(),
             "an installation token bound to another membership cannot become its session"
@@ -928,7 +1085,7 @@ mod tests {
         let second_installation = unique_code();
         assert!(
             store
-                .create_session(&digest(&second_installation), id)
+                .create_session(&digest(&second_installation), id, None)
                 .await
                 .unwrap()
         );
@@ -995,5 +1152,198 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(removed_upgrade, super::UpgradeOutcome::Removed));
+    }
+
+    #[tokio::test]
+    async fn password_reset_replaces_revokes_and_preserves_identity() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let invite = unique_code();
+        let installation = unique_code();
+        let username = unique_name("resetuser");
+        let display = unique_name("ResetUser");
+        store.create_invite(&digest(&invite), 24).await.unwrap();
+        assert!(
+            signup(&store, &invite, &installation, &username, &display)
+                .await
+                .is_ok()
+        );
+        let (id, _, _) = store
+            .password_account(&key(&username))
+            .await
+            .unwrap()
+            .expect("account exists");
+        let session_one = unique_code();
+        let session_two = unique_code();
+        for session in [&session_one, &session_two] {
+            assert!(
+                store
+                    .create_session(&digest(session), id, None)
+                    .await
+                    .unwrap()
+            );
+        }
+
+        let wrong = store
+            .reset_password(
+                &key(&username),
+                &digest(&unique_code()),
+                "$argon2id$new-hash".into(),
+                &digest(&unique_code()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(wrong, super::ResetOutcome::Invalid));
+
+        let first_token = unique_code();
+        assert!(
+            store
+                .issue_password_reset(id, &digest(&first_token), 1)
+                .await
+                .unwrap()
+        );
+        let resetting_session = unique_code();
+        let reset = store
+            .reset_password(
+                &key(&username),
+                &digest(&first_token),
+                "$argon2id$new-hash".into(),
+                &digest(&resetting_session),
+            )
+            .await
+            .unwrap();
+        match &reset {
+            super::ResetOutcome::Reset(contents) => {
+                assert_eq!(contents.membership.id, id.to_string());
+                assert_eq!(contents.membership.display_name, display);
+            }
+            super::ResetOutcome::Invalid => panic!("valid reset token succeeds"),
+        }
+        for session in [&session_one, &session_two] {
+            let access = store.home(&digest(session)).await.unwrap();
+            assert!(matches!(access, super::MembershipAccess::Unknown));
+        }
+        let access = store.home(&digest(&resetting_session)).await.unwrap();
+        assert!(matches!(
+            &access,
+            super::MembershipAccess::Active(contents)
+                if contents.membership.id == id.to_string()
+        ));
+        let access = store.home(&digest(&installation)).await.unwrap();
+        assert!(
+            matches!(access, super::MembershipAccess::Unknown),
+            "the original installation credential is revoked by the reset"
+        );
+
+        let reused = store
+            .reset_password(
+                &key(&username),
+                &digest(&first_token),
+                "$argon2id$another-hash".into(),
+                &digest(&unique_code()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(reused, super::ResetOutcome::Invalid));
+
+        let second_token = unique_code();
+        let third_token = unique_code();
+        assert!(
+            store
+                .issue_password_reset(id, &digest(&second_token), 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .issue_password_reset(id, &digest(&third_token), 1)
+                .await
+                .unwrap()
+        );
+        let replaced = store
+            .reset_password(
+                &key(&username),
+                &digest(&second_token),
+                "$argon2id$another-hash".into(),
+                &digest(&unique_code()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(replaced, super::ResetOutcome::Invalid));
+        let replacement = store
+            .reset_password(
+                &key(&username),
+                &digest(&third_token),
+                "$argon2id$another-hash".into(),
+                &digest(&unique_code()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(replacement, super::ResetOutcome::Reset(_)));
+
+        let other_invite = unique_code();
+        let other_username = unique_name("resetother");
+        store
+            .create_invite(&digest(&other_invite), 24)
+            .await
+            .unwrap();
+        assert!(
+            signup(
+                &store,
+                &other_invite,
+                &unique_code(),
+                &other_username,
+                &unique_name("ResetOther")
+            )
+            .await
+            .is_ok()
+        );
+        let (other_id, _, _) = store
+            .password_account(&key(&other_username))
+            .await
+            .unwrap()
+            .expect("other account exists");
+        let other_token = unique_code();
+        assert!(
+            store
+                .issue_password_reset(other_id, &digest(&other_token), 1)
+                .await
+                .unwrap()
+        );
+        let wrong_account = store
+            .reset_password(
+                &key(&username),
+                &digest(&other_token),
+                "$argon2id$wrong-account-hash".into(),
+                &digest(&unique_code()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(wrong_account, super::ResetOutcome::Invalid));
+
+        let expired_token = unique_code();
+        assert!(
+            store
+                .issue_password_reset(id, &digest(&expired_token), 1)
+                .await
+                .unwrap()
+        );
+        sqlx::query(
+            "UPDATE password_resets SET expires_at = statement_timestamp() - interval '1 minute'",
+        )
+        .execute(&store.0)
+        .await
+        .unwrap();
+        let expired = store
+            .reset_password(
+                &key(&username),
+                &digest(&expired_token),
+                "$argon2id$expired-hash".into(),
+                &digest(&unique_code()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(expired, super::ResetOutcome::Invalid));
     }
 }

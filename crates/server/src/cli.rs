@@ -5,8 +5,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use caseless::Caseless;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 use voice_protocol::ChannelKind;
 
@@ -63,6 +65,13 @@ enum MemberCommand {
     List,
     /// Remove a membership by ID.
     Remove { id: Uuid },
+    /// Issue a single-use password reset token for an account username and print it as JSON.
+    ResetPassword {
+        username: String,
+        /// Hours until the reset token expires.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..=24))]
+        hours: i32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -168,6 +177,34 @@ pub(crate) async fn run() -> Result<()> {
                 }
                 Ok(())
             }
+            MemberCommand::ResetPassword { username, hours } => {
+                let username_key: String =
+                    username.trim().nfd().default_case_fold().nfc().collect();
+                let account = store
+                    .password_account(&username_key)
+                    .await
+                    .context("Could not look up the account")?;
+                let Some((membership_id, password_hash, removed)) = account else {
+                    bail!("No account has that username.");
+                };
+                if removed || password_hash.is_none() {
+                    bail!("That membership has no account password to reset.");
+                }
+                let secret =
+                    Secret::generate().map_err(|_| anyhow!("Could not generate a reset token."))?;
+                if !store
+                    .issue_password_reset(membership_id, &secret.digest, hours)
+                    .await
+                    .context("Could not create the reset token")?
+                {
+                    bail!("That membership has no account password to reset.");
+                }
+                print_json(&CreatedPasswordReset {
+                    username: username.trim().to_owned(),
+                    token: secret.value,
+                    expires_in_hours: hours,
+                })
+            }
         },
         Command::Channel { command } => match command {
             ChannelCommand::List { kind } => {
@@ -206,6 +243,13 @@ pub(crate) async fn run() -> Result<()> {
 struct CreatedInvite {
     id: Uuid,
     code: String,
+}
+
+#[derive(Serialize)]
+struct CreatedPasswordReset {
+    username: String,
+    token: String,
+    expires_in_hours: i32,
 }
 
 fn media_settings() -> Result<http::MediaSettings> {

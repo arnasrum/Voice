@@ -17,7 +17,7 @@ use uuid::Uuid;
 use voice_protocol::{TextEvent, TextRequest};
 
 use super::{ApiError, AppState, bearer_digest};
-use crate::store::{DatabaseError, TextError};
+use crate::store::{DatabaseError, MembershipAccess, TextError};
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const CHANNEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -80,7 +80,7 @@ pub(super) async fn upgrade(
     Ok(upgrade
         .max_message_size(MAX_REQUEST_BYTES)
         .max_frame_size(MAX_REQUEST_BYTES)
-        .on_upgrade(move |socket| session(socket, state, member_id)))
+        .on_upgrade(move |socket| session(socket, state, member_id, digest)))
 }
 
 pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener) {
@@ -127,8 +127,13 @@ pub(super) async fn prune_periodically(state: Arc<AppState>, retention_days: i32
     }
 }
 
-async fn session(mut socket: WebSocket, state: Arc<AppState>, member_id: Uuid) {
-    match session_events(&mut socket, &state, member_id).await {
+async fn session(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    member_id: Uuid,
+    digest: crate::secret::Digest,
+) {
+    match session_events(&mut socket, &state, member_id, &digest).await {
         Ok(()) | Err(SessionEnd::Disconnected) => {}
         Err(SessionEnd::MembershipRemoved) => {
             let _ = write_event(&mut socket, &TextEvent::MembershipRemoved).await;
@@ -142,6 +147,7 @@ async fn session_events(
     socket: &mut WebSocket,
     state: &AppState,
     member_id: Uuid,
+    digest: &crate::secret::Digest,
 ) -> Result<(), SessionEnd> {
     let mut live = state.text.live.subscribe();
     let mut presence = state.text.presence.subscribe();
@@ -161,6 +167,14 @@ async fn session_events(
     loop {
         tokio::select! {
             _ = poll.tick() => {
+                match state.store.credential_member(digest).await {
+                    Ok(MembershipAccess::Active(id)) if id == member_id => {}
+                    Ok(MembershipAccess::Active(_)) | Ok(MembershipAccess::Unknown) => {
+                        return Ok(());
+                    }
+                    Ok(MembershipAccess::Removed) => return Err(SessionEnd::MembershipRemoved),
+                    Err(error) => return Err(SessionEnd::Database(error)),
+                }
                 refresh_channels(socket, state, member_id, &mut published_channels).await?;
             }
             frame = socket.recv() => {

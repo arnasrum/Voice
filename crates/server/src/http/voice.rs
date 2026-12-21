@@ -107,13 +107,26 @@ pub(super) async fn upgrade(
         .max_frame_size(MAX_SIGNAL_BYTES)
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_SIGNAL_BYTES + 1024)
-        .on_upgrade(move |socket| session(socket, state, member_id, display_name)))
+        .on_upgrade(move |socket| session(socket, state, member_id, display_name, digest)))
 }
 
-async fn session(socket: WebSocket, state: Arc<AppState>, member_id: Uuid, display_name: String) {
+async fn session(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    member_id: Uuid,
+    display_name: String,
+    digest: crate::secret::Digest,
+) {
     let (mut output, mut input) = socket.split();
-    if let Err(End::Message(message)) =
-        serve_session(&mut input, &mut output, &state, member_id, display_name).await
+    if let Err(End::Message(message)) = serve_session(
+        &mut input,
+        &mut output,
+        &state,
+        member_id,
+        display_name,
+        &digest,
+    )
+    .await
     {
         let _ = write_event(
             &mut output,
@@ -132,6 +145,7 @@ async fn serve_session(
     state: &AppState,
     member_id: Uuid,
     display_name: String,
+    digest: &crate::secret::Digest,
 ) -> Result<()> {
     let voice = state.voice.as_ref().expect("upgrade requires voice media");
     let first = time::timeout(JOIN_TIMEOUT, read_request(input))
@@ -189,7 +203,7 @@ async fn serve_session(
     tokio::select! {
         biased;
         _ = participation.archived.cancelled() => Err(End::Message(ARCHIVED)),
-        access = monitor_access(&state.store, member_id, channel_id, revision, &participation) => access,
+        access = monitor_access(&state.store, member_id, channel_id, revision, &participation, digest) => access,
         _ = participation.source.stopped.cancelled() => Err(End::Message("This membership joined another voice session.")),
         request = read_answers(input, answer_tx, &awaiting_answer, &participation) => request,
         media = monitor_media(uplink, &participation) => media,
@@ -228,11 +242,23 @@ async fn monitor_access(
     channel_id: Uuid,
     revision: i64,
     participation: &Participation<'_>,
+    digest: &crate::secret::Digest,
 ) -> Result<()> {
     let mut poll = time::interval_at(Instant::now() + ACCESS_POLL, ACCESS_POLL);
     poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         poll.tick().await;
+        match time::timeout(ACCESS_TIMEOUT, store.credential_member(digest)).await {
+            Ok(Ok(crate::store::MembershipAccess::Active(id))) if id == member_id => {}
+            Ok(Ok(crate::store::MembershipAccess::Active(_)))
+            | Ok(Ok(crate::store::MembershipAccess::Unknown)) => {
+                return Err(End::Message("Your session has ended. Sign in again."));
+            }
+            Ok(Ok(crate::store::MembershipAccess::Removed)) => {
+                return Err(End::Message(REMOVED));
+            }
+            _ => return Err(End::Message(UNAVAILABLE)),
+        }
         let access = check_access(store, member_id, channel_id).await?;
         match access {
             VoiceAccess::Active(current) if current == revision => {}

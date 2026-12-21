@@ -3,7 +3,9 @@ use std::time::Duration;
 use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
-use voice_protocol::{ErrorResponse, Home, JoinRequest, SignInRequest, UpgradeRequest};
+use voice_protocol::{
+    ErrorResponse, Home, JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest,
+};
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
@@ -93,6 +95,7 @@ pub enum ApiError {
     MembershipUnknown,
     MembershipLost,
     AccountAlreadyUpgraded,
+    InvalidPasswordReset,
     UnexpectedResponse,
 }
 
@@ -123,6 +126,9 @@ impl ApiError {
             }
             Self::AccountAlreadyUpgraded => {
                 "This membership already has a username. Sign in with it instead."
+            }
+            Self::InvalidPasswordReset => {
+                "That reset token is invalid, expired, already used, or for a different account. Ask an administrator for a new token."
             }
             Self::MembershipLost => {
                 "The host removed this membership. Ask for a new invite to join again."
@@ -182,6 +188,22 @@ impl Api {
         let response = self
             .0
             .post(origin.endpoint("/v1/signin"))
+            .bearer_auth(token)
+            .json(request)
+            .send()
+            .await;
+        Self::read(response, StatusCode::OK).await
+    }
+
+    pub async fn reset_password(
+        &self,
+        origin: &Origin,
+        token: &str,
+        request: &ResetPasswordRequest,
+    ) -> Result<Home, ApiError> {
+        let response = self
+            .0
+            .post(origin.endpoint("/v1/password-reset"))
             .bearer_auth(token)
             .json(request)
             .send()
@@ -254,6 +276,9 @@ impl Api {
             }
             (StatusCode::OK, StatusCode::CONFLICT) if message.contains("username") => {
                 ApiError::UsernameTaken
+            }
+            (StatusCode::OK, StatusCode::UNAUTHORIZED) if message.contains("reset token") => {
+                ApiError::InvalidPasswordReset
             }
             (StatusCode::OK, StatusCode::UNAUTHORIZED) => ApiError::MembershipUnknown,
             (StatusCode::OK, StatusCode::GONE) => ApiError::MembershipLost,

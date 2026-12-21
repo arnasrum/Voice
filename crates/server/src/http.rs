@@ -17,12 +17,17 @@ use axum::{
 use caseless::Caseless;
 use tokio::{net::TcpListener, sync::broadcast};
 use unicode_normalization::UnicodeNormalization;
-use voice_protocol::{ErrorResponse, Home, JoinRequest, SignInRequest, UpgradeRequest};
+use voice_protocol::{
+    ErrorResponse, Home, JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest,
+};
 
 use crate::{
     name::{self, NameError},
     secret::{Digest, provided_digest},
-    store::{DatabaseError, HomeContents, MembershipAccess, SignupError, Store, UpgradeOutcome},
+    store::{
+        DatabaseError, HomeContents, MembershipAccess, ResetOutcome, SignupError, Store,
+        UpgradeOutcome,
+    },
 };
 
 const MAX_JOIN_BODY: usize = 4096;
@@ -97,6 +102,10 @@ pub(crate) async fn serve(
         .route(
             "/v1/account/upgrade",
             post(upgrade_account).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
+        .route(
+            "/v1/password-reset",
+            post(reset_password).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route("/v1/home", get(home))
         .route("/v1/text", get(text::upgrade))
@@ -295,7 +304,7 @@ async fn signin(
     let token_digest = bearer_digest(&headers).ok_or(INVALID)?;
     let bound = state
         .store
-        .create_session(&token_digest, membership_id)
+        .create_session(&token_digest, membership_id, stored_hash.as_deref())
         .await
         .map_err(|error| ApiError::database("create a session", error))?;
     if !bound {
@@ -416,6 +425,66 @@ async fn upgrade_account(
         [(header::CACHE_CONTROL, "no-store")],
         Json(state.home(contents)),
     ))
+}
+
+async fn reset_password(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    request: Result<Json<ResetPasswordRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    const INVALID: ApiError = ApiError(
+        StatusCode::UNAUTHORIZED,
+        "Invalid username, reset token, or password.",
+    );
+    let Ok(Json(request)) = request else {
+        return Err(INVALID);
+    };
+    let Some(session_token) = bearer_digest(&headers) else {
+        return Err(INVALID);
+    };
+    let Some(reset_digest) = provided_digest(request.reset_token.trim()) else {
+        return Err(INVALID);
+    };
+    if !valid_password(&request.password) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Use a password between 8 and 128 characters.",
+        ));
+    }
+    let username_key: String = request
+        .username
+        .trim()
+        .nfd()
+        .default_case_fold()
+        .nfc()
+        .collect();
+    let eligible = state
+        .store
+        .password_reset_account(&username_key, &reset_digest)
+        .await
+        .map_err(|error| ApiError::database("look up a reset token", error))?;
+    if eligible.is_none() {
+        return Err(INVALID);
+    }
+    let _permit = state
+        .hash_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::INTERNAL)?;
+    let password = request.password.clone();
+    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|_| ApiError::INTERNAL)??;
+    match state
+        .store
+        .reset_password(&username_key, &reset_digest, password_hash, &session_token)
+        .await
+        .map_err(|error| ApiError::database("reset a password", error))?
+    {
+        ResetOutcome::Reset(contents) => Ok(Json(state.home(contents))),
+        ResetOutcome::Invalid => Err(INVALID),
+    }
 }
 
 async fn home(

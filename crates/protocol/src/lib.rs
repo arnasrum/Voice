@@ -14,6 +14,13 @@ pub struct SignInRequest {
     pub password: String,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct ResetPasswordRequest {
+    pub username: String,
+    pub reset_token: String,
+    pub password: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Home {
     pub server_name: String,

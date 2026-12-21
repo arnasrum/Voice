@@ -10,7 +10,7 @@ mod worker;
 use std::{env, path::PathBuf, process::ExitCode, sync::mpsc::TryRecvError, time::Duration};
 
 use eframe::egui::{self, Color32, Context, Response, RichText, TextEdit, Ui};
-use voice_protocol::{JoinRequest, SignInRequest, UpgradeRequest};
+use voice_protocol::{JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest};
 
 use crate::{
     api::{ApiError, ORIGIN_ERROR, Origin},
@@ -538,6 +538,25 @@ impl Desktop {
                     worker::JoinFailure::Api(ApiError::InvalidInput | ApiError::InviteUnusable) => {
                         Field::Invite
                     }
+                    _ => Field::Submit,
+                };
+                self.form.show_error(error.message(), focus);
+            }
+            Reply::ResetPasswordFailed {
+                username,
+                reset_token,
+                password,
+                error,
+            } => {
+                self.joining = false;
+                self.form.mode = JoinMode::ResetPassword;
+                self.form.username = username;
+                self.form.reset_token = reset_token;
+                self.form.password = password;
+                let focus = match error {
+                    worker::ResetPasswordFailure::InvalidToken => Field::ResetToken,
+                    worker::ResetPasswordFailure::Api(ApiError::InvalidPassword) => Field::Password,
+                    worker::ResetPasswordFailure::Api(ApiError::InvalidUsername) => Field::Username,
                     _ => Field::Submit,
                 };
                 self.form.show_error(error.message(), focus);
@@ -1577,6 +1596,7 @@ enum JoinMode {
     #[default]
     Join,
     SignIn,
+    ResetPassword,
 }
 
 #[derive(Clone, Copy)]
@@ -1598,6 +1618,7 @@ enum Field {
     Invite,
     DisplayName,
     Username,
+    ResetToken,
     Password,
     Submit,
 }
@@ -1609,6 +1630,7 @@ struct JoinForm {
     invite: String,
     display_name: String,
     username: String,
+    reset_token: String,
     password: String,
     error: Option<&'static str>,
     focus: Option<Field>,
@@ -1617,15 +1639,25 @@ struct JoinForm {
 impl JoinForm {
     fn ui(&mut self, ui: &mut Ui) -> Option<Command> {
         let joining = self.mode == JoinMode::Join;
-        ui.heading(if joining { "Join a server" } else { "Sign in" });
-        ui.label(if joining {
-            "Use the server address and invite code from your host."
-        } else {
-            "Use your username and password for this server."
+        let resetting = self.mode == JoinMode::ResetPassword;
+        ui.heading(match self.mode {
+            JoinMode::Join => "Join a server",
+            JoinMode::SignIn => "Sign in",
+            JoinMode::ResetPassword => "Reset password",
+        });
+        ui.label(match self.mode {
+            JoinMode::Join => "Use the server address and invite code from your host.",
+            JoinMode::SignIn => "Use your username and password for this server.",
+            JoinMode::ResetPassword => {
+                "Use your username, reset token from your administrator, and a new password."
+            }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.selectable_label(!joining, "Sign in").clicked() {
+            if ui
+                .selectable_label(!joining && !resetting, "Sign in")
+                .clicked()
+            {
                 self.mode = JoinMode::SignIn;
                 self.error = None;
             }
@@ -1634,6 +1666,10 @@ impl JoinForm {
                 .clicked()
             {
                 self.mode = JoinMode::Join;
+                self.error = None;
+            }
+            if ui.selectable_label(resetting, "Reset password").clicked() {
+                self.mode = JoinMode::ResetPassword;
                 self.error = None;
             }
         });
@@ -1658,16 +1694,31 @@ impl JoinForm {
             )
         });
         let username = field(ui, "Username", TextEdit::singleline(&mut self.username));
+        let reset_token = resetting.then(|| {
+            field(
+                ui,
+                "Reset token",
+                TextEdit::singleline(&mut self.reset_token).password(true),
+            )
+        });
         let password = field(
             ui,
-            "Password",
+            if resetting {
+                "New password"
+            } else {
+                "Password"
+            },
             TextEdit::singleline(&mut self.password).password(true),
         );
         ui.add_space(8.0);
         if let Some(error) = self.error {
             warning(ui, error);
         }
-        let submit = ui.button(if joining { "Join server" } else { "Sign in" });
+        let submit = ui.button(match self.mode {
+            JoinMode::Join => "Join server",
+            JoinMode::SignIn => "Sign in",
+            JoinMode::ResetPassword => "Reset password",
+        });
         if let Some(focus) = self.focus.take() {
             match focus {
                 Field::Origin => origin.request_focus(),
@@ -1682,6 +1733,11 @@ impl JoinForm {
                     }
                 }
                 Field::Username => username.request_focus(),
+                Field::ResetToken => {
+                    if let Some(reset_token) = &reset_token {
+                        reset_token.request_focus();
+                    }
+                }
                 Field::Password => password.request_focus(),
                 Field::Submit => submit.request_focus(),
             }
@@ -1692,6 +1748,7 @@ impl JoinForm {
                 || username.lost_focus()
                 || password.lost_focus()
                 || invite.as_ref().is_some_and(|field| field.lost_focus())
+                || reset_token.as_ref().is_some_and(|field| field.lost_focus())
                 || display_name
                     .as_ref()
                     .is_some_and(|field| field.lost_focus()));
@@ -1703,6 +1760,35 @@ impl JoinForm {
             self.show_error(ORIGIN_ERROR, Field::Origin);
             return None;
         };
+        if self.mode == JoinMode::ResetPassword {
+            if self.username.trim().is_empty() {
+                self.show_error("Enter a username.", Field::Username);
+                return None;
+            }
+            if self.reset_token.trim().is_empty() {
+                self.show_error(
+                    "Enter the reset token from your administrator.",
+                    Field::ResetToken,
+                );
+                return None;
+            }
+            if !(8..=128).contains(&self.password.chars().count()) {
+                self.show_error(
+                    "Use a password between 8 and 128 characters.",
+                    Field::Password,
+                );
+                return None;
+            }
+            let reset_token = std::mem::take(&mut self.reset_token);
+            return Some(Command::ResetPassword(
+                origin,
+                ResetPasswordRequest {
+                    username: self.username.trim().to_owned(),
+                    reset_token: reset_token.trim().to_owned(),
+                    password: std::mem::take(&mut self.password),
+                },
+            ));
+        }
         if self.mode == JoinMode::SignIn {
             if self.username.trim().is_empty() {
                 self.show_error("Enter a username.", Field::Username);
