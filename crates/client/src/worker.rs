@@ -7,13 +7,17 @@ use std::{
         mpsc::{self, Receiver},
     },
     thread,
+    time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use eframe::egui::Context;
 use tokio::{
     runtime,
-    sync::mpsc::{UnboundedSender, unbounded_channel},
+    sync::{
+        mpsc::{UnboundedSender, unbounded_channel},
+        oneshot,
+    },
     task::{AbortHandle, JoinSet},
 };
 use uuid::Uuid;
@@ -131,11 +135,11 @@ impl Worker {
                             result = state.network.join_next_with_id(), if !state.network.is_empty() => {
                                 let Some(Ok((id, result))) = result else { continue };
                                 match result {
-                                    NetworkReply::Home { origin, result } => {
+                                    NetworkReply::Home { origin, delay, result } => {
                                         // Aborting an already completed request does not discard its result.
-                                        if state.homes.get(&origin).is_some_and(|task| task.id() == id) {
+                                        if state.homes.get(&origin).is_some_and(|task| task.abort.id() == id) {
                                             state.homes.remove(&origin);
-                                            state.home_result(origin, result);
+                                            state.home_result(origin, delay, result);
                                         }
                                     }
                                     NetworkReply::Join { origin, request, result } => {
@@ -176,9 +180,18 @@ enum JoinAttempt {
     Posting(Origin),
 }
 
+const INITIAL_HOME_RETRY: Duration = Duration::from_secs(1);
+const MAX_HOME_RETRY: Duration = Duration::from_secs(15);
+
+struct HomeTask {
+    abort: AbortHandle,
+    wake: Option<oneshot::Sender<()>>,
+}
+
 enum NetworkReply {
     Home {
         origin: Origin,
+        delay: Duration,
         result: Result<Home, ApiError>,
     },
     Join {
@@ -199,7 +212,7 @@ struct State {
     api: Option<Arc<Api>>,
     memberships: Vec<SavedMembership>,
     network: JoinSet<NetworkReply>,
-    homes: HashMap<Origin, AbortHandle>,
+    homes: HashMap<Origin, HomeTask>,
     join: Option<JoinAttempt>,
     text: HashMap<Arc<Origin>, text::Session>,
     text_events: UnboundedSender<text::Event>,
@@ -267,26 +280,44 @@ impl State {
     }
 
     fn fetch_home(&mut self, origin: Origin) {
-        if self.homes.contains_key(&origin)
-            || matches!(&self.join, Some(JoinAttempt::Posting(posting)) if *posting == origin)
-        {
-            return;
+        if let Some(task) = self.homes.get_mut(&origin) {
+            if let Some(wake) = task.wake.take() {
+                let _ = wake.send(());
+            }
+        } else if !matches!(&self.join, Some(JoinAttempt::Posting(posting)) if *posting == origin) {
+            self.start_home(origin, Duration::ZERO);
         }
+    }
+
+    fn start_home(&mut self, origin: Origin, delay: Duration) {
         let Some(saved) = self.membership(&origin).cloned() else {
             return;
         };
-        let api = match self.api() {
-            Ok(api) => api,
-            Err(error) => return self.home_result(origin, Err(error)),
+        let api = self.api();
+        let (wake, waiting) = if delay.is_zero() {
+            (None, None)
+        } else {
+            let (wake, waiting) = oneshot::channel();
+            (Some(wake), Some(waiting))
         };
-        let task = self.network.spawn(async move {
-            let result = api.home(&saved.origin, &saved.token).await;
+        let abort = self.network.spawn(async move {
+            if let Some(waiting) = waiting {
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    _ = waiting => {}
+                }
+            }
+            let result = match api {
+                Ok(api) => api.home(&saved.origin, &saved.token).await,
+                Err(error) => Err(error),
+            };
             NetworkReply::Home {
                 origin: saved.origin,
+                delay,
                 result,
             }
         });
-        self.homes.insert(origin, task);
+        self.homes.insert(origin, HomeTask { abort, wake });
     }
 
     fn join(&mut self, origin: Origin, request: JoinRequest) {
@@ -359,7 +390,7 @@ impl State {
         });
     }
 
-    fn home_result(&mut self, origin: Origin, result: Result<Home, ApiError>) {
+    fn home_result(&mut self, origin: Origin, delay: Duration, result: Result<Home, ApiError>) {
         let invite = self.take_checked_invite(&origin);
         match result {
             Ok(home) => {
@@ -394,12 +425,14 @@ impl State {
                     });
                 }
                 if !self.text.contains_key(&origin) {
-                    // A pending credential may already have been admitted. Keep it
-                    // reachable for a retry until the host can confirm otherwise.
+                    // A pending credential may already have been admitted. Keep
+                    // checking until the host can confirm either way.
                     self.reply(Reply::HomeLoaded {
-                        origin,
+                        origin: origin.clone(),
                         result: Err(error),
                     });
+                    let retry = (delay * 2).clamp(INITIAL_HOME_RETRY, MAX_HOME_RETRY);
+                    self.start_home(origin, retry);
                 }
             }
         }
@@ -475,7 +508,7 @@ impl State {
 
     fn live_membership_failed(&mut self, origin: Origin, failure: MembershipFailure) {
         if let Some(task) = self.homes.remove(&origin) {
-            task.abort();
+            task.abort.abort();
         }
         self.membership_failed(&origin, failure);
         match failure {
@@ -520,12 +553,10 @@ impl State {
                     .expect("rejected credential is saved");
                 let saved = self.memberships.remove(index);
                 let cleared = self.profile.save(&self.memberships).is_ok();
-                if saved.joined {
-                    self.reply(Reply::MembershipLost {
-                        origin: saved.origin,
-                        cleared,
-                    });
-                }
+                self.reply(Reply::MembershipLost {
+                    origin: saved.origin,
+                    cleared,
+                });
             }
         }
     }

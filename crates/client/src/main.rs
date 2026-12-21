@@ -102,7 +102,15 @@ impl Server {
     fn label(&self) -> std::borrow::Cow<'_, str> {
         let address = self.origin.as_str().trim_end_matches('/');
         match &self.state {
-            ServerState::Home { chat, .. } => format!("{} · {address}", chat.server_name()).into(),
+            ServerState::Home { chat, .. } => {
+                let status = if chat.is_text_offline() {
+                    " · Text offline"
+                } else {
+                    ""
+                };
+                format!("{} · {address}{status}", chat.server_name()).into()
+            }
+            ServerState::Unavailable(_) => format!("{address} · Offline").into(),
             _ => address.into(),
         }
     }
@@ -393,10 +401,10 @@ impl Desktop {
                 }
             }
             ServerState::Unavailable(error) => {
-                ui.heading("Could not load your membership");
-                warning(ui, error.message());
-                if ui.button("Retry").clicked() {
-                    *state = ServerState::Loading;
+                ui.heading("Server unavailable");
+                warning(ui, "Reconnecting automatically");
+                ui.label(error.message());
+                if ui.button("Retry now").clicked() {
                     return Some(Command::FetchHome(origin.clone()));
                 }
             }

@@ -269,6 +269,10 @@ impl Chat {
         &self.home.server_name
     }
 
+    pub fn is_text_offline(&self) -> bool {
+        matches!(self.connection, Connection::Offline(_))
+    }
+
     pub fn channel_name(&self, id: &str) -> Option<&str> {
         self.home
             .channels
@@ -341,7 +345,6 @@ impl Chat {
                 ui.horizontal_wrapped(|ui| {
                     warning(ui, "Text disconnected — reconnecting automatically");
                     if ui.button("Reconnect now").clicked() {
-                        self.connection = Connection::Connecting;
                         send(text::Command::Reconnect);
                     }
                 });

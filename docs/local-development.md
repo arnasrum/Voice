@@ -12,7 +12,7 @@ docker compose -f compose.dev.yaml exec -T server voice-server invite create
 
 In the desktop client, enter `https://localhost:8443`, the invite's `code`, and a display name. Select a text channel to test messaging, or join a voice channel and unmute to speak. The stack includes PostgreSQL and Caddy; it needs no `.env`, domain, or public certificate. HTTPS (TCP 8443) and voice (UDP 8444) are bound to loopback only. The launcher trusts Caddy's development CA for the client process only and uses `.dev/client` instead of your regular profile.
 
-To join another server from this client, choose **Add server** and enter that server’s address and invite. Use the server list to switch chats. The client keeps both memberships; switching chats does not move an active voice call.
+To join another server from this client, choose **Add server** and enter that server’s address and invite. Use the server list to switch chats. The client keeps both memberships; switching chats does not move an active voice call. If a server goes offline, the client marks it in the server list and reconnects text automatically. If a voice session drops, join it again when the server returns; it starts muted.
 
 For a second client, create another invite with the command above, then open a separate profile:
 
