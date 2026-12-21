@@ -1,5 +1,7 @@
 # Run a Voice server
 
+To test on your own machine without a public hostname, use the [local development setup](local-development.md).
+
 ## Prepare a Linux VPS
 
 - Install Docker with the Compose plugin.
