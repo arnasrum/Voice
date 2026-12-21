@@ -103,6 +103,7 @@ struct Desktop {
     mic_error: Option<String>,
     speaker_test: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
     speaker_error: Option<String>,
+    settings_tab: SettingsTab,
     form: JoinForm,
     voice: VoiceBar,
     navigation: NavigationState,
@@ -214,6 +215,13 @@ enum Screen {
     WorkerStopped,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsTab {
+    Account,
+    #[default]
+    Audio,
+}
+
 struct Server {
     origin: Origin,
     state: ServerState,
@@ -247,6 +255,69 @@ impl Server {
     fn address(&self) -> &str {
         self.origin.as_str().trim_end_matches('/')
     }
+}
+
+fn centered_tile(
+    ui: &mut Ui,
+    caption: egui::WidgetText,
+    height: f32,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let visuals = ui.style().interact(&response);
+    let (fill, stroke) = if selected {
+        (
+            ui.visuals().selection.bg_fill,
+            ui.visuals().selection.stroke,
+        )
+    } else {
+        (visuals.bg_fill, visuals.bg_stroke)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(8),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    if response.has_focus() {
+        painter.rect(
+            rect.expand(1.0),
+            egui::CornerRadius::same(8),
+            egui::Color32::TRANSPARENT,
+            egui::Stroke::new(1.5_f32, ACCENT),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let galley = caption.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        rect.width(),
+        egui::TextStyle::Button,
+    );
+    let width = galley
+        .rows
+        .iter()
+        .map(|row| row.rect.width())
+        .fold(0.0_f32, f32::max);
+    let pos = egui::pos2(
+        rect.center().x - width * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(pos, galley, visuals.text_color());
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
 }
 
 fn device_picker(
@@ -324,6 +395,7 @@ impl Desktop {
             mic_error: None,
             speaker_test: None,
             speaker_error: None,
+            settings_tab: SettingsTab::default(),
             form: JoinForm::default(),
             voice: VoiceBar::default(),
             navigation: NavigationState::default(),
@@ -512,15 +584,27 @@ impl Desktop {
             .navigation
             .take_focus(NavFocus::Selection(Chooser::Servers));
         if rail {
-            ui.label(RichText::new("V").strong().color(ACCENT).size(18.0));
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("V").strong().color(ACCENT).size(18.0));
+            });
             ui.add_space(4.0);
         }
+        let mut plus_job = egui::text::LayoutJob::default();
+        plus_job.append(
+            "+",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(18.0),
+                ..Default::default()
+            },
+        );
         let add = if rail {
-            ui.add_enabled(
+            centered_tile(
+                ui,
+                egui::WidgetText::from(plus_job),
+                44.0,
+                false,
                 !self.show_join,
-                egui::Button::new(RichText::new("+").size(18.0))
-                    .wrap()
-                    .min_size(egui::vec2(ui.available_width(), 44.0)),
             )
             .on_hover_text("Add server")
         } else {
@@ -540,22 +624,15 @@ impl Desktop {
             }
             return true;
         }
-        if rail
-            && ui
-                .add_enabled(
-                    !self.show_join,
-                    egui::Button::new(RichText::new("Audio").size(9.0))
-                        .min_size(egui::vec2(ui.available_width(), 0.0)),
-                )
-                .on_hover_text("Audio settings")
-                .clicked()
-        {
-            self.toggle_settings();
-        }
         ui.separator();
         let clicked = egui::ScrollArea::vertical()
             .id_salt("server-list")
             .auto_shrink([false, false])
+            .max_height(if rail {
+                (ui.available_height() - 44.0).max(0.0)
+            } else {
+                f32::INFINITY
+            })
             .show(ui, |ui| {
                 let mut clicked = None;
                 for (index, server) in self.servers.iter().enumerate() {
@@ -605,15 +682,15 @@ impl Desktop {
                     };
                     let response = ui
                         .push_id(&server.origin, |ui| {
-                            ui.add(
-                                egui::Button::new(caption)
-                                    .selected(selected)
-                                    .wrap()
-                                    .min_size(egui::vec2(
-                                        ui.available_width(),
-                                        if rail { 44.0 } else { 0.0 },
-                                    )),
-                            )
+                            if rail {
+                                centered_tile(ui, caption, 44.0, selected, true)
+                            } else {
+                                ui.add(
+                                    egui::Button::new(caption)
+                                        .selected(selected)
+                                        .min_size(egui::vec2(ui.available_width(), 0.0)),
+                                )
+                            }
                         })
                         .inner;
                     if focus && index == self.selected.unwrap_or(0) {
@@ -646,6 +723,32 @@ impl Desktop {
             self.selected = Some(index);
             self.show_join = false;
             return true;
+        }
+        if rail {
+            let button = match chat::lucide_texture(
+                ui.ctx(),
+                "settings",
+                include_bytes!("../assets/settings.png"),
+            ) {
+                Some(texture) => egui::Button::image(
+                    egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
+                        .fit_to_exact_size(egui::vec2(20.0, 20.0)),
+                )
+                .image_tint_follows_text_color(true),
+                None => egui::Button::new("Settings"),
+            };
+            let response = ui
+                .vertical_centered(|ui| {
+                    ui.add_enabled(
+                        !self.show_join,
+                        button.min_size(egui::vec2(ui.available_width(), 36.0)),
+                    )
+                })
+                .inner
+                .on_hover_text("Settings");
+            if response.clicked() {
+                self.toggle_settings();
+            }
         }
         false
     }
@@ -852,6 +955,65 @@ impl Desktop {
     }
 
     fn settings_ui(&mut self, ui: &mut Ui) {
+        let width = ui.available_width().min(560.0);
+        let inset = ((ui.available_width() - width) * 0.5).max(0.0);
+        ui.horizontal_top(|ui| {
+            if inset > 0.0 {
+                ui.add_space(inset);
+            }
+            ui.vertical(|ui| {
+                ui.set_max_width(width);
+                ui.heading("Settings");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(self.settings_tab == SettingsTab::Account, "Account")
+                        .clicked()
+                    {
+                        self.settings_tab = SettingsTab::Account;
+                    }
+                    if ui
+                        .selectable_label(self.settings_tab == SettingsTab::Audio, "Audio")
+                        .clicked()
+                    {
+                        self.settings_tab = SettingsTab::Audio;
+                    }
+                });
+                ui.separator();
+                match self.settings_tab {
+                    SettingsTab::Account => self.account_ui(ui),
+                    SettingsTab::Audio => self.audio_ui(ui),
+                }
+            });
+        });
+    }
+
+    fn account_ui(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if self.servers.is_empty() {
+                ui.label("No servers joined yet. Use + to join a server.");
+                return;
+            }
+            for (index, server) in self.servers.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.strong(server.name().unwrap_or_else(|| server.address()));
+                    if self.selected == Some(index) {
+                        ui.small("(current)");
+                    }
+                });
+                ui.small(server.address());
+                if let ServerState::Home { chat, .. } = &server.state {
+                    ui.small(format!("Display name: {}", chat.display_name()));
+                }
+                if let Some(status) = server.status() {
+                    ui.small(status);
+                }
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn audio_ui(&mut self, ui: &mut Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             let width = ui.available_width().min(560.0);
             let inset = ((ui.available_width() - width) * 0.5).max(0.0);
@@ -1061,6 +1223,7 @@ impl eframe::App for Desktop {
         }
         if self.voice.target().is_some()
             || !self.show_settings
+            || self.settings_tab != SettingsTab::Audio
             || !matches!(self.screen, Screen::Ready)
         {
             self.stop_mic_test();
@@ -1166,7 +1329,7 @@ impl eframe::App for Desktop {
                                 if self.can_browse_channels() {
                                     self.navigation.picker(ui, Chooser::Channels);
                                 }
-                                if ui.button("Audio settings").clicked() {
+                                if ui.button("Settings").clicked() {
                                     self.toggle_settings();
                                 }
                             });

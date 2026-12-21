@@ -192,26 +192,33 @@ fn avatar(ui: &mut Ui, member_id: &str, display_name: &str, size: f32) -> egui::
     response.on_hover_text(member_id.to_owned())
 }
 
-fn mic_off_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    static TEXTURE: std::sync::LazyLock<std::sync::Mutex<Option<egui::TextureHandle>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
-    let mut texture = TEXTURE.lock().unwrap();
-    if texture.is_none() {
-        *texture = image::load_from_memory(include_bytes!("../assets/mic-off.png"))
-            .ok()
-            .and_then(|image| {
-                let image = image.to_rgba8();
-                let size = [image.width() as usize, image.height() as usize];
-                let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-                Some(ctx.load_texture("mic-off", color, egui::TextureOptions::LINEAR))
-            });
+pub(crate) fn lucide_texture(
+    ctx: &egui::Context,
+    name: &'static str,
+    bytes: &'static [u8],
+) -> Option<egui::TextureHandle> {
+    static TEXTURES: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<&'static str, egui::TextureHandle>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut textures = TEXTURES.lock().unwrap();
+    if !textures.contains_key(name) {
+        let image = image::load_from_memory(bytes).ok()?;
+        let image = image.to_rgba8();
+        let size = [image.width() as usize, image.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+        textures.insert(
+            name,
+            ctx.load_texture(name, color, egui::TextureOptions::LINEAR),
+        );
     }
-    texture.clone()
+    textures.get(name).cloned()
 }
 
 fn mute_icon(ui: &mut Ui, size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    if let Some(texture) = mic_off_texture(ui.ctx()) {
+    if let Some(texture) =
+        lucide_texture(ui.ctx(), "mic-off", include_bytes!("../assets/mic-off.png"))
+    {
         ui.painter().image(
             texture.id(),
             rect,
@@ -445,6 +452,10 @@ impl Chat {
 
     pub fn server_name(&self) -> &str {
         &self.home.server_name
+    }
+
+    pub fn display_name(&self) -> &str {
+        &self.home.membership.display_name
     }
 
     pub fn is_text_offline(&self) -> bool {

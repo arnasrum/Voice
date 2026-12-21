@@ -1,4 +1,4 @@
-Lucide "mic-off" icon (mic-off.png), from lucide-static v1.94.0.
+Lucide icons "mic-off" (mic-off.png) and "settings" (settings.png), from lucide-static v1.94.0.
 
 ISC License
 
