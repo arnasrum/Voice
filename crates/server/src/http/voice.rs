@@ -22,7 +22,7 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
 };
 use tokio::{
-    sync::mpsc,
+    sync::{broadcast, mpsc},
     time::{self, Instant, MissedTickBehavior},
 };
 use uuid::Uuid;
@@ -66,14 +66,17 @@ enum End {
 
 pub(super) struct VoiceState {
     media: Media,
-    rooms: Rooms,
+    pub(super) rooms: Rooms,
 }
 
 impl VoiceState {
-    pub(super) async fn start(settings: MediaSettings) -> anyhow::Result<Self> {
+    pub(super) async fn start(
+        settings: MediaSettings,
+        presence: broadcast::Sender<()>,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             media: Media::listen(settings).await?,
-            rooms: Rooms::default(),
+            rooms: Rooms::new(presence),
         })
     }
 }
@@ -84,7 +87,7 @@ pub(super) async fn upgrade(
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     let digest = bearer_digest(&headers).ok_or(ApiError::UNAUTHORIZED)?;
-    let (member_id, _) = ApiError::require_membership(
+    let (member_id, display_name) = ApiError::require_membership(
         time::timeout(ACCESS_TIMEOUT, state.store.authenticate(&digest))
             .await
             .map_err(|_| ApiError::INTERNAL)?
@@ -104,13 +107,13 @@ pub(super) async fn upgrade(
         .max_frame_size(MAX_SIGNAL_BYTES)
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_SIGNAL_BYTES + 1024)
-        .on_upgrade(move |socket| session(socket, state, member_id)))
+        .on_upgrade(move |socket| session(socket, state, member_id, display_name)))
 }
 
-async fn session(socket: WebSocket, state: Arc<AppState>, member_id: Uuid) {
+async fn session(socket: WebSocket, state: Arc<AppState>, member_id: Uuid, display_name: String) {
     let (mut output, mut input) = socket.split();
     if let Err(End::Message(message)) =
-        serve_session(&mut input, &mut output, &state, member_id).await
+        serve_session(&mut input, &mut output, &state, member_id, display_name).await
     {
         let _ = write_event(
             &mut output,
@@ -128,6 +131,7 @@ async fn serve_session(
     output: &mut Output,
     state: &AppState,
     member_id: Uuid,
+    display_name: String,
 ) -> Result<()> {
     let voice = state.voice.as_ref().expect("upgrade requires voice media");
     let first = time::timeout(JOIN_TIMEOUT, read_request(input))
@@ -137,7 +141,7 @@ async fn serve_session(
         VoiceRequest::Join { channel_id } => Uuid::parse_str(&channel_id)
             .map_err(|_| End::Message("The voice channel ID is invalid."))?,
         VoiceRequest::Leave => return Ok(()),
-        VoiceRequest::Answer { .. } => {
+        VoiceRequest::Answer { .. } | VoiceRequest::SetMuted { .. } => {
             return Err(End::Message(
                 "Join a voice channel to start a voice session.",
             ));
@@ -154,7 +158,9 @@ async fn serve_session(
         state
             .store
             .admit_voice(member_id, channel_id, revision, || {
-                voice.rooms.join(member_id, (channel_id, revision))
+                voice
+                    .rooms
+                    .join(member_id, display_name.clone(), (channel_id, revision))
             }),
     )
     .await
@@ -183,7 +189,7 @@ async fn serve_session(
         _ = participation.archived.cancelled() => Err(End::Message(ARCHIVED)),
         access = monitor_access(&state.store, member_id, channel_id, revision, &participation) => access,
         _ = participation.source.stopped.cancelled() => Err(End::Message("This membership joined another voice session.")),
-        request = read_answers(input, answer_tx, &awaiting_answer) => request,
+        request = read_answers(input, answer_tx, &awaiting_answer, &participation) => request,
         media = monitor_media(uplink, &participation) => media,
         result = signaling.run(&peer, &participation) => result,
     }
@@ -286,10 +292,12 @@ async fn read_answers(
     input: &mut Input,
     answers: mpsc::Sender<String>,
     awaiting_answer: &AtomicBool,
+    participation: &Participation<'_>,
 ) -> Result<()> {
     loop {
         match read_request(input).await? {
             VoiceRequest::Leave => return Ok(()),
+            VoiceRequest::SetMuted { muted } => participation.set_muted(muted),
             VoiceRequest::Answer { sdp } if awaiting_answer.swap(false, Ordering::Relaxed) => {
                 answers
                     .try_send(sdp)

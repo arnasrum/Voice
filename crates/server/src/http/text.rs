@@ -28,13 +28,15 @@ const LIVE_BUFFER: usize = 256;
 pub(super) struct TextState {
     retention_days: Option<i32>,
     live: broadcast::Sender<LiveEvent>,
+    presence: broadcast::Sender<()>,
 }
 
 impl TextState {
-    pub(super) fn new(retention_days: Option<i32>) -> Self {
+    pub(super) fn new(retention_days: Option<i32>, presence: broadcast::Sender<()>) -> Self {
         Self {
             retention_days,
             live: broadcast::channel(LIVE_BUFFER).0,
+            presence,
         }
     }
 }
@@ -142,9 +144,16 @@ async fn session_events(
     member_id: Uuid,
 ) -> Result<(), SessionEnd> {
     let mut live = state.text.live.subscribe();
+    let mut presence = state.text.presence.subscribe();
     let mut selection = None;
     let mut published_channels = None;
     refresh_channels(socket, state, member_id, &mut published_channels).await?;
+    let rooms = state
+        .voice
+        .as_ref()
+        .map(|voice| voice.rooms.presence_snapshot())
+        .unwrap_or_default();
+    write_event(socket, &TextEvent::VoicePresence { rooms }).await?;
 
     let mut poll = time::interval(CHANNEL_POLL_INTERVAL);
     poll.reset();
@@ -183,6 +192,18 @@ async fn session_events(
                     };
                     write_event(socket, &event).await?;
                 }
+            }
+            changed = presence.recv() => {
+                // Recompute instead of forwarding the queued payload so writes never regress.
+                if matches!(changed, Err(broadcast::error::RecvError::Closed)) {
+                    return Ok(());
+                }
+                let rooms = state
+                    .voice
+                    .as_ref()
+                    .map(|voice| voice.rooms.presence_snapshot())
+                    .unwrap_or_default();
+                write_event(socket, &TextEvent::VoicePresence { rooms }).await?;
             }
         }
     }

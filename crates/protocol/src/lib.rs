@@ -96,7 +96,23 @@ pub enum TextEvent {
     Channels {
         channels: Vec<Channel>,
     },
+    VoicePresence {
+        rooms: Vec<VoiceRoomPresence>,
+    },
     MembershipRemoved,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceParticipant {
+    pub member_id: String,
+    pub display_name: String,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceRoomPresence {
+    pub channel_id: String,
+    pub participants: Vec<VoiceParticipant>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -104,6 +120,7 @@ pub enum TextEvent {
 pub enum VoiceRequest {
     Join { channel_id: String },
     Answer { sdp: String },
+    SetMuted { muted: bool },
     Leave,
 }
 

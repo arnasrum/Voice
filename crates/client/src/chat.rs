@@ -6,7 +6,9 @@ use std::{
 use eframe::egui::{self, Context, TextEdit, Ui};
 use time::OffsetDateTime;
 use uuid::Uuid;
-use voice_protocol::{Channel, ChannelKind, Home, TextEvent, TextMessage, TextRequest};
+use voice_protocol::{
+    Channel, ChannelKind, Home, TextEvent, TextMessage, TextRequest, VoiceParticipant,
+};
 
 use crate::{text, warning};
 
@@ -28,6 +30,7 @@ pub struct Chat {
     notice: Option<&'static str>,
     composer_focused: bool,
     focus_composer: bool,
+    voice_presence: Option<HashMap<String, Vec<VoiceParticipant>>>,
 }
 
 pub struct Navigation {
@@ -235,6 +238,7 @@ impl Chat {
             notice: None,
             composer_focused: false,
             focus_composer: false,
+            voice_presence: None,
         };
         chat.conversation = chat.first_channel().map(|channel| Conversation {
             channel_id: channel.id.clone(),
@@ -248,6 +252,7 @@ impl Chat {
             text::Update::Connected { epoch, channels } => {
                 self.connection = Connection::Online(epoch);
                 self.warning = None;
+                self.voice_presence = None;
                 self.set_channels(channels);
                 if let Some(conversation) = &mut self.conversation {
                     *conversation = Conversation {
@@ -261,6 +266,7 @@ impl Chat {
             }
             text::Update::Disconnected(message) => {
                 self.connection = Connection::Offline(message);
+                self.voice_presence = None;
                 self.expected.clear();
                 if let Some(conversation) = &mut self.conversation {
                     conversation.awaiting = None;
@@ -350,6 +356,14 @@ impl Chat {
                     if self.set_channels(channels) {
                         self.read(Page::Latest, send);
                     }
+                }
+                TextEvent::VoicePresence { rooms } => {
+                    self.voice_presence = Some(
+                        rooms
+                            .into_iter()
+                            .map(|room| (room.channel_id, room.participants))
+                            .collect(),
+                    );
                 }
                 TextEvent::MembershipRemoved => unreachable!("worker handles membership changes"),
             },
@@ -561,6 +575,9 @@ impl Chat {
         if channels.peek().is_none() {
             ui.label("None");
         }
+        if self.voice_presence.is_none() {
+            ui.small("Presence unavailable");
+        }
         let mut activated = None;
         for channel in channels {
             let already_joining_or_joined = active == Some(channel.id.as_str());
@@ -586,6 +603,27 @@ impl Chat {
                     id: channel.id.clone(),
                     name: channel.name.clone(),
                 });
+            }
+            if let Some(rosters) = &self.voice_presence {
+                match rosters.get(&channel.id) {
+                    Some(participants) if !participants.is_empty() => {
+                        for participant in participants {
+                            ui.horizontal(|ui| {
+                                ui.add_space(18.0);
+                                ui.small(&participant.display_name);
+                                if participant.muted {
+                                    ui.small("Muted");
+                                }
+                            });
+                        }
+                    }
+                    _ => {
+                        ui.horizontal(|ui| {
+                            ui.add_space(18.0);
+                            ui.small("Empty");
+                        });
+                    }
+                }
             }
         }
         activated

@@ -214,6 +214,7 @@ async fn run(
     let mut starting_audio = None;
     let mut active_audio = None;
     let end = {
+        let signaling_muted = muted.clone();
         let media = Media {
             track,
             sender,
@@ -224,7 +225,7 @@ async fn run(
         tokio::select! {
             biased;
             _ = &mut stop => End::Left,
-            end = signaling(&mut socket, &peer, &uplink, channel_id) => end,
+            end = signaling(&mut socket, &peer, &uplink, channel_id, signaling_muted) => end,
             end = media.run(updates, &mut starting_audio, &mut active_audio) => end,
         }
     };
@@ -314,8 +315,20 @@ async fn signaling(
     peer: &RTCPeerConnection,
     uplink: &RTCRtpTransceiver,
     channel_id: String,
+    mut muted: watch::Receiver<bool>,
 ) -> End {
     if let Err(end) = send(socket, VoiceRequest::Join { channel_id }).await {
+        return end;
+    }
+    let initial_muted = *muted.borrow();
+    if let Err(end) = send(
+        socket,
+        VoiceRequest::SetMuted {
+            muted: initial_muted,
+        },
+    )
+    .await
+    {
         return end;
     }
     let mut answered = false;
@@ -331,6 +344,15 @@ async fn signaling(
             _ = &mut idle => return End::unavailable(SIGNAL_STALLED),
             _ = heartbeat.tick() => {
                 if let Err(end) = write(socket, Message::Ping(Default::default())).await {
+                    return end;
+                }
+            }
+            changed = muted.changed() => {
+                if changed.is_err() {
+                    return End::unavailable(SIGNAL_CLOSED);
+                }
+                let muted_now = *muted.borrow();
+                if let Err(end) = send(socket, VoiceRequest::SetMuted { muted: muted_now }).await {
                     return end;
                 }
             }

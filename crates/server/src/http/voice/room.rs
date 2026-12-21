@@ -1,25 +1,32 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bytes::Bytes;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use voice_protocol::{VoiceParticipant, VoiceRoomPresence};
 
 // A restored channel is a new room: newly admitted members must never exchange RTP
 // with sessions still winding down from before the archive.
 type RoomKey = (Uuid, i64);
 
-#[derive(Default)]
-pub(super) struct Rooms(Mutex<Registry>);
+pub(crate) struct Rooms {
+    registry: Mutex<Registry>,
+    presence: broadcast::Sender<()>,
+}
 
 #[derive(Default)]
 struct Registry {
     generation: u64,
     members: HashMap<Uuid, (RoomKey, u64)>,
     rooms: HashMap<RoomKey, Room>,
+    names: HashMap<u64, String>,
 }
 
 struct Room {
@@ -32,6 +39,7 @@ pub(super) struct Source {
     pub(super) packets: broadcast::Sender<Bytes>,
     pub(super) ready: CancellationToken,
     pub(super) stopped: CancellationToken,
+    muted: AtomicBool,
 }
 
 pub(super) struct Participation<'a> {
@@ -45,15 +53,33 @@ pub(super) struct Participation<'a> {
 }
 
 impl Rooms {
-    pub(super) fn join(&self, member_id: Uuid, room: RoomKey) -> Participation<'_> {
-        let mut registry = self.0.lock().unwrap();
+    pub(super) fn new(presence: broadcast::Sender<()>) -> Self {
+        Self {
+            registry: Mutex::new(Registry::default()),
+            presence,
+        }
+    }
+
+    pub(crate) fn presence_snapshot(&self) -> Vec<VoiceRoomPresence> {
+        snapshot(&self.registry.lock().unwrap())
+    }
+
+    pub(super) fn join(
+        &self,
+        member_id: Uuid,
+        display_name: String,
+        room: RoomKey,
+    ) -> Participation<'_> {
+        let mut registry = self.registry.lock().unwrap();
         // An explicit join can move a membership without waiting for its old socket to close.
-        if let Some((room, id)) = registry.members.remove(&member_id) {
-            registry.remove(room, id);
+        let mut changed = false;
+        if let Some((previous_room, previous_id)) = registry.members.remove(&member_id) {
+            changed = registry.remove(previous_room, previous_id);
         }
         registry.generation += 1;
         let id = registry.generation;
         registry.members.insert(member_id, (room, id));
+        registry.names.insert(id, display_name);
         let current = registry.rooms.entry(room).or_insert_with(|| Room {
             archived: CancellationToken::new(),
             changes: watch::channel(()).0,
@@ -64,9 +90,10 @@ impl Rooms {
             packets: broadcast::channel(4).0,
             ready: CancellationToken::new(),
             stopped: current.archived.child_token(),
+            muted: AtomicBool::new(true),
         });
         current.sources.insert(id, Arc::clone(&source));
-        Participation {
+        let participation = Participation {
             rooms: self,
             member_id,
             room,
@@ -74,35 +101,95 @@ impl Rooms {
             source,
             archived: current.archived.clone(),
             changes: current.changes.subscribe(),
+        };
+        if changed {
+            publish(&self.presence);
         }
+        participation
     }
 }
 
+fn snapshot(registry: &Registry) -> Vec<VoiceRoomPresence> {
+    let mut rooms: Vec<VoiceRoomPresence> = registry
+        .rooms
+        .iter()
+        .filter_map(|((channel_id, _), room)| {
+            let mut participants: Vec<VoiceParticipant> = room
+                .sources
+                .iter()
+                .filter_map(|(id, source)| {
+                    if !source.ready.is_cancelled() || source.stopped.is_cancelled() {
+                        return None;
+                    }
+                    let member_id = registry
+                        .members
+                        .iter()
+                        .find(|(_, (_, session))| session == id)?
+                        .0;
+                    Some(VoiceParticipant {
+                        member_id: member_id.to_string(),
+                        display_name: registry.names.get(id)?.clone(),
+                        muted: source.muted.load(Ordering::Relaxed),
+                    })
+                })
+                .collect();
+            if participants.is_empty() {
+                return None;
+            }
+            participants.sort_by(|a, b| {
+                a.display_name
+                    .cmp(&b.display_name)
+                    .then(a.member_id.cmp(&b.member_id))
+            });
+            Some(VoiceRoomPresence {
+                channel_id: channel_id.to_string(),
+                participants,
+            })
+        })
+        .collect();
+    rooms.sort_by(|a, b| a.channel_id.cmp(&b.channel_id));
+    rooms
+}
+
+fn publish(presence: &broadcast::Sender<()>) {
+    let _ = presence.send(());
+}
+
 impl Registry {
-    fn remove(&mut self, room: RoomKey, id: u64) {
+    fn remove(&mut self, room: RoomKey, id: u64) -> bool {
+        self.names.remove(&id);
         let current = self.rooms.get_mut(&room).unwrap();
         let source = current.sources.remove(&id).unwrap();
+        let present = source.ready.is_cancelled();
         source.stopped.cancel();
         if current.sources.is_empty() {
             self.rooms.remove(&room);
         } else if source.ready.is_cancelled() {
             current.changes.send_replace(());
         }
+        present
     }
 }
 
 impl Participation<'_> {
     pub(super) fn activate(&self) {
-        let registry = self.rooms.0.lock().unwrap();
+        let registry = self.rooms.registry.lock().unwrap();
         if !self.source.stopped.is_cancelled() {
             self.source.ready.cancel();
             registry.rooms[&self.room].changes.send_replace(());
+            publish(&self.rooms.presence);
+        }
+    }
+
+    pub(super) fn set_muted(&self, muted: bool) {
+        if self.source.muted.swap(muted, Ordering::Relaxed) != muted {
+            publish(&self.rooms.presence);
         }
     }
 
     pub(super) fn new_sources(&self, known: impl Fn(u64) -> bool) -> Vec<(u64, Arc<Source>)> {
         self.rooms
-            .0
+            .registry
             .lock()
             .unwrap()
             .rooms
@@ -122,10 +209,85 @@ impl Participation<'_> {
 
 impl Drop for Participation<'_> {
     fn drop(&mut self) {
-        let mut registry = self.rooms.0.lock().unwrap();
+        let mut registry = self.rooms.registry.lock().unwrap();
         if registry.members.get(&self.member_id) == Some(&(self.room, self.id)) {
             registry.members.remove(&self.member_id);
-            registry.remove(self.room, self.id);
+            if registry.remove(self.room, self.id) {
+                publish(&self.rooms.presence);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names<'a>(rooms: &'a [VoiceRoomPresence]) -> Vec<Vec<(&'a str, bool)>> {
+        rooms
+            .iter()
+            .map(|room| {
+                room.participants
+                    .iter()
+                    .map(|p| (p.display_name.as_str(), p.muted))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn presence_shows_only_connected_members_with_mute_state() {
+        let (presence_tx, mut presence_rx) = broadcast::channel(8);
+        let rooms = Rooms::new(presence_tx);
+        let room = (Uuid::new_v4(), 1);
+        let ann_id = Uuid::new_v4();
+        let bob_id = Uuid::new_v4();
+        let ann = rooms.join(ann_id, "Ann".to_owned(), room);
+        let bob = rooms.join(bob_id, "Bob".to_owned(), room);
+
+        // Connecting members are not present yet.
+        assert!(rooms.presence_snapshot().is_empty());
+
+        ann.activate();
+        assert_eq!(names(&rooms.presence_snapshot()), vec![vec![("Ann", true)]]);
+
+        // Joining starts muted; an explicit unmute before connecting is kept.
+        bob.set_muted(false);
+        bob.activate();
+        assert_eq!(
+            names(&rooms.presence_snapshot()),
+            vec![vec![("Ann", true), ("Bob", false)]]
+        );
+
+        ann.set_muted(false);
+        assert_eq!(
+            names(&rooms.presence_snapshot()),
+            vec![vec![("Ann", false), ("Bob", false)]]
+        );
+
+        drop(bob);
+        assert_eq!(
+            names(&rooms.presence_snapshot()),
+            vec![vec![("Ann", false)]]
+        );
+
+        // Archiving cancels the room token (stopping everyone in it) before drop;
+        // present members still publish instead of leaving a stale roster.
+        while presence_rx.try_recv().is_ok() {}
+        let carol = rooms.join(Uuid::new_v4(), "Carol".to_owned(), room);
+        carol.activate();
+        while presence_rx.try_recv().is_ok() {}
+        carol.archived.cancel();
+        drop(carol);
+        assert_eq!(presence_rx.try_recv(), Ok(()));
+        assert!(rooms.presence_snapshot().is_empty());
+
+        // Moving rooms supersedes the old participation instead of duplicating it,
+        // and the new participation starts muted again.
+        let ann_new = rooms.join(ann_id, "Ann".to_owned(), (Uuid::new_v4(), 1));
+        assert!(rooms.presence_snapshot().is_empty());
+        ann_new.activate();
+        assert_eq!(names(&rooms.presence_snapshot()), vec![vec![("Ann", true)]]);
+        assert_ne!(rooms.presence_snapshot()[0].channel_id, room.0.to_string());
     }
 }

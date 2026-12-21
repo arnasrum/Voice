@@ -46,3 +46,7 @@ _Avoid_: Avatar, profile picture
 **Server theme**:
 The look a server serves for itself — its colors and related styling — applied by the client while that server is selected.
 _Avoid_: Skin, theme pack
+
+**Voice presence**:
+Who is in each voice room on a server and each participant's microphone mute state, visible to that server's members without joining. It is live state, not history.
+_Avoid_: Roster, online list

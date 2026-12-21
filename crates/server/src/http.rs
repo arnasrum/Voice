@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use caseless::Caseless;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::broadcast};
 use unicode_normalization::UnicodeNormalization;
 use voice_protocol::{ErrorResponse, Home, JoinRequest};
 
@@ -66,7 +66,8 @@ pub(crate) async fn serve(
         .listen_text()
         .await
         .context("Could not listen for committed text")?;
-    let voice = match async { voice::VoiceState::start(media?).await }.await {
+    let (presence, _) = broadcast::channel(64);
+    let voice = match async { voice::VoiceState::start(media?, presence.clone()).await }.await {
         Ok(state) => Some(state),
         Err(error) => {
             eprintln!("Voice media is unavailable: {error:#}");
@@ -76,7 +77,7 @@ pub(crate) async fn serve(
     let state = Arc::new(AppState {
         store,
         server_name,
-        text: text::TextState::new(retention_days),
+        text: text::TextState::new(retention_days, presence),
         voice,
     });
     let app = Router::new()
