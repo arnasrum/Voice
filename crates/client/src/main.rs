@@ -9,7 +9,7 @@ mod worker;
 
 use std::{env, path::PathBuf, process::ExitCode, sync::mpsc::TryRecvError};
 
-use eframe::egui::{self, Context, Response, TextEdit, Ui};
+use eframe::egui::{self, Color32, Context, Response, RichText, TextEdit, Ui};
 use voice_protocol::JoinRequest;
 
 use crate::{
@@ -19,6 +19,21 @@ use crate::{
     profile::{Profile, ProfileError},
     worker::{Command, ReadyServer, Reply, Worker},
 };
+
+const RAIL_WIDTH: f32 = 100.0;
+const CHANNEL_WIDTH: f32 = 230.0;
+const MIN_CONVERSATION_WIDTH: f32 = 430.0;
+const NAV_FILL: Color32 = Color32::from_rgb(21, 27, 42);
+const CALL_FILL: Color32 = Color32::from_rgb(22, 41, 38);
+const ACCENT: Color32 = Color32::from_rgb(174, 174, 255);
+
+fn is_wide(width: f32) -> bool {
+    width - 2.0 * f32::from(gutter(width)) >= RAIL_WIDTH + CHANNEL_WIDTH + MIN_CONVERSATION_WIDTH
+}
+
+fn gutter(width: f32) -> i8 {
+    (width * 0.028).clamp(12.0, 36.0).round() as i8
+}
 
 fn main() -> ExitCode {
     let directory = match profile_directory() {
@@ -30,7 +45,7 @@ fn main() -> ExitCode {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 520.0])
+            .with_inner_size([1100.0, 680.0])
             .with_min_inner_size([320.0, 390.0]),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -77,6 +92,95 @@ struct Desktop {
     joining: bool,
     form: JoinForm,
     voice: VoiceBar,
+    navigation: NavigationState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chooser {
+    Servers,
+    Channels,
+}
+
+impl Chooser {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Servers => "Servers",
+            Self::Channels => "Channels",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavFocus {
+    Opener(Chooser),
+    Selection(Chooser),
+}
+
+#[derive(Default)]
+struct NavigationState {
+    chooser: Option<Chooser>,
+    focus: Option<NavFocus>,
+}
+
+impl NavigationState {
+    fn take_focus(&mut self, target: NavFocus) -> bool {
+        if self.focus == Some(target) {
+            self.focus = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close(&mut self, wide: bool) {
+        if let Some(chooser) = self.chooser.take() {
+            self.focus = Some(if wide {
+                NavFocus::Selection(chooser)
+            } else {
+                NavFocus::Opener(chooser)
+            });
+        }
+    }
+
+    fn picker(&mut self, ui: &mut Ui, chooser: Chooser) {
+        let response =
+            ui.add(egui::Button::new(chooser.label()).selected(self.chooser == Some(chooser)));
+        if self.take_focus(NavFocus::Opener(chooser)) {
+            response.request_focus();
+        }
+        if response.clicked() {
+            if self.chooser == Some(chooser) {
+                self.close(false);
+            } else {
+                self.chooser = Some(chooser);
+                self.focus = Some(NavFocus::Selection(chooser));
+            }
+        }
+    }
+}
+
+fn layout_style(ctx: &Context) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = Color32::from_rgb(25, 31, 46);
+    style.visuals.window_fill = NAV_FILL;
+    style.visuals.extreme_bg_color = Color32::from_rgb(16, 21, 33);
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 44, 65);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(52, 64, 94);
+    style.visuals.selection.bg_fill = Color32::from_rgb(46, 57, 94);
+    style.visuals.selection.stroke.color = ACCENT;
+    style.visuals.widgets.active.fg_stroke.color = ACCENT;
+    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, egui::FontId::proportional(22.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+    ctx.set_style(style);
 }
 
 enum Screen {
@@ -99,20 +203,25 @@ enum ServerState {
 }
 
 impl Server {
-    fn label(&self) -> std::borrow::Cow<'_, str> {
-        let address = self.origin.as_str().trim_end_matches('/');
+    fn name(&self) -> Option<&str> {
         match &self.state {
-            ServerState::Home { chat, .. } => {
-                let status = if chat.is_text_offline() {
-                    " · Text offline"
-                } else {
-                    ""
-                };
-                format!("{} · {address}{status}", chat.server_name()).into()
-            }
-            ServerState::Unavailable(_) => format!("{address} · Offline").into(),
-            _ => address.into(),
+            ServerState::Home { chat, .. } => Some(chat.server_name()),
+            _ => None,
         }
+    }
+
+    fn status(&self) -> Option<&'static str> {
+        match &self.state {
+            ServerState::Home { chat, .. } if chat.is_text_offline() => Some("Text offline"),
+            ServerState::Unavailable(_) => Some("Offline"),
+            ServerState::MembershipLost { .. } => Some("Removed"),
+            ServerState::Loading => Some("Loading"),
+            _ => None,
+        }
+    }
+
+    fn address(&self) -> &str {
+        self.origin.as_str().trim_end_matches('/')
     }
 }
 
@@ -120,6 +229,7 @@ impl Desktop {
     fn new(profile: Profile, ctx: &Context) -> std::io::Result<Self> {
         // Tungstenite traces the serialized upgrade request, including sensitive headers.
         log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
+        layout_style(ctx);
         let mut app = Self {
             worker: Worker::start(profile, ctx.clone())?,
             screen: Screen::Loading,
@@ -129,6 +239,7 @@ impl Desktop {
             joining: false,
             form: JoinForm::default(),
             voice: VoiceBar::default(),
+            navigation: NavigationState::default(),
         };
         app.send(Command::OpenProfile, ctx);
         Ok(app)
@@ -308,31 +419,212 @@ impl Desktop {
         }
     }
 
-    fn servers_ui(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.show_join, egui::Button::new("Add server"))
-                .clicked()
-            {
-                self.show_join = true;
-                if self.form.error.is_none() && !self.joining {
-                    self.form.focus = Some(Field::Origin);
-                }
+    fn servers_ui(&mut self, ui: &mut Ui, rail: bool) -> bool {
+        let focus = self
+            .navigation
+            .take_focus(NavFocus::Selection(Chooser::Servers));
+        if rail {
+            ui.label(RichText::new("Voice").strong().color(ACCENT));
+        }
+        let add = ui.add_enabled(
+            !self.show_join,
+            egui::Button::new("Add server")
+                .wrap()
+                .min_size(egui::vec2(ui.available_width(), 0.0)),
+        );
+        if add.clicked() {
+            self.show_join = true;
+            self.navigation = NavigationState::default();
+            if self.form.error.is_none() && !self.joining {
+                self.form.focus = Some(Field::Origin);
             }
-            egui::ScrollArea::horizontal()
-                .id_salt("servers")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for (index, server) in self.servers.iter().enumerate() {
-                            let selected = !self.show_join && self.selected == Some(index);
-                            if ui.selectable_label(selected, server.label()).clicked() {
-                                self.selected = Some(index);
-                                self.show_join = false;
-                            }
+            return true;
+        }
+        ui.separator();
+        let clicked = egui::ScrollArea::vertical()
+            .id_salt("server-list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut clicked = None;
+                for (index, server) in self.servers.iter().enumerate() {
+                    let selected = !self.show_join && self.selected == Some(index);
+                    let name = server.name();
+                    let address = server.address();
+                    let status = server.status();
+                    let mut label = name
+                        .map_or_else(|| address.to_owned(), |name| format!("{name}\n{address}"));
+                    if selected {
+                        label.push_str("\nSelected");
+                    }
+                    if let Some(status) = status {
+                        label.push('\n');
+                        label.push_str(status);
+                    }
+                    let caption = if rail {
+                        let initial = name.and_then(|value| value.chars().next()).unwrap_or('#');
+                        let mut caption = format!("{initial}{}", index + 1);
+                        if selected {
+                            caption.push_str("\nSelected");
+                        }
+                        if let Some(status) = status {
+                            caption.push('\n');
+                            caption.push_str(status);
+                        }
+                        caption
+                    } else {
+                        label.clone()
+                    };
+                    let response = ui
+                        .push_id(&server.origin, |ui| {
+                            ui.add(
+                                egui::Button::new(caption)
+                                    .selected(selected)
+                                    .wrap()
+                                    .min_size(egui::vec2(
+                                        ui.available_width(),
+                                        if rail { 44.0 } else { 0.0 },
+                                    )),
+                            )
+                        })
+                        .inner;
+                    if focus && index == self.selected.unwrap_or(0) {
+                        response.request_focus();
+                        response.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if rail {
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                true,
+                                selected,
+                                &label,
+                            )
+                        });
+                    }
+                    if response.clicked() {
+                        clicked = Some(index);
+                    }
+                    if rail {
+                        if response.has_focus() || response.hovered() {
+                            response.show_tooltip_text(label);
+                        }
+                    }
+                }
+                clicked
+            })
+            .inner;
+        if let Some(index) = clicked {
+            self.selected = Some(index);
+            self.show_join = false;
+            return true;
+        }
+        false
+    }
+
+    fn composer_focused(&self) -> bool {
+        self.selected
+            .filter(|_| !self.show_join)
+            .is_some_and(|index| match &self.servers[index].state {
+                ServerState::Home { chat, .. } => chat.composer_focused(),
+                _ => false,
+            })
+    }
+
+    fn can_browse_channels(&self) -> bool {
+        !self.show_join
+            && self
+                .selected
+                .is_some_and(|index| matches!(self.servers[index].state, ServerState::Home { .. }))
+    }
+
+    fn channels_ui(&mut self, ui: &mut Ui) -> bool {
+        let Some(index) = self.selected else {
+            return false;
+        };
+        let Server {
+            origin,
+            state: ServerState::Home { chat, generation },
+        } = &mut self.servers[index]
+        else {
+            return false;
+        };
+        let focus = self
+            .navigation
+            .take_focus(NavFocus::Selection(Chooser::Channels));
+        let active = self
+            .voice
+            .target()
+            .filter(|(owner, _)| *owner == origin)
+            .map(|(_, channel)| channel);
+        let mut stopped = false;
+        let selection = ui
+            .push_id(origin.as_str(), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("channel-sidebar")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        chat.navigation(ui, active, focus, &mut |request| {
+                            stopped |= self
+                                .worker
+                                .commands
+                                .send(Command::Text(origin.clone(), *generation, request))
+                                .is_err();
+                        })
+                    })
+                    .inner
+            })
+            .inner;
+        if stopped {
+            self.screen = Screen::WorkerStopped;
+            return false;
+        }
+        if let Some(channel) = selection.voice {
+            let command = self.voice.join(
+                origin.clone(),
+                *generation,
+                chat.server_name().to_owned(),
+                channel,
+            );
+            self.send(command, ui.ctx());
+            return true;
+        }
+        selection.selected_text
+    }
+
+    fn chooser_ui(&mut self, ctx: &Context, bounds: egui::Rect, chooser: Chooser) {
+        let bounds = bounds.shrink(8.0);
+        egui::Area::new(egui::Id::new("navigation-chooser"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(bounds.min)
+            .constrain_to(bounds)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(NAV_FILL)
+                    .show(ui, |ui| {
+                        ui.set_width((bounds.width() - 24.0).clamp(0.0, 370.0));
+                        ui.set_height((bounds.height() - 22.0).max(0.0));
+                        let close = ui
+                            .horizontal(|ui| {
+                                ui.heading(chooser.label());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| ui.button("Close").clicked(),
+                                )
+                                .inner
+                            })
+                            .inner;
+                        ui.separator();
+                        let picked = !close
+                            && match chooser {
+                                Chooser::Servers => self.servers_ui(ui, false),
+                                Chooser::Channels => self.channels_ui(ui),
+                            };
+                        if close || picked {
+                            self.navigation.close(false);
+                            ctx.request_repaint();
                         }
                     });
-                });
-        });
+            });
     }
 
     fn ui(&mut self, ui: &mut Ui) -> Option<Command> {
@@ -350,7 +642,21 @@ impl Desktop {
                 if self.joining {
                     loading(ui, "Joining server…");
                 } else if let Some(command) = egui::ScrollArea::vertical()
-                    .show(ui, |ui| self.form.ui(ui))
+                    .show(ui, |ui| {
+                        let width = ui.available_width().min(560.0);
+                        let inset = ((ui.available_width() - width) * 0.5).max(0.0);
+                        ui.horizontal_top(|ui| {
+                            if inset > 0.0 {
+                                ui.add_space(inset);
+                            }
+                            ui.vertical(|ui| {
+                                ui.set_max_width(width);
+                                self.form.ui(ui)
+                            })
+                            .inner
+                        })
+                        .inner
+                    })
                     .inner
                 {
                     self.joining = true;
@@ -368,39 +674,29 @@ impl Desktop {
     fn server_ui(&mut self, ui: &mut Ui) -> Option<Command> {
         let index = self.selected?;
         let Server { origin, state } = &mut self.servers[index];
-        ui.label(origin.as_str().trim_end_matches('/'));
+        let address = origin.as_str().trim_end_matches('/');
         match state {
-            ServerState::Loading => loading(ui, "Loading membership…"),
+            ServerState::Loading => {
+                ui.label(address);
+                loading(ui, "Loading membership…");
+            }
             ServerState::Home { chat, generation } => {
-                let active = self
-                    .voice
-                    .target()
-                    .filter(|(owner, _)| *owner == origin)
-                    .map(|(_, channel)| channel);
                 let mut stopped = false;
-                let join = ui
-                    .push_id(origin.as_str(), |ui| {
-                        chat.ui(ui, active, &mut |request| {
-                            stopped |= self
-                                .worker
-                                .commands
-                                .send(Command::Text(origin.clone(), *generation, request))
-                                .is_err();
-                        })
-                    })
-                    .inner;
+                ui.push_id(origin.as_str(), |ui| {
+                    chat.conversation(ui, address, &mut |request| {
+                        stopped |= self
+                            .worker
+                            .commands
+                            .send(Command::Text(origin.clone(), *generation, request))
+                            .is_err();
+                    });
+                });
                 if stopped {
                     self.screen = Screen::WorkerStopped;
-                } else if let Some(channel) = join {
-                    return Some(self.voice.join(
-                        origin.clone(),
-                        *generation,
-                        chat.server_name().to_owned(),
-                        channel,
-                    ));
                 }
             }
             ServerState::Unavailable(error) => {
+                ui.label(address);
                 ui.heading("Server unavailable");
                 warning(ui, "Reconnecting automatically");
                 ui.label(error.message());
@@ -409,6 +705,7 @@ impl Desktop {
                 }
             }
             ServerState::MembershipLost { cleared } => {
+                ui.label(address);
                 ui.heading("Membership removed");
                 warning(ui, ApiError::MembershipLost.message());
                 if !*cleared {
@@ -440,29 +737,117 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        let width = ctx.screen_rect().width();
+        let wide = is_wide(width);
+        let gutter = gutter(width);
+        if wide {
+            self.navigation.close(true);
+        } else if self
+            .navigation
+            .chooser
+            .is_some_and(|chooser| match chooser {
+                Chooser::Servers => self.servers.is_empty(),
+                Chooser::Channels => !self.can_browse_channels(),
+            })
+        {
+            self.navigation.chooser = None;
+            self.navigation.focus = None;
+        }
+        if self.navigation.chooser.is_some()
+            && !self.composer_focused()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.navigation.close(false);
+        }
         if matches!(self.screen, Screen::Ready) {
-            if !self.servers.is_empty() {
-                egui::TopBottomPanel::top("server-list").show(ctx, |ui| self.servers_ui(ui));
-            }
-            egui::TopBottomPanel::bottom("voice-status").show(ctx, |ui| {
-                let servers = &self.servers;
-                let name = self.voice.target().and_then(|(origin, channel)| {
-                    let server = servers.iter().find(|server| &server.origin == origin)?;
-                    match &server.state {
-                        ServerState::Home { chat, .. } => chat.channel_name(channel),
-                        _ => None,
+            let fill = if self.voice.target().is_some() {
+                CALL_FILL
+            } else {
+                NAV_FILL
+            };
+            egui::TopBottomPanel::bottom("voice-status")
+                .frame(
+                    egui::Frame::new()
+                        .fill(fill)
+                        .inner_margin(egui::Margin::symmetric(gutter, 9)),
+                )
+                .show(ctx, |ui| {
+                    let name = self.voice.target().and_then(|(origin, channel)| {
+                        let server = self
+                            .servers
+                            .iter()
+                            .find(|server| &server.origin == origin)?;
+                        match &server.state {
+                            ServerState::Home { chat, .. } => chat.channel_name(channel),
+                            _ => None,
+                        }
+                    });
+                    let selected = self
+                        .selected
+                        .filter(|_| !self.show_join)
+                        .map(|index| &self.servers[index].origin);
+                    if let Some(command) = self.voice.ui(ui, name, selected) {
+                        self.send(command, ctx);
                     }
                 });
-                if let Some(command) = self.voice.ui(ui, name) {
+            if !self.servers.is_empty() {
+                if wide {
+                    let panel = egui::Frame::new()
+                        .fill(NAV_FILL)
+                        .inner_margin(egui::Margin::symmetric(10, 12));
+                    egui::SidePanel::left("server-rail")
+                        .resizable(false)
+                        .exact_width(RAIL_WIDTH)
+                        .frame(panel)
+                        .show(ctx, |ui| {
+                            self.servers_ui(ui, true);
+                        });
+                    if self.can_browse_channels() {
+                        egui::SidePanel::left("channel-list")
+                            .resizable(false)
+                            .exact_width(CHANNEL_WIDTH)
+                            .frame(panel)
+                            .show(ctx, |ui| {
+                                self.channels_ui(ui);
+                            });
+                    }
+                } else {
+                    egui::TopBottomPanel::top("navigation")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(NAV_FILL)
+                                .inner_margin(egui::Margin::symmetric(gutter, 7)),
+                        )
+                        .show(ctx, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                self.navigation.picker(ui, Chooser::Servers);
+                                if self.can_browse_channels() {
+                                    self.navigation.picker(ui, Chooser::Channels);
+                                }
+                            });
+                        });
+                }
+            }
+        }
+        let central = egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(gutter, 10)),
+            )
+            .show(ctx, |ui| {
+                let bounds = ui.max_rect();
+                if let Some(command) = self.ui(ui) {
                     self.send(command, ctx);
                 }
-            });
+                bounds
+            })
+            .inner;
+        if let Some(chooser) = self.navigation.chooser
+            && matches!(self.screen, Screen::Ready)
+            && !wide
+        {
+            self.chooser_ui(ctx, central, chooser);
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(command) = self.ui(ui) {
-                self.send(command, ctx);
-            }
-        });
     }
 }
 

@@ -46,6 +46,8 @@ pub struct TextMessage {
     pub author_id: String,
     pub author_name: String,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_unix_ms: Option<i64>,
     pub expires_in_ms: Option<i64>,
 }
 

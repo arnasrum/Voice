@@ -1,9 +1,11 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
 use eframe::egui::{self, Context, TextEdit, Ui};
+use time::OffsetDateTime;
 use uuid::Uuid;
 use voice_protocol::{Channel, ChannelKind, Home, TextEvent, TextMessage, TextRequest};
 
@@ -11,6 +13,7 @@ use crate::{text, warning};
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONCILE_BATCH: usize = 256;
+const MESSAGE_COLUMN_WIDTH: f32 = 680.0;
 type Dispatch<'a> = &'a mut dyn FnMut(text::Command);
 
 pub struct Chat {
@@ -22,9 +25,15 @@ pub struct Chat {
     pending: Vec<PendingSend>,
     expected: VecDeque<Expected>,
     next_read: u64,
-    focus_composer: bool,
     warning: Option<String>,
     notice: Option<&'static str>,
+    composer_focused: bool,
+    focus_composer: bool,
+}
+
+pub struct Navigation {
+    pub selected_text: bool,
+    pub voice: Option<VoiceChannel>,
 }
 
 pub struct VoiceChannel {
@@ -54,6 +63,7 @@ struct Conversation {
 
 struct VisibleMessage {
     message: TextMessage,
+    timestamp: Option<String>,
     expires_at: Option<Instant>,
 }
 
@@ -62,11 +72,23 @@ impl From<TextMessage> for VisibleMessage {
         let expires_at = message
             .expires_in_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64));
+        let timestamp = message.sent_at_unix_ms.and_then(format_timestamp);
         Self {
             message,
+            timestamp,
             expires_at,
         }
     }
+}
+
+fn format_timestamp(ms: i64) -> Option<String> {
+    let sent = OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000)).ok()?;
+    let (year, month, day) = sent.to_calendar_date();
+    let (hour, minute, second) = sent.to_hms();
+    let month = u8::from(month);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC"
+    ))
 }
 
 impl Conversation {
@@ -138,9 +160,10 @@ impl Chat {
             pending: Vec::new(),
             expected: VecDeque::new(),
             next_read: 0,
-            focus_composer: false,
             warning: None,
             notice: None,
+            composer_focused: false,
+            focus_composer: false,
         };
         chat.conversation = chat.first_channel().map(|channel| Conversation {
             channel_id: channel.id.clone(),
@@ -273,6 +296,10 @@ impl Chat {
         matches!(self.connection, Connection::Offline(_))
     }
 
+    pub fn composer_focused(&self) -> bool {
+        self.composer_focused
+    }
+
     pub fn channel_name(&self, id: &str) -> Option<&str> {
         self.home
             .channels
@@ -281,53 +308,135 @@ impl Chat {
             .map(|channel| channel.name.as_str())
     }
 
-    pub fn ui(
+    pub fn navigation(
         &mut self,
         ui: &mut Ui,
         active_voice_channel: Option<&str>,
+        focus_selected: bool,
         send: Dispatch<'_>,
-    ) -> Option<VoiceChannel> {
+    ) -> Navigation {
+        let mut picked_archive = self.archive;
+        ui.horizontal_wrapped(|ui| {
+            for (archive, label) in [(false, "Text channels"), (true, "Archive")] {
+                let selected = self.archive == archive;
+                let response = ui.selectable_label(selected, label);
+                if selected && self.conversation.is_none() && focus_selected {
+                    response.request_focus();
+                    response.scroll_to_me(None);
+                }
+                if response.clicked() {
+                    picked_archive = archive;
+                }
+            }
+        });
+        if picked_archive != self.archive {
+            self.archive = picked_archive;
+            self.focus_composer = !picked_archive;
+            self.select(self.first_channel().map(|c| c.id.clone()), send);
+        }
+
+        let selected_id = self.selected_id();
+        let mut activated = None;
+        for channel in self.home.channels.iter().filter(|c| self.in_view(c)) {
+            let selected = selected_id == Some(channel.id.as_str());
+            let label = if selected {
+                Cow::Owned(format!("✓ {}", channel.name))
+            } else {
+                Cow::Borrowed(channel.name.as_str())
+            };
+            let response = ui
+                .push_id(&channel.id, |ui| {
+                    ui.add(
+                        egui::Button::new(label.as_ref())
+                            .selected(selected)
+                            .wrap()
+                            .min_size(egui::vec2(ui.available_width(), 0.0)),
+                    )
+                })
+                .inner;
+            if selected && focus_selected {
+                response.request_focus();
+                response.scroll_to_me(None);
+            }
+            if response.clicked() {
+                activated = Some(channel.id.as_str());
+            }
+        }
+        if selected_id.is_none() {
+            self.empty_channels_ui(ui);
+        }
+        let selected_text = activated.is_some();
+        if let Some(id) = activated
+            && selected_id != Some(id)
+        {
+            self.select(Some(id.to_owned()), send);
+        }
+        if selected_text && !self.archive {
+            self.focus_composer = true;
+        }
+
+        ui.separator();
+        let voice = self.voice_channels_ui(ui, active_voice_channel);
+        Navigation {
+            selected_text,
+            voice,
+        }
+    }
+
+    pub fn conversation(&mut self, ui: &mut Ui, address: &str, send: Dispatch<'_>) {
         self.expire_pending(ui.ctx(), send);
-        ui.heading(&self.home.server_name);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&self.home.server_name);
+            ui.label(address.trim_end_matches('/'));
+        });
+        if let Some(channel_id) = self.selected_id() {
+            ui.heading(
+                self.channel_name(channel_id)
+                    .expect("selected channel exists"),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Display name:");
             ui.strong(&self.home.membership.display_name);
         });
         self.connection_ui(ui, send);
-        self.channels_ui(ui, send);
-        let join_voice = if self.archive {
-            None
-        } else {
-            self.voice_channels_ui(ui, active_voice_channel)
+        let Some(conversation) = &self.conversation else {
+            self.empty_channels_ui(ui);
+            return;
         };
-        ui.separator();
-        let Some(channel_id) = self.selected_id() else {
-            ui.label(if self.archive {
-                "No archived text channels."
-            } else {
-                "No active text channels."
-            });
-            return join_voice;
-        };
-        let name = &self
-            .home
-            .channels
-            .iter()
-            .find(|c| c.id == channel_id)
-            .expect("selected channel exists")
-            .name;
-        ui.heading(name);
         if self.archive {
             ui.label("Archived — history is read-only.");
+        } else if self.is_text_offline()
+            && (conversation.loaded || !conversation.messages.is_empty())
+        {
+            ui.label("Cached history — read-only while disconnected.");
         }
         if let Some(message) = &self.warning {
             warning(ui, message);
         }
-        if let Some(message) = &self.notice {
-            ui.label(*message);
+        if let Some(message) = self.notice {
+            ui.label(message);
         }
-        self.conversation_ui(ui, send);
-        join_voice
+        ui.separator();
+
+        // Lay out the composer first at the bottom so only the actual remaining space scrolls.
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            if !self.archive {
+                self.composer_ui(ui, send);
+                ui.separator();
+            }
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                self.history_ui(ui, send);
+            });
+        });
+    }
+
+    fn empty_channels_ui(&self, ui: &mut Ui) {
+        ui.label(if self.archive {
+            "No archived text channels."
+        } else {
+            "No active text channels."
+        });
     }
 
     fn connection_ui(&mut self, ui: &mut Ui, send: Dispatch<'_>) {
@@ -353,101 +462,42 @@ impl Chat {
         }
     }
 
-    fn channels_ui(&mut self, ui: &mut Ui, send: Dispatch<'_>) {
-        ui.separator();
-        ui.horizontal(|ui| {
-            for (archive, label) in [(false, "Text channels"), (true, "Archive")] {
-                if ui
-                    .selectable_label(self.archive == archive, label)
-                    .clicked()
-                    && self.archive != archive
-                {
-                    self.archive = archive;
-                    self.select(self.first_channel().map(|c| c.id.clone()), send);
-                }
-            }
-        });
-        let selected = egui::ScrollArea::vertical()
-            .id_salt("text-channel-list")
-            .max_height(85.0)
-            .show(ui, |ui| {
-                let mut clicked = None;
-                ui.horizontal_wrapped(|ui| {
-                    for channel in self
-                        .home
-                        .channels
-                        .iter()
-                        .filter(|channel| self.in_view(channel))
-                    {
-                        let selected = self.selected_id() == Some(channel.id.as_str());
-                        if ui
-                            .push_id(&channel.id, |ui| {
-                                ui.selectable_label(selected, &channel.name)
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            clicked = Some(channel.id.clone());
-                        }
-                    }
-                });
-                clicked
-            })
-            .inner;
-        if let Some(id) = selected {
-            if let Some(current) = &self.conversation
-                && current.channel_id == id
-            {
-                self.focus_composer = !self.archive;
-            } else {
-                self.select(Some(id), send);
-            }
-        }
-    }
-
     fn voice_channels_ui(&self, ui: &mut Ui, active: Option<&str>) -> Option<VoiceChannel> {
-        let channel = egui::ScrollArea::vertical()
-            .id_salt("voice-channel-list")
-            .max_height(64.0)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Voice channels:");
-                    let mut channels = self
-                        .home
-                        .channels
-                        .iter()
-                        .filter(|channel| channel.kind == ChannelKind::Voice && !channel.archived)
-                        .peekable();
-                    if channels.peek().is_none() {
-                        ui.label("None");
-                    }
-                    for channel in channels {
-                        let already_joining_or_joined = active == Some(channel.id.as_str());
-                        if ui
-                            .push_id(&channel.id, |ui| {
-                                ui.add_enabled(
-                                    !already_joining_or_joined,
-                                    egui::Button::new(format!("Join voice: {}", channel.name)),
-                                )
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            return Some(channel);
-                        }
-                    }
-                    None
+        ui.strong("Voice channels");
+        let mut channels = self
+            .home
+            .channels
+            .iter()
+            .filter(|channel| channel.kind == ChannelKind::Voice && !channel.archived)
+            .peekable();
+        if channels.peek().is_none() {
+            ui.label("None");
+        }
+        let mut activated = None;
+        for channel in channels {
+            let already_joining_or_joined = active == Some(channel.id.as_str());
+            if ui
+                .push_id(&channel.id, |ui| {
+                    ui.add_enabled(
+                        !already_joining_or_joined,
+                        egui::Button::new(format!("Join voice: {}", channel.name))
+                            .wrap()
+                            .min_size(egui::vec2(ui.available_width(), 0.0)),
+                    )
                 })
                 .inner
-            })
-            .inner;
-        channel.map(|channel| VoiceChannel {
-            id: channel.id.clone(),
-            name: channel.name.clone(),
-        })
+                .clicked()
+            {
+                activated = Some(VoiceChannel {
+                    id: channel.id.clone(),
+                    name: channel.name.clone(),
+                });
+            }
+        }
+        activated
     }
 
-    fn conversation_ui(&mut self, ui: &mut Ui, send: Dispatch<'_>) {
+    fn history_ui(&mut self, ui: &mut Ui, send: Dispatch<'_>) {
         let connected = match self.connection {
             Connection::Online(epoch) => Some(epoch),
             _ => None,
@@ -475,7 +525,6 @@ impl Chat {
             None
         };
 
-        let reserve_composer = if self.archive { 0.0 } else { 57.0 };
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt((
                 "conversation",
@@ -483,109 +532,155 @@ impl Chat {
                 conversation.timeline,
             ))
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .max_height((ui.available_height() - reserve_composer).max(55.0));
+            .min_scrolled_height(0.0)
+            .stick_to_bottom(true);
         if std::mem::take(&mut conversation.reveal_older) {
             scroll = scroll.vertical_scroll_offset(0.0).stick_to_bottom(false);
         }
         scroll.show(ui, |ui| {
-            if conversation.loaded && conversation.messages.is_empty() {
-                ui.label("No messages yet.");
-            }
-            for visible in conversation.messages.values() {
-                let message = &visible.message;
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(&message.author_name);
-                    ui.small(&message.author_id);
-                    if message.author_id == self.home.membership.id {
-                        ui.small("(You)");
+            let width = ui.available_width();
+            let spacing = ui.spacing().item_spacing.x;
+            let column = width.min(MESSAGE_COLUMN_WIDTH);
+            let inset = if column + spacing < width {
+                (width - column) * 0.5 - spacing
+            } else {
+                0.0
+            };
+            ui.horizontal_top(|ui| {
+                if inset > 0.0 {
+                    ui.add_space(inset);
+                }
+                ui.vertical(|ui| {
+                    ui.set_max_width(column);
+                    if conversation.loaded && conversation.messages.is_empty() {
+                        ui.label("No messages yet.");
                     }
-                });
-                ui.label(&message.body);
-                ui.add_space(6.0);
-            }
-            for item in self
-                .pending
-                .iter_mut()
-                .filter(|item| item.channel_id == conversation.channel_id)
-            {
-                ui.push_id(egui::Id::new(&item.id), |ui| {
-                    ui.strong(&self.home.membership.display_name);
-                    ui.label(&item.body);
-                    match &item.status {
-                        SendStatus::Pending(_) => {
-                            ui.label("Pending — waiting for confirmation");
-                        }
-                        SendStatus::Unconfirmed => {
-                            warning(ui, "Unconfirmed — not yet confirmed");
-                        }
-                        SendStatus::Failed(message) => {
-                            warning(ui, &format!("Failed — {message}"));
-                        }
+                    for visible in conversation.messages.values() {
+                        let message = &visible.message;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(&message.author_name);
+                            ui.small(&message.author_id);
+                            if message.author_id == self.home.membership.id {
+                                ui.small("(You)");
+                            }
+                            if let Some(timestamp) = &visible.timestamp {
+                                ui.small(timestamp);
+                            }
+                        });
+                        ui.label(&message.body);
+                        ui.add_space(6.0);
                     }
-                    if !self.archive
-                        && !matches!(item.status, SendStatus::Pending(_))
-                        && ui
-                            .add_enabled(connected.is_some(), egui::Button::new("Retry message"))
-                            .clicked()
-                        && let Some(epoch) = connected
+                    for item in self
+                        .pending
+                        .iter_mut()
+                        .filter(|item| item.channel_id == conversation.channel_id)
                     {
-                        item.submit(epoch, send);
-                        ui.ctx().request_repaint_after(CONFIRM_TIMEOUT);
+                        ui.push_id(egui::Id::new(&item.id), |ui| {
+                            ui.strong(&self.home.membership.display_name);
+                            ui.label(&item.body);
+                            match &item.status {
+                                SendStatus::Pending(_) => {
+                                    ui.label("Pending — waiting for confirmation");
+                                }
+                                SendStatus::Unconfirmed => {
+                                    warning(ui, "Unconfirmed — not yet confirmed");
+                                }
+                                SendStatus::Failed(message) => {
+                                    warning(ui, &format!("Failed — {message}"));
+                                }
+                            }
+                            if !self.archive
+                                && !matches!(item.status, SendStatus::Pending(_))
+                                && ui
+                                    .add_enabled(
+                                        connected.is_some(),
+                                        egui::Button::new("Retry message"),
+                                    )
+                                    .clicked()
+                                && let Some(epoch) = connected
+                            {
+                                item.submit(epoch, send);
+                                ui.ctx().request_repaint_after(CONFIRM_TIMEOUT);
+                            }
+                            ui.add_space(6.0);
+                        });
                     }
-                    ui.add_space(6.0);
                 });
-            }
-        });
-        if !self.archive {
-            ui.separator();
-            let channel_id = &conversation.channel_id;
-            let draft = &mut conversation.draft;
-            let label = ui.label("Message");
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 64.0).max(90.0);
-                let editor = ui
-                    .push_id(channel_id, |ui| {
-                        ui.add(
-                            TextEdit::singleline(&mut *draft)
-                                .hint_text("Type a message")
-                                .desired_width(width)
-                                .char_limit(8192),
-                        )
-                        .labelled_by(label.id)
-                    })
-                    .inner;
-                let enter =
-                    editor.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let sendable = connected.is_some() && !draft.trim().is_empty();
-                let clicked = ui
-                    .add_enabled(sendable, egui::Button::new("Send"))
-                    .clicked();
-                if std::mem::take(&mut self.focus_composer) {
-                    editor.request_focus();
-                }
-                if (clicked || enter)
-                    && sendable
-                    && let Some(epoch) = connected
-                {
-                    let mut item = PendingSend {
-                        id: Uuid::new_v4().to_string(),
-                        channel_id: channel_id.clone(),
-                        body: std::mem::take(draft),
-                        status: SendStatus::Unconfirmed,
-                    };
-                    item.submit(epoch, send);
-                    self.pending.push(item);
-                    self.notice = None;
-                    editor.request_focus();
-                    ui.ctx().request_repaint_after(CONFIRM_TIMEOUT);
-                }
             });
-        }
+        });
         if let Some(page) = page {
             self.read(page, send);
             self.reconcile(send);
         }
+    }
+
+    fn composer_ui(&mut self, ui: &mut Ui, send: Dispatch<'_>) {
+        let connected = match self.connection {
+            Connection::Online(epoch) => Some(epoch),
+            _ => None,
+        };
+        let conversation = self.conversation.as_mut().expect("channel selected");
+        let channel_id = &conversation.channel_id;
+        let draft = &mut conversation.draft;
+        let button = egui::WidgetText::from("Send").into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        );
+        let button_size = button.size() + 2.0 * ui.spacing().button_padding;
+        let editor_margin = egui::Margin::symmetric(4, 2);
+        let row_height = ui.text_style_height(&egui::TextStyle::Body) + editor_margin.sum().y;
+        let row_height = row_height
+            .max(button_size.y)
+            .max(ui.spacing().interact_size.y);
+        let editor = ui
+            .allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let width = ui.available_width() - button_size.x - ui.spacing().item_spacing.x;
+                    let editor = ui.add_sized(
+                        egui::vec2(width.max(0.0), row_height),
+                        TextEdit::singleline(&mut *draft)
+                            .hint_text("Type a message")
+                            .desired_width(f32::INFINITY)
+                            .id(ui.make_persistent_id(("composer", channel_id)))
+                            .margin(editor_margin)
+                            .char_limit(8192),
+                    );
+                    let enter = editor.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let sendable = connected.is_some() && !draft.trim().is_empty();
+                    let clicked = ui
+                        .add_enabled(sendable, egui::Button::new(button))
+                        .clicked();
+                    if (clicked || enter)
+                        && sendable
+                        && let Some(epoch) = connected
+                    {
+                        let mut item = PendingSend {
+                            id: Uuid::new_v4().to_string(),
+                            channel_id: channel_id.clone(),
+                            body: std::mem::take(draft),
+                            status: SendStatus::Unconfirmed,
+                        };
+                        item.submit(epoch, send);
+                        self.pending.push(item);
+                        self.notice = None;
+                        editor.request_focus();
+                        ui.ctx().request_repaint_after(CONFIRM_TIMEOUT);
+                    }
+                    editor
+                },
+            )
+            .inner;
+        self.composer_focused = editor.has_focus();
+        if self.focus_composer {
+            self.focus_composer = false;
+            editor.request_focus();
+        }
+        editor.labelled_by(ui.label("Message").id);
     }
 
     fn in_view(&self, channel: &Channel) -> bool {
@@ -620,7 +715,6 @@ impl Chat {
 
     fn select(&mut self, channel: Option<String>, send: Dispatch<'_>) {
         if self.replace_selection(channel) {
-            self.focus_composer = !self.archive;
             self.read(Page::Latest, send);
         }
     }

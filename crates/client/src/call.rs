@@ -70,8 +70,13 @@ impl VoiceBar {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, channel_name: Option<&str>) -> Option<Command> {
-        let Some(call) = &mut self.active else {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        channel_name: Option<&str>,
+        selected_server: Option<&Origin>,
+    ) -> Option<Command> {
+        let Some(call) = &self.active else {
             match &self.notice {
                 Some((origin, voice::End::Unavailable(message))) => {
                     ui.strong("Voice unavailable");
@@ -89,46 +94,127 @@ impl VoiceBar {
             }
             return None;
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(if call.connected {
+        let channel_name = channel_name.unwrap_or(&call.channel.name);
+        let address = call.origin.as_str().trim_end_matches('/');
+        let other_server = selected_server.is_some_and(|origin| origin != &call.origin);
+        let (mute_clicked, leave_clicked) = if ui.available_width() >= 680.0 {
+            let mut clicks = (false, false);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    call_info(
+                        ui,
+                        call.connected,
+                        &call.server_name,
+                        channel_name,
+                        address,
+                        call.muted,
+                        other_server,
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    clicks = call_controls(ui, call.connected, call.muted, true);
+                });
+            });
+            clicks
+        } else {
+            let mut clicks = (false, false);
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    call_info(
+                        ui,
+                        call.connected,
+                        &call.server_name,
+                        channel_name,
+                        address,
+                        call.muted,
+                        other_server,
+                    );
+                });
+                clicks = call_controls(ui, call.connected, call.muted, false);
+            });
+            clicks
+        };
+        if leave_clicked {
+            let id = call.id;
+            let command = Command::Voice(
+                call.origin.clone(),
+                call.generation,
+                voice::Command::Leave { id },
+            );
+            self.active = None;
+            self.notice = None;
+            return Some(command);
+        }
+        if mute_clicked {
+            let call = self.active.as_mut().expect("active call exists");
+            call.muted = !call.muted;
+            return Some(Command::Voice(
+                call.origin.clone(),
+                call.generation,
+                voice::Command::SetMuted {
+                    id: call.id,
+                    muted: call.muted,
+                },
+            ));
+        }
+        None
+    }
+}
+
+fn call_info(
+    ui: &mut Ui,
+    connected: bool,
+    server_name: &str,
+    channel_name: &str,
+    address: &str,
+    muted: bool,
+    other_server: bool,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(
+            egui::Color32::from_rgb(143, 223, 186),
+            if connected {
                 "Voice connected"
             } else {
                 "Joining voice…"
-            });
-            let channel_name = channel_name.unwrap_or(&call.channel.name);
-            ui.label(format!("{} / {channel_name}", call.server_name));
-            ui.label(call.origin.as_str().trim_end_matches('/'));
+            },
+        );
+        ui.strong(format!("{server_name} / {channel_name}"));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.small(address);
+        ui.small(if muted {
+            "Microphone muted"
+        } else {
+            "Microphone unmuted"
         });
-        let action = ui
-            .horizontal_wrapped(|ui| {
-                let (status, control) = if call.muted {
-                    ("Microphone muted", "Unmute microphone")
-                } else {
-                    ("Microphone unmuted", "Mute microphone")
-                };
-                ui.label(status);
-                let mute = ui
-                    .add_enabled(call.connected, egui::Button::new(control))
-                    .clicked();
-                if ui.button("Leave voice").clicked() {
-                    return Some(voice::Command::Leave { id: call.id });
-                }
-                if mute {
-                    call.muted = !call.muted;
-                    return Some(voice::Command::SetMuted {
-                        id: call.id,
-                        muted: call.muted,
-                    });
-                }
-                None
-            })
-            .inner?;
-        let leaving = matches!(action, voice::Command::Leave { .. });
-        let command = Command::Voice(call.origin.clone(), call.generation, action);
-        if leaving {
-            self.active = None;
-            self.notice = None;
+        if other_server {
+            ui.small("Other server");
         }
-        Some(command)
+    });
+}
+
+fn call_controls(ui: &mut Ui, connected: bool, muted: bool, leave_first: bool) -> (bool, bool) {
+    let control = if muted {
+        "Unmute microphone"
+    } else {
+        "Mute microphone"
+    };
+    let leave = |ui: &mut Ui| {
+        ui.add(egui::Button::new("Leave voice").fill(egui::Color32::from_rgb(75, 42, 55)))
+            .clicked()
+    };
+    let mute = |ui: &mut Ui| {
+        ui.add_enabled(connected, egui::Button::new(control))
+            .clicked()
+    };
+    if leave_first {
+        let leave_clicked = leave(ui);
+        let mute_clicked = mute(ui);
+        (mute_clicked, leave_clicked)
+    } else {
+        let mute_clicked = mute(ui);
+        let leave_clicked = leave(ui);
+        (mute_clicked, leave_clicked)
     }
 }

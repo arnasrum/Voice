@@ -86,6 +86,7 @@ impl Store {
 
         let mut rows = sqlx::query_as::<_, MessageRow>(
             "SELECT id, channel_id, author_id, author_name, body,
+                    floor(extract(epoch FROM created_at) * 1000)::bigint AS sent_at_unix_ms,
                     (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms
              FROM text_messages
              WHERE channel_id = $1 AND ($2::bigint IS NULL OR id < $2)
@@ -175,10 +176,11 @@ impl Store {
             return Err(TextError::Rejected("This text channel is archived."));
         }
 
-        let (id, expires_in_ms) = sqlx::query_as::<_, (i64, Option<i64>)>(
+        let (id, sent_at_unix_ms, expires_in_ms) = sqlx::query_as::<_, (i64, i64, Option<i64>)>(
             "INSERT INTO text_messages (channel_id, author_id, author_name, body)
              VALUES ($1, $2, $3, $4)
-             RETURNING id, (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $5)))) * 1000)::bigint",
+             RETURNING id, floor(extract(epoch FROM created_at) * 1000)::bigint,
+                       (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $5)))) * 1000)::bigint",
         )
         .bind(channel_id)
         .bind(member_id)
@@ -209,6 +211,7 @@ impl Store {
             author_id: member_id.to_string(),
             author_name,
             body,
+            sent_at_unix_ms: Some(sent_at_unix_ms),
             expires_in_ms,
         }))
     }
@@ -312,6 +315,7 @@ async fn retained_message(
 ) -> Result<Option<TextMessage>, sqlx::Error> {
     Ok(sqlx::query_as::<_, MessageRow>(
         "SELECT id, channel_id, author_id, author_name, body,
+                floor(extract(epoch FROM created_at) * 1000)::bigint AS sent_at_unix_ms,
                 (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms
          FROM text_messages
          WHERE id = $1 AND EXISTS (SELECT 1 FROM memberships WHERE id = $2 AND removed_at IS NULL)
@@ -333,6 +337,7 @@ struct MessageRow {
     author_id: Uuid,
     author_name: String,
     body: String,
+    sent_at_unix_ms: i64,
     expires_in_ms: Option<i64>,
 }
 
@@ -344,6 +349,7 @@ impl From<MessageRow> for TextMessage {
             author_id: row.author_id.to_string(),
             author_name: row.author_name,
             body: row.body,
+            sent_at_unix_ms: Some(row.sent_at_unix_ms),
             expires_in_ms: row.expires_in_ms,
         }
     }
