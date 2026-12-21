@@ -154,6 +154,45 @@ impl PendingSend {
     }
 }
 
+fn avatar_color(member_id: &str) -> egui::Color32 {
+    const PALETTE: [egui::Color32; 8] = [
+        egui::Color32::from_rgb(124, 92, 191),
+        egui::Color32::from_rgb(46, 125, 107),
+        egui::Color32::from_rgb(179, 86, 47),
+        egui::Color32::from_rgb(58, 110, 165),
+        egui::Color32::from_rgb(160, 61, 99),
+        egui::Color32::from_rgb(91, 122, 58),
+        egui::Color32::from_rgb(138, 109, 59),
+        egui::Color32::from_rgb(74, 85, 104),
+    ];
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in member_id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    PALETTE[(hash % PALETTE.len() as u64) as usize]
+}
+
+fn avatar(ui: &mut Ui, member_id: &str, display_name: &str, size: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), size * 0.5, avatar_color(member_id));
+    let initial = display_name
+        .chars()
+        .next()
+        .unwrap_or('#')
+        .to_uppercase()
+        .collect::<String>();
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::proportional(size * 0.55),
+        egui::Color32::WHITE,
+    );
+    response.on_hover_text(member_id.to_owned())
+}
+
 fn row_button(
     ui: &mut Ui,
     label: &str,
@@ -609,7 +648,8 @@ impl Chat {
                     Some(participants) if !participants.is_empty() => {
                         for participant in participants {
                             ui.horizontal(|ui| {
-                                ui.add_space(18.0);
+                                ui.add_space(10.0);
+                                avatar(ui, &participant.member_id, &participant.display_name, 20.0);
                                 ui.small(&participant.display_name);
                                 if participant.muted {
                                     ui.small("Muted");
@@ -689,24 +729,32 @@ impl Chat {
                     }
                     for visible in conversation.messages.values() {
                         let message = &visible.message;
-                        ui.horizontal_wrapped(|ui| {
-                            let name = ui.strong(&message.author_name);
-                            match &visible.timestamp {
-                                Some(full) => {
-                                    name.on_hover_text(format!("{} · {full}", message.author_id));
-                                }
-                                None => {
-                                    name.on_hover_text(&message.author_id);
-                                }
-                            }
-                            if message.author_id == self.home.membership.id {
-                                ui.small("(You)");
-                            }
-                            if let Some(short) = &visible.short_timestamp {
-                                ui.small(short);
-                            }
+                        ui.horizontal_top(|ui| {
+                            avatar(ui, &message.author_id, &message.author_name, 28.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let name = ui.strong(&message.author_name);
+                                    match &visible.timestamp {
+                                        Some(full) => {
+                                            name.on_hover_text(format!(
+                                                "{} · {full}",
+                                                message.author_id
+                                            ));
+                                        }
+                                        None => {
+                                            name.on_hover_text(&message.author_id);
+                                        }
+                                    }
+                                    if message.author_id == self.home.membership.id {
+                                        ui.small("(You)");
+                                    }
+                                    if let Some(short) = &visible.short_timestamp {
+                                        ui.small(short);
+                                    }
+                                });
+                                ui.label(&message.body);
+                            });
                         });
-                        ui.label(&message.body);
                         ui.add_space(2.0);
                         ui.separator();
                         ui.add_space(6.0);
