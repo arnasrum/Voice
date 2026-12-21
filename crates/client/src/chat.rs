@@ -193,6 +193,29 @@ fn avatar(ui: &mut Ui, member_id: &str, display_name: &str, size: f32) -> egui::
     response.on_hover_text(member_id.to_owned())
 }
 
+fn mute_icon(ui: &mut Ui, size: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        "\u{1F3A4}",
+        egui::FontId::proportional(size * 0.9),
+        egui::Color32::from_rgb(148, 163, 184),
+    );
+    painter.line_segment(
+        [
+            center + egui::vec2(-size * 0.42, -size * 0.42),
+            center + egui::vec2(size * 0.42, size * 0.42),
+        ],
+        egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(224, 93, 93)),
+    );
+    let response = response.on_hover_text("Muted");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Muted"));
+    response
+}
+
 fn row_button(
     ui: &mut Ui,
     label: &str,
@@ -658,7 +681,7 @@ impl Chat {
                                     ui.small(&participant.display_name);
                                 }
                                 if participant.muted {
-                                    ui.small("Muted");
+                                    mute_icon(ui, 18.0);
                                 }
                             });
                         }
