@@ -1,10 +1,6 @@
 use std::time::Duration;
 
-use reqwest::{
-    StatusCode,
-    blocking::{Client, Response},
-    redirect::Policy,
-};
+use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
 use voice_protocol::{Home, JoinRequest};
@@ -53,6 +49,12 @@ impl Origin {
 
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    pub fn text_endpoint(&self) -> Url {
+        let mut url = self.endpoint("/v1/text");
+        url.set_scheme("wss").expect("HTTPS maps to WSS");
+        url
     }
 
     fn endpoint(&self, path: &str) -> Url {
@@ -135,7 +137,7 @@ impl Api {
             .map_err(|_| ApiError::SecureConnectionUnavailable)
     }
 
-    pub fn join(
+    pub async fn join(
         &self,
         origin: &Origin,
         token: &str,
@@ -146,27 +148,29 @@ impl Api {
             .post(origin.endpoint("/v1/memberships"))
             .bearer_auth(token)
             .json(request)
-            .send();
-        Self::read(response, StatusCode::CREATED)
+            .send()
+            .await;
+        Self::read(response, StatusCode::CREATED).await
     }
 
-    pub fn home(&self, origin: &Origin, token: &str) -> Result<Home, ApiError> {
+    pub async fn home(&self, origin: &Origin, token: &str) -> Result<Home, ApiError> {
         let response = self
             .0
             .get(origin.endpoint("/v1/home"))
             .bearer_auth(token)
-            .send();
-        Self::read(response, StatusCode::OK)
+            .send()
+            .await;
+        Self::read(response, StatusCode::OK).await
     }
 
-    fn read<T: DeserializeOwned>(
+    async fn read<T: DeserializeOwned>(
         response: Result<Response, reqwest::Error>,
         expected: StatusCode,
     ) -> Result<T, ApiError> {
         let response = response.map_err(ApiError::transport)?;
         match (expected, response.status()) {
             (expected, status) if status == expected => {
-                response.json().map_err(ApiError::transport)
+                response.json().await.map_err(ApiError::transport)
             }
             (StatusCode::CREATED, StatusCode::BAD_REQUEST) => Err(ApiError::InvalidInput),
             (StatusCode::CREATED, StatusCode::FORBIDDEN) => Err(ApiError::InviteUnusable),

@@ -19,11 +19,12 @@ pub struct Membership {
     pub display_name: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: String,
     pub name: String,
     pub kind: ChannelKind,
+    pub archived: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -36,4 +37,62 @@ pub enum ChannelKind {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TextMessage {
+    pub id: i64,
+    pub channel_id: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub body: String,
+    pub expires_in_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TextRequest {
+    ClearSelection,
+    Read {
+        channel_id: String,
+        before: Option<i64>,
+    },
+    Send {
+        channel_id: String,
+        send_id: String,
+        body: String,
+    },
+    Reconcile {
+        send_ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TextEvent {
+    SelectionCleared,
+    History {
+        channel_id: String,
+        before: Option<i64>,
+        messages: Vec<TextMessage>,
+        has_more: bool,
+    },
+    Message {
+        message: TextMessage,
+    },
+    Accepted {
+        send_id: String,
+        message: Option<TextMessage>,
+    },
+    Reconciled {
+        confirmed: Vec<String>,
+    },
+    Rejected {
+        send_id: Option<String>,
+        message: String,
+    },
+    Channels {
+        channels: Vec<Channel>,
+    },
+    MembershipRemoved,
 }

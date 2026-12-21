@@ -3,8 +3,8 @@
 ## Prepare a Linux VPS
 
 - Install Docker with the Compose plugin.
-- Point a public DNS hostname at the VPS. Allow inbound TCP ports 80 and 443 for HTTPS and certificate validation. Keep the application port 8080 off the public interface. This ticket uses HTTPS only; voice media is not available yet.
-- Provision an empty PostgreSQL database and a login that can create and update objects in it. Use an address reachable **from the server container** over a private network or Docker network. A PostgreSQL instance listening on the VPS loopback only is not reachable from the container. Use TLS with server verification for a remote database.
+- Point a public DNS hostname at the VPS. Allow inbound TCP ports 80 and 443 for certificate validation, HTTPS, and secure WebSocket connections. Keep the application port 8080 off the public interface.
+- Provision an empty PostgreSQL database and a login that can create and update objects in it. Use an address reachable **from the server container** over a private network or Docker network. A PostgreSQL instance listening on the VPS loopback only is not reachable from the container. Use TLS with server verification for a remote database. Connect directly or through a session-mode pooler so the server can receive PostgreSQL notifications.
 
 ## Start the server
 
@@ -45,6 +45,34 @@ docker compose run --rm --no-deps server member remove MEMBER_ID
 
 An invite's JSON output contains an `id` for the host and a secret `code` for the recipient. Share the HTTPS server URL and that code privately. Issue a separate invite for each client installation. The code works once and expires in 24 hours unless the host specifies a different duration. Revoking an unused invite prevents admission; use member removal to withdraw a membership that already exists.
 
+## Manage text channels
+
+```sh
+docker compose run --rm --no-deps server channel list
+docker compose run --rm --no-deps server channel create Games
+docker compose run --rm --no-deps server channel rename CHANNEL_ID "Game night"
+docker compose run --rm --no-deps server channel archive CHANNEL_ID
+docker compose run --rm --no-deps server channel restore CHANNEL_ID
+```
+
+Use the UUID from the list or create output. All members can send in active text channels without joining them. Archiving moves a channel to the desktop archive view: members can read retained messages there but cannot send until the host restores it.
+
+## Retain and back up history
+
+The server keeps text messages indefinitely by default. To expire older messages in both active and archived channels, set `VOICE_TEXT_RETENTION_DAYS` to a whole number from 1 to 36,500 in `.env` and apply the change with `docker compose up -d`. Back up the database before enabling or shortening retention. Expiration removes message content; send IDs are retained so reconnecting clients cannot accidentally recreate expired messages.
+
+From a machine that can reach PostgreSQL, use a `pg_dump` client at least as new as the database server. Configure a libpq connection service called `voice` with the same database and TLS settings. Store backups somewhere private; they contain membership data and messages.
+
+```sh
+(umask 077; pg_dump --format=custom --dbname=service=voice --file=voice.dump)
+```
+
+To verify or recover a backup, point a separate libpq service called `voice-restore` at an empty database, restore into it, and only then point the app at it:
+
+```sh
+pg_restore --exit-on-error --no-owner --no-acl --dbname=service=voice-restore voice.dump
+```
+
 ## Join from the desktop client
 
 Build on Apple Silicon macOS or x86-64 Linux with a current Rust toolchain and the platform's native build tools. On Linux the desktop needs its normal X11 or Wayland, OpenGL, and keyboard libraries.
@@ -54,4 +82,4 @@ cargo build --locked --release -p voice-client
 ./target/release/voice-client
 ```
 
-Enter the server's HTTPS URL, the invite code, and an unused display name. The client shows the initial text and voice channels and remembers the membership when reopened. An independent installation needs its own invite; to exercise this on one machine, launch the client with `--profile /path/to/another/profile`.
+Enter the server's HTTPS URL, the invite code, and an unused display name. Select a text channel to read or send messages. If a send is unconfirmed, the client checks its history on reconnect; use the retry control if the send is still unconfirmed. The client remembers the membership when reopened. An independent installation needs its own invite; to exercise this on one machine, launch the client with `--profile /path/to/another/profile`.

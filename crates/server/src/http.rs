@@ -1,3 +1,5 @@
+mod text;
+
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -14,16 +16,17 @@ use unicode_normalization::UnicodeNormalization;
 use voice_protocol::{ErrorResponse, Home, JoinRequest};
 
 use crate::{
+    name::{self, NameError},
     secret::{Digest, provided_digest},
-    store::{DatabaseError, HomeContents, HomeResult, JoinError, Store},
+    store::{DatabaseError, HomeContents, JoinError, MembershipAccess, Store},
 };
 
 const MAX_JOIN_BODY: usize = 4096;
-const MAX_DISPLAY_NAME: usize = 64;
 
 struct AppState {
     store: Store,
     server_name: String,
+    text: text::TextState,
 }
 
 impl AppState {
@@ -36,13 +39,34 @@ impl AppState {
     }
 }
 
-pub(crate) async fn serve(store: Store, listen: &str, server_name: String) -> anyhow::Result<()> {
+pub(crate) async fn serve(
+    store: Store,
+    listen: &str,
+    server_name: String,
+    retention_days: Option<i32>,
+) -> anyhow::Result<()> {
+    if let Some(days) = retention_days {
+        store
+            .prune_text(days)
+            .await
+            .context("Could not prune expired text at startup")?;
+    }
+    let updates = store
+        .listen_text()
+        .await
+        .context("Could not listen for committed text")?;
+    let state = Arc::new(AppState {
+        store,
+        server_name,
+        text: text::TextState::new(retention_days),
+    });
     let app = Router::new()
         .route(
             "/v1/memberships",
             post(join).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route("/v1/home", get(home))
+        .route("/v1/text", get(text::upgrade))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "This endpoint does not exist.") })
         .method_not_allowed_fallback(|| async {
             ApiError(
@@ -50,15 +74,22 @@ pub(crate) async fn serve(store: Store, listen: &str, server_name: String) -> an
                 "This method is not supported here.",
             )
         })
-        .with_state(Arc::new(AppState { store, server_name }));
+        .with_state(Arc::clone(&state));
 
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("Could not listen on {listen} (VOICE_LISTEN)"))?;
     eprintln!("Listening on {}", listener.local_addr()?);
-    axum::serve(listener, app)
+    let forwarding = tokio::spawn(text::forward_live(Arc::clone(&state), updates));
+    let pruning = retention_days.map(|days| tokio::spawn(text::prune_periodically(state, days)));
+    let result = axum::serve(listener, app)
         .await
-        .context("HTTP server stopped")
+        .context("HTTP server stopped");
+    forwarding.abort();
+    if let Some(task) = pruning {
+        task.abort();
+    }
+    result
 }
 
 async fn join(
@@ -79,7 +110,16 @@ async fn join(
             )
         }
     })?;
-    let display_name = normalize_display_name(&request.display_name)?;
+    let display_name = name::normalize(&request.display_name).map_err(|error| match error {
+        NameError::Length => ApiError(
+            StatusCode::BAD_REQUEST,
+            "Enter a display name between 1 and 64 characters.",
+        ),
+        NameError::Control => ApiError(
+            StatusCode::BAD_REQUEST,
+            "Display names cannot contain control characters.",
+        ),
+    })?;
     let invite_digest = provided_digest(request.invite.trim()).ok_or(ApiError::UNUSABLE_INVITE)?;
     let display_name_key: String = display_name.nfd().default_case_fold().nfc().collect();
     let token_digest = bearer_digest(&headers).ok_or(ApiError(
@@ -115,42 +155,17 @@ async fn home(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let digest = bearer_digest(&headers).ok_or(ApiError::UNAUTHORIZED)?;
-    let contents = match state
-        .store
-        .home(&digest)
-        .await
-        .map_err(|error| ApiError::database("load a membership", error))?
-    {
-        HomeResult::Active(contents) => contents,
-        HomeResult::Unknown => return Err(ApiError::UNAUTHORIZED),
-        HomeResult::Removed => {
-            return Err(ApiError(
-                StatusCode::GONE,
-                "The host removed this membership.",
-            ));
-        }
-    };
+    let contents = ApiError::require_membership(
+        state
+            .store
+            .home(&digest)
+            .await
+            .map_err(|error| ApiError::database("load a membership", error))?,
+    )?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(state.home(contents)),
     ))
-}
-
-fn normalize_display_name(input: &str) -> Result<String, ApiError> {
-    let name: String = input.trim().nfc().collect();
-    if name.is_empty() || name.chars().count() > MAX_DISPLAY_NAME {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "Enter a display name between 1 and 64 characters.",
-        ));
-    }
-    if name.chars().any(char::is_control) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "Display names cannot contain control characters.",
-        ));
-    }
-    Ok(name)
 }
 
 fn bearer_digest(headers: &HeaderMap) -> Option<Digest> {
@@ -178,6 +193,16 @@ impl ApiError {
         StatusCode::UNAUTHORIZED,
         "No active membership matches those credentials.",
     );
+
+    fn require_membership<T>(access: MembershipAccess<T>) -> Result<T, Self> {
+        match access {
+            MembershipAccess::Active(member) => Ok(member),
+            MembershipAccess::Unknown => Err(Self::UNAUTHORIZED),
+            MembershipAccess::Removed => {
+                Err(Self(StatusCode::GONE, "The host removed this membership."))
+            }
+        }
+    }
 
     fn database(operation: &'static str, error: DatabaseError) -> Self {
         eprintln!("Could not {operation}: {error}");

@@ -1,5 +1,6 @@
 mod cli;
 mod http;
+mod name;
 mod secret;
 mod store;
 

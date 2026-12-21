@@ -1,20 +1,17 @@
 mod api;
+mod chat;
 mod profile;
+mod text;
 mod worker;
 
-use std::{
-    env,
-    path::PathBuf,
-    process::ExitCode,
-    sync::mpsc::TryRecvError,
-    time::{Duration, Instant},
-};
+use std::{env, path::PathBuf, process::ExitCode, sync::mpsc::TryRecvError};
 
 use eframe::egui::{self, Context, Response, TextEdit, Ui};
-use voice_protocol::{ChannelKind, Home, JoinRequest};
+use voice_protocol::JoinRequest;
 
 use crate::{
     api::{ApiError, ORIGIN_ERROR, Origin},
+    chat::Chat,
     profile::{Profile, ProfileError},
     worker::{Command, Reply, Worker},
 };
@@ -29,8 +26,8 @@ fn main() -> ExitCode {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([480.0, 420.0])
-            .with_min_inner_size([320.0, 300.0]),
+            .with_inner_size([640.0, 520.0])
+            .with_min_inner_size([320.0, 390.0]),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -79,12 +76,14 @@ enum Screen {
     Join,
     Joining,
     RestoreProblem(ApiError),
-    Home(HomeScreen),
+    Home(Chat),
     WorkerStopped,
 }
 
 impl Desktop {
     fn new(profile: Profile, ctx: &Context) -> std::io::Result<Self> {
+        // Tungstenite traces the serialized upgrade request, including sensitive headers.
+        log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
         let mut app = Self {
             worker: Worker::start(profile, ctx.clone())?,
             screen: Screen::Loading,
@@ -101,15 +100,33 @@ impl Desktop {
         ctx.request_repaint();
     }
 
-    fn receive(&mut self) {
-        let reply = match self.worker.replies.try_recv() {
-            Ok(reply) => reply,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
-                self.screen = Screen::WorkerStopped;
-                return;
+    fn receive(&mut self, ctx: &Context) {
+        for _ in 0..128 {
+            match self.worker.replies.try_recv() {
+                Ok(reply) => self.apply_reply(reply),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.screen = Screen::WorkerStopped;
+                    return;
+                }
             }
-        };
+        }
+        ctx.request_repaint();
+    }
+
+    fn with_chat(&mut self, f: impl FnOnce(&mut Chat, &mut dyn FnMut(text::Command))) {
+        if let Screen::Home(chat) = &mut self.screen {
+            let mut stopped = false;
+            f(chat, &mut |command| {
+                stopped |= self.worker.commands.send(Command::Text(command)).is_err();
+            });
+            if stopped {
+                self.screen = Screen::WorkerStopped;
+            }
+        }
+    }
+
+    fn apply_reply(&mut self, reply: Reply) {
         match reply {
             Reply::NewProfile => {
                 self.form.focus = Some(Field::Origin);
@@ -118,7 +135,7 @@ impl Desktop {
             Reply::ProfileReadFailed(error) => self.screen = Screen::ProfileProblem(error),
             Reply::Joined(home) => {
                 self.form = JoinForm::default();
-                self.screen = Screen::Home(HomeScreen::new(home));
+                self.screen = Screen::Home(Chat::new(home));
             }
             Reply::JoinFailed { request, error } => {
                 self.form.invite = request.invite;
@@ -133,25 +150,13 @@ impl Desktop {
                 self.form.show_error(error.message(), focus);
                 self.screen = Screen::Join;
             }
-            Reply::HomeLoaded(result) => match &mut self.screen {
-                Screen::Home(screen) => {
-                    screen.pending = false;
-                    screen.next_refresh = Instant::now() + HOME_REFRESH;
-                    match result {
-                        Ok(home) => {
-                            screen.home = home;
-                            screen.refresh_error = None;
-                        }
-                        Err(error) => screen.refresh_error = Some(error),
-                    }
-                }
-                _ => {
-                    self.screen = match result {
-                        Ok(home) => Screen::Home(HomeScreen::new(home)),
-                        Err(error) => Screen::RestoreProblem(error),
-                    };
-                }
-            },
+            Reply::HomeLoaded(result) => {
+                self.screen = match result {
+                    Ok(home) => Screen::Home(Chat::new(home)),
+                    Err(error) => Screen::RestoreProblem(error),
+                };
+            }
+            Reply::Text(update) => self.with_chat(|chat, send| chat.update(update, send)),
             Reply::NotJoined(origin) => {
                 self.form.origin = origin;
                 self.form
@@ -198,7 +203,7 @@ impl Desktop {
                     return Some(Command::FetchHome);
                 }
             }
-            Screen::Home(screen) => return screen.ui(ui),
+            Screen::Home(_) => self.with_chat(|chat, send| chat.ui(ui, send)),
             Screen::WorkerStopped => {
                 warning(ui, "Voice stopped working. Close and reopen the app.")
             }
@@ -209,7 +214,7 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.receive();
+        self.receive(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             if let Some(command) = self.ui(ui) {
                 self.send(command, ctx);
@@ -306,72 +311,6 @@ impl JoinForm {
     fn show_error(&mut self, message: &'static str, focus: Field) {
         self.error = Some(message);
         self.focus = Some(focus);
-    }
-}
-
-const HOME_REFRESH: Duration = Duration::from_secs(30);
-
-struct HomeScreen {
-    home: Home,
-    pending: bool,
-    refresh_error: Option<ApiError>,
-    next_refresh: Instant,
-}
-
-impl HomeScreen {
-    fn new(home: Home) -> Self {
-        Self {
-            home,
-            pending: false,
-            refresh_error: None,
-            next_refresh: Instant::now() + HOME_REFRESH,
-        }
-    }
-
-    fn ui(&mut self, ui: &mut Ui) -> Option<Command> {
-        ui.heading(&self.home.server_name);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Display name:");
-            ui.strong(&self.home.membership.display_name);
-        });
-        if let Some(error) = self.refresh_error {
-            warning(ui, error.message());
-        }
-        let refresh = ui
-            .add_enabled(!self.pending, egui::Button::new("Refresh"))
-            .clicked();
-        if self.pending {
-            ui.spinner();
-        }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            channels(ui, &self.home, "Text channels", ChannelKind::Text);
-            channels(ui, &self.home, "Voice channels", ChannelKind::Voice);
-        });
-        if self.pending {
-            return None;
-        }
-        let until_refresh = self.next_refresh.saturating_duration_since(Instant::now());
-        if !refresh && !until_refresh.is_zero() {
-            ui.ctx().request_repaint_after(until_refresh);
-            return None;
-        }
-        self.pending = true;
-        Some(Command::FetchHome)
-    }
-}
-
-fn channels(ui: &mut Ui, home: &Home, title: &str, kind: ChannelKind) {
-    ui.separator();
-    ui.heading(title);
-    let mut any = false;
-    for channel in &home.channels {
-        if channel.kind == kind {
-            ui.label(&channel.name);
-            any = true;
-        }
-    }
-    if !any {
-        ui.label("None");
     }
 }
 

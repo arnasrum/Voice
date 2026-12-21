@@ -1,0 +1,256 @@
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    net::TcpStream,
+    sync::mpsc,
+    task::JoinHandle,
+    time::{self, Instant},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{
+        Error, Message,
+        client::IntoClientRequest,
+        http::{HeaderValue, StatusCode, header::AUTHORIZATION},
+        protocol::WebSocketConfig,
+    },
+};
+use url::Url;
+use voice_protocol::{Channel, TextEvent, TextRequest};
+
+use crate::profile::SavedMembership;
+
+pub enum Command {
+    Reconnect,
+    Request { epoch: u64, request: TextRequest },
+}
+
+pub enum Update {
+    Connected { epoch: u64, channels: Vec<Channel> },
+    Disconnected(&'static str),
+    Event(TextEvent),
+    MembershipUnknown,
+    MembershipLost,
+}
+
+pub struct Session {
+    commands: mpsc::UnboundedSender<Command>,
+    updates: mpsc::UnboundedReceiver<Update>,
+    task: JoinHandle<()>,
+}
+
+impl Session {
+    pub fn start(membership: &SavedMembership) -> Self {
+        let (commands, requests) = mpsc::unbounded_channel();
+        let (events, updates) = mpsc::unbounded_channel();
+        let endpoint = membership.origin.text_endpoint();
+        let authorization = HeaderValue::try_from(format!("Bearer {}", membership.token))
+            .ok()
+            .map(|mut header| {
+                header.set_sensitive(true);
+                header
+            });
+        let task = tokio::spawn(run(endpoint, authorization, requests, events));
+        Self {
+            commands,
+            updates,
+            task,
+        }
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    pub async fn receive(&mut self) -> Option<Update> {
+        self.updates.recv().await
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+const BACKOFF_MIN: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(15);
+const IO_TIMEOUT: Duration = Duration::from_secs(8);
+const PING_INTERVAL: Duration = Duration::from_secs(10);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const CLOSED: Failure = Failure::Offline("Text connection closed.");
+const STALLED: Failure = Failure::Offline("Text connection did not respond in time.");
+const UNEXPECTED: Failure = Failure::Offline("The server sent an unexpected text response.");
+
+enum Failure {
+    Offline(&'static str),
+    MembershipUnknown,
+    MembershipLost,
+}
+
+async fn run(
+    endpoint: Url,
+    authorization: Option<HeaderValue>,
+    mut requests: mpsc::UnboundedReceiver<Command>,
+    updates: mpsc::UnboundedSender<Update>,
+) {
+    let mut epoch = 0;
+    let mut backoff = BACKOFF_MIN;
+    loop {
+        let failure = match time::timeout(IO_TIMEOUT, open(&endpoint, authorization.as_ref())).await
+        {
+            Ok(Ok((mut socket, channels))) => {
+                epoch += 1;
+                if updates.send(Update::Connected { epoch, channels }).is_err() {
+                    return;
+                }
+                let start = Instant::now();
+                let Some(failure) = exchange(&mut socket, epoch, &mut requests, &updates).await
+                else {
+                    return;
+                };
+                if start.elapsed() >= BACKOFF_MAX {
+                    backoff = BACKOFF_MIN;
+                }
+                failure
+            }
+            Ok(Err(failure)) => failure,
+            Err(_) => STALLED,
+        };
+        let message = match failure {
+            Failure::Offline(message) => message,
+            Failure::MembershipUnknown => {
+                let _ = updates.send(Update::MembershipUnknown);
+                return;
+            }
+            Failure::MembershipLost => {
+                let _ = updates.send(Update::MembershipLost);
+                return;
+            }
+        };
+        if updates.send(Update::Disconnected(message)).is_err() {
+            return;
+        }
+        let delay = time::sleep(backoff);
+        tokio::pin!(delay);
+        loop {
+            tokio::select! {
+                _ = &mut delay => break,
+                command = requests.recv() => match command {
+                    Some(Command::Reconnect) => break,
+                    // A request from a closed connection never goes out on the next one.
+                    Some(Command::Request { .. }) => {},
+                    None => return,
+                },
+            }
+        }
+        backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+}
+
+async fn open(
+    endpoint: &Url,
+    authorization: Option<&HeaderValue>,
+) -> Result<(Socket, Vec<Channel>), Failure> {
+    let mut request = endpoint
+        .as_str()
+        .into_client_request()
+        .map_err(|_| UNEXPECTED)?;
+    request
+        .headers_mut()
+        .insert(AUTHORIZATION, authorization.ok_or(UNEXPECTED)?.clone());
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(4 * 1024 * 1024))
+        .max_frame_size(Some(4 * 1024 * 1024));
+    // The async connector performs one upgrade without following redirects. Rustls
+    // verifies the hostname and certificate against system trust roots.
+    let (mut socket, _) = connect_async_with_config(request, Some(config), false)
+        .await
+        .map_err(|error| match error {
+            Error::Http(response) => match response.status() {
+                StatusCode::UNAUTHORIZED => Failure::MembershipUnknown,
+                StatusCode::GONE => Failure::MembershipLost,
+                _ => Failure::Offline("The server refused the text connection."),
+            },
+            _ => Failure::Offline("Could not connect to text securely. Check the server address, certificate, and your connection."),
+        })?;
+    while let Some(frame) = socket.next().await {
+        match frame.map_err(|_| CLOSED)? {
+            Message::Text(text) => {
+                return match decode(&text)? {
+                    TextEvent::Channels { channels } => Ok((socket, channels)),
+                    TextEvent::MembershipRemoved => Err(Failure::MembershipLost),
+                    _ => Err(UNEXPECTED),
+                };
+            }
+            Message::Ping(_) => socket.flush().await.map_err(|_| CLOSED)?,
+            Message::Pong(_) => {}
+            Message::Close(_) => break,
+            _ => return Err(UNEXPECTED),
+        }
+    }
+    Err(CLOSED)
+}
+
+async fn exchange(
+    socket: &mut Socket,
+    epoch: u64,
+    requests: &mut mpsc::UnboundedReceiver<Command>,
+    updates: &mpsc::UnboundedSender<Update>,
+) -> Option<Failure> {
+    let mut heartbeat = time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let idle = time::sleep(IDLE_TIMEOUT);
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            _ = &mut idle => return Some(STALLED),
+            _ = heartbeat.tick() => {
+                if let Err(failure) = write(socket, Message::Ping(Default::default())).await {
+                    return Some(failure);
+                }
+            }
+            command = requests.recv() => match command? {
+                Command::Request { epoch: expected, request } if expected == epoch => {
+                    let Ok(body) = serde_json::to_string(&request) else { return Some(UNEXPECTED) };
+                    if let Err(failure) = write(socket, Message::Text(body.into())).await {
+                        return Some(failure);
+                    }
+                }
+                _ => {},
+            },
+            frame = socket.next() => {
+                idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
+                match frame {
+                    Some(Ok(Message::Text(text))) => match decode(&text) {
+                        Ok(TextEvent::MembershipRemoved) => return Some(Failure::MembershipLost),
+                        Ok(event) => if updates.send(Update::Event(event)).is_err() { return None; },
+                        Err(failure) => return Some(failure),
+                    },
+                    Some(Ok(Message::Ping(_))) => match time::timeout(IO_TIMEOUT, socket.flush()).await {
+                        Ok(Ok(())) => {},
+                        Ok(Err(_)) => return Some(CLOSED),
+                        Err(_) => return Some(STALLED),
+                    },
+                    Some(Ok(Message::Pong(_))) => {},
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Some(CLOSED),
+                    Some(Ok(_)) => return Some(UNEXPECTED),
+                }
+            }
+        }
+    }
+}
+
+fn decode(text: &str) -> Result<TextEvent, Failure> {
+    serde_json::from_str(text).map_err(|_| UNEXPECTED)
+}
+
+async fn write(socket: &mut Socket, frame: Message) -> Result<(), Failure> {
+    time::timeout(IO_TIMEOUT, socket.send(frame))
+        .await
+        .map_err(|_| STALLED)?
+        .map_err(|_| CLOSED)
+}

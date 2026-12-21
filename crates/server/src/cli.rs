@@ -8,7 +8,12 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{http, secret::Secret, store::Store};
+use crate::{
+    http,
+    name::{self, NameError},
+    secret::Secret,
+    store::Store,
+};
 
 #[derive(Parser)]
 #[command(version, about = "Run and administer a voice server")]
@@ -30,6 +35,11 @@ enum Command {
     Member {
         #[command(subcommand)]
         command: MemberCommand,
+    },
+    /// Manage text channels.
+    Channel {
+        #[command(subcommand)]
+        command: ChannelCommand,
     },
 }
 
@@ -53,6 +63,20 @@ enum MemberCommand {
     Remove { id: Uuid },
 }
 
+#[derive(Subcommand)]
+enum ChannelCommand {
+    /// List active and archived text channels as JSON.
+    List,
+    /// Create an active text channel and print its record as JSON.
+    Create { name: String },
+    /// Rename a text channel by ID.
+    Rename { id: Uuid, name: String },
+    /// Archive a text channel by ID without deleting its history.
+    Archive { id: Uuid },
+    /// Restore an archived text channel by ID.
+    Restore { id: Uuid },
+}
+
 pub(crate) async fn run() -> Result<()> {
     let cli = Cli::parse();
     let store = {
@@ -66,7 +90,8 @@ pub(crate) async fn run() -> Result<()> {
         Command::Serve => {
             let listen = setting("VOICE_LISTEN", "0.0.0.0:8080")?;
             let server_name = setting("VOICE_SERVER_NAME", "Voice")?;
-            http::serve(store, &listen, server_name).await
+            let retention_days = text_retention_days()?;
+            http::serve(store, &listen, server_name, retention_days).await
         }
         Command::Invite { command } => match command {
             InviteCommand::Create { hours } => {
@@ -113,6 +138,36 @@ pub(crate) async fn run() -> Result<()> {
                 Ok(())
             }
         },
+        Command::Channel { command } => match command {
+            ChannelCommand::List => {
+                let channels = store
+                    .list_text_channels()
+                    .await
+                    .context("Could not list text channels")?;
+                print_json(&channels)
+            }
+            ChannelCommand::Create { name } => {
+                let name = channel_name(&name)?;
+                let channel = store
+                    .create_text_channel(&name)
+                    .await
+                    .context("Could not create the text channel")?;
+                print_json(&channel)
+            }
+            ChannelCommand::Rename { id, name } => {
+                let name = channel_name(&name)?;
+                if !store
+                    .rename_text_channel(id, &name)
+                    .await
+                    .context("Could not rename the text channel")?
+                {
+                    bail!("No text channel has that ID.");
+                }
+                Ok(())
+            }
+            ChannelCommand::Archive { id } => set_archived(&store, id, true).await,
+            ChannelCommand::Restore { id } => set_archived(&store, id, false).await,
+        },
     }
 }
 
@@ -120,6 +175,40 @@ pub(crate) async fn run() -> Result<()> {
 struct CreatedInvite {
     id: Uuid,
     code: String,
+}
+
+fn text_retention_days() -> Result<Option<i32>> {
+    let value = setting("VOICE_TEXT_RETENTION_DAYS", "")?;
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|days| (1..=36_500).contains(days))
+        .map(Some)
+        .ok_or_else(|| {
+            anyhow!("VOICE_TEXT_RETENTION_DAYS must be between 1 and 36500 days, or empty.")
+        })
+}
+
+fn channel_name(input: &str) -> Result<String> {
+    name::normalize(input).map_err(|error| match error {
+        NameError::Length => anyhow!("Enter a channel name between 1 and 64 characters."),
+        NameError::Control => anyhow!("Channel names cannot contain control characters."),
+    })
+}
+
+async fn set_archived(store: &Store, id: Uuid, archived: bool) -> Result<()> {
+    let operation = if archived { "archive" } else { "restore" };
+    if !store
+        .set_text_channel_archived(id, archived)
+        .await
+        .with_context(|| format!("Could not {operation} the text channel"))?
+    {
+        bail!("No text channel has that ID.");
+    }
+    Ok(())
 }
 
 fn setting(name: &str, default: &str) -> Result<String> {

@@ -4,6 +4,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
       VOICE_SERVER_NAME: ${VOICE_SERVER_NAME:-Voice}
+      VOICE_TEXT_RETENTION_DAYS: ${VOICE_TEXT_RETENTION_DAYS:-}
     restart: unless-stopped
 
   caddy:

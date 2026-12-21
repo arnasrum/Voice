@@ -1,3 +1,5 @@
+mod text;
+
 use std::fmt;
 
 use anyhow::Context;
@@ -7,6 +9,8 @@ use voice_protocol::{Channel, ChannelKind, Membership};
 
 use crate::secret::Digest;
 
+pub(crate) use text::TextError;
+
 pub(crate) struct Store(PgPool);
 
 pub(crate) struct HomeContents {
@@ -14,8 +18,8 @@ pub(crate) struct HomeContents {
     pub(crate) channels: Vec<Channel>,
 }
 
-pub(crate) enum HomeResult {
-    Active(HomeContents),
+pub(crate) enum MembershipAccess<T> {
+    Active(T),
     Unknown,
     Removed,
 }
@@ -157,24 +161,48 @@ impl Store {
         })
     }
 
-    pub(crate) async fn home(&self, digest: &Digest) -> Result<HomeResult, DatabaseError> {
+    pub(crate) async fn home(
+        &self,
+        digest: &Digest,
+    ) -> Result<MembershipAccess<HomeContents>, DatabaseError> {
         let mut connection = self.0.acquire().await?;
-        let member = sqlx::query_as::<_, (Uuid, String, bool)>(
-            "SELECT id, display_name, removed_at IS NOT NULL FROM memberships
-             WHERE token_digest = $1",
-        )
-        .bind(digest.as_slice())
-        .fetch_optional(&mut *connection)
-        .await?;
-        match member {
-            None => Ok(HomeResult::Unknown),
-            Some((_, _, true)) => Ok(HomeResult::Removed),
-            Some((id, display_name, false)) => Ok(HomeResult::Active(HomeContents {
-                membership: membership(id, display_name),
-                channels: channels(&mut connection).await?,
-            })),
+        match member_for_digest(&mut connection, digest).await? {
+            MembershipAccess::Unknown => Ok(MembershipAccess::Unknown),
+            MembershipAccess::Removed => Ok(MembershipAccess::Removed),
+            MembershipAccess::Active((id, display_name)) => {
+                Ok(MembershipAccess::Active(HomeContents {
+                    membership: membership(id, display_name),
+                    channels: channels(&mut connection).await?,
+                }))
+            }
         }
     }
+
+    pub(crate) async fn authenticate(
+        &self,
+        digest: &Digest,
+    ) -> Result<MembershipAccess<(Uuid, String)>, DatabaseError> {
+        let mut connection = self.0.acquire().await?;
+        Ok(member_for_digest(&mut connection, digest).await?)
+    }
+}
+
+async fn member_for_digest(
+    connection: &mut PgConnection,
+    digest: &Digest,
+) -> Result<MembershipAccess<(Uuid, String)>, sqlx::Error> {
+    let member = sqlx::query_as::<_, (Uuid, String, bool)>(
+        "SELECT id, display_name, removed_at IS NOT NULL FROM memberships
+         WHERE token_digest = $1",
+    )
+    .bind(digest.as_slice())
+    .fetch_optional(connection)
+    .await?;
+    Ok(match member {
+        None => MembershipAccess::Unknown,
+        Some((_, _, true)) => MembershipAccess::Removed,
+        Some((id, display_name, false)) => MembershipAccess::Active((id, display_name)),
+    })
 }
 
 fn membership(id: Uuid, display_name: String) -> Membership {
@@ -191,21 +219,36 @@ enum StoredChannelKind {
     Voice,
 }
 
+#[derive(sqlx::FromRow)]
+struct ChannelRow {
+    id: Uuid,
+    name: String,
+    kind: StoredChannelKind,
+    archived: bool,
+}
+
+impl From<ChannelRow> for Channel {
+    fn from(row: ChannelRow) -> Self {
+        Self {
+            id: row.id.to_string(),
+            name: row.name,
+            kind: match row.kind {
+                StoredChannelKind::Text => ChannelKind::Text,
+                StoredChannelKind::Voice => ChannelKind::Voice,
+            },
+            archived: row.archived,
+        }
+    }
+}
+
 async fn channels(connection: &mut PgConnection) -> Result<Vec<Channel>, sqlx::Error> {
-    Ok(sqlx::query_as::<_, (Uuid, String, StoredChannelKind)>(
-        "SELECT id, name, kind FROM channels ORDER BY kind, name, id",
+    Ok(sqlx::query_as::<_, ChannelRow>(
+        "SELECT id, name, kind, archived FROM channels ORDER BY kind, name, id",
     )
     .fetch_all(connection)
     .await?
     .into_iter()
-    .map(|(id, name, kind)| Channel {
-        id: id.to_string(),
-        name,
-        kind: match kind {
-            StoredChannelKind::Text => ChannelKind::Text,
-            StoredChannelKind::Voice => ChannelKind::Voice,
-        },
-    })
+    .map(Channel::from)
     .collect())
 }
 
