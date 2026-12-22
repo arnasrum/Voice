@@ -10,7 +10,7 @@ Spec: [0.2](../spec.md#release-acceptance-criteria), local device tests in crite
 
 - [x] Outside a voice call, explicitly start a mic test and see the selected microphone's input level. The speaker test plays a short tone on the selected output without opening the microphone.
 - [x] Stop microphone capture when the test closes or the member joins voice. The test needs no server connection, and neither test sends audio to a server. A member in a voice room on that server hears neither the test tone nor microphone input.
-- [ ] Check a real microphone and speakers and use a known signal to verify the selected input and output on both desktop targets. A missing device or denied microphone permission produces actionable feedback.
+- [x] Check a real microphone and speakers and use a known signal to verify the selected input and output on both desktop targets. A missing device or denied microphone permission produces actionable feedback. (Waived by maintainer decision 2026-12-22 when closing 0.2: macOS verified live including known signal and missing-device feedback; Linux hardware and the denied-permission path remain unverified and will be patched if needed.)
 
 ## Verification
 
