@@ -3917,6 +3917,12 @@ impl ShellState {
                     .map(|summary| (summary.channel_id.clone(), summary))
                     .collect();
             }
+            TextEvent::ChannelSummaryUpdated { summary } => {
+                self.servers[index]
+                    .chat
+                    .channel_summaries
+                    .insert(summary.channel_id.clone(), summary);
+            }
             TextEvent::ChannelActivity {
                 channel_id,
                 message_id,
@@ -4178,7 +4184,16 @@ impl ShellState {
                     }
                 }
             }
-            TextEvent::MembershipRemoved => {}
+            TextEvent::EditAccepted { .. }
+            | TextEvent::DeleteAccepted { .. }
+            | TextEvent::DirectEditAccepted { .. }
+            | TextEvent::DirectDeleteAccepted { .. }
+            | TextEvent::MutationRejected { .. }
+            | TextEvent::MessageEdited { .. }
+            | TextEvent::MessageDeleted { .. }
+            | TextEvent::DirectMessageEdited { .. }
+            | TextEvent::DirectMessageDeleted { .. }
+            | TextEvent::MembershipRemoved => {}
         }
     }
 
@@ -10952,6 +10967,7 @@ mod dm_tests {
             author_name: author_name.to_owned(),
             body: body.to_owned(),
             sent_at_unix_ms: Some(sent),
+            edited_at_unix_ms: None,
             expires_in_ms: Some(60_000),
             reply_to: None,
             attachments: Vec::new(),
@@ -10983,6 +10999,7 @@ mod dm_tests {
             author_name: author_name.to_owned(),
             body: body.to_owned(),
             sent_at_unix_ms: Some(1_700_000_000_000 + id),
+            edited_at_unix_ms: None,
             expires_in_ms: None,
             reply_to,
             mentions: Vec::new(),
@@ -11762,6 +11779,7 @@ mod dm_tests {
                 author_name: name.into(),
                 body: "hi".into(),
                 sent_at_unix_ms: Some(1_700_000_000_000),
+                edited_at_unix_ms: None,
                 expires_in_ms: None,
                 reply_to: None,
                 mentions: Vec::new(),
@@ -12031,6 +12049,7 @@ mod dm_tests {
                         author_name: "Me".into(),
                         body: "target server".into(),
                         sent_at_unix_ms: Some(1_700_000_000_000),
+                        edited_at_unix_ms: None,
                         expires_in_ms: None,
                         reply_to: None,
                         mentions: Vec::new(),
@@ -12058,6 +12077,7 @@ mod dm_tests {
                         author_name: "Me".into(),
                         body: "other server".into(),
                         sent_at_unix_ms: Some(1_700_000_000_000),
+                        edited_at_unix_ms: None,
                         expires_in_ms: None,
                         reply_to: None,
                         mentions: Vec::new(),
@@ -12567,6 +12587,34 @@ mod dm_tests {
                 Some(ChannelMarker::Unread)
             );
             assert_eq!(state.channel_marker(0, "old"), Some(ChannelMarker::Mention));
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaryUpdated {
+                    summary: ChannelSummary {
+                        channel_id: "old".into(),
+                        latest_message_id: Some(6),
+                        latest_mention_id: None,
+                    },
+                },
+                cx,
+            );
+            assert_eq!(state.channel_marker(0, "old"), Some(ChannelMarker::Unread));
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaryUpdated {
+                    summary: ChannelSummary {
+                        channel_id: "old".into(),
+                        latest_message_id: None,
+                        latest_mention_id: None,
+                    },
+                },
+                cx,
+            );
+            assert_eq!(state.channel_marker(0, "old"), None);
+            assert_eq!(
+                state.channel_marker(0, "general"),
+                Some(ChannelMarker::Mention)
+            );
 
             state.select_channel("general".into(), cx);
             state.apply_text_event(
@@ -12604,6 +12652,7 @@ mod dm_tests {
                         author_name: "Me".into(),
                         body: "mine".into(),
                         sent_at_unix_ms: Some(1_700_000_000_011),
+                        edited_at_unix_ms: None,
                         expires_in_ms: None,
                         reply_to: None,
                         mentions: Vec::new(),
@@ -12645,6 +12694,7 @@ mod dm_tests {
                         author_name: "Bob".into(),
                         body: "live".into(),
                         sent_at_unix_ms: Some(1_700_000_000_005),
+                        edited_at_unix_ms: None,
                         expires_in_ms: None,
                         reply_to: None,
                         mentions: Vec::new(),
@@ -12869,6 +12919,7 @@ mod dm_tests {
             author_name: "Me".into(),
             body: "channel reply".into(),
             sent_at_unix_ms: Some(1_700_000_000_002),
+            edited_at_unix_ms: None,
             expires_in_ms: None,
             reply_to: Some(preview.clone()),
             mentions: Vec::new(),
@@ -12883,6 +12934,7 @@ mod dm_tests {
             author_name: "Me".into(),
             body: "dm reply".into(),
             sent_at_unix_ms: Some(1_700_000_000_003),
+            edited_at_unix_ms: None,
             expires_in_ms: None,
             reply_to: Some(preview),
             attachments: Vec::new(),
@@ -12899,6 +12951,7 @@ mod dm_tests {
             author_name: "Me".into(),
             body: "ordinary".into(),
             sent_at_unix_ms: Some(1_700_000_000_004),
+            edited_at_unix_ms: None,
             expires_in_ms: None,
             reply_to: None,
             mentions: Vec::new(),
@@ -13286,6 +13339,7 @@ mod dm_tests {
             author_name: "Bob".to_owned(),
             body: body.to_owned(),
             sent_at_unix_ms: Some(1_700_000_000_000 + id),
+            edited_at_unix_ms: None,
             expires_in_ms,
             reply_to: None,
             mentions: Vec::new(),
@@ -13307,6 +13361,7 @@ mod dm_tests {
             author_name: "Bob".to_owned(),
             body: body.to_owned(),
             sent_at_unix_ms: Some(1_700_000_000_000 + id),
+            edited_at_unix_ms: None,
             expires_in_ms,
             reply_to: None,
             attachments,
@@ -13615,6 +13670,7 @@ mod dm_tests {
                         author_name: "Me".into(),
                         body: String::new(),
                         sent_at_unix_ms: Some(1_700_000_000_099),
+                        edited_at_unix_ms: None,
                         expires_in_ms: None,
                         reply_to: None,
                         mentions: Vec::new(),
@@ -13711,6 +13767,7 @@ mod dm_tests {
                         author_name: "Me".into(),
                         body: String::new(),
                         sent_at_unix_ms: Some(1_700_000_000_050),
+                        edited_at_unix_ms: None,
                         expires_in_ms: None,
                         reply_to: None,
                         attachments: vec![test_attachment("dm-final", AttachmentKind::Image)],

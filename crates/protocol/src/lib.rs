@@ -169,6 +169,8 @@ pub struct TextMessage {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at_unix_ms: Option<i64>,
     pub expires_in_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<ReplyPreview>,
@@ -189,6 +191,8 @@ pub struct DirectMessage {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at_unix_ms: Option<i64>,
     pub expires_in_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<ReplyPreview>,
@@ -227,6 +231,19 @@ pub enum TextRequest {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<String>,
     },
+    Edit {
+        channel_id: String,
+        message_id: i64,
+        request_id: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
+    },
+    Delete {
+        channel_id: String,
+        message_id: i64,
+        request_id: String,
+    },
     Reconcile {
         send_ids: Vec<String>,
     },
@@ -246,6 +263,17 @@ pub enum TextRequest {
         reply_to_id: Option<i64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<String>,
+    },
+    DirectEdit {
+        conversation_id: String,
+        message_id: i64,
+        request_id: String,
+        body: String,
+    },
+    DirectDelete {
+        conversation_id: String,
+        message_id: i64,
+        request_id: String,
     },
 }
 
@@ -307,6 +335,46 @@ pub enum TextEvent {
         channel_id: String,
         message_id: i64,
         preview: LinkPreview,
+    },
+    EditAccepted {
+        request_id: String,
+        message: TextMessage,
+    },
+    DeleteAccepted {
+        request_id: String,
+        channel_id: String,
+        message_id: i64,
+    },
+    DirectEditAccepted {
+        request_id: String,
+        message: DirectMessage,
+    },
+    DirectDeleteAccepted {
+        request_id: String,
+        conversation_id: String,
+        message_id: i64,
+    },
+    MutationRejected {
+        request_id: String,
+        message: String,
+    },
+    MessageEdited {
+        message: TextMessage,
+    },
+    MessageDeleted {
+        channel_id: String,
+        message_id: i64,
+    },
+    ChannelSummaryUpdated {
+        summary: ChannelSummary,
+    },
+    DirectMessageEdited {
+        message: DirectMessage,
+    },
+    DirectMessageDeleted {
+        conversation_id: String,
+        message_id: i64,
+        last_message: Option<DirectMessage>,
     },
     MembershipRemoved,
 }

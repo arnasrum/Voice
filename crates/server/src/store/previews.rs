@@ -4,6 +4,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 use voice_protocol::LinkPreview;
 
+use super::dm::notify_direct_mutation;
 use super::text::TEXT_EVENTS;
 use super::{DatabaseError, Store, TextError};
 
@@ -69,19 +70,22 @@ impl Store {
     pub(crate) async fn claim_text_preview_attempt(
         &self,
         message_id: i64,
+        revision: Option<i64>,
         retention_days: Option<i32>,
     ) -> Result<bool, DatabaseError> {
         let claimed = sqlx::query_scalar::<_, i32>(
             "UPDATE text_messages
              SET preview_attempted = true
              WHERE id = $1 AND preview_attempted = false
+               AND edited_at_unix_ms IS NOT DISTINCT FROM $2
                AND created_at > COALESCE(
-                   statement_timestamp() - make_interval(days => $2),
+                   statement_timestamp() - make_interval(days => $3),
                    '-infinity'::timestamptz
                )
              RETURNING 1",
         )
         .bind(message_id)
+        .bind(revision)
         .bind(retention_days)
         .fetch_optional(&self.0)
         .await?;
@@ -91,19 +95,22 @@ impl Store {
     pub(crate) async fn claim_direct_preview_attempt(
         &self,
         message_id: i64,
+        revision: Option<i64>,
         retention_days: Option<i32>,
     ) -> Result<bool, DatabaseError> {
         let claimed = sqlx::query_scalar::<_, i32>(
             "UPDATE direct_messages
              SET preview_attempted = true
              WHERE id = $1 AND preview_attempted = false
+               AND edited_at_unix_ms IS NOT DISTINCT FROM $2
                AND created_at > COALESCE(
-                   statement_timestamp() - make_interval(days => $2),
+                   statement_timestamp() - make_interval(days => $3),
                    '-infinity'::timestamptz
                )
              RETURNING 1",
         )
         .bind(message_id)
+        .bind(revision)
         .bind(retention_days)
         .fetch_optional(&self.0)
         .await?;
@@ -115,6 +122,7 @@ impl Store {
         message_id: i64,
         channel_id: Uuid,
         preview: &LinkPreview,
+        revision: Option<i64>,
         retention_days: Option<i32>,
     ) -> Result<bool, DatabaseError> {
         let mut transaction = self.0.begin().await?;
@@ -123,10 +131,12 @@ impl Store {
              SELECT tm.id, $2, $3, $4
              FROM text_messages tm
              WHERE tm.id = $1 AND tm.channel_id = $5
+               AND tm.edited_at_unix_ms IS NOT DISTINCT FROM $6
                AND tm.created_at > COALESCE(
-                   statement_timestamp() - make_interval(days => $6),
+                   statement_timestamp() - make_interval(days => $7),
                    '-infinity'::timestamptz
                )
+             FOR NO KEY UPDATE OF tm
              ON CONFLICT (text_message_id) DO NOTHING
              RETURNING text_message_id",
         )
@@ -135,6 +145,7 @@ impl Store {
         .bind(&preview.domain)
         .bind(&preview.title)
         .bind(channel_id)
+        .bind(revision)
         .bind(retention_days)
         .fetch_optional(&mut *transaction)
         .await?;
@@ -155,17 +166,21 @@ impl Store {
         message_id: i64,
         conversation_id: Uuid,
         preview: &LinkPreview,
+        revision: Option<i64>,
         retention_days: Option<i32>,
     ) -> Result<bool, DatabaseError> {
+        let mut transaction = self.0.begin().await?;
         let inserted = sqlx::query_scalar::<_, i64>(
             "INSERT INTO link_previews (direct_message_id, source_url, domain, title)
              SELECT dm.id, $2, $3, $4
              FROM direct_messages dm
              WHERE dm.id = $1 AND dm.conversation_id = $5
+               AND dm.edited_at_unix_ms IS NOT DISTINCT FROM $6
                AND dm.created_at > COALESCE(
-                   statement_timestamp() - make_interval(days => $6),
+                   statement_timestamp() - make_interval(days => $7),
                    '-infinity'::timestamptz
                )
+             FOR NO KEY UPDATE OF dm
              ON CONFLICT (direct_message_id) DO NOTHING
              RETURNING direct_message_id",
         )
@@ -174,9 +189,15 @@ impl Store {
         .bind(&preview.domain)
         .bind(&preview.title)
         .bind(conversation_id)
+        .bind(revision)
         .bind(retention_days)
-        .fetch_optional(&self.0)
+        .fetch_optional(&mut *transaction)
         .await?;
+        if inserted.is_some() && revision.is_some() {
+            notify_direct_mutation(&mut transaction, conversation_id, message_id, "direct_edit")
+                .await?;
+        }
+        transaction.commit().await?;
         Ok(inserted.is_some())
     }
 

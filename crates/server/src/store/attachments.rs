@@ -4,7 +4,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 use voice_protocol::{Attachment, AttachmentDraft, AttachmentKind};
 
-use super::text::{lock_active_member, validate_body};
+use super::text::lock_active_member;
 use super::{DatabaseError, Store, TextError};
 
 const MAX_ATTACHMENTS_PER_MESSAGE: usize = 4;
@@ -252,15 +252,23 @@ pub(super) fn validate_body_with_attachments(
     body: &str,
     attachment_count: usize,
 ) -> Result<(), TextError> {
-    if attachment_count > 0 && body.trim().is_empty() {
-        if body.len() > MAX_BODY_BYTES {
-            return Err(TextError::Rejected(
-                "Messages must be at most 4096 UTF-8 bytes.",
-            ));
-        }
-        return Ok(());
+    if body.len() > MAX_BODY_BYTES {
+        return Err(TextError::Rejected(
+            "Messages must be at most 4096 UTF-8 bytes.",
+        ));
     }
-    validate_body(body)
+    if body
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(TextError::Rejected(
+            "Messages cannot contain control characters other than line breaks and tabs.",
+        ));
+    }
+    if attachment_count == 0 && body.trim().is_empty() {
+        return Err(TextError::Rejected("Enter a message."));
+    }
+    Ok(())
 }
 
 pub(super) async fn attach_text_attachments(

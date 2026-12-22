@@ -48,10 +48,28 @@ impl TextState {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum LiveEvent {
-    Message { channel_id: Uuid, id: i64 },
-    Preview { channel_id: Uuid, message_id: i64 },
+    Message {
+        channel_id: Uuid,
+        id: i64,
+    },
+    Preview {
+        channel_id: Uuid,
+        message_id: i64,
+    },
+    ChannelMutation {
+        channel_id: Uuid,
+        message_id: i64,
+        deleted_author: Option<Uuid>,
+        mentions_changed: Arc<[Uuid]>,
+    },
+    DirectMutation {
+        conversation_id: Uuid,
+        message_id: i64,
+        participants: [Uuid; 2],
+        deleted: bool,
+    },
     Reload,
 }
 
@@ -106,6 +124,8 @@ pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener)
                             message_id,
                         });
                     }
+                } else if let Some(event) = parse_mutation(payload) {
+                    let _ = state.text.live.send(event);
                 } else if let Some((channel_id, id)) = payload.split_once(':')
                     && let (Ok(channel_id), Ok(id)) = (Uuid::parse_str(channel_id), id.parse())
                 {
@@ -133,6 +153,45 @@ pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener)
             }
         }
     }
+}
+
+fn parse_mutation(payload: &str) -> Option<LiveEvent> {
+    let mut parts = payload.split(':');
+    let kind = parts.next()?;
+    if !matches!(kind, "edit" | "delete" | "direct_edit" | "direct_delete") {
+        return None;
+    }
+    let target = parts.next()?.parse().ok()?;
+    let message_id = parts.next()?.parse().ok()?;
+    if matches!(kind, "direct_edit" | "direct_delete") {
+        return Some(LiveEvent::DirectMutation {
+            conversation_id: target,
+            message_id,
+            participants: [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?],
+            deleted: kind == "direct_delete",
+        });
+    }
+    let deleted_author = if kind == "delete" {
+        Some(parts.next()?.parse().ok()?)
+    } else {
+        None
+    };
+    let mentions = parts.next()?;
+    let mentions_changed = if mentions.is_empty() {
+        Arc::from([])
+    } else {
+        mentions
+            .split(',')
+            .map(str::parse)
+            .collect::<Result<Arc<[_]>, _>>()
+            .ok()?
+    };
+    Some(LiveEvent::ChannelMutation {
+        channel_id: target,
+        message_id,
+        deleted_author,
+        mentions_changed,
+    })
 }
 
 pub(super) async fn prune_periodically(state: Arc<AppState>, retention_days: i32) {
@@ -284,6 +343,16 @@ async fn session_events(
                             }
                         }
                     }
+                    Ok(event @ (LiveEvent::ChannelMutation { .. } | LiveEvent::DirectMutation { .. })) => {
+                        if let Some(event) = mutation_event(
+                            state,
+                            member_id,
+                            selection.as_ref(),
+                            event,
+                        ).await? {
+                            write_event(socket, &event).await?;
+                        }
+                    }
                     Err(_) | Ok(LiveEvent::Reload) => {
                         // Reconnect and reload history rather than silently skipping lost live messages.
                         return Ok(());
@@ -303,6 +372,105 @@ async fn session_events(
                 write_event(socket, &TextEvent::VoicePresence { rooms }).await?;
             }
         }
+    }
+}
+
+async fn mutation_event(
+    state: &AppState,
+    member_id: Uuid,
+    selection: Option<&Selection>,
+    event: LiveEvent,
+) -> Result<Option<TextEvent>, SessionEnd> {
+    let retention = state.text.retention_days();
+    let event = match event {
+        LiveEvent::ChannelMutation {
+            channel_id,
+            message_id,
+            deleted_author,
+            mentions_changed,
+        } => {
+            if selection.is_some_and(|selected| selected.channel_id == channel_id) {
+                if deleted_author.is_some() {
+                    if !state
+                        .store
+                        .is_text_member_active(member_id)
+                        .await
+                        .map_err(SessionEnd::Database)?
+                    {
+                        return Err(SessionEnd::MembershipRemoved);
+                    }
+                    Some(TextEvent::MessageDeleted {
+                        channel_id: channel_id.to_string(),
+                        message_id,
+                    })
+                } else {
+                    state
+                        .store
+                        .live_text_message(member_id, message_id, retention)
+                        .await
+                        .map_err(live_error)?
+                        .map(|message| TextEvent::MessageEdited { message })
+                }
+            } else {
+                let latest_may_change = deleted_author.is_some_and(|author| author != member_id);
+                let mention_may_change = mentions_changed.contains(&member_id);
+                if !latest_may_change && !mention_may_change {
+                    return Ok(None);
+                }
+                let summary = state
+                    .store
+                    .channel_summary(member_id, channel_id, retention)
+                    .await
+                    .map_err(live_error)?;
+                summary
+                    .filter(|summary| {
+                        (latest_may_change
+                            && summary.latest_message_id.is_none_or(|id| id < message_id))
+                            || (mention_may_change
+                                && summary.latest_mention_id.is_none_or(|id| id <= message_id))
+                    })
+                    .map(|summary| TextEvent::ChannelSummaryUpdated { summary })
+            }
+        }
+        LiveEvent::DirectMutation {
+            conversation_id,
+            message_id,
+            participants,
+            deleted,
+        } => {
+            if !participants.contains(&member_id) {
+                return Ok(None);
+            }
+            if deleted {
+                state
+                    .store
+                    .live_direct_last_message(member_id, conversation_id, retention)
+                    .await
+                    .map_err(live_error)?
+                    .map(|last_message| TextEvent::DirectMessageDeleted {
+                        conversation_id: conversation_id.to_string(),
+                        message_id,
+                        last_message,
+                    })
+            } else {
+                state
+                    .store
+                    .live_direct_message(member_id, conversation_id, message_id, retention)
+                    .await
+                    .map_err(live_error)?
+                    .map(|message| TextEvent::DirectMessageEdited { message })
+            }
+        }
+        _ => unreachable!(),
+    };
+    Ok(event)
+}
+
+fn live_error(error: TextError) -> SessionEnd {
+    match error {
+        TextError::MembershipRemoved => SessionEnd::MembershipRemoved,
+        TextError::Database(error) => SessionEnd::Database(error),
+        TextError::Rejected(_) => SessionEnd::Disconnected,
     }
 }
 
@@ -418,6 +586,49 @@ async fn handle_request(
             }
             Ok(TextEvent::Accepted { send_id, message })
         }
+        TextRequest::Edit {
+            channel_id,
+            message_id,
+            request_id,
+            body,
+            mentions,
+        } => match state
+            .store
+            .edit_text(
+                member_id,
+                &channel_id,
+                message_id,
+                body,
+                &mentions,
+                retention,
+            )
+            .await
+        {
+            Ok(message) => {
+                spawn_text_preview(state, &message);
+                Ok(TextEvent::EditAccepted {
+                    request_id,
+                    message,
+                })
+            }
+            Err(error) => mutation_error(error, request_id),
+        },
+        TextRequest::Delete {
+            channel_id,
+            message_id,
+            request_id,
+        } => match state
+            .store
+            .delete_text(member_id, &channel_id, message_id, retention)
+            .await
+        {
+            Ok(()) => Ok(TextEvent::DeleteAccepted {
+                request_id,
+                channel_id,
+                message_id,
+            }),
+            Err(error) => mutation_error(error, request_id),
+        },
         TextRequest::Reconcile { send_ids } => {
             match state.store.reconcile_text(member_id, send_ids).await {
                 Ok(confirmed) => Ok(TextEvent::Reconciled { confirmed }),
@@ -485,6 +696,51 @@ async fn handle_request(
             }
             Err(error) => text_error(error, Some(send_id)),
         },
+        TextRequest::DirectEdit {
+            conversation_id,
+            message_id,
+            request_id,
+            body,
+        } => match state
+            .store
+            .edit_direct(member_id, &conversation_id, message_id, body, retention)
+            .await
+        {
+            Ok(message) => {
+                spawn_direct_preview(state, &message);
+                Ok(TextEvent::DirectEditAccepted {
+                    request_id,
+                    message,
+                })
+            }
+            Err(error) => mutation_error(error, request_id),
+        },
+        TextRequest::DirectDelete {
+            conversation_id,
+            message_id,
+            request_id,
+        } => match state
+            .store
+            .delete_direct(member_id, &conversation_id, message_id, retention)
+            .await
+        {
+            Ok(()) => Ok(TextEvent::DirectDeleteAccepted {
+                request_id,
+                conversation_id,
+                message_id,
+            }),
+            Err(error) => mutation_error(error, request_id),
+        },
+    }
+}
+
+fn mutation_error(error: TextError, request_id: String) -> Result<TextEvent, SessionEnd> {
+    match error {
+        TextError::Rejected(message) => Ok(TextEvent::MutationRejected {
+            request_id,
+            message: message.to_owned(),
+        }),
+        error => Err(live_error(error)),
     }
 }
 
@@ -502,10 +758,11 @@ fn spawn_text_preview(state: &AppState, message: &TextMessage) {
     let previews = state.previews.clone();
     let retention = state.text.retention_days();
     let message_id = message.id;
+    let revision = message.edited_at_unix_ms;
     let fetch_url = source_url.clone();
     tokio::spawn(async move {
         match store
-            .claim_text_preview_attempt(message_id, retention)
+            .claim_text_preview_attempt(message_id, revision, retention)
             .await
         {
             Ok(true) => {}
@@ -520,7 +777,7 @@ fn spawn_text_preview(state: &AppState, message: &TextMessage) {
         };
         let preview = preview_from_fetch(source_url, fetched);
         if let Err(error) = store
-            .save_text_preview(message_id, channel_id, &preview, retention)
+            .save_text_preview(message_id, channel_id, &preview, revision, retention)
             .await
         {
             eprintln!("Could not store text link preview: {error}");
@@ -542,10 +799,11 @@ fn spawn_direct_preview(state: &AppState, message: &DirectMessage) {
     let previews = state.previews.clone();
     let retention = state.text.retention_days();
     let message_id = message.id;
+    let revision = message.edited_at_unix_ms;
     let fetch_url = source_url.clone();
     tokio::spawn(async move {
         match store
-            .claim_direct_preview_attempt(message_id, retention)
+            .claim_direct_preview_attempt(message_id, revision, retention)
             .await
         {
             Ok(true) => {}
@@ -560,7 +818,7 @@ fn spawn_direct_preview(state: &AppState, message: &DirectMessage) {
         };
         let preview = preview_from_fetch(source_url, fetched);
         if let Err(error) = store
-            .save_direct_preview(message_id, conversation_id, &preview, retention)
+            .save_direct_preview(message_id, conversation_id, &preview, revision, retention)
             .await
         {
             eprintln!("Could not store direct-message link preview: {error}");
@@ -668,17 +926,8 @@ mod tests {
     }
 
     fn tag(name: &str) -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        format!(
-            "{name}{}{}",
-            nanos % 100_000,
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        )
+        let suffix = Uuid::new_v4().simple().to_string();
+        format!("{name}{}", &suffix[..16])
     }
 
     async fn member_with_token(state: &AppState, name: &str) -> (Uuid, String) {
@@ -1247,6 +1496,330 @@ mod tests {
         }
     }
 
+    async fn next_mutation(socket: &mut TestSocket, channel: &str, direct: &str) -> TextEvent {
+        wait_ws_event(socket, |event| match event {
+            TextEvent::Message { message } | TextEvent::MessageEdited { message } => {
+                message.channel_id == channel
+            }
+            TextEvent::MessageDeleted { channel_id, .. } => channel_id == channel,
+            TextEvent::ChannelSummaryUpdated { summary } => summary.channel_id == channel,
+            TextEvent::DirectMessageEdited { message } => message.conversation_id == direct,
+            TextEvent::DirectMessageDeleted {
+                conversation_id, ..
+            } => conversation_id == direct,
+            TextEvent::EditAccepted { .. }
+            | TextEvent::DeleteAccepted { .. }
+            | TextEvent::DirectEditAccepted { .. }
+            | TextEvent::DirectDeleteAccepted { .. }
+            | TextEvent::MutationRejected { .. }
+            | TextEvent::MembershipRemoved => true,
+            _ => false,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn message_mutations_route_to_selected_channels_and_direct_participants() {
+        use crate::store::Store;
+        use voice_protocol::ChannelKind;
+
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let store = Store::connect(&url).await.expect("test database");
+        let state = preview_state(store, PreviewConfig::network(false));
+        let (a, a_token) = member_with_token(&state, "mutationa").await;
+        let (b, b_token) = member_with_token(&state, "mutationb").await;
+        let (c, c_token) = member_with_token(&state, "mutationc").await;
+        let channel = state
+            .store
+            .create_channel(&tag("mutation"), ChannelKind::Text)
+            .await
+            .unwrap()
+            .id;
+        let direct = state
+            .store
+            .open_direct_conversation(a, &b.to_string(), None)
+            .await
+            .unwrap()
+            .id;
+        let initial = state
+            .store
+            .send_text(
+                a,
+                &channel,
+                &Uuid::new_v4().to_string(),
+                "Initial".into(),
+                None,
+                &[b.to_string()],
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let first_dm = state
+            .store
+            .send_direct(
+                a,
+                &direct,
+                &Uuid::new_v4().to_string(),
+                "First DM".into(),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let dm = state
+            .store
+            .send_direct(
+                a,
+                &direct,
+                &Uuid::new_v4().to_string(),
+                "Original DM".into(),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let listener = state.store.listen_text().await.unwrap();
+        let forwarding = tokio::spawn(forward_live(Arc::clone(&state), listener));
+        let app = axum::Router::new()
+            .route("/v1/text", axum::routing::get(upgrade))
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut author = ws_connect(addr, &a_token).await;
+        let mut notified = ws_connect(addr, &b_token).await;
+        let mut selected = ws_connect(addr, &c_token).await;
+        let mut outsider = ws_connect(addr, &c_token).await;
+        for socket in [&mut author, &mut notified, &mut selected, &mut outsider] {
+            wait_ws_event(socket, |event| {
+                matches!(event, TextEvent::VoicePresence { .. })
+            })
+            .await;
+        }
+        send_ws(
+            &mut selected,
+            &TextRequest::Read {
+                channel_id: channel.clone(),
+                before: None,
+            },
+        )
+        .await;
+        wait_ws_event(&mut selected, |event| {
+            matches!(event, TextEvent::History { .. })
+        })
+        .await;
+
+        send_ws(
+            &mut author,
+            &TextRequest::Edit {
+                channel_id: channel.clone(),
+                message_id: initial.id,
+                request_id: "same-mentions".into(),
+                body: "Body only".into(),
+                mentions: vec![b.to_string()],
+            },
+        )
+        .await;
+        assert!(
+            matches!(next_mutation(&mut author, &channel, &direct).await,
+            TextEvent::EditAccepted { request_id, message } if request_id == "same-mentions" && message.edited_at_unix_ms.is_some())
+        );
+        assert!(
+            matches!(next_mutation(&mut selected, &channel, &direct).await,
+            TextEvent::MessageEdited { message } if message.body == "Body only")
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                next_mutation(&mut notified, &channel, &direct)
+            )
+            .await
+            .is_err()
+        );
+
+        send_ws(
+            &mut author,
+            &TextRequest::Edit {
+                channel_id: channel.clone(),
+                message_id: initial.id,
+                request_id: "remove-mention".into(),
+                body: "Removed mention".into(),
+                mentions: vec![],
+            },
+        )
+        .await;
+        assert!(
+            matches!(next_mutation(&mut author, &channel, &direct).await,
+            TextEvent::EditAccepted { request_id, .. } if request_id == "remove-mention")
+        );
+        assert!(
+            matches!(next_mutation(&mut selected, &channel, &direct).await,
+            TextEvent::MessageEdited { message } if message.id == initial.id && message.mentions.is_empty())
+        );
+        assert!(
+            matches!(next_mutation(&mut notified, &channel, &direct).await,
+            TextEvent::ChannelSummaryUpdated { summary } if summary.channel_id == channel
+                && summary.latest_message_id == Some(initial.id) && summary.latest_mention_id.is_none())
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                next_mutation(&mut outsider, &channel, &direct)
+            )
+            .await
+            .is_err()
+        );
+
+        send_ws(
+            &mut author,
+            &TextRequest::Edit {
+                channel_id: channel.clone(),
+                message_id: initial.id,
+                request_id: "add-mention".into(),
+                body: "Added mention".into(),
+                mentions: vec![b.to_string()],
+            },
+        )
+        .await;
+        assert!(
+            matches!(next_mutation(&mut author, &channel, &direct).await,
+            TextEvent::EditAccepted { request_id, .. } if request_id == "add-mention")
+        );
+        assert!(
+            matches!(next_mutation(&mut selected, &channel, &direct).await,
+            TextEvent::MessageEdited { message } if message.id == initial.id && message.mentions == [b.to_string()])
+        );
+        assert!(
+            matches!(next_mutation(&mut notified, &channel, &direct).await,
+            TextEvent::ChannelSummaryUpdated { summary } if summary.channel_id == channel
+                && summary.latest_mention_id == Some(initial.id))
+        );
+
+        send_ws(
+            &mut author,
+            &TextRequest::Delete {
+                channel_id: channel.clone(),
+                message_id: initial.id,
+                request_id: "delete-channel".into(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(next_mutation(&mut author, &channel, &direct).await,
+            TextEvent::DeleteAccepted { request_id, .. } if request_id == "delete-channel")
+        );
+        assert!(
+            matches!(next_mutation(&mut selected, &channel, &direct).await,
+            TextEvent::MessageDeleted { message_id, .. } if message_id == initial.id)
+        );
+        for socket in [&mut notified, &mut outsider] {
+            assert!(matches!(next_mutation(socket, &channel, &direct).await,
+                TextEvent::ChannelSummaryUpdated { summary } if summary.channel_id == channel
+                    && summary.latest_message_id.is_none() && summary.latest_mention_id.is_none()));
+        }
+
+        send_ws(
+            &mut outsider,
+            &TextRequest::DirectEdit {
+                conversation_id: direct.clone(),
+                message_id: dm.id,
+                request_id: "outside".into(),
+                body: "Unauthorized".into(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(next_mutation(&mut outsider, &channel, &direct).await,
+            TextEvent::MutationRejected { request_id, .. } if request_id == "outside")
+        );
+        send_ws(
+            &mut author,
+            &TextRequest::DirectEdit {
+                conversation_id: direct.clone(),
+                message_id: dm.id,
+                request_id: "edit-dm".into(),
+                body: "Edited DM".into(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(next_mutation(&mut author, &channel, &direct).await,
+            TextEvent::DirectEditAccepted { request_id, message } if request_id == "edit-dm" && message.body == "Edited DM")
+        );
+        for socket in [&mut author, &mut notified] {
+            assert!(matches!(next_mutation(socket, &channel, &direct).await,
+                TextEvent::DirectMessageEdited { message } if message.id == dm.id && message.body == "Edited DM"));
+        }
+        send_ws(
+            &mut author,
+            &TextRequest::DirectDelete {
+                conversation_id: direct.clone(),
+                message_id: dm.id,
+                request_id: "delete-dm".into(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(next_mutation(&mut author, &channel, &direct).await,
+            TextEvent::DirectDeleteAccepted { request_id, .. } if request_id == "delete-dm")
+        );
+        for socket in [&mut author, &mut notified] {
+            assert!(matches!(next_mutation(socket, &channel, &direct).await,
+                TextEvent::DirectMessageDeleted { message_id, last_message: Some(message), .. }
+                    if message_id == dm.id && message.id == first_dm.id));
+        }
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                next_mutation(&mut outsider, &channel, &direct)
+            )
+            .await
+            .is_err()
+        );
+
+        let next = state
+            .store
+            .send_text(
+                a,
+                &channel,
+                &Uuid::new_v4().to_string(),
+                "Before removal".into(),
+                None,
+                &[],
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        wait_ws_event(&mut selected, |event| {
+            matches!(event,
+            TextEvent::Message { message } if message.id == next.id)
+        })
+        .await;
+        state.store.remove_member(c).await.unwrap();
+        state
+            .store
+            .edit_text(a, &channel, next.id, "After removal".into(), &[], None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_mutation(&mut selected, &channel, &direct).await,
+            TextEvent::MembershipRemoved
+        ));
+        forwarding.abort();
+        server.abort();
+    }
+
     fn preview_state(store: crate::store::Store, previews: PreviewConfig) -> Arc<AppState> {
         Arc::new(AppState {
             store,
@@ -1461,6 +2034,7 @@ mod tests {
                 author_name: "A".into(),
                 body: String::new(),
                 sent_at_unix_ms: Some(1),
+                edited_at_unix_ms: None,
                 expires_in_ms: None,
                 reply_to: None,
                 mentions: Vec::new(),
@@ -1477,6 +2051,7 @@ mod tests {
                 author_name: "A".into(),
                 body: String::new(),
                 sent_at_unix_ms: Some(1),
+                edited_at_unix_ms: None,
                 expires_in_ms: None,
                 reply_to: None,
                 attachments: vec![attachment],

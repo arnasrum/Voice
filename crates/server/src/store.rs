@@ -2992,6 +2992,526 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn message_mutations_enforce_channel_permissions_and_release_storage() {
+        use super::AttachmentTarget;
+        use voice_protocol::{ChannelKind, LinkPreview};
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let author = direct_member(&store, "muta").await;
+        let reader = direct_member(&store, "mutb").await;
+        let admin = direct_member(&store, "mutc").await;
+        let removed = direct_member(&store, "mutd").await;
+        store.set_admin_by_id(admin, true).await.unwrap();
+        store.remove_member(removed).await.unwrap();
+        let channel = store
+            .create_channel(&unique_name("mutate"), ChannelKind::Text)
+            .await
+            .unwrap();
+        let channel_id = channel.id.parse().unwrap();
+        let draft = store
+            .create_attachment_draft(
+                author,
+                AttachmentTarget::Channel(channel.id.clone()),
+                test_upload(b"test"),
+                1 << 40,
+            )
+            .await
+            .unwrap();
+        let send_id = Uuid::new_v4().to_string();
+        let first = store
+            .send_text(
+                author,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                "First".into(),
+                None,
+                &[reader.to_string()],
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let target = store
+            .send_text(
+                author,
+                &channel.id,
+                &send_id,
+                "Original".into(),
+                Some(first.id),
+                &[reader.to_string()],
+                &[draft.id.clone()],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        for actor in [reader, admin] {
+            assert!(
+                rejected_message(
+                    store
+                        .edit_text(actor, &channel.id, target.id, "Unowned".into(), &[], None)
+                        .await
+                )
+                .contains("own")
+            );
+        }
+        assert!(
+            rejected_message(
+                store
+                    .delete_text(reader, &channel.id, target.id, None)
+                    .await
+            )
+            .contains("author")
+        );
+        assert!(matches!(
+            store
+                .edit_text(removed, &channel.id, target.id, "Removed".into(), &[], None)
+                .await,
+            Err(TextError::MembershipRemoved)
+        ));
+        assert!(matches!(
+            store
+                .delete_text(removed, &channel.id, target.id, None)
+                .await,
+            Err(TextError::MembershipRemoved)
+        ));
+        assert!(
+            rejected_message(
+                store
+                    .edit_text(author, &channel.id, first.id, " ".into(), &[], None)
+                    .await
+            )
+            .contains("Enter a message")
+        );
+        assert!(
+            rejected_message(
+                store
+                    .edit_text(author, &channel.id, target.id, "\u{000c}".into(), &[], None)
+                    .await
+            )
+            .contains("control characters")
+        );
+        assert!(
+            rejected_message(
+                store
+                    .edit_text(author, &channel.id, target.id, "é".repeat(2049), &[], None)
+                    .await
+            )
+            .contains("4096")
+        );
+        let mentions = [
+            admin.to_string(),
+            admin.to_string(),
+            removed.to_string(),
+            author.to_string(),
+        ];
+        let edited = store
+            .edit_text(
+                author,
+                &channel.id,
+                target.id,
+                String::new(),
+                &mentions,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.id, target.id);
+        assert_eq!(edited.sent_at_unix_ms, target.sent_at_unix_ms);
+        assert_eq!(edited.author_id, target.author_id);
+        assert_eq!(edited.reply_to, target.reply_to);
+        assert_eq!(edited.attachments, target.attachments);
+        assert_eq!(edited.mentions, [admin.to_string()]);
+        assert!(edited.body.is_empty());
+        assert!(edited.edited_at_unix_ms.is_some());
+        let latest = store
+            .edit_text(
+                author,
+                &channel.id,
+                target.id,
+                "Latest".into(),
+                &mentions,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(latest.edited_at_unix_ms > edited.edited_at_unix_ms);
+
+        let reply = store
+            .send_text(
+                reader,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                "Reply".into(),
+                Some(target.id),
+                &[],
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.reply_to.unwrap().excerpt, "Latest");
+        let summary = store
+            .channel_summary(reader, channel_id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.latest_message_id, Some(target.id));
+        assert_eq!(summary.latest_mention_id, Some(first.id));
+
+        let preview = LinkPreview {
+            url: "https://example.com/".into(),
+            domain: "example.com".into(),
+            title: "Test".into(),
+        };
+        assert!(
+            store
+                .save_text_preview(
+                    target.id,
+                    channel_id,
+                    &preview,
+                    latest.edited_at_unix_ms,
+                    None
+                )
+                .await
+                .unwrap()
+        );
+        let draft_id: Uuid = draft.id.parse().unwrap();
+        let stored_bytes = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(SUM(byte_size), 0)::bigint FROM attachments WHERE id = $1",
+            )
+            .bind(draft_id)
+            .fetch_one(&store.0)
+        };
+        assert_eq!(stored_bytes().await.unwrap(), 4);
+
+        store.set_channel_archived(channel_id, true).await.unwrap();
+        assert!(
+            rejected_message(
+                store
+                    .edit_text(author, &channel.id, target.id, "Archived".into(), &[], None)
+                    .await
+            )
+            .contains("archived")
+        );
+        store
+            .delete_text(admin, &channel.id, target.id, None)
+            .await
+            .unwrap();
+        store
+            .delete_text(admin, &channel.id, target.id, None)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .send_text(
+                    author,
+                    &channel.id,
+                    &send_id,
+                    "Retry".into(),
+                    None,
+                    &[],
+                    &[],
+                    None
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let page = store
+            .text_history(reader, &channel.id, None, None)
+            .await
+            .unwrap();
+        assert!(!page.messages.iter().any(|message| message.id == target.id));
+        assert!(
+            page.messages
+                .iter()
+                .find(|message| message.id == reply.id)
+                .unwrap()
+                .reply_to
+                .is_none()
+        );
+        let summary = store
+            .channel_summary(reader, channel_id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.latest_message_id, Some(first.id));
+        assert_eq!(summary.latest_mention_id, Some(first.id));
+        assert!(
+            store
+                .live_text_preview(reader, target.id, channel_id, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .fetch_attachment(reader, draft_id, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(stored_bytes().await.unwrap(), 0);
+        store
+            .delete_text(author, &channel.id, first.id, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn message_mutations_enforce_direct_participants_and_retention() {
+        use super::AttachmentTarget;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let a = direct_member(&store, "mdira").await;
+        let b = direct_member(&store, "mdirb").await;
+        let admin = direct_member(&store, "mdirc").await;
+        store.set_admin_by_id(admin, true).await.unwrap();
+        let ab = store
+            .open_direct_conversation(a, &b.to_string(), None)
+            .await
+            .unwrap();
+        let ac = store
+            .open_direct_conversation(a, &admin.to_string(), None)
+            .await
+            .unwrap();
+        let first = store
+            .send_direct(
+                a,
+                &ab.id,
+                &Uuid::new_v4().to_string(),
+                "First".into(),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let draft = store
+            .create_attachment_draft(
+                a,
+                AttachmentTarget::Direct(ab.id.clone()),
+                test_upload(b"dm"),
+                1 << 40,
+            )
+            .await
+            .unwrap();
+        let send_id = Uuid::new_v4().to_string();
+        let target = store
+            .send_direct(
+                a,
+                &ab.id,
+                &send_id,
+                "Original".into(),
+                Some(first.id),
+                &[draft.id.clone()],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let admin_chat = store
+            .send_direct(
+                a,
+                &ac.id,
+                &Uuid::new_v4().to_string(),
+                "No admin override".into(),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            rejected_message(
+                store
+                    .edit_direct(admin, &ac.id, admin_chat.id, "Unowned".into(), None)
+                    .await
+            )
+            .contains("own")
+        );
+        assert!(
+            rejected_message(
+                store
+                    .delete_direct(admin, &ac.id, admin_chat.id, None)
+                    .await
+            )
+            .contains("own")
+        );
+        for actor in [b, admin] {
+            assert!(matches!(
+                store
+                    .edit_direct(actor, &ab.id, target.id, "Unowned".into(), None)
+                    .await,
+                Err(TextError::Rejected(_))
+            ));
+            assert!(matches!(
+                store.delete_direct(actor, &ab.id, target.id, None).await,
+                Err(TextError::Rejected(_))
+            ));
+        }
+        assert!(matches!(
+            store
+                .edit_direct(a, &ac.id, target.id, "Wrong chat".into(), None)
+                .await,
+            Err(TextError::Rejected(_))
+        ));
+        store
+            .delete_direct(a, &ac.id, target.id, None)
+            .await
+            .unwrap();
+        assert!(
+            rejected_message(
+                store
+                    .edit_direct(a, &ab.id, first.id, String::new(), None)
+                    .await
+            )
+            .contains("Enter a message")
+        );
+        assert!(
+            rejected_message(
+                store
+                    .edit_direct(a, &ab.id, target.id, "\0".into(), None)
+                    .await
+            )
+            .contains("control characters")
+        );
+        let edited = store
+            .edit_direct(a, &ab.id, target.id, String::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(edited.sent_at_unix_ms, target.sent_at_unix_ms);
+        assert_eq!(edited.reply_to, target.reply_to);
+        assert_eq!(edited.attachments, target.attachments);
+        let list = store.direct_conversations(b, None).await.unwrap();
+        let last = list
+            .iter()
+            .find(|conversation| conversation.id == ab.id)
+            .unwrap()
+            .last_message
+            .as_ref()
+            .unwrap();
+        assert_eq!(last.id, target.id);
+        assert!(last.body.is_empty());
+        assert_eq!(last.edited_at_unix_ms, edited.edited_at_unix_ms);
+
+        let reply = store
+            .send_direct(
+                b,
+                &ab.id,
+                &Uuid::new_v4().to_string(),
+                "Reply".into(),
+                Some(target.id),
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .delete_direct(a, &ab.id, target.id, None)
+            .await
+            .unwrap();
+        store
+            .delete_direct(a, &ab.id, target.id, None)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .send_direct(a, &ab.id, &send_id, "Retry".into(), None, &[], None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let messages = store
+            .direct_history(b, &ab.id, None, None)
+            .await
+            .unwrap()
+            .messages;
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>(),
+            [first.id, reply.id]
+        );
+        assert!(messages[1].reply_to.is_none());
+        assert!(
+            store
+                .fetch_attachment(b, draft.id.parse().unwrap(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        sqlx::query(
+            "UPDATE direct_messages SET created_at = now() - interval '2 days' WHERE id = $1",
+        )
+        .bind(first.id)
+        .execute(&store.0)
+        .await
+        .unwrap();
+        assert!(matches!(
+            store
+                .edit_direct(a, &ab.id, first.id, "Expired".into(), Some(1))
+                .await,
+            Err(TextError::Rejected(_))
+        ));
+        store
+            .delete_direct(a, &ab.id, first.id, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .direct_history(a, &ab.id, None, Some(1))
+                .await
+                .unwrap()
+                .messages[0]
+                .id,
+            reply.id
+        );
+        store.remove_member(b).await.unwrap();
+        let conversation_id = ab.id.parse().unwrap();
+        assert!(
+            store
+                .live_direct_message(a, conversation_id, reply.id, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            store
+                .live_direct_message(b, conversation_id, reply.id, None)
+                .await,
+            Err(TextError::MembershipRemoved)
+        ));
+        assert!(matches!(
+            store
+                .edit_direct(a, &ab.id, first.id, "Unavailable".into(), None)
+                .await,
+            Err(TextError::Rejected(_))
+        ));
+        assert!(matches!(
+            store.delete_direct(a, &ab.id, first.id, None).await,
+            Err(TextError::Rejected(_))
+        ));
+        assert!(matches!(
+            store.delete_direct(b, &ab.id, reply.id, None).await,
+            Err(TextError::MembershipRemoved)
+        ));
+    }
+
     async fn active_attachment_storage(store: &Store) -> i64 {
         sqlx::query_scalar(
             "SELECT COALESCE(SUM(byte_size), 0)::bigint FROM attachments
@@ -3717,13 +4237,13 @@ mod tests {
         assert!(message.preview.is_none());
         assert!(
             store
-                .claim_text_preview_attempt(message.id, None)
+                .claim_text_preview_attempt(message.id, None, None)
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .claim_text_preview_attempt(message.id, None)
+                .claim_text_preview_attempt(message.id, None, None)
                 .await
                 .unwrap()
         );
@@ -3734,19 +4254,50 @@ mod tests {
         };
         assert!(
             !store
-                .save_text_preview(message.id, other_channel_uuid, &preview, None)
+                .save_text_preview(message.id, other_channel_uuid, &preview, None, None)
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .save_text_preview(message.id, channel_uuid, &preview, None)
+                .save_text_preview(message.id, channel_uuid, &preview, None, None)
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .save_text_preview(message.id, channel_uuid, &preview, None)
+                .save_text_preview(message.id, channel_uuid, &preview, None, None)
+                .await
+                .unwrap()
+        );
+        // An edit can preserve the body and URL but still invalidate an in-flight preview.
+        let edited = store
+            .edit_text(a, &channel.id, message.id, message.body, &[], None)
+            .await
+            .unwrap();
+        assert!(edited.preview.is_none());
+        let revision = edited.edited_at_unix_ms.expect("text edit revision");
+        assert!(
+            !store
+                .claim_text_preview_attempt(message.id, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .save_text_preview(message.id, channel_uuid, &preview, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_text_preview_attempt(message.id, Some(revision), None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .save_text_preview(message.id, channel_uuid, &preview, Some(revision), None)
                 .await
                 .unwrap()
         );
@@ -3804,13 +4355,13 @@ mod tests {
         assert!(direct.preview.is_none());
         assert!(
             store
-                .claim_direct_preview_attempt(direct.id, None)
+                .claim_direct_preview_attempt(direct.id, None, None)
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .claim_direct_preview_attempt(direct.id, None)
+                .claim_direct_preview_attempt(direct.id, None, None)
                 .await
                 .unwrap()
         );
@@ -3821,13 +4372,43 @@ mod tests {
         };
         assert!(
             !store
-                .save_direct_preview(direct.id, ac_uuid, &direct_preview, None)
+                .save_direct_preview(direct.id, ac_uuid, &direct_preview, None, None)
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .save_direct_preview(direct.id, ab_uuid, &direct_preview, None)
+                .save_direct_preview(direct.id, ab_uuid, &direct_preview, None, None)
+                .await
+                .unwrap()
+        );
+        let edited = store
+            .edit_direct(a, &ab.id, direct.id, direct.body, None)
+            .await
+            .unwrap();
+        assert!(edited.preview.is_none());
+        let revision = edited.edited_at_unix_ms.expect("direct edit revision");
+        assert!(
+            !store
+                .claim_direct_preview_attempt(direct.id, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .save_direct_preview(direct.id, ab_uuid, &direct_preview, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .claim_direct_preview_attempt(direct.id, Some(revision), None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .save_direct_preview(direct.id, ab_uuid, &direct_preview, Some(revision), None)
                 .await
                 .unwrap()
         );
@@ -3902,7 +4483,7 @@ mod tests {
         };
         assert!(
             !store
-                .claim_text_preview_attempt(expired_text.id, Some(7))
+                .claim_text_preview_attempt(expired_text.id, None, Some(7))
                 .await
                 .unwrap()
         );
@@ -3912,14 +4493,21 @@ mod tests {
                     expired_text.id,
                     other_channel_uuid,
                     &expired_preview,
-                    Some(7)
+                    None,
+                    Some(7),
                 )
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .save_text_preview(expired_text.id, other_channel_uuid, &expired_preview, None)
+                .save_text_preview(
+                    expired_text.id,
+                    other_channel_uuid,
+                    &expired_preview,
+                    None,
+                    None
+                )
                 .await
                 .unwrap()
         );
@@ -3952,19 +4540,31 @@ mod tests {
         };
         assert!(
             !store
-                .claim_direct_preview_attempt(expired_direct.id, Some(7))
+                .claim_direct_preview_attempt(expired_direct.id, None, Some(7))
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .save_direct_preview(expired_direct.id, ac_uuid, &expired_direct_preview, Some(7))
+                .save_direct_preview(
+                    expired_direct.id,
+                    ac_uuid,
+                    &expired_direct_preview,
+                    None,
+                    Some(7),
+                )
                 .await
                 .unwrap()
         );
         assert!(
             store
-                .save_direct_preview(expired_direct.id, ac_uuid, &expired_direct_preview, None)
+                .save_direct_preview(
+                    expired_direct.id,
+                    ac_uuid,
+                    &expired_direct_preview,
+                    None,
+                    None
+                )
                 .await
                 .unwrap()
         );
@@ -3982,13 +4582,25 @@ mod tests {
         assert_eq!(expired_previews, 0);
         assert!(
             !store
-                .save_text_preview(expired_text.id, other_channel_uuid, &expired_preview, None)
+                .save_text_preview(
+                    expired_text.id,
+                    other_channel_uuid,
+                    &expired_preview,
+                    None,
+                    None
+                )
                 .await
                 .unwrap()
         );
         assert!(
             !store
-                .save_direct_preview(expired_direct.id, ac_uuid, &expired_direct_preview, None)
+                .save_direct_preview(
+                    expired_direct.id,
+                    ac_uuid,
+                    &expired_direct_preview,
+                    None,
+                    None
+                )
                 .await
                 .unwrap()
         );
