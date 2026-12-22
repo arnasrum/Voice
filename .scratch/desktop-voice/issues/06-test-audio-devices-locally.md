@@ -23,4 +23,5 @@ Spec: [0.2](../spec.md#release-acceptance-criteria), local device tests in crite
 ### Outstanding
 
 - Linux x86-64 hardware check not run: no Linux machine with real microphone/speakers here, so the both-targets checkbox stays open; ticket 08 verifies both platforms release-wide.
-- Missing-device and denied-permission feedback paths are wired to the settings warning label but were not exercised on the surface; the picker-change stop is covered by the code path, not click-driven.
+- Missing-device feedback exercised live on macOS (Apple Silicon): a copied profile pointing at nonexistent devices showed both pickers as `"<name> (not available)"`, and the local tests produced actionable errors — `Microphone "Nonexistent Microphone XYZ" is not available. Choose another microphone in Audio settings, and try the test again.` and the matching playback-device message for the speaker test.
+- Denied-permission feedback is wired to the same settings warning label but was not exercised: revoking/resetting TCC for the dev binary surfaces a system permission prompt that automation cannot answer, so that path remains unverified on the surface; the picker-change stop is covered by the code path, not click-driven.
