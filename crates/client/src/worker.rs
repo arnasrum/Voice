@@ -3,7 +3,7 @@ use std::{
     future::pending,
     io,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
@@ -28,7 +28,7 @@ use voice_protocol::{
 
 use crate::{
     api::{Api, ApiError, AppearanceError, Origin},
-    audio::AudioSettings,
+    audio::{self, AudioSettings},
     creds::{CredentialStore, KeyringStore},
     profile::{Profile, ProfileError, SavedMembership},
     text, voice,
@@ -88,6 +88,7 @@ pub enum Command {
     Admin(Origin, AdminAction),
     UpgradeAccount(Origin, UpgradeRequest),
     ChangeDisplayName(Origin, String),
+    SetMemberGain(Origin, String, f32),
     FetchHome(Origin),
     Appearance(Origin, AppearanceAction),
     SetRememberMe(bool),
@@ -149,6 +150,9 @@ pub enum Reply {
     DisplayNameChangeFailed {
         origin: Origin,
         error: ApiError,
+    },
+    MemberGainSaveFailed {
+        origin: Origin,
     },
     HomeLoaded {
         origin: Origin,
@@ -309,6 +313,9 @@ impl Worker {
                 runtime.block_on(async move {
                     let (text_events, mut text_updates) = unbounded_channel();
                     let store: Box<dyn CredentialStore> = Box::new(KeyringStore::new());
+                    let member_gains = Arc::new(Mutex::new(
+                        profile.load_member_gains().unwrap_or_default(),
+                    ));
                     let mut state = State {
                         profile,
                         store,
@@ -318,6 +325,7 @@ impl Worker {
                         minted_credentials: HashSet::new(),
                         noise_suppression: Arc::new(AtomicBool::new(audio.noise_suppression)),
                         audio,
+                        member_gains,
                         api: None,
                         memberships: Vec::new(),
                         network: JoinSet::new(),
@@ -493,6 +501,7 @@ struct State {
     minted_credentials: HashSet<Origin>,
     audio: AudioSettings,
     noise_suppression: Arc<AtomicBool>,
+    member_gains: audio::GainTable,
     api: Option<Arc<Api>>,
     memberships: Vec<SavedMembership>,
     network: JoinSet<NetworkReply>,
@@ -523,6 +532,9 @@ impl State {
             Command::ChangeDisplayName(origin, display_name) => {
                 self.change_display_name(origin, display_name)
             }
+            Command::SetMemberGain(origin, member_id, gain) => {
+                self.set_member_gain(origin, member_id, gain)
+            }
             Command::FetchHome(origin) => self.fetch_home(origin),
             Command::Appearance(origin, action) => self.appearance(origin, action),
             Command::SetRememberMe(remember) => self.set_remember_me(remember),
@@ -547,6 +559,19 @@ impl State {
                 self.voice_command(origin, generation, command)
             }
             Command::FetchThumbnail(origin, url) => self.fetch_thumbnail(origin, url),
+        }
+    }
+
+    fn set_member_gain(&mut self, origin: Origin, member_id: String, gain: f32) {
+        let gain = audio::clamp_gain(gain);
+        let key = audio::gain_key(origin.as_str(), &member_id);
+        let snapshot = {
+            let mut table = self.member_gains.lock().unwrap();
+            table.insert(key, gain);
+            table.clone()
+        };
+        if self.profile.save_member_gains(&snapshot).is_err() {
+            self.reply(Reply::MemberGainSaveFailed { origin });
         }
     }
 
@@ -1428,6 +1453,7 @@ impl State {
                     previous,
                     self.audio.clone(),
                     self.noise_suppression.clone(),
+                    self.member_gains.clone(),
                 );
                 self.voice = Some(ActiveVoice { origin, session });
             }

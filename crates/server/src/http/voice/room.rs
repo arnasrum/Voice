@@ -36,6 +36,7 @@ struct Room {
 }
 
 pub(super) struct Source {
+    pub(super) member_id: Uuid,
     pub(super) packets: broadcast::Sender<Bytes>,
     pub(super) ready: CancellationToken,
     pub(super) stopped: CancellationToken,
@@ -109,6 +110,7 @@ impl Rooms {
             sources: HashMap::new(),
         });
         let source = Arc::new(Source {
+            member_id,
             // Drop old audio instead of allowing a slow receiver to stall the room.
             packets: broadcast::channel(4).0,
             ready: CancellationToken::new(),

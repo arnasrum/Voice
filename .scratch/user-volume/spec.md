@@ -21,9 +21,10 @@ Tickets: [01](issues/01-per-user-volume.md), [02](issues/02-verify-user-volume.m
   a volume affordance opening a slider (and quick reset to 1.0). The
   member's own row has no slider. Speaking indicators and mute state are
   unaffected by gain.
-- **Server does nothing:** audio packets, the media protocol, and other
-  clients are unchanged. A member removed and rejoining keeps their id, so
-  their stored gain still applies.
+- **Server does nothing to audio:** audio packets, gain, and other clients are
+  unchanged. The server only labels each forwarded remote track with the
+  source membership id so listeners can associate audio with a member; a
+  member removed and rejoining keeps that id, so their stored gain still applies.
 
 ## Out of scope
 

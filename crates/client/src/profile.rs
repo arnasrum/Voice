@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError},
     io::{self, BufReader},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -9,7 +9,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::{api::Origin, audio::AudioSettings};
+use crate::{
+    api::Origin,
+    audio::{AudioSettings, clamp_gain},
+};
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SavedMembership {
@@ -206,6 +209,37 @@ impl Profile {
         file.persist(self.directory.join("settings.json"))?;
         Ok(())
     }
+
+    pub fn load_member_gains(&self) -> Result<HashMap<String, f32>, ProfileError> {
+        let file = match File::open(self.directory.join("member-gains.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(_) => return Err(ProfileError::Read),
+        };
+        let mut gains: HashMap<String, f32> =
+            serde_json::from_reader(BufReader::new(file)).map_err(|_| ProfileError::Invalid)?;
+        for gain in gains.values_mut() {
+            *gain = clamp_gain(*gain);
+        }
+        Ok(gains)
+    }
+
+    pub fn save_member_gains(&self, gains: &HashMap<String, f32>) -> io::Result<()> {
+        if !self.loaded {
+            return Err(io::Error::other("Profile must be loaded before saving"));
+        }
+        let clamped: HashMap<&str, f32> = gains
+            .iter()
+            .map(|(key, gain)| (key.as_str(), clamp_gain(*gain)))
+            .collect();
+        let mut file = NamedTempFile::new_in(&self.directory)?;
+        file.as_file()
+            .set_permissions(Permissions::from_mode(0o600))?;
+        serde_json::to_writer(file.as_file_mut(), &clamped)?;
+        file.as_file().sync_all()?;
+        file.persist(self.directory.join("member-gains.json"))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -357,5 +391,35 @@ mod tests {
                 .unwrap_or_default(),
             AudioSettings::default()
         );
+    }
+
+    #[test]
+    fn member_gains_round_trip_and_clamp() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(directory.path().to_owned());
+        assert!(profile.load().is_ok());
+        let gains = HashMap::from([
+            ("https://a.example|me".to_owned(), 0.0_f32),
+            ("https://a.example|bob".to_owned(), 2.0),
+            ("https://b.example|carol".to_owned(), 1.4),
+        ]);
+        profile.save_member_gains(&gains).unwrap();
+        let reopened = Profile::new(directory.path().to_owned());
+        let loaded = reopened
+            .load_member_gains()
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        for (key, value) in &gains {
+            assert!((loaded[key] - value).abs() < 1e-6);
+        }
+        fs::write(
+            directory.path().join("member-gains.json"),
+            r#"{"https://a.example|low": -3.0, "https://a.example|high": 9.0}"#,
+        )
+        .unwrap();
+        let clamped = reopened
+            .load_member_gains()
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        assert_eq!(clamped["https://a.example|low"], 0.0);
+        assert_eq!(clamped["https://a.example|high"], 2.0);
     }
 }

@@ -4,6 +4,7 @@ mod local;
 mod pcm;
 mod playback;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc as ready_channel};
 use std::thread::{self, JoinHandle};
@@ -27,6 +28,23 @@ const OPUS_RATE: u32 = 48_000;
 const FRAME_SAMPLES: usize = OPUS_RATE as usize / 50;
 const OWNER_INTERVAL: Duration = Duration::from_millis(4);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(crate) const DEFAULT_GAIN: f32 = 1.0;
+pub(crate) const MAX_GAIN: f32 = 2.0;
+pub(crate) type GainTable = Arc<Mutex<HashMap<String, f32>>>;
+
+/// Persistence key and in-memory lookup use the server origin plus membership id.
+pub(crate) fn gain_key(origin: &str, member_id: &str) -> String {
+    format!("{origin}|{member_id}")
+}
+
+pub(crate) fn clamp_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(0.0, MAX_GAIN)
+    } else {
+        DEFAULT_GAIN
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum DeviceChoice {
@@ -82,6 +100,8 @@ struct Shared {
     stopped: Arc<AtomicBool>,
     capture: Mutex<CaptureSetting>,
     inbox: Mutex<Inbox>,
+    gains: GainTable,
+    gain_origin: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +117,8 @@ impl Session {
         speaking: watch::Sender<bool>,
         devices: AudioSettings,
         noise_suppression: Arc<AtomicBool>,
+        gains: GainTable,
+        gain_origin: String,
     ) -> Result<Self, String> {
         let setting = CaptureSetting {
             muted: true,
@@ -106,6 +128,8 @@ impl Session {
             stopped: Arc::new(AtomicBool::new(false)),
             capture: Mutex::new(setting),
             inbox: Mutex::new(Inbox::default()),
+            gains,
+            gain_origin,
         });
         let output_label = match &devices.output {
             DeviceChoice::SystemDefault => "default audio output".to_owned(),
@@ -219,11 +243,15 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
-    pub(crate) fn push(&self, stream: u32, sequence: u16, opus: Vec<u8>) {
+    pub(crate) fn push(&self, stream: u32, member_id: &str, sequence: u16, opus: Vec<u8>) {
         if let Some(shared) = self.shared.upgrade()
             && !shared.stopped.load(Ordering::Acquire)
         {
-            shared.inbox.lock().unwrap().push(stream, sequence, opus);
+            shared
+                .inbox
+                .lock()
+                .unwrap()
+                .push(stream, member_id, sequence, opus);
         }
     }
 
@@ -282,7 +310,7 @@ fn run(
             )?;
         }
         mixer.receive(&mut shared.inbox.lock().unwrap());
-        while output.needs_samples() && mixer.mix(&mut mixed)? {
+        while output.needs_samples() && mixer.mix(&mut mixed, &shared.gains, &shared.gain_origin)? {
             output.samples.write(|batch| {
                 for sample in mixed.iter().copied() {
                     resampler.push(sample, |sample| {
@@ -338,6 +366,18 @@ mod tests {
         }
         assert!(!detector.update(0.0));
         assert!(detector.update(0.5));
+    }
+
+    #[test]
+    fn gain_values_clamp_and_bad_values_default() {
+        use super::{MAX_GAIN, clamp_gain};
+        assert_eq!(clamp_gain(-0.5), 0.0);
+        assert_eq!(clamp_gain(0.0), 0.0);
+        assert_eq!(clamp_gain(1.0), 1.0);
+        assert_eq!(clamp_gain(2.0), MAX_GAIN);
+        assert_eq!(clamp_gain(5.0), MAX_GAIN);
+        assert_eq!(clamp_gain(f32::NAN), 1.0);
+        assert_eq!(clamp_gain(f32::INFINITY), 1.0);
     }
 
     #[test]

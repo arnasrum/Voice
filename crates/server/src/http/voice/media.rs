@@ -7,6 +7,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use webrtc::{
     api::{
         API, APIBuilder,
@@ -207,6 +208,7 @@ pub(super) struct ForwardTracks {
 }
 
 struct ForwardSlot {
+    member_id: Uuid,
     sender: Arc<RTCRtpSender>,
     track: Arc<TrackLocalStaticSample>,
     rtcp: JoinHandle<()>,
@@ -251,14 +253,18 @@ impl ForwardTracks {
                 .iter()
                 .any(|slot| slot.active.as_ref().is_some_and(|source| source.id == id))
         }) {
-            let slot = if let Some(index) = self.slots.iter().position(|slot| slot.active.is_none())
+            let slot = if let Some(index) = self
+                .slots
+                .iter()
+                .position(|slot| slot.active.is_none() && slot.member_id == source.member_id)
             {
                 &mut self.slots[index]
             } else {
-                // Reuse negotiated senders across rejoins. Each slot owns its outgoing RTP sequence.
+                // Reuse negotiated senders across rejoins, but keep each
+                // member's track id stable so listeners can map RTP to a member.
                 let track = Arc::new(TrackLocalStaticSample::new(
                     opus(),
-                    format!("voice-{}", self.slots.len()),
+                    source.member_id.to_string(),
                     "voice".into(),
                 ));
                 let transceiver = peer
@@ -271,6 +277,7 @@ impl ForwardTracks {
                 let sender = transceiver.sender().await;
                 let rtcp_sender = Arc::clone(&sender);
                 self.slots.push(ForwardSlot {
+                    member_id: source.member_id,
                     sender,
                     track,
                     rtcp: tokio::spawn(async move { drain_rtcp(&rtcp_sender).await }),

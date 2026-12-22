@@ -112,6 +112,7 @@ impl Session {
         mut previous: Option<Self>,
         devices: AudioSettings,
         noise_suppression: Arc<AtomicBool>,
+        gains: audio::GainTable,
     ) -> Self {
         if let Some(previous) = &mut previous {
             previous.stop();
@@ -132,6 +133,7 @@ impl Session {
         let (speaking, speaking_changes) = watch::channel(false);
         let (stop, stopping) = oneshot::channel();
         let (events, updates) = mpsc::unbounded_channel();
+        let gain_origin = membership.origin.as_str().to_owned();
         let task = tokio::spawn(async move {
             // The previous peer and audio owner must be closed before joining another room.
             if let Some(previous) = previous {
@@ -146,6 +148,8 @@ impl Session {
                 speaking_changes,
                 devices,
                 noise_suppression,
+                gains,
+                gain_origin,
                 stopping,
                 &events,
             )
@@ -187,6 +191,8 @@ async fn run(
     speaking_changes: watch::Receiver<bool>,
     devices: AudioSettings,
     noise_suppression: Arc<AtomicBool>,
+    gains: audio::GainTable,
+    gain_origin: String,
     mut stop: oneshot::Receiver<()>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> End {
@@ -246,6 +252,8 @@ async fn run(
             speaking,
             devices,
             noise_suppression,
+            gains,
+            gain_origin,
         };
         tokio::select! {
             biased;
@@ -494,6 +502,8 @@ struct Media {
     speaking: watch::Sender<bool>,
     devices: AudioSettings,
     noise_suppression: Arc<AtomicBool>,
+    gains: audio::GainTable,
+    gain_origin: String,
 }
 
 impl Media {
@@ -512,6 +522,8 @@ impl Media {
             speaking,
             devices,
             noise_suppression,
+            gains,
+            gain_origin,
         } = self;
         if !matches!(
             time::timeout(UDP_TIMEOUT, connected(&mut states)).await,
@@ -523,7 +535,15 @@ impl Media {
         let (report_error, mut errors) = mpsc::unbounded_channel();
         let audio = starting_audio
             .insert(tokio::task::spawn_blocking(move || {
-                audio::Session::start(outgoing, report_error, speaking, devices, noise_suppression)
+                audio::Session::start(
+                    outgoing,
+                    report_error,
+                    speaking,
+                    devices,
+                    noise_suppression,
+                    gains,
+                    gain_origin,
+                )
             }))
             .await;
         *starting_audio = None;
@@ -637,8 +657,14 @@ async fn drain_rtcp(sender: Arc<RTCRtpSender>) {
 
 async fn play_track(track: Arc<TrackRemote>, playback: audio::Playback) {
     let ssrc = track.ssrc();
+    let member_id = track.id();
     while let Ok((packet, _)) = track.read_rtp().await {
-        playback.push(ssrc, packet.header.sequence_number, packet.payload.to_vec());
+        playback.push(
+            ssrc,
+            &member_id,
+            packet.header.sequence_number,
+            packet.payload.to_vec(),
+        );
     }
     playback.remove(ssrc);
 }

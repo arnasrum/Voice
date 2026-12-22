@@ -3,8 +3,10 @@
 //! worker-reply bridge.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -14,8 +16,8 @@ use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions,
-    QuitMode, ScrollHandle, StyledImage, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
-    img, px, rgb, size,
+    QuitMode, ScrollHandle, StyledImage, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    canvas, div, img, px, quad, rgb, size,
 };
 use gpui_platform::application;
 use time::OffsetDateTime;
@@ -928,6 +930,9 @@ struct ShellState {
     dm_filter: Option<Origin>,
     dm_view: bool,
     dm_picker_open: bool,
+    member_gains: HashMap<String, f32>,
+    gain_open: Option<(Origin, String)>,
+    gain_error: Option<Origin>,
 }
 
 impl ShellState {
@@ -941,6 +946,9 @@ impl ShellState {
     ) -> Self {
         let open_settings = std::env::var("VOICE_GPUI_OPEN_SETTINGS").ok();
         let open_dms = std::env::var_os("VOICE_GPUI_OPEN_DMS").is_some();
+        let member_gains = Profile::new(profile_dir.clone())
+            .load_member_gains()
+            .unwrap_or_default();
         let composer = cx.new(|cx| TextInput::new(cx));
         cx.subscribe(&composer, |this, _input, _event: &Submit, cx| {
             this.submit_composer(cx);
@@ -1085,6 +1093,9 @@ impl ShellState {
             dm_filter: None,
             dm_view: open_dms,
             dm_picker_open: false,
+            member_gains,
+            gain_open: None,
+            gain_error: None,
         };
         state.sync_theme_form(cx);
         state
@@ -1373,6 +1384,30 @@ impl ShellState {
             self.leave_dm_view(cx);
         }
         self.switch_server(index, cx);
+    }
+
+    fn member_gain(&self, origin: &Origin, member_id: &str) -> f32 {
+        self.member_gains
+            .get(&audio::gain_key(origin.as_str(), member_id))
+            .copied()
+            .map_or(audio::DEFAULT_GAIN, audio::clamp_gain)
+    }
+
+    fn set_member_gain(
+        &mut self,
+        origin: Origin,
+        member_id: String,
+        gain: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let gain = audio::clamp_gain(gain);
+        self.member_gains
+            .insert(audio::gain_key(origin.as_str(), &member_id), gain);
+        self.gain_error = None;
+        let _ = self
+            .commands
+            .send(Command::SetMemberGain(origin, member_id, gain));
+        cx.notify();
     }
 
     fn open_member_dm(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
@@ -4196,6 +4231,9 @@ impl ShellState {
                     self.focus_display_name = true;
                 }
             }
+            Reply::MemberGainSaveFailed { origin } => {
+                self.gain_error = Some(origin);
+            }
             Reply::HomeLoaded {
                 origin,
                 result: Ok(server),
@@ -4887,38 +4925,232 @@ fn avatar_element(
 
 fn participant_row(
     palette: Palette,
+    origin: &Origin,
     member_id: &str,
     display_name: &str,
     speaking: bool,
     muted: bool,
     avatar: Option<&Arc<Image>>,
+    is_self: bool,
+    gain: f32,
+    gain_open: bool,
+    cx: &mut Context<ShellState>,
 ) -> gpui::AnyElement {
-    div()
+    let mut root = div().flex().flex_col().w_full();
+    let mut row = div()
         .flex()
         .flex_row()
         .items_center()
         .gap_2()
         .px_3()
         .py_1()
+        .w_full()
         .when(speaking, |this| {
             this.child(div().text_sm().text_color(col((34, 150, 84))).child("●"))
         })
         .child(avatar_element(avatar, member_id, display_name, 20.0, true))
         .child(
             div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
                 .when(speaking, |this| this.font_weight(gpui::FontWeight::BOLD))
                 .text_color(col(palette.text))
                 .child(display_name.to_owned()),
+        );
+    if muted {
+        row = row.child(
+            div()
+                .text_xs()
+                .text_color(col(palette.muted()))
+                .child("muted"),
+        );
+    }
+    if !is_self {
+        let toggle_origin = origin.clone();
+        let toggle_member = member_id.to_owned();
+        row = row.child(
+            div()
+                .id(format!("gain-toggle-{member_id}"))
+                .cursor_pointer()
+                .border_1()
+                .border_color(col(palette.outline()))
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .when(gain_open, |this| this.bg(col(palette.selection_fill())))
+                .text_color(col(palette.text))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    let target = (toggle_origin.clone(), toggle_member.clone());
+                    this.gain_open = if this.gain_open.as_ref() == Some(&target) {
+                        None
+                    } else {
+                        Some(target)
+                    };
+                    cx.notify();
+                }))
+                .child("Volume"),
+        );
+    }
+    root = root.child(row);
+    if !is_self && gain_open {
+        root = root.child(gain_slider(palette, origin, member_id, gain, cx));
+    }
+    root.into_any_element()
+}
+
+fn slider_gain_from_x(x: f32, left: f32, width: f32) -> f32 {
+    if width <= 0.0 {
+        return audio::DEFAULT_GAIN;
+    }
+    let fraction = ((x - left) / width).clamp(0.0, 1.0);
+    fraction * audio::MAX_GAIN
+}
+
+fn gain_slider(
+    palette: Palette,
+    origin: &Origin,
+    member_id: &str,
+    gain: f32,
+    cx: &mut Context<ShellState>,
+) -> Div {
+    let gain = audio::clamp_gain(gain);
+    let geometry: Rc<RefCell<Option<(f32, f32)>>> = Rc::new(RefCell::new(None));
+    let paint_geometry = geometry.clone();
+    let click_geometry = geometry.clone();
+    let click_origin = origin.clone();
+    let click_member = member_id.to_owned();
+    let track = div()
+        .id(format!("gain-track-{member_id}"))
+        .flex_1()
+        .min_w(px(36.0))
+        .h(px(14.0))
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                let Some((left, width)) = *click_geometry.borrow() else {
+                    return;
+                };
+                if width <= 0.0 {
+                    return;
+                }
+                let gain = slider_gain_from_x(f32::from(event.position.x), left, width);
+                this.set_member_gain(click_origin.clone(), click_member.clone(), gain, cx);
+            }),
         )
-        .when(muted, |this| {
-            this.child(
-                div()
-                    .text_xs()
-                    .text_color(col(palette.muted()))
-                    .child("muted"),
-            )
-        })
-        .into_any_element()
+        .child(canvas(
+            move |bounds, _, _| {
+                *paint_geometry.borrow_mut() =
+                    Some((f32::from(bounds.origin.x), f32::from(bounds.size.width)));
+            },
+            move |bounds, _, window, _| {
+                window.paint_quad(quad(
+                    bounds,
+                    px(3.0),
+                    col(palette.surface),
+                    px(1.0),
+                    col(palette.outline()),
+                    Default::default(),
+                ));
+                let fraction = (gain / audio::MAX_GAIN).clamp(0.0, 1.0);
+                if fraction > 0.0 {
+                    let width: f32 = bounds.size.width.into();
+                    let filled = Bounds {
+                        origin: bounds.origin,
+                        size: size(px(width * fraction), bounds.size.height),
+                    };
+                    window.paint_quad(quad(
+                        filled,
+                        px(3.0),
+                        col(palette.accent),
+                        px(0.0),
+                        gpui::transparent_black(),
+                        Default::default(),
+                    ));
+                }
+            },
+        ));
+
+    let minus = {
+        let origin = origin.clone();
+        let member = member_id.to_owned();
+        div()
+            .id(format!("gain-minus-{member_id}"))
+            .size(px(18.0))
+            .rounded_md()
+            .border_1()
+            .border_color(col(palette.outline()))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(col(palette.text))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                let current = this.member_gain(&origin, &member);
+                this.set_member_gain(origin.clone(), member.clone(), current - 0.1, cx);
+            }))
+            .child("−")
+    };
+    let plus = {
+        let origin = origin.clone();
+        let member = member_id.to_owned();
+        div()
+            .id(format!("gain-plus-{member_id}"))
+            .size(px(18.0))
+            .rounded_md()
+            .border_1()
+            .border_color(col(palette.outline()))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(col(palette.text))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                let current = this.member_gain(&origin, &member);
+                this.set_member_gain(origin.clone(), member.clone(), current + 0.1, cx);
+            }))
+            .child("+")
+    };
+    let reset = {
+        let origin = origin.clone();
+        let member = member_id.to_owned();
+        div()
+            .id(format!("gain-reset-{member_id}"))
+            .cursor_pointer()
+            .border_1()
+            .border_color(col(palette.outline()))
+            .rounded_md()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .text_color(col(palette.text))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.set_member_gain(origin.clone(), member.clone(), audio::DEFAULT_GAIN, cx);
+            }))
+            .child("Reset")
+    };
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .w_full()
+        .px_3()
+        .pb_1()
+        .child(minus)
+        .child(track)
+        .child(plus)
+        .child(
+            div()
+                .w(px(34.0))
+                .text_xs()
+                .text_color(col(palette.muted()))
+                .child(format!("{:.0}%", gain * 100.0)),
+        )
+        .child(reset)
 }
 
 fn validate_display_name(value: &str) -> Result<(), &'static str> {
@@ -6922,48 +7154,44 @@ impl Render for ShellState {
                         for (member_id, display_name, speaking, muted) in parts {
                             let avatar =
                                 member_avatar_image(roster_server, &self.thumbnails, member_id);
-                            sidebar = sidebar.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_1()
-                                    .when(*speaking, |this| {
-                                        this.child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(col((34, 150, 84)))
-                                                .child("●"),
-                                        )
-                                    })
-                                    .child(avatar_element(
-                                        avatar.as_ref(),
-                                        member_id,
-                                        display_name,
-                                        20.0,
-                                        true,
-                                    ))
-                                    .child(
-                                        div()
-                                            .when(*speaking, |this| {
-                                                this.font_weight(gpui::FontWeight::BOLD)
-                                            })
-                                            .text_color(col(palette.text))
-                                            .child(display_name.clone()),
-                                    )
-                                    .when(*muted, |this| {
-                                        this.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(col(palette.muted()))
-                                                .child("muted"),
-                                        )
-                                    }),
-                            );
+                            let Some(roster) = roster_server else {
+                                continue;
+                            };
+                            let is_self = roster.self_id == *member_id;
+                            let gain = self.member_gain(&roster.origin, member_id);
+                            let gain_open = self.gain_open.as_ref().is_some_and(|(origin, id)| {
+                                origin == &roster.origin && id == member_id
+                            });
+                            sidebar = sidebar.child(participant_row(
+                                palette,
+                                &roster.origin,
+                                member_id,
+                                display_name,
+                                *speaking,
+                                *muted,
+                                avatar.as_ref(),
+                                is_self,
+                                gain,
+                                gain_open,
+                                cx,
+                            ));
                         }
                     }
+                }
+
+                if self.gain_error.as_ref().is_some_and(|origin| {
+                    self.selected
+                        .and_then(|index| self.servers.get(index))
+                        .is_some_and(|server| &server.origin == origin)
+                }) {
+                    sidebar = sidebar.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_xs()
+                            .text_color(col((219, 105, 105)))
+                            .child("Could not save volume levels on this device."),
+                    );
                 }
 
                 let dm_sidebar = div()
@@ -7307,16 +7535,43 @@ impl Render for ShellState {
                         for (member_id, display_name, speaking, muted) in parts {
                             let avatar =
                                 member_avatar_image(roster_server, &self.thumbnails, member_id);
+                            let Some(roster) = roster_server else {
+                                continue;
+                            };
+                            let is_self = roster.self_id == *member_id;
+                            let gain = self.member_gain(&roster.origin, member_id);
+                            let gain_open = self.gain_open.as_ref().is_some_and(|(origin, id)| {
+                                origin == &roster.origin && id == member_id
+                            });
                             voice_section = voice_section.child(participant_row(
                                 palette,
+                                &roster.origin,
                                 member_id,
                                 display_name,
                                 *speaking,
                                 *muted,
                                 avatar.as_ref(),
+                                is_self,
+                                gain,
+                                gain_open,
+                                cx,
                             ));
                         }
                     }
+                }
+                if self.gain_error.as_ref().is_some_and(|origin| {
+                    self.selected
+                        .and_then(|index| self.servers.get(index))
+                        .is_some_and(|server| &server.origin == origin)
+                }) {
+                    voice_section = voice_section.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_xs()
+                            .text_color(col((219, 105, 105)))
+                            .child("Could not save volume levels on this device."),
+                    );
                 }
                 div()
                     .flex()
@@ -9256,5 +9511,38 @@ mod dm_tests {
             );
             assert!(state.display_name_error.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn member_gain_clamps_emits_and_is_scoped_by_server(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
+        let other = Origin::parse("https://other.example").unwrap();
+        state.update(cx, |state, cx| {
+            assert_eq!(state.member_gain(&origin, "bob"), 1.0);
+            state.set_member_gain(origin.clone(), "bob".into(), 9.0, cx);
+            assert_eq!(state.member_gain(&origin, "bob"), 2.0);
+            assert_eq!(state.member_gain(&other, "bob"), 1.0);
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(Command::SetMemberGain(cmd_origin, member, gain))
+                    if cmd_origin == origin && member == "bob" && gain == 2.0
+            ));
+            state.set_member_gain(origin.clone(), "bob".into(), 0.0, cx);
+            assert_eq!(state.member_gain(&origin, "bob"), 0.0);
+            state.set_member_gain(origin.clone(), "bob".into(), f32::NAN, cx);
+            assert_eq!(state.member_gain(&origin, "bob"), 1.0);
+        });
+    }
+
+    #[test]
+    fn slider_pointer_maps_to_zero_one_and_two_gain() {
+        assert_eq!(slider_gain_from_x(10.0, 10.0, 100.0), 0.0);
+        assert!((slider_gain_from_x(60.0, 10.0, 100.0) - 1.0).abs() < 1e-6);
+        assert_eq!(slider_gain_from_x(110.0, 10.0, 100.0), 2.0);
+        assert_eq!(slider_gain_from_x(5.0, 10.0, 100.0), 0.0);
+        assert_eq!(slider_gain_from_x(200.0, 10.0, 100.0), 2.0);
+        assert_eq!(slider_gain_from_x(10.0, 10.0, 0.0), 1.0);
     }
 }
