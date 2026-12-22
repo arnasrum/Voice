@@ -22,13 +22,16 @@ use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 use voice_protocol::{
     Channel, ChannelKind, Membership, ServerTheme, TextEvent, TextMessage, TextRequest,
+    VoiceParticipant,
 };
 
 use crate::{
     api::Origin,
-    audio::AudioSettings,
+    audio::{self, AudioSettings, DeviceChoice, DeviceLists, LocalPlayback, MicTest, SampleState},
+    call::VoiceBar,
+    chat::VoiceChannel,
     profile::Profile,
-    text,
+    text, voice,
     worker::{Command, ReadyServer, Reply, Worker},
 };
 
@@ -558,6 +561,7 @@ struct ChatData {
     warning: Option<String>,
     notice: Option<String>,
     conversation: Option<Conversation>,
+    voice_presence: Option<HashMap<String, Vec<VoiceParticipant>>>,
 }
 
 impl Default for Conn {
@@ -577,6 +581,7 @@ impl Default for ChatData {
             warning: None,
             notice: None,
             conversation: None,
+            voice_presence: None,
         }
     }
 }
@@ -670,10 +675,31 @@ struct ShellState {
     composer: Entity<TextInput>,
     drafts: HashMap<String, String>,
     focus_composer: bool,
+    voice: VoiceBar,
+    call_devices: Option<(String, String)>,
+    show_settings: bool,
+    settings_audio_tab: bool,
+    audio_settings: AudioSettings,
+    audio_load_failed: bool,
+    audio_save_failed: bool,
+    device_lists: Option<DeviceLists>,
+    mic_test: Option<MicTest>,
+    mic_level_rx: Option<tokio::sync::watch::Receiver<f32>>,
+    mic_level: f32,
+    mic_error: Option<String>,
+    test_playback: Option<LocalPlayback>,
+    playback_error: Option<String>,
+    mic_was_recording: bool,
+    tick_count: u64,
 }
 
 impl ShellState {
-    fn new(commands: UnboundedSender<Command>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        commands: UnboundedSender<Command>,
+        audio_settings: AudioSettings,
+        audio_load_failed: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let composer = cx.new(|cx| TextInput::new(cx));
         cx.subscribe(&composer, |this, _input, _event: &Submit, cx| {
             this.submit_composer(cx);
@@ -693,6 +719,28 @@ impl ShellState {
             composer,
             drafts: HashMap::new(),
             focus_composer: false,
+            voice: VoiceBar::default(),
+            call_devices: None,
+            // Smoke-test aid: VOICE_GPUI_OPEN_SETTINGS=1 opens Settings
+            // at launch (device lists are still refreshed on toggle).
+            show_settings: std::env::var_os("VOICE_GPUI_OPEN_SETTINGS").is_some(),
+            settings_audio_tab: true,
+            audio_settings,
+            audio_load_failed,
+            audio_save_failed: false,
+            device_lists: if std::env::var_os("VOICE_GPUI_OPEN_SETTINGS").is_some() {
+                Some(audio::list_devices())
+            } else {
+                None
+            },
+            mic_test: None,
+            mic_level_rx: None,
+            mic_level: 0.0,
+            mic_error: None,
+            test_playback: None,
+            playback_error: None,
+            mic_was_recording: false,
+            tick_count: 0,
         }
     }
 
@@ -1061,6 +1109,7 @@ impl ShellState {
                 let server = &mut self.servers[index];
                 server.chat.connection = Conn::Online(epoch);
                 server.chat.warning = None;
+                server.chat.voice_presence = None;
                 if let Some(conversation) = &mut server.chat.conversation {
                     let channel_id = std::mem::take(&mut conversation.channel_id);
                     *conversation = Conversation {
@@ -1075,6 +1124,7 @@ impl ShellState {
             text::Update::Disconnected(message) => {
                 let server = &mut self.servers[index];
                 server.chat.connection = Conn::Offline(message.to_owned());
+                server.chat.voice_presence = None;
                 server.chat.expected.clear();
                 if let Some(conversation) = &mut server.chat.conversation {
                     conversation.awaiting = None;
@@ -1199,7 +1249,14 @@ impl ShellState {
                     self.read_page(index, None);
                 }
             }
-            TextEvent::VoicePresence { .. } => {}
+            TextEvent::VoicePresence { rooms } => {
+                self.servers[index].chat.voice_presence = Some(
+                    rooms
+                        .into_iter()
+                        .map(|room| (room.channel_id, room.participants))
+                        .collect(),
+                );
+            }
             TextEvent::MembershipRemoved => {}
         }
     }
@@ -1247,6 +1304,154 @@ impl ShellState {
                 .update(cx, |input, _cx| input.apply_palette(palette));
         }
         self.loaded = true;
+    }
+
+    fn resolve_call_devices(&self) -> (String, String) {
+        let lists = audio::list_devices();
+        let describe =
+            |choice: &DeviceChoice, default_name: &Option<String>, available: &[String]| {
+                match choice {
+                    DeviceChoice::SystemDefault => match default_name {
+                        Some(name) => format!("System default ({name})"),
+                        None => "System default".to_owned(),
+                    },
+                    DeviceChoice::Named(name) => {
+                        if available.contains(name) {
+                            name.clone()
+                        } else {
+                            format!("{name} (not available)")
+                        }
+                    }
+                }
+            };
+        (
+            describe(
+                &self.audio_settings.input,
+                &lists.default_input,
+                &lists.inputs,
+            ),
+            describe(
+                &self.audio_settings.output,
+                &lists.default_output,
+                &lists.outputs,
+            ),
+        )
+    }
+
+    fn join_voice(&mut self, index: usize, channel: VoiceChannel, cx: &mut Context<Self>) {
+        let server = &self.servers[index];
+        if self
+            .voice
+            .target()
+            .is_some_and(|(origin, id)| origin == &server.origin && id == channel.id)
+        {
+            return;
+        }
+        let origin = server.origin.clone();
+        let generation = server.generation;
+        let server_name = server.name.clone().unwrap_or_default();
+        self.stop_device_tests();
+        self.call_devices = Some(self.resolve_call_devices());
+        let command = self.voice.join(origin, generation, server_name, channel);
+        let _ = self.commands.send(command);
+        cx.notify();
+    }
+
+    fn leave_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(command) = self.voice.leave() {
+            let _ = self.commands.send(command);
+        }
+        self.call_devices = None;
+        cx.notify();
+    }
+
+    fn toggle_mute_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(command) = self.voice.toggle_mute() {
+            let _ = self.commands.send(command);
+        }
+        cx.notify();
+    }
+
+    fn stop_device_tests(&mut self) {
+        self.mic_was_recording = false;
+        self.mic_test = None;
+        self.mic_level_rx = None;
+        self.mic_level = 0.0;
+        self.test_playback = None;
+    }
+
+    fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        if self.show_settings {
+            self.show_settings = false;
+            self.stop_device_tests();
+        } else {
+            self.show_settings = true;
+            self.settings_audio_tab = true;
+            self.device_lists = Some(audio::list_devices());
+        }
+        cx.notify();
+    }
+
+    fn apply_audio_settings(&mut self, cx: &mut Context<Self>) {
+        self.audio_save_failed = false;
+        let _ = self
+            .commands
+            .send(Command::SetAudioDevices(self.audio_settings.clone()));
+        cx.notify();
+    }
+
+    fn toggle_mic_test(&mut self, cx: &mut Context<Self>) {
+        if self.voice.target().is_some() {
+            return;
+        }
+        if self.mic_test.is_some() {
+            self.stop_device_tests();
+        } else {
+            let (level_tx, level_rx) = tokio::sync::watch::channel(0.0_f32);
+            match MicTest::start(&self.audio_settings.input, level_tx) {
+                Ok(test) => {
+                    self.mic_test = Some(test);
+                    self.mic_level_rx = Some(level_rx);
+                    self.mic_level = 0.0;
+                    self.mic_error = None;
+                }
+                Err(error) => self.mic_error = Some(error),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Periodic work folded into one 100 ms tick: pending expiry,
+    /// mic level meter, mic-test error, playback completion.
+    fn periodic_tick(&mut self) -> bool {
+        self.tick_count += 1;
+        let mut changed = self.tick_count % 5 == 0 && self.expire_pending_all();
+        let recording = self
+            .mic_test
+            .as_ref()
+            .is_some_and(|test| test.sample_state() == SampleState::Recording);
+        if recording != self.mic_was_recording {
+            self.mic_was_recording = recording;
+            changed = true;
+        }
+        if let Some(rx) = &self.mic_level_rx {
+            let value = *rx.borrow();
+            if (value - self.mic_level).abs() > 0.005 {
+                self.mic_level = value;
+                changed = true;
+            }
+        }
+        if let Some(error) = self.mic_test.as_ref().and_then(MicTest::error) {
+            self.stop_device_tests();
+            self.mic_error = Some(error);
+            changed = true;
+        }
+        if let Some(result) = self.test_playback.as_mut().and_then(LocalPlayback::poll) {
+            self.test_playback = None;
+            self.playback_error = result.err();
+            changed = true;
+        }
+        changed
     }
 
     fn apply(&mut self, reply: Reply, cx: &mut Context<Self>) {
@@ -1300,7 +1505,14 @@ impl ShellState {
                 }
                 self.loaded = true;
             }
+            Reply::Voice { id, update } => {
+                self.voice.update(id, update);
+            }
+            Reply::AudioSettingsSaveFailed => {
+                self.audio_save_failed = true;
+            }
             Reply::MembershipLost { origin, cleared } => {
+                self.voice.membership_ended(&origin);
                 if cleared {
                     let removed = self.servers.iter().position(|s| s.origin == origin);
                     if let Some(index) = removed {
@@ -1325,7 +1537,120 @@ impl ShellState {
             }
             _ => {}
         }
+        if self.voice.target().is_none() {
+            self.call_devices = None;
+        }
     }
+}
+
+fn device_rows(
+    is_input: bool,
+    current: &DeviceChoice,
+    names: &[String],
+    palette: Palette,
+    cx: &mut Context<ShellState>,
+) -> Vec<gpui::AnyElement> {
+    let mut options: Vec<(String, DeviceChoice, bool)> = vec![(
+        "System default".to_owned(),
+        DeviceChoice::SystemDefault,
+        matches!(current, DeviceChoice::SystemDefault),
+    )];
+    for name in names {
+        options.push((
+            name.clone(),
+            DeviceChoice::Named(name.clone()),
+            matches!(current, DeviceChoice::Named(n) if n == name),
+        ));
+    }
+    if let DeviceChoice::Named(missing) = current
+        && !names.contains(missing)
+    {
+        options.push((
+            format!("{missing} (not available)"),
+            DeviceChoice::Named(missing.clone()),
+            true,
+        ));
+    }
+    let mut rows = Vec::new();
+    for (label, choice, selected) in options {
+        let id = format!("device-{}-{label}", if is_input { "in" } else { "out" });
+        rows.push(
+            div()
+                .id(id)
+                .w_full()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |this| this.bg(col(palette.selection_fill())))
+                .text_color(col(palette.text))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    if is_input {
+                        this.audio_settings.input = choice.clone();
+                        this.stop_device_tests();
+                    } else {
+                        this.audio_settings.output = choice.clone();
+                        this.test_playback = None;
+                    }
+                    this.apply_audio_settings(cx);
+                }))
+                .child(label)
+                .into_any_element(),
+        );
+    }
+    rows
+}
+
+fn participant_row(
+    palette: Palette,
+    member_id: &str,
+    display_name: &str,
+    speaking: bool,
+    muted: bool,
+) -> gpui::AnyElement {
+    let initial = display_name
+        .chars()
+        .next()
+        .unwrap_or('#')
+        .to_uppercase()
+        .collect::<String>();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .when(speaking, |this| {
+            this.child(div().text_sm().text_color(col((34, 150, 84))).child("●"))
+        })
+        .child(
+            div()
+                .size(px(20.0))
+                .rounded_full()
+                .bg(col(avatar_color(member_id)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(col((255, 255, 255)))
+                .text_sm()
+                .child(initial),
+        )
+        .child(
+            div()
+                .when(speaking, |this| this.font_weight(gpui::FontWeight::BOLD))
+                .text_color(col(palette.text))
+                .child(display_name.to_owned()),
+        )
+        .when(muted, |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(col(palette.muted()))
+                    .child("muted"),
+            )
+        })
+        .into_any_element()
 }
 
 impl Render for ShellState {
@@ -1795,6 +2120,458 @@ impl Render for ShellState {
             column
         };
 
+        let pane = if self.show_settings {
+            let in_call = self.voice.target().is_some();
+            let mut content = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w_full()
+                .max_w(px(560.0))
+                .p_6();
+            content = content.child(div().text_xl().child("Settings"));
+            let tab = |label: &'static str, active: bool, cx: &mut Context<ShellState>| {
+                div()
+                    .id(format!("settings-tab-{label}"))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(col(palette.outline()))
+                    .rounded_md()
+                    .px_3()
+                    .py_1()
+                    .when(active, |this| this.bg(col(palette.selection_fill())))
+                    .text_color(col(palette.text))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        let audio = label == "Audio";
+                        if this.settings_audio_tab != audio {
+                            this.settings_audio_tab = audio;
+                            this.stop_device_tests();
+                        }
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(tab("Audio", self.settings_audio_tab, cx))
+                    .child(tab("Account", !self.settings_audio_tab, cx)),
+            );
+            if self.settings_audio_tab {
+                content = content
+                    .child(div().text_lg().child("Audio settings"))
+                    .child(div().text_sm().text_color(col(palette.muted())).child(
+                    "Device selections apply on the next call. Settings are saved on this device.",
+                ));
+                if self.audio_load_failed {
+                    content = content.child(
+                        div()
+                            .text_sm()
+                            .text_color(col((219, 105, 105)))
+                            .child("Saved audio settings could not be read; defaults are in use."),
+                    );
+                }
+                if self.audio_save_failed {
+                    content = content.child(
+                        div()
+                            .text_sm()
+                            .text_color(col((219, 105, 105)))
+                            .child("Could not save audio settings on this device."),
+                    );
+                }
+                let lists = self.device_lists.clone().unwrap_or(DeviceLists {
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    default_input: None,
+                    default_output: None,
+                });
+                content = content
+                    .child(div().child("Microphone"))
+                    .children(device_rows(
+                        true,
+                        &self.audio_settings.input,
+                        &lists.inputs,
+                        palette,
+                        cx,
+                    ))
+                    .child(div().child("Playback device"))
+                    .children(device_rows(
+                        false,
+                        &self.audio_settings.output,
+                        &lists.outputs,
+                        palette,
+                        cx,
+                    ));
+                let noise_on = self.audio_settings.noise_suppression;
+                content = content.child(
+                    div()
+                        .id("noise-toggle")
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(18.0))
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .rounded_md()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(col(palette.accent))
+                                .when(noise_on, |this| this.child("✓")),
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.audio_settings.noise_suppression =
+                                !this.audio_settings.noise_suppression;
+                            this.apply_audio_settings(cx);
+                        }))
+                        .child(div().child("Noise suppression")),
+                ).child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("Reduce steady background noise in outgoing microphone audio. Applies immediately."),
+                );
+                content = content.child(div().h(px(1.0)).w_full().bg(col(palette.outline())));
+                content = content.child(div().child("Device tests"));
+                if in_call {
+                    content = content.child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("Available outside a call."),
+                    );
+                }
+                let mic_on = self.mic_test.is_some();
+                content = content.child(
+                    div()
+                        .id("mic-test-toggle")
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(col(palette.outline()))
+                        .rounded_md()
+                        .px_3()
+                        .py_1()
+                        .when(in_call, |this| this.opacity(0.5))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.toggle_mic_test(cx);
+                        }))
+                        .child(if mic_on {
+                            "Stop microphone test"
+                        } else {
+                            "Test microphone"
+                        }),
+                );
+                if self.mic_level_rx.is_some() {
+                    let level = self.mic_level.clamp(0.0, 1.0);
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(240.0))
+                                    .h(px(18.0))
+                                    .border_1()
+                                    .border_color(col(palette.outline()))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .h_full()
+                                            .w(px(240.0 * level))
+                                            .bg(col(palette.accent)),
+                                    ),
+                            )
+                            .child(div().text_sm().child(format!("{:.0}%", level * 100.0))),
+                    );
+                }
+                if let Some(error) = &self.mic_error {
+                    content = content.child(
+                        div()
+                            .text_sm()
+                            .text_color(col((219, 105, 105)))
+                            .child(error.clone()),
+                    );
+                }
+                if !in_call {
+                    if let Some(test_state) = self.mic_test.as_ref().map(|t| t.sample_state()) {
+                        let recording = test_state == SampleState::Recording;
+                        let playing = self.test_playback.is_some();
+                        content = content.child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child("Compare the same 3-second sample. It stays on this device and is discarded when the test closes."),
+                        );
+                        content = content.child(
+                            div()
+                                .id("record-sample-btn")
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .rounded_md()
+                                .px_3()
+                                .py_1()
+                                .when(playing || recording, |this| this.opacity(0.5))
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    if this.test_playback.is_none()
+                                        && this.mic_test.as_ref().is_some_and(|t| {
+                                            t.sample_state() != SampleState::Recording
+                                        })
+                                    {
+                                        if let Some(test) = &this.mic_test {
+                                            test.record();
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("Record sample"),
+                        );
+                        if recording {
+                            content = content.child(div().child("Recording…"));
+                        } else if test_state == SampleState::Ready {
+                            content = content.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("play-raw-btn")
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(col(palette.outline()))
+                                            .rounded_md()
+                                            .px_3()
+                                            .py_1()
+                                            .when(playing, |this| this.opacity(0.5))
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                if this.test_playback.is_some() {
+                                                    return;
+                                                }
+                                                this.playback_error = None;
+                                                let result = this.mic_test.as_ref().map(|test| {
+                                                    test.play_sample(
+                                                        &this.audio_settings.output,
+                                                        false,
+                                                    )
+                                                });
+                                                match result {
+                                                    Some(Ok(handle)) => {
+                                                        this.test_playback = Some(handle)
+                                                    }
+                                                    Some(Err(error)) => {
+                                                        this.playback_error = Some(error)
+                                                    }
+                                                    None => {}
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Play without suppression"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("play-suppressed-btn")
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(col(palette.outline()))
+                                            .rounded_md()
+                                            .px_3()
+                                            .py_1()
+                                            .when(playing, |this| this.opacity(0.5))
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                if this.test_playback.is_some() {
+                                                    return;
+                                                }
+                                                this.playback_error = None;
+                                                let result = this.mic_test.as_ref().map(|test| {
+                                                    test.play_sample(
+                                                        &this.audio_settings.output,
+                                                        true,
+                                                    )
+                                                });
+                                                match result {
+                                                    Some(Ok(handle)) => {
+                                                        this.test_playback = Some(handle)
+                                                    }
+                                                    Some(Err(error)) => {
+                                                        this.playback_error = Some(error)
+                                                    }
+                                                    None => {}
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Play with suppression"),
+                                    ),
+                            );
+                        }
+                    }
+                    let playing = self.test_playback.is_some();
+                    let recording = self
+                        .mic_test
+                        .as_ref()
+                        .is_some_and(|t| t.sample_state() == SampleState::Recording);
+                    content = content.child(
+                        div()
+                            .id("test-speakers-btn")
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .when(playing || recording, |this| this.opacity(0.5))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                let recording = this
+                                    .mic_test
+                                    .as_ref()
+                                    .is_some_and(|t| t.sample_state() == SampleState::Recording);
+                                if this.test_playback.is_none() && !recording {
+                                    this.playback_error = None;
+                                    match audio::play_tone(&this.audio_settings.output) {
+                                        Ok(handle) => this.test_playback = Some(handle),
+                                        Err(error) => this.playback_error = Some(error),
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Test speakers"),
+                    );
+                    if playing {
+                        content = content.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().child("Playing local audio…"))
+                                .child(
+                                    div()
+                                        .id("stop-playback-btn")
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(col(palette.outline()))
+                                        .rounded_md()
+                                        .px_3()
+                                        .py_1()
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.test_playback = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Stop playback"),
+                                ),
+                        );
+                    }
+                    if let Some(error) = &self.playback_error {
+                        content = content.child(
+                            div()
+                                .text_sm()
+                                .text_color(col((219, 105, 105)))
+                                .child(error.clone()),
+                        );
+                    }
+                }
+                if in_call {
+                    content = content
+                        .child(div().h(px(1.0)).w_full().bg(col(palette.outline())))
+                        .child(div().child("In use now"));
+                    if let Some((input, output)) = &self.call_devices {
+                        content = content
+                            .child(format!("Microphone: {input}"))
+                            .child(format!("Playback: {output}"));
+                    }
+                }
+            } else {
+                content = content.child(
+                    div()
+                        .text_color(col(palette.muted()))
+                        .child("Account settings arrive in migration ticket 04."),
+                );
+            }
+            content = content.child(
+                div()
+                    .id("settings-close")
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(col(palette.outline()))
+                    .rounded_md()
+                    .px_3()
+                    .py_1()
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.toggle_settings(cx);
+                    }))
+                    .child("Close"),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .bg(col(palette.surface))
+                .text_color(col(palette.text))
+                .child(
+                    div()
+                        .id("settings-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(div().flex().flex_col().items_center().child(content)),
+                )
+        } else {
+            pane
+        };
+
+        let presence_rows: Vec<(String, Option<Vec<(String, String, bool, bool)>>)> =
+            match self.selected.and_then(|index| self.servers.get(index)) {
+                Some(server) => server
+                    .voice_channels()
+                    .map(|c| {
+                        let entry = server.chat.voice_presence.as_ref().map(|map| {
+                            map.get(&c.id)
+                                .map(|parts| {
+                                    parts
+                                        .iter()
+                                        .map(|p| {
+                                            (
+                                                p.member_id.clone(),
+                                                p.display_name.clone(),
+                                                p.speaking,
+                                                p.muted,
+                                            )
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        });
+                        (c.id.clone(), entry)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+        let presence_known = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .is_some_and(|server| server.chat.voice_presence.is_some());
+        let active_voice_in_selected: Option<String> = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .and_then(|server| {
+                self.voice
+                    .active()
+                    .filter(|call| call.origin == server.origin)
+                    .map(|call| call.channel.id.clone())
+            });
+
         let body = if wide {
             let mut rail_children = vec![
                 div()
@@ -1806,6 +2583,27 @@ impl Render for ShellState {
             for index in 0..self.servers.len() {
                 rail_children.push(tile(self, index, cx).into_any_element());
             }
+            rail_children.push(div().flex_1().into_any_element());
+            rail_children.push(
+                div()
+                    .id("settings-open-rail")
+                    .size(px(44.0))
+                    .rounded(px(12.0))
+                    .when(self.show_settings, |this| {
+                        this.bg(col(default.selection_fill()))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(col(default.muted()))
+                    .text_lg()
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.toggle_settings(cx);
+                    }))
+                    .child("\u{2699}")
+                    .into_any_element(),
+            );
             let rail = div()
                 .w(px(64.0))
                 .h_full()
@@ -1914,15 +2712,123 @@ impl Render for ShellState {
                     .text_color(col(palette.muted()))
                     .child("VOICE CHANNELS"),
             );
-            for (_id, name) in &voice_rows {
+            if voice_rows.is_empty() {
                 sidebar = sidebar.child(
                     div()
+                        .px_3()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("None"),
+                );
+            }
+            if !presence_known && self.selected.is_some() {
+                sidebar = sidebar.child(
+                    div()
+                        .px_3()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("Presence unavailable"),
+                );
+            }
+            let selected_index = self.selected.unwrap_or(0);
+            for (id, name) in &voice_rows {
+                let row_id = id.clone();
+                let row_name = name.clone();
+                let in_call = active_voice_in_selected.as_deref() == Some(id.as_str());
+                sidebar = sidebar.child(
+                    div()
+                        .id(format!("voice-channel-{row_id}"))
                         .w_full()
                         .px_3()
                         .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
                         .text_color(col(palette.text))
-                        .child(name.clone()),
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.join_voice(
+                                selected_index,
+                                VoiceChannel {
+                                    id: row_id.clone(),
+                                    name: row_name.clone(),
+                                },
+                                cx,
+                            );
+                        }))
+                        .child(div().child(name.clone()))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(col(palette.muted()))
+                                .child(if in_call { "In call" } else { "Join" }),
+                        ),
                 );
+                if let Some((_, Some(parts))) = presence_rows.iter().find(|(pid, _)| pid == id) {
+                    if parts.is_empty() {
+                        sidebar = sidebar.child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child("Empty"),
+                        );
+                    }
+                    for (member_id, display_name, speaking, muted) in parts {
+                        let initial = display_name
+                            .chars()
+                            .next()
+                            .unwrap_or('#')
+                            .to_uppercase()
+                            .collect::<String>();
+                        sidebar = sidebar.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_1()
+                                .when(*speaking, |this| {
+                                    this.child(
+                                        div().text_sm().text_color(col((34, 150, 84))).child("●"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .size(px(20.0))
+                                        .rounded_full()
+                                        .bg(col(avatar_color(member_id)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(col((255, 255, 255)))
+                                        .text_sm()
+                                        .child(initial),
+                                )
+                                .child(
+                                    div()
+                                        .when(*speaking, |this| {
+                                            this.font_weight(gpui::FontWeight::BOLD)
+                                        })
+                                        .text_color(col(palette.text))
+                                        .child(display_name.clone()),
+                                )
+                                .when(*muted, |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(col(palette.muted()))
+                                            .child("muted"),
+                                    )
+                                }),
+                        );
+                    }
+                }
             }
 
             div()
@@ -1956,6 +2862,24 @@ impl Render for ShellState {
             for index in 0..self.servers.len() {
                 top = top.child(tile(self, index, cx));
             }
+            top = top.child(div().flex_1()).child(
+                div()
+                    .id("settings-open-narrow")
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(col(default.outline()))
+                    .rounded_md()
+                    .px_3()
+                    .py_1()
+                    .when(self.show_settings, |this| {
+                        this.bg(col(default.selection_fill()))
+                    })
+                    .text_color(col(default.text))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.toggle_settings(cx);
+                    }))
+                    .child("Settings"),
+            );
             let chip_rows: Vec<(String, String)> =
                 match self.selected.and_then(|index| self.servers.get(index)) {
                     Some(server) => server
@@ -1997,6 +2921,94 @@ impl Render for ShellState {
                         .child(format!("# {name}")),
                 );
             }
+            let mut voice_section = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .bg(col(palette.window_fill()))
+                .border_b_1()
+                .border_color(col(palette.outline()))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("VOICE CHANNELS"),
+                );
+            let narrow_voice_rows: Vec<(String, String)> =
+                match self.selected.and_then(|index| self.servers.get(index)) {
+                    Some(server) => server
+                        .voice_channels()
+                        .map(|c| (c.id.clone(), c.name.clone()))
+                        .collect(),
+                    None => Vec::new(),
+                };
+            if narrow_voice_rows.is_empty() {
+                voice_section = voice_section.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("None"),
+                );
+            } else {
+                let mut voice_chips = div().flex().flex_row().flex_wrap().gap_2();
+                let selected_index = self.selected.unwrap_or(0);
+                for (id, name) in &narrow_voice_rows {
+                    let row_id = id.clone();
+                    let row_name = name.clone();
+                    let in_call = active_voice_in_selected.as_deref() == Some(id.as_str());
+                    voice_chips = voice_chips.child(
+                        div()
+                            .id(format!("voice-chip-{row_id}"))
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(in_call, |this| this.bg(col(palette.selection_fill())))
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .text_color(col(palette.text))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.join_voice(
+                                    selected_index,
+                                    VoiceChannel {
+                                        id: row_id.clone(),
+                                        name: row_name.clone(),
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(if in_call {
+                                format!("{name} · In call")
+                            } else {
+                                name.clone()
+                            }),
+                    );
+                }
+                voice_section = voice_section.child(voice_chips);
+            }
+            if !presence_known && self.selected.is_some() {
+                voice_section = voice_section.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("Presence unavailable"),
+                );
+            }
+            for (_pid, entry) in &presence_rows {
+                if let Some(parts) = entry {
+                    for (member_id, display_name, speaking, muted) in parts {
+                        voice_section = voice_section.child(participant_row(
+                            palette,
+                            member_id,
+                            display_name,
+                            *speaking,
+                            *muted,
+                        ));
+                    }
+                }
+            }
             div()
                 .flex()
                 .flex_col()
@@ -2004,7 +3016,157 @@ impl Render for ShellState {
                 .min_h_0()
                 .child(top)
                 .child(chips)
+                .child(voice_section)
                 .child(div().flex().flex_col().flex_1().min_h_0().child(pane))
+        };
+
+        let voice_bar = {
+            let call_palette = self
+                .voice
+                .active()
+                .map(|call| {
+                    self.servers
+                        .iter()
+                        .find(|s| s.origin == call.origin)
+                        .map(|s| resolve_palette(s.theme.as_ref()))
+                        .unwrap_or(Palette::DEFAULT)
+                })
+                .unwrap_or(palette);
+            let mut bar = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .bg(col(call_palette.call_fill()))
+                .border_t_1()
+                .border_color(col(call_palette.outline()))
+                .text_color(col(call_palette.text));
+            if let Some(call) = self.voice.active() {
+                let other_server = self
+                    .selected
+                    .and_then(|index| self.servers.get(index))
+                    .is_some_and(|s| s.origin != call.origin);
+                let address = call.origin.as_str().trim_end_matches('/');
+                let mic_line = format!(
+                    "{address} · Microphone {}",
+                    if call.muted { "muted" } else { "unmuted" }
+                );
+                let mut info = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(col((34, 150, 84)))
+                                    .child(if call.connected {
+                                        "VOICE CONNECTED"
+                                    } else {
+                                        "JOINING VOICE…"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(format!("{} / {}", call.server_name, call.channel.name)),
+                            ),
+                    )
+                    .child(div().text_sm().text_color(col(call_palette.muted())).child(
+                        if other_server {
+                            format!("{mic_line} · Other server")
+                        } else {
+                            mic_line
+                        },
+                    ));
+                if !wide {
+                    info = info.flex_shrink_0();
+                }
+                bar = bar
+                    .child(info)
+                    .child(
+                        div()
+                            .id("voice-mute-btn")
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(col(call_palette.outline()))
+                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .when(!call.connected, |this| this.opacity(0.5))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.toggle_mute_voice(cx);
+                            }))
+                            .child(if call.muted {
+                                "Unmute microphone"
+                            } else {
+                                "Mute microphone"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("voice-leave-btn")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .bg(col(mix((219, 105, 105), (0, 0, 0), 0.5)))
+                            .text_color(col((255, 255, 255)))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.leave_voice(cx);
+                            }))
+                            .child("Leave voice"),
+                    );
+            } else if let Some((origin, end)) = self.voice.notice() {
+                match end {
+                    voice::End::Unavailable(message) | voice::End::Server(message) => {
+                        let title = if matches!(end, voice::End::Unavailable(_)) {
+                            "Voice unavailable"
+                        } else {
+                            "Voice session ended"
+                        };
+                        bar = bar
+                            .child(div().font_weight(gpui::FontWeight::BOLD).child(title))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(origin.as_str().trim_end_matches('/').to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col((219, 105, 105)))
+                                    .child(message.clone()),
+                            );
+                    }
+                    _ => {
+                        bar = bar.child(
+                            div()
+                                .text_sm()
+                                .text_color(col(call_palette.muted()))
+                                .child("Not in a voice channel"),
+                        );
+                    }
+                }
+            } else {
+                bar = bar.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(call_palette.muted()))
+                        .child("Not in a voice channel"),
+                );
+            }
+            bar
         };
 
         div()
@@ -2015,15 +3177,21 @@ impl Render for ShellState {
             .bg(col(palette.background))
             .text_color(col(palette.text))
             .child(body)
+            .child(voice_bar)
     }
 }
 
 pub fn run(profile: Profile) -> Result<(), String> {
-    let audio_settings = profile
-        .load_audio_settings()
-        .unwrap_or_else(|_| AudioSettings::default());
-    let worker = Worker::start(profile, audio_settings, eframe::egui::Context::default())
-        .map_err(|error| error.to_string())?;
+    let (audio_settings, audio_load_failed) = match profile.load_audio_settings() {
+        Ok(settings) => (settings, false),
+        Err(_) => (AudioSettings::default(), true),
+    };
+    let worker = Worker::start(
+        profile,
+        audio_settings.clone(),
+        eframe::egui::Context::default(),
+    )
+    .map_err(|error| error.to_string())?;
     let commands = worker.commands;
     let _ = commands.send(Command::OpenProfile);
     let replies = worker.replies;
@@ -2040,9 +3208,14 @@ pub fn run(profile: Profile) -> Result<(), String> {
                 }),
                 ..Default::default()
             },
-            |_window, cx| {
+            move |_window, cx| {
                 cx.new(|cx| {
-                    let state = ShellState::new(commands.clone(), cx);
+                    let state = ShellState::new(
+                        commands.clone(),
+                        audio_settings.clone(),
+                        audio_load_failed,
+                        cx,
+                    );
                     // Event-driven bridge: a std thread forwards the
                     // worker's blocking mpsc replies into a futures
                     // channel the GPUI task awaits (no polling).
@@ -2095,13 +3268,13 @@ pub fn run(profile: Profile) -> Result<(), String> {
                     cx.spawn(async move |this, cx| {
                         loop {
                             cx.background_executor()
-                                .timer(Duration::from_millis(500))
+                                .timer(Duration::from_millis(100))
                                 .await;
                             if this
                                 .update(
                                     cx,
                                     |view: &mut ShellState, cx: &mut Context<ShellState>| {
-                                        if view.expire_pending_all() {
+                                        if view.periodic_tick() {
                                             cx.notify();
                                         }
                                     },
