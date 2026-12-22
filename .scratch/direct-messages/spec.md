@@ -24,15 +24,21 @@ Tickets: [01](issues/01-direct-message-conversations.md), [02](issues/02-client-
   also polls direct conversations (list with last-message preview and
   timestamp) and per-conversation messages, mirroring channel history
   pagination. No new realtime transport.
-- **Client surface:** the client's Direct Messages section is one
-  aggregate list across every joined server: conversations show the other
-  member's display name/avatar, last-message preview, unread dot, and the
-  server they belong to, with `All` plus per-server filter chips.
-  Selecting a conversation opens the familiar message list + composer pane
-  and switches to that conversation's server when needed. New
-  conversations start from the selected server's member roster or the
-  picker in the DM section. Unread state is a dot derived from locally
-  stored last-read timestamps per server + conversation.
+- **Client surface:** direct messages are a top-level view outside any
+  server, opened from a DM button in the server rail (or narrow top bar).
+  Its own sidebar holds the aggregate list across every joined server:
+  conversations show the other member's display name/avatar, last-message
+  preview, unread dot, and the server they belong to, with `All` plus
+  per-server filter chips. Selecting a conversation opens the familiar
+  message list + composer pane and switches to that conversation's server
+  when needed. New conversations start from the picker in the DM view
+  (all joined servers' members, filtered by the active server filter) or
+  from a server's member roster. Unread state is a dot derived from
+  locally stored last-read timestamps per server + conversation.
+- **Members sidebar:** each server view shows its members in a dedicated
+  sidebar on the right (own column, separate from channels; includes self),
+  rather than inside the channel sidebar. Clicking another member opens a
+  direct message with them in the top-level DM view.
 - **Aggregation is a client view only:** server storage, identity, and
   privacy remain strictly per server; conversation data is never shared
   between servers or sent to another server's users. Clients poll the

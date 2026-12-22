@@ -606,7 +606,6 @@ struct DirectData {
     list_loaded: bool,
     list_awaiting: bool,
     list_error: Option<String>,
-    picker_open: bool,
     opening: Option<String>,
     open: Option<DirectChat>,
     pending: Vec<DirectPending>,
@@ -621,7 +620,6 @@ impl Default for DirectData {
             list_loaded: false,
             list_awaiting: false,
             list_error: None,
-            picker_open: false,
             opening: None,
             open: None,
             pending: Vec::new(),
@@ -928,6 +926,8 @@ struct ShellState {
     profile_dir: PathBuf,
     dm_reads: HashMap<String, i64>,
     dm_filter: Option<Origin>,
+    dm_view: bool,
+    dm_picker_open: bool,
 }
 
 impl ShellState {
@@ -940,6 +940,7 @@ impl ShellState {
         cx: &mut Context<Self>,
     ) -> Self {
         let open_settings = std::env::var("VOICE_GPUI_OPEN_SETTINGS").ok();
+        let open_dms = std::env::var_os("VOICE_GPUI_OPEN_DMS").is_some();
         let composer = cx.new(|cx| TextInput::new(cx));
         cx.subscribe(&composer, |this, _input, _event: &Submit, cx| {
             this.submit_composer(cx);
@@ -1047,7 +1048,8 @@ impl ShellState {
             voice: VoiceBar::default(),
             call_devices: None,
             // Smoke-test aid: VOICE_GPUI_OPEN_SETTINGS=1 opens Settings
-            // (Audio tab); =account opens the Account tab.
+            // (Audio tab); =account opens the Account tab; VOICE_GPUI_OPEN_DMS=1
+            // opens the top-level DM view.
             show_settings: open_settings.is_some(),
             settings_audio_tab: open_settings.as_deref() != Some("account"),
             audio_settings,
@@ -1081,6 +1083,8 @@ impl ShellState {
             profile_dir,
             dm_reads,
             dm_filter: None,
+            dm_view: open_dms,
+            dm_picker_open: false,
         };
         state.sync_theme_form(cx);
         state
@@ -1247,7 +1251,7 @@ impl ShellState {
             .as_ref()
             .is_some_and(|open| open.conversation_id == conversation_id)
         {
-            self.servers[index].chat.direct.picker_open = false;
+            self.dm_picker_open = false;
             cx.notify();
             return;
         }
@@ -1281,7 +1285,7 @@ impl ShellState {
             .unwrap_or_default();
         let name = conversation.member.display_name.clone();
         self.servers[index].chat.direct.open = Some(DirectChat::new(conversation_id.clone()));
-        self.servers[index].chat.direct.picker_open = false;
+        self.dm_picker_open = false;
         self.servers[index].chat.direct.warning = None;
         if self.selected == Some(index)
             && let Some(last) = conversation.last_message.as_ref()
@@ -1300,10 +1304,95 @@ impl ShellState {
         cx.notify();
     }
 
-    fn open_aggregate_dm(&mut self, index: usize, conversation_id: String, cx: &mut Context<Self>) {
+    fn open_dm_view(&mut self, cx: &mut Context<Self>) {
+        if self.dm_view {
+            return;
+        }
+        self.dm_view = true;
+        self.dm_picker_open = false;
+        self.show_join = false;
+        self.show_settings = false;
+        self.stop_device_tests();
+        cx.notify();
+    }
+
+    /// Leave the top-level DM view, close any DM panes, and restore the
+    /// selected server's channel composer.
+    fn leave_dm_view(&mut self, cx: &mut Context<Self>) {
+        if !self.dm_view {
+            return;
+        }
+        self.dm_view = false;
+        self.dm_picker_open = false;
+        if let Some(index) = self.selected {
+            let origin = self.servers[index].origin.clone();
+            let current = self.composer.read(cx).content.clone();
+            if let Some(open) = self.servers[index].chat.direct.open.as_ref() {
+                let key = Self::dm_draft_key(&origin, &open.conversation_id);
+                if current.is_empty() {
+                    self.drafts.remove(&key);
+                } else {
+                    self.drafts.insert(key, current);
+                }
+            }
+        }
+        for server in &mut self.servers {
+            server.chat.direct.open = None;
+            server.chat.direct.opening = None;
+            server.chat.direct.warning = None;
+        }
+        if let Some(index) = self.selected {
+            let origin = self.servers[index].origin.clone();
+            let channel = self.servers[index]
+                .chat
+                .conversation
+                .as_ref()
+                .map(|conversation| conversation.channel_id.clone());
+            if let Some(channel_id) = channel {
+                let draft = self
+                    .drafts
+                    .remove(&Self::draft_key(&origin, &channel_id))
+                    .unwrap_or_default();
+                let name = self.servers[index]
+                    .channel_name(&channel_id)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.composer.update(cx, |input, cx| {
+                    input.set_content(draft, format!("Message #{name}"), cx)
+                });
+            } else {
+                self.composer.update(cx, |input, cx| input.clear(cx));
+            }
+            self.focus_composer = true;
+        }
+        cx.notify();
+    }
+
+    fn open_server(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.dm_view {
+            self.leave_dm_view(cx);
+        }
+        self.switch_server(index, cx);
+    }
+
+    fn open_member_dm(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
+        self.dm_view = true;
+        self.dm_picker_open = false;
+        self.show_join = false;
+        self.show_settings = false;
+        self.stop_device_tests();
         if self.selected != Some(index) {
             self.switch_server(index, cx);
         }
+        self.start_direct(index, member_id, cx);
+    }
+
+    fn open_aggregate_dm(&mut self, index: usize, conversation_id: String, cx: &mut Context<Self>) {
+        self.dm_view = true;
+        if self.selected != Some(index) {
+            self.switch_server(index, cx);
+        }
+        self.dm_picker_open = false;
         self.select_dm(index, conversation_id, cx);
     }
 
@@ -1515,7 +1604,7 @@ impl ShellState {
             self.servers[index].chat.direct.open = None;
             self.servers[index].chat.direct.warning = None;
         }
-        self.servers[index].chat.direct.picker_open = false;
+        self.dm_picker_open = false;
         if was_direct.is_none()
             && let Some(conversation) = &self.servers[index].chat.conversation
         {
@@ -2356,6 +2445,7 @@ impl ShellState {
     }
 
     fn signin_for(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.leave_dm_view(cx);
         self.show_join = true;
         if !self.joining {
             self.reset_join_form(cx);
@@ -2370,6 +2460,7 @@ impl ShellState {
     }
 
     fn invite_for(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.leave_dm_view(cx);
         self.show_join = true;
         if !self.joining {
             self.reset_join_form(cx);
@@ -2383,6 +2474,7 @@ impl ShellState {
     }
 
     fn open_join(&mut self, cx: &mut Context<Self>) {
+        self.leave_dm_view(cx);
         self.show_join = true;
         self.show_settings = false;
         self.stop_device_tests();
@@ -2707,6 +2799,7 @@ impl ShellState {
             self.show_settings = false;
             self.stop_device_tests();
         } else {
+            self.leave_dm_view(cx);
             self.show_settings = true;
             self.settings_audio_tab = true;
             self.show_join = false;
@@ -4479,6 +4572,268 @@ struct MemberListRow {
     id: String,
     display_name: String,
     avatar: Option<Arc<Image>>,
+    is_self: bool,
+}
+
+#[derive(Clone)]
+struct PickerMemberRow {
+    server_index: usize,
+    server_label: String,
+    id: String,
+    display_name: String,
+    avatar: Option<Arc<Image>>,
+}
+
+fn dm_list_panel(
+    palette: Palette,
+    rows: &[DirectListRow],
+    picker_members: &[PickerMemberRow],
+    filter_options: &[(usize, String, bool)],
+    filter_active: Option<&Origin>,
+    picker_open: bool,
+    list_error: Option<&String>,
+    direct_open_id: Option<&str>,
+    selected: Option<usize>,
+    lists_loaded: bool,
+    cx: &mut Context<ShellState>,
+) -> Div {
+    let mut panel = div().flex().flex_col().gap_1().p_3().child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("DIRECT MESSAGES"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("dm-picker-toggle")
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(col(palette.outline()))
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(col(palette.text))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.dm_picker_open = !this.dm_picker_open;
+                        cx.notify();
+                    }))
+                    .child(if picker_open { "Cancel" } else { "New" }),
+            ),
+    );
+    let mut filter_chips = div().flex().flex_row().flex_wrap().gap_1().px_1();
+    filter_chips = filter_chips.child(
+        div()
+            .id("dm-filter-all")
+            .cursor_pointer()
+            .border_1()
+            .border_color(col(palette.outline()))
+            .rounded_md()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .when(filter_active.is_none(), |this| {
+                this.bg(col(palette.selection_fill()))
+            })
+            .text_color(col(palette.text))
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                this.dm_filter = None;
+                cx.notify();
+            }))
+            .child("All"),
+    );
+    for (filter_index, label, active) in filter_options {
+        let index_copy = *filter_index;
+        let active = *active;
+        filter_chips = filter_chips.child(
+            div()
+                .id(format!("dm-filter-{index_copy}"))
+                .cursor_pointer()
+                .border_1()
+                .border_color(col(palette.outline()))
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .when(active, |this| this.bg(col(palette.selection_fill())))
+                .text_color(col(palette.text))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.dm_filter = Some(this.servers[index_copy].origin.clone());
+                    cx.notify();
+                }))
+                .child(div().max_w(px(110.0)).truncate().child(label.clone())),
+        );
+    }
+    panel = panel.child(filter_chips);
+    if let Some(error) = list_error {
+        panel = panel.child(
+            div()
+                .px_1()
+                .text_xs()
+                .text_color(col((219, 105, 105)))
+                .child(error.clone()),
+        );
+    }
+    if picker_open {
+        if picker_members.is_empty() {
+            panel = panel.child(
+                div()
+                    .px_1()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("No other members."),
+            );
+        } else {
+            for member in picker_members {
+                let member_id = member.id.clone();
+                let server_index = member.server_index;
+                panel = panel.child(
+                    div()
+                        .id(format!("dm-pick-{server_index}-{member_id}"))
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.open_member_dm(server_index, member_id.clone(), cx);
+                        }))
+                        .child(avatar_element(
+                            member.avatar.as_ref(),
+                            &member.id,
+                            &member.display_name,
+                            20.0,
+                            true,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(col(palette.text))
+                                        .child(member.display_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(col(palette.muted()))
+                                        .child(member.server_label.clone()),
+                                ),
+                        ),
+                );
+            }
+        }
+    } else if rows.is_empty() {
+        panel = panel.child(
+            div()
+                .px_1()
+                .text_sm()
+                .text_color(col(palette.muted()))
+                .child(if !lists_loaded {
+                    "Loading direct messages…"
+                } else if filter_active.is_some() {
+                    "No direct messages on this server."
+                } else {
+                    "No direct messages yet."
+                }),
+        );
+    } else {
+        for row in rows {
+            let row_id = row.id.clone();
+            let row_server_index = row.server_index;
+            let is_selected =
+                selected == Some(row_server_index) && direct_open_id == Some(row.id.as_str());
+            panel = panel.child(
+                div()
+                    .id(format!("dm-{row_id}"))
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .when(is_selected, |this| this.bg(col(palette.selection_fill())))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.open_aggregate_dm(row_server_index, row_id.clone(), cx);
+                    }))
+                    .child(avatar_element(
+                        row.avatar.as_ref(),
+                        &row.member_id,
+                        &row.display_name,
+                        20.0,
+                        true,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_color(col(palette.text))
+                                            .child(row.display_name.clone()),
+                                    )
+                                    .when(row.unread, |this| {
+                                        this.child(
+                                            div()
+                                                .size(px(8.0))
+                                                .rounded_full()
+                                                .bg(col(palette.accent)),
+                                        )
+                                    })
+                                    .when(!row.available, |this| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(col(palette.muted()))
+                                                .child("unavailable"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(col(palette.muted()))
+                                    .child(format!("{} · {}", row.server_label, row.preview)),
+                            ),
+                    ),
+            );
+        }
+    }
+    panel
 }
 
 fn member_avatar_image(
@@ -4661,7 +5016,7 @@ impl Render for ShellState {
 
         let tile = |state: &Self, index: usize, cx: &mut Context<Self>| {
             let server = &state.servers[index];
-            let selected = state.selected == Some(index);
+            let selected = state.selected == Some(index) && !state.dm_view;
             let icon = server
                 .server_icon
                 .as_deref()
@@ -4686,7 +5041,7 @@ impl Render for ShellState {
                 }))
                 .text_lg()
                 .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.switch_server(index, cx);
+                    this.open_server(index, cx);
                 }))
                 .child(if let Some(icon) = icon {
                     img(icon)
@@ -4874,7 +5229,9 @@ impl Render for ShellState {
                             )
                             .child("Loading membership…"),
                     );
-                } else if let Some(open) = server.chat.direct.open.as_ref() {
+                } else if self.dm_view
+                    && let Some(open) = server.chat.direct.open.as_ref()
+                {
                     let origin = server.origin.clone();
                     let conversation_id = open.conversation_id.clone();
                     let conversation = server.direct_conversation(&conversation_id).cloned();
@@ -5272,6 +5629,21 @@ impl Render for ShellState {
                                 ),
                         );
                     }
+                } else if self.dm_view {
+                    column = column.child(
+                        div()
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_lg().child("Direct messages"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child("Select a direct message or start a new one."),
+                            ),
+                    );
                 } else if let Some(conversation) = &server.chat.conversation {
                     let channel_id = conversation.channel_id.clone();
                     let channel_name = server
@@ -6154,49 +6526,79 @@ impl Render for ShellState {
                 )
             })
             .collect();
-        let (
-            member_rows,
-            direct_picker_open,
-            direct_list_error,
-            direct_open_id,
-            direct_lists_loaded,
-        ) = match self.selected.and_then(|index| self.servers.get(index)) {
-            Some(server) => {
-                let mut members: Vec<&Membership> = server
+        let (member_rows, direct_list_error, direct_open_id, direct_lists_loaded) =
+            match self.selected.and_then(|index| self.servers.get(index)) {
+                Some(server) => {
+                    let mut members: Vec<&Membership> = server.members.iter().collect();
+                    members.sort_by(|a, b| {
+                        a.display_name
+                            .cmp(&b.display_name)
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    let member_rows = members
+                        .into_iter()
+                        .map(|member| MemberListRow {
+                            id: member.id.clone(),
+                            display_name: member.display_name.clone(),
+                            avatar: member
+                                .avatar
+                                .as_deref()
+                                .and_then(|url| self.thumbnails.get(url))
+                                .cloned(),
+                            is_self: member.id == server.self_id,
+                        })
+                        .collect();
+                    (
+                        member_rows,
+                        server.chat.direct.list_error.clone(),
+                        server
+                            .chat
+                            .direct
+                            .open
+                            .as_ref()
+                            .map(|open| open.conversation_id.clone()),
+                        self.servers.iter().all(|server| {
+                            server.chat.direct.list_loaded || server.membership.is_none()
+                        }),
+                    )
+                }
+                None => (Vec::new(), None, None, false),
+            };
+        let thumbnails = &self.thumbnails;
+        let mut picker_members: Vec<PickerMemberRow> = self
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, server)| {
+                dm_filter_active
+                    .as_ref()
+                    .is_none_or(|origin| &server.origin == origin)
+            })
+            .flat_map(|(server_index, server)| {
+                let server_label = server_display_label(server);
+                server
                     .members
                     .iter()
                     .filter(|member| member.id != server.self_id)
-                    .collect();
-                members.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-                let member_rows = members
-                    .into_iter()
-                    .map(|member| MemberListRow {
+                    .map(move |member| PickerMemberRow {
+                        server_index,
+                        server_label: server_label.clone(),
                         id: member.id.clone(),
                         display_name: member.display_name.clone(),
                         avatar: member
                             .avatar
                             .as_deref()
-                            .and_then(|url| self.thumbnails.get(url))
+                            .and_then(|url| thumbnails.get(url))
                             .cloned(),
                     })
-                    .collect();
-                (
-                    member_rows,
-                    server.chat.direct.picker_open,
-                    server.chat.direct.list_error.clone(),
-                    server
-                        .chat
-                        .direct
-                        .open
-                        .as_ref()
-                        .map(|open| open.conversation_id.clone()),
-                    self.servers.iter().all(|server| {
-                        server.chat.direct.list_loaded || server.membership.is_none()
-                    }),
-                )
-            }
-            None => (Vec::new(), false, None, None, false),
-        };
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        picker_members.sort_by(|a, b| {
+            a.display_name
+                .cmp(&b.display_name)
+                .then_with(|| a.server_label.cmp(&b.server_label))
+        });
 
         let body = if wide {
             if self.servers.is_empty() {
@@ -6209,6 +6611,33 @@ impl Render for ShellState {
                         .child("V")
                         .into_any_element(),
                 ];
+                rail_children.push(
+                    div()
+                        .id("dm-view-rail")
+                        .size(px(44.0))
+                        .rounded(px(12.0))
+                        .when(self.dm_view, |this| {
+                            this.bg(col(default.selection_fill()))
+                                .border_2()
+                                .border_color(col(default.accent))
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(col(if self.dm_view {
+                            default.text
+                        } else {
+                            default.muted()
+                        }))
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.open_dm_view(cx);
+                        }))
+                        .child("DM")
+                        .into_any_element(),
+                );
                 for index in 0..self.servers.len() {
                     rail_children.push(tile(self, index, cx).into_any_element());
                 }
@@ -6537,284 +6966,102 @@ impl Render for ShellState {
                     }
                 }
 
-                sidebar = sidebar.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_1()
-                        .pt_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child("DIRECT MESSAGES"),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .id("dm-picker-toggle")
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .rounded_md()
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .text_color(col(palette.text))
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                    if let Some(index) = this.selected {
-                                        this.servers[index].chat.direct.picker_open =
-                                            !this.servers[index].chat.direct.picker_open;
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(if direct_picker_open { "Cancel" } else { "New" }),
-                        ),
-                );
-                let mut filter_chips = div().flex().flex_row().flex_wrap().gap_1().px_1();
-                filter_chips = filter_chips.child(
-                    div()
-                        .id("dm-filter-all")
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(col(palette.outline()))
-                        .rounded_md()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .when(dm_filter_active.is_none(), |this| {
-                            this.bg(col(palette.selection_fill()))
-                        })
-                        .text_color(col(palette.text))
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.dm_filter = None;
-                            cx.notify();
-                        }))
-                        .child("All"),
-                );
-                for (filter_index, label, active) in &dm_filter_options {
-                    let index_copy = *filter_index;
-                    let active = *active;
-                    filter_chips = filter_chips.child(
+                let dm_sidebar = div()
+                    .id("dm-sidebar-scroll")
+                    .w(px(250.0))
+                    .h_full()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .bg(col(palette.window_fill()))
+                    .border_r_1()
+                    .border_color(col(palette.outline()))
+                    .child(dm_list_panel(
+                        palette,
+                        &direct_rows,
+                        &picker_members,
+                        &dm_filter_options,
+                        dm_filter_active.as_ref(),
+                        self.dm_picker_open,
+                        direct_list_error.as_ref(),
+                        direct_open_id.as_deref(),
+                        self.selected,
+                        direct_lists_loaded,
+                        cx,
+                    ));
+                let left_sidebar = if self.dm_view { dm_sidebar } else { sidebar };
+
+                let selected_index = self.selected.unwrap_or(0);
+                let mut members_sidebar = div()
+                    .id("members-sidebar")
+                    .w(px(200.0))
+                    .h_full()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .overflow_y_scroll()
+                    .bg(col(palette.window_fill()))
+                    .border_l_1()
+                    .border_color(col(palette.outline()))
+                    .child(
                         div()
-                            .id(format!("dm-filter-{index_copy}"))
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .rounded_md()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .when(active, |this| this.bg(col(palette.selection_fill())))
-                            .text_color(col(palette.text))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.dm_filter = Some(this.servers[index_copy].origin.clone());
-                                cx.notify();
-                            }))
-                            .child(div().max_w(px(110.0)).truncate().child(label.clone())),
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("MEMBERS"),
                     );
-                }
-                sidebar = sidebar.child(filter_chips);
-                if let Some(error) = &direct_list_error {
-                    sidebar = sidebar.child(
+                if member_rows.is_empty() {
+                    members_sidebar = members_sidebar.child(
                         div()
                             .px_1()
-                            .text_xs()
-                            .text_color(col((219, 105, 105)))
-                            .child(error.clone()),
-                    );
-                }
-                if direct_picker_open {
-                    if member_rows.is_empty() {
-                        sidebar = sidebar.child(
-                            div()
-                                .px_3()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child("No other members."),
-                        );
-                    }
-                    for member in &member_rows {
-                        let member_id = member.id.clone();
-                        sidebar = sidebar.child(
-                            div()
-                                .id(format!("dm-pick-{member_id}"))
-                                .w_full()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .text_color(col(palette.text))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.start_direct(selected_index, member_id.clone(), cx);
-                                }))
-                                .child(avatar_element(
-                                    member.avatar.as_ref(),
-                                    &member.id,
-                                    &member.display_name,
-                                    20.0,
-                                    true,
-                                ))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .child(member.display_name.clone()),
-                                ),
-                        );
-                    }
-                }
-                if direct_rows.is_empty() && !direct_picker_open {
-                    sidebar = sidebar.child(
-                        div()
-                            .px_3()
                             .text_sm()
                             .text_color(col(palette.muted()))
-                            .child(if !direct_lists_loaded {
-                                "Loading direct messages…"
-                            } else if dm_filter_active.is_some() {
-                                "No direct messages on this server."
-                            } else {
-                                "No direct messages yet."
-                            }),
-                    );
-                }
-                for row in &direct_rows {
-                    let row_id = row.id.clone();
-                    let row_server_index = row.server_index;
-                    let selected = self.selected == Some(row_server_index)
-                        && direct_open_id.as_deref() == Some(row.id.as_str());
-                    sidebar = sidebar.child(
-                        div()
-                            .id(format!("dm-{row_id}"))
-                            .w_full()
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .when(selected, |this| this.bg(col(palette.selection_fill())))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.open_aggregate_dm(row_server_index, row_id.clone(), cx);
-                            }))
-                            .child(avatar_element(
-                                row.avatar.as_ref(),
-                                &row.member_id,
-                                &row.display_name,
-                                20.0,
-                                true,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .text_color(col(palette.text))
-                                                    .child(row.display_name.clone()),
-                                            )
-                                            .when(row.unread, |this| {
-                                                this.child(
-                                                    div()
-                                                        .size(px(8.0))
-                                                        .rounded_full()
-                                                        .bg(col(palette.accent)),
-                                                )
-                                            })
-                                            .when(!row.available, |this| {
-                                                this.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(col(palette.muted()))
-                                                        .child("unavailable"),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(col(palette.muted()))
-                                            .child(format!(
-                                                "{} · {}",
-                                                row.server_label, row.preview
-                                            )),
-                                    ),
-                            ),
-                    );
-                }
-                sidebar = sidebar.child(
-                    div()
-                        .px_1()
-                        .pt_2()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child("MEMBERS"),
-                );
-                if member_rows.is_empty() {
-                    sidebar = sidebar.child(
-                        div()
-                            .px_3()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child("No other members."),
+                            .child("No members."),
                     );
                 }
                 for member in &member_rows {
                     let member_id = member.id.clone();
-                    sidebar = sidebar.child(
-                        div()
-                            .id(format!("member-{member_id}"))
-                            .w_full()
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .text_color(col(palette.text))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.start_direct(selected_index, member_id.clone(), cx);
-                            }))
-                            .child(avatar_element(
-                                member.avatar.as_ref(),
-                                &member.id,
-                                &member.display_name,
-                                20.0,
-                                true,
-                            ))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .child(member.display_name.clone()),
-                            ),
-                    );
+                    let is_self = member.is_self;
+                    let mut row = div()
+                        .id(format!("member-{member_id}"))
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_color(col(palette.text))
+                        .child(avatar_element(
+                            member.avatar.as_ref(),
+                            &member.id,
+                            &member.display_name,
+                            20.0,
+                            true,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .child(member.display_name.clone()),
+                        );
+                    if is_self {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(col(palette.muted()))
+                                .child("(You)"),
+                        );
+                    } else {
+                        row =
+                            row.cursor_pointer()
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.open_member_dm(selected_index, member_id.clone(), cx);
+                                }));
+                    }
+                    members_sidebar = members_sidebar.child(row);
                 }
 
                 div()
@@ -6823,7 +7070,7 @@ impl Render for ShellState {
                     .flex_1()
                     .min_h_0()
                     .child(rail)
-                    .when(!self.show_join, |this| this.child(sidebar))
+                    .when(!self.show_join, |this| this.child(left_sidebar))
                     .child(
                         div()
                             .flex()
@@ -6833,6 +7080,9 @@ impl Render for ShellState {
                             .min_h_0()
                             .child(pane),
                     )
+                    .when(!self.show_join && !self.dm_view, |this| {
+                        this.child(members_sidebar)
+                    })
             }
         } else {
             if self.servers.is_empty() {
@@ -6849,6 +7099,30 @@ impl Render for ShellState {
                     .border_b_1()
                     .border_color(col(default.outline()))
                     .child(div().text_lg().text_color(col(default.accent)).child("V"));
+                top = top.child(
+                    div()
+                        .id("dm-view-narrow")
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(col(if self.dm_view {
+                            default.accent
+                        } else {
+                            default.outline()
+                        }))
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .when(self.dm_view, |this| this.bg(col(default.selection_fill())))
+                        .text_color(col(if self.dm_view {
+                            default.text
+                        } else {
+                            default.muted()
+                        }))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.open_dm_view(cx);
+                        }))
+                        .child("DMs"),
+                );
                 for index in 0..self.servers.len() {
                     top = top.child(tile(self, index, cx));
                 }
@@ -6932,183 +7206,26 @@ impl Render for ShellState {
                             .child(format!("# {name}")),
                     );
                 }
-                let selected_index = self.selected.unwrap_or(0);
-                let mut dm_section = div()
+                let dm_section = div()
                     .id("dm-narrow-scroll")
-                    .max_h(px(200.0))
+                    .max_h(px(220.0))
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
                     .bg(col(palette.window_fill()))
                     .border_b_1()
                     .border_color(col(palette.outline()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(col(palette.muted()))
-                                    .child("DIRECT MESSAGES"),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .id("dm-picker-toggle-narrow")
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(col(palette.outline()))
-                                    .rounded_md()
-                                    .px_2()
-                                    .py_1()
-                                    .text_xs()
-                                    .text_color(col(palette.text))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        if let Some(index) = this.selected {
-                                            this.servers[index].chat.direct.picker_open =
-                                                !this.servers[index].chat.direct.picker_open;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(if direct_picker_open { "Cancel" } else { "New" }),
-                            ),
-                    );
-                let mut filter_chips = div().flex().flex_row().flex_wrap().gap_1();
-                filter_chips = filter_chips.child(
-                    div()
-                        .id("dm-filter-narrow-all")
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(col(palette.outline()))
-                        .rounded_md()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .when(dm_filter_active.is_none(), |this| {
-                            this.bg(col(palette.selection_fill()))
-                        })
-                        .text_color(col(palette.text))
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.dm_filter = None;
-                            cx.notify();
-                        }))
-                        .child("All"),
-                );
-                for (filter_index, label, active) in &dm_filter_options {
-                    let index_copy = *filter_index;
-                    let active = *active;
-                    filter_chips = filter_chips.child(
-                        div()
-                            .id(format!("dm-filter-narrow-{index_copy}"))
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .rounded_md()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .when(active, |this| this.bg(col(palette.selection_fill())))
-                            .text_color(col(palette.text))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.dm_filter = Some(this.servers[index_copy].origin.clone());
-                                cx.notify();
-                            }))
-                            .child(div().max_w(px(110.0)).truncate().child(label.clone())),
-                    );
-                }
-                dm_section = dm_section.child(filter_chips);
-                if let Some(error) = &direct_list_error {
-                    dm_section = dm_section.child(
-                        div()
-                            .text_xs()
-                            .text_color(col((219, 105, 105)))
-                            .child(error.clone()),
-                    );
-                }
-                if direct_picker_open {
-                    if member_rows.is_empty() {
-                        dm_section = dm_section.child(
-                            div()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child("No other members."),
-                        );
-                    } else {
-                        let mut picker_chips = div().flex().flex_row().flex_wrap().gap_2();
-                        for member in &member_rows {
-                            let member_id = member.id.clone();
-                            picker_chips = picker_chips.child(
-                                div()
-                                    .id(format!("dm-pick-narrow-{member_id}"))
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(col(palette.outline()))
-                                    .text_color(col(palette.text))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.start_direct(selected_index, member_id.clone(), cx);
-                                    }))
-                                    .child(member.display_name.clone()),
-                            );
-                        }
-                        dm_section = dm_section.child(picker_chips);
-                    }
-                } else if direct_rows.is_empty() {
-                    dm_section =
-                        dm_section.child(div().text_sm().text_color(col(palette.muted())).child(
-                            if direct_lists_loaded {
-                                "None"
-                            } else {
-                                "Loading…"
-                            },
-                        ));
-                } else {
-                    let mut dm_chips = div().flex().flex_row().flex_wrap().gap_2();
-                    for row in &direct_rows {
-                        let row_id = row.id.clone();
-                        let row_server_index = row.server_index;
-                        let selected = self.selected == Some(row_server_index)
-                            && direct_open_id.as_deref() == Some(row.id.as_str());
-                        dm_chips = dm_chips.child(
-                            div()
-                                .id(format!("dm-chip-{row_id}"))
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .border_1()
-                                .border_color(col(if selected {
-                                    palette.accent
-                                } else {
-                                    palette.outline()
-                                }))
-                                .when(selected, |this| this.bg(col(palette.selection_fill())))
-                                .text_color(col(palette.text))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.open_aggregate_dm(row_server_index, row_id.clone(), cx);
-                                }))
-                                .child(format!("{} · {}", row.display_name, row.server_label))
-                                .when(row.unread, |this| {
-                                    this.child(
-                                        div().size(px(8.0)).rounded_full().bg(col(palette.accent)),
-                                    )
-                                }),
-                        );
-                    }
-                    dm_section = dm_section.child(dm_chips);
-                }
+                    .child(dm_list_panel(
+                        palette,
+                        &direct_rows,
+                        &picker_members,
+                        &dm_filter_options,
+                        dm_filter_active.as_ref(),
+                        self.dm_picker_open,
+                        direct_list_error.as_ref(),
+                        direct_open_id.as_deref(),
+                        self.selected,
+                        direct_lists_loaded,
+                        cx,
+                    ));
                 let mut voice_section = div()
                     .flex()
                     .flex_col()
@@ -7207,9 +7324,13 @@ impl Render for ShellState {
                     .flex_1()
                     .min_h_0()
                     .child(top)
-                    .when(!self.show_join, |this| this.child(chips))
-                    .when(!self.show_join, |this| this.child(dm_section))
-                    .when(!self.show_join, |this| this.child(voice_section))
+                    .when(!self.show_join && !self.dm_view, |this| this.child(chips))
+                    .when(!self.show_join && self.dm_view, |this| {
+                        this.child(dm_section)
+                    })
+                    .when(!self.show_join && !self.dm_view, |this| {
+                        this.child(voice_section)
+                    })
                     .child(div().flex().flex_col().flex_1().min_h_0().child(pane))
             }
         };
@@ -8952,6 +9073,74 @@ mod dm_tests {
                 .get("voice")
                 .unwrap()[0];
             assert_eq!(participant.display_name, "My New Name");
+        });
+    }
+
+    #[gpui::test]
+    fn dm_view_is_outside_server_and_restores_channel_draft(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
+        state.update(cx, |state, cx| {
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                ..Conversation::default()
+            });
+            state.drafts.insert(
+                ShellState::draft_key(&origin, "general"),
+                "channel draft".into(),
+            );
+            state.servers[0].chat.direct.conversations =
+                vec![conversation("c-bob", member("bob", "Bob"), true, None)];
+            state.servers[0].chat.direct.open = Some(DirectChat::new("c-bob".into()));
+            state.dm_view = true;
+            state.dm_picker_open = true;
+            state.composer.update(cx, |input, cx| {
+                input.set_content("dm draft".into(), "Message to Bob".into(), cx)
+            });
+            state.open_server(0, cx);
+            assert!(!state.dm_view);
+            assert!(!state.dm_picker_open);
+            assert!(state.servers[0].chat.direct.open.is_none());
+            assert_eq!(state.composer.read(cx).value(), "channel draft");
+            assert_eq!(
+                state
+                    .drafts
+                    .get(&ShellState::dm_draft_key(&origin, "c-bob"))
+                    .map(String::as_str),
+                Some("dm draft")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn opening_member_from_server_enters_dm_view(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.servers[0].chat.direct.conversations = vec![conversation(
+                "c-bob",
+                member("bob", "Bob"),
+                true,
+                Some(message(9, "c-bob", "bob", "Bob", "hi", 1_700_000_009_000)),
+            )];
+            state.open_member_dm(0, "bob".into(), cx);
+            assert!(state.dm_view);
+            assert_eq!(
+                state.servers[0]
+                    .chat
+                    .direct
+                    .open
+                    .as_ref()
+                    .map(|open| open.conversation_id.as_str()),
+                Some("c-bob")
+            );
+        });
+        state.update(cx, |state, cx| {
+            state.open_dm_view(cx);
+            state.open_server(0, cx);
+            assert!(!state.dm_view);
+            assert!(state.servers[0].chat.direct.open.is_none());
         });
     }
 }
