@@ -16,17 +16,17 @@ use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions,
-    QuitMode, ScrollHandle, StyledImage, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    canvas, div, img, px, quad, rgb, size,
+    QuitMode, ScrollAnchor, ScrollHandle, StyledImage, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, canvas, div, img, px, quad, rgb, size,
 };
 use gpui_platform::application;
 use time::OffsetDateTime;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 use voice_protocol::{
-    Channel, ChannelKind, DirectConversation, DirectMessage, Home, JoinRequest, Membership,
-    ResetPasswordRequest, ServerTheme, SignInRequest, TextEvent, TextMessage, TextRequest,
-    UpgradeRequest, VoiceParticipant,
+    Channel, ChannelKind, ChannelSummary, DirectConversation, DirectMessage, Home, JoinRequest,
+    Membership, ReplyPreview, ResetPasswordRequest, ServerTheme, SignInRequest, TextEvent,
+    TextMessage, TextRequest, UpgradeRequest, VoiceParticipant,
 };
 
 use crate::{
@@ -255,6 +255,11 @@ impl TextInput {
         self.cursor = self.content.len();
         self.anchor = None;
         self.placeholder = placeholder;
+        cx.notify();
+    }
+
+    fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.replace_selection(text);
         cx.notify();
     }
 
@@ -543,6 +548,8 @@ struct PendingSend {
     id: String,
     channel_id: String,
     body: String,
+    reply_to_id: Option<i64>,
+    mentions: Vec<String>,
     status: SendStatus,
 }
 
@@ -550,7 +557,50 @@ struct DirectPending {
     id: String,
     conversation_id: String,
     body: String,
+    reply_to_id: Option<i64>,
     status: SendStatus,
+}
+
+const MAX_MENTIONS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingReply {
+    id: i64,
+    author_name: String,
+    excerpt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MentionChip {
+    id: String,
+    display_name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelMarker {
+    Unread,
+    Mention,
+}
+
+#[derive(Clone)]
+struct MessageRowSnapshot {
+    id: i64,
+    author_id: String,
+    author_name: String,
+    body: String,
+    short_timestamp: Option<String>,
+    is_you: bool,
+    avatar: Option<Arc<Image>>,
+    reply_to: Option<ReplyPreview>,
+}
+
+fn reply_excerpt(body: &str) -> String {
+    body.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+        .collect()
 }
 
 struct DirectVisible {
@@ -684,6 +734,7 @@ struct ChatData {
     warning: Option<String>,
     notice: Option<String>,
     conversation: Option<Conversation>,
+    channel_summaries: HashMap<String, ChannelSummary>,
     voice_presence: Option<HashMap<String, Vec<VoiceParticipant>>>,
     direct: DirectData,
 }
@@ -705,6 +756,7 @@ impl Default for ChatData {
             warning: None,
             notice: None,
             conversation: None,
+            channel_summaries: HashMap::new(),
             voice_presence: None,
             direct: DirectData::default(),
         }
@@ -927,6 +979,11 @@ struct ShellState {
     theme_text: Entity<TextInput>,
     profile_dir: PathBuf,
     dm_reads: HashMap<String, i64>,
+    channel_reads: HashMap<String, i64>,
+    pending_reply: Option<PendingReply>,
+    pending_mentions: Vec<MentionChip>,
+    mention_picker_open: bool,
+    highlight_message: Option<i64>,
     dm_filter: Option<Origin>,
     dm_view: bool,
     dm_picker_open: bool,
@@ -946,6 +1003,7 @@ impl ShellState {
     ) -> Self {
         let open_settings = std::env::var("VOICE_GPUI_OPEN_SETTINGS").ok();
         let open_dms = std::env::var_os("VOICE_GPUI_OPEN_DMS").is_some();
+        let channel_reads = load_channel_reads(&profile_dir);
         let member_gains = Profile::new(profile_dir.clone())
             .load_member_gains()
             .unwrap_or_default();
@@ -1090,6 +1148,11 @@ impl ShellState {
             theme_text,
             profile_dir,
             dm_reads,
+            channel_reads,
+            pending_reply: None,
+            pending_mentions: Vec::new(),
+            mention_picker_open: false,
+            highlight_message: None,
             dm_filter: None,
             dm_view: open_dms,
             dm_picker_open: false,
@@ -1132,6 +1195,173 @@ impl ShellState {
             *entry = sent_at;
             self.save_dm_reads();
         }
+    }
+
+    fn channel_read_key(origin: &Origin, channel_id: &str) -> String {
+        format!("{}|channel|{}", origin.as_str(), channel_id)
+    }
+
+    fn save_channel_reads(&self) {
+        if self.profile_dir.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(&self.channel_reads) {
+            let _ = std::fs::write(self.profile_dir.join("channel-reads.json"), bytes);
+        }
+    }
+
+    fn mark_channel_read(&mut self, origin: &Origin, channel_id: &str, message_id: Option<i64>) {
+        let Some(message_id) = message_id else {
+            return;
+        };
+        let key = Self::channel_read_key(origin, channel_id);
+        let entry = self.channel_reads.entry(key).or_insert(i64::MIN);
+        if message_id > *entry {
+            *entry = message_id;
+            self.save_channel_reads();
+        }
+    }
+
+    fn channel_marker(&self, index: usize, channel_id: &str) -> Option<ChannelMarker> {
+        let server = self.servers.get(index)?;
+        let summary = server.chat.channel_summaries.get(channel_id)?;
+        let read = self
+            .channel_reads
+            .get(&Self::channel_read_key(&server.origin, channel_id))
+            .copied()
+            .unwrap_or(i64::MIN);
+        if summary
+            .latest_mention_id
+            .is_some_and(|message_id| message_id > read)
+        {
+            Some(ChannelMarker::Mention)
+        } else if summary
+            .latest_message_id
+            .is_some_and(|message_id| message_id > read)
+        {
+            Some(ChannelMarker::Unread)
+        } else {
+            None
+        }
+    }
+
+    fn note_selected_channel_message(&mut self, index: usize, channel_id: &str, message_id: i64) {
+        let selected_here = self.selected == Some(index)
+            && !self.dm_view
+            && self.servers[index].chat.direct.open.is_none()
+            && self.servers[index]
+                .chat
+                .conversation
+                .as_ref()
+                .is_some_and(|conversation| conversation.channel_id == channel_id);
+        if selected_here {
+            let origin = self.servers[index].origin.clone();
+            self.mark_channel_read(&origin, channel_id, Some(message_id));
+        }
+    }
+
+    fn clear_composer_context(&mut self) {
+        self.pending_reply = None;
+        self.pending_mentions.clear();
+        self.mention_picker_open = false;
+        self.highlight_message = None;
+    }
+
+    fn message_is_loaded(&self, index: usize, message_id: i64) -> bool {
+        self.servers.get(index).is_some_and(|server| {
+            if let Some(open) = &server.chat.direct.open {
+                open.messages.contains_key(&message_id)
+            } else {
+                server
+                    .chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|conversation| conversation.messages.contains_key(&message_id))
+            }
+        })
+    }
+
+    fn start_reply(
+        &mut self,
+        index: usize,
+        target_id: i64,
+        author_name: String,
+        body: &str,
+    ) -> bool {
+        if !self.message_is_loaded(index, target_id) {
+            return false;
+        }
+        self.pending_reply = Some(PendingReply {
+            id: target_id,
+            author_name,
+            excerpt: reply_excerpt(body),
+        });
+        self.mention_picker_open = false;
+        true
+    }
+
+    fn cancel_reply(&mut self) {
+        self.pending_reply = None;
+    }
+
+    fn jump_to_reply(&mut self, index: usize, target_id: i64) -> bool {
+        if !self.message_is_loaded(index, target_id) {
+            return false;
+        }
+        self.highlight_message = Some(target_id);
+        true
+    }
+
+    fn toggle_mention_picker(&mut self, index: usize) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        if server.chat.direct.open.is_some()
+            || server.selected_channel_archived()
+            || server.chat.conversation.is_none()
+        {
+            return;
+        }
+        self.mention_picker_open = !self.mention_picker_open;
+    }
+
+    fn add_mention(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        if server.chat.direct.open.is_some() || server.selected_channel_archived() {
+            return;
+        }
+        let Some(member) = server
+            .members
+            .iter()
+            .find(|member| member.id == member_id && member.id != server.self_id)
+        else {
+            return;
+        };
+        if self.pending_mentions.len() >= MAX_MENTIONS
+            || self
+                .pending_mentions
+                .iter()
+                .any(|chip| chip.id == member.id)
+        {
+            return;
+        }
+        let chip = MentionChip {
+            id: member.id.clone(),
+            display_name: member.display_name.clone(),
+        };
+        let text = format!("@{} ", chip.display_name);
+        self.pending_mentions.push(chip);
+        self.mention_picker_open = false;
+        self.composer
+            .update(cx, |input, cx| input.insert_text(&text, cx));
+        self.focus_composer = true;
+        cx.notify();
+    }
+
+    fn remove_mention(&mut self, member_id: &str) {
+        self.pending_mentions.retain(|chip| chip.id != member_id);
     }
 
     fn request_direct_list(&mut self, index: usize) {
@@ -1272,6 +1502,7 @@ impl ShellState {
         else {
             return;
         };
+        self.clear_composer_context();
         let origin = self.servers[index].origin.clone();
         let self_id = self.servers[index].self_id.clone();
         let current = self.composer.read(cx).content.clone();
@@ -1319,6 +1550,10 @@ impl ShellState {
         if self.dm_view {
             return;
         }
+        if let Some(index) = self.selected {
+            self.clear_server_channel_selection(index);
+        }
+        self.clear_composer_context();
         self.dm_view = true;
         self.dm_picker_open = false;
         self.show_join = false;
@@ -1333,6 +1568,7 @@ impl ShellState {
         if !self.dm_view {
             return;
         }
+        self.clear_composer_context();
         self.dm_view = false;
         self.dm_picker_open = false;
         if let Some(index) = self.selected {
@@ -1375,6 +1611,9 @@ impl ShellState {
                 self.composer.update(cx, |input, cx| input.clear(cx));
             }
             self.focus_composer = true;
+            if self.servers[index].chat.conversation.is_some() {
+                self.read_page(index, None);
+            }
         }
         cx.notify();
     }
@@ -1411,11 +1650,7 @@ impl ShellState {
     }
 
     fn open_member_dm(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
-        self.dm_view = true;
-        self.dm_picker_open = false;
-        self.show_join = false;
-        self.show_settings = false;
-        self.stop_device_tests();
+        self.open_dm_view(cx);
         if self.selected != Some(index) {
             self.switch_server(index, cx);
         }
@@ -1423,7 +1658,7 @@ impl ShellState {
     }
 
     fn open_aggregate_dm(&mut self, index: usize, conversation_id: String, cx: &mut Context<Self>) {
-        self.dm_view = true;
+        self.open_dm_view(cx);
         if self.selected != Some(index) {
             self.switch_server(index, cx);
         }
@@ -1447,7 +1682,7 @@ impl ShellState {
         };
         let origin = self.servers[index].origin.clone();
         let generation = self.servers[index].generation;
-        let (conversation_id, body) = {
+        let (conversation_id, body, reply_to_id) = {
             let Some(item) = self.servers[index]
                 .chat
                 .direct
@@ -1458,7 +1693,11 @@ impl ShellState {
                 return;
             };
             item.status = SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT);
-            (item.conversation_id.clone(), item.body.clone())
+            (
+                item.conversation_id.clone(),
+                item.body.clone(),
+                item.reply_to_id,
+            )
         };
         let _ = self.commands.send(Command::Text(
             origin,
@@ -1469,8 +1708,27 @@ impl ShellState {
                     conversation_id,
                     send_id: send_id.to_owned(),
                     body,
-                    reply_to_id: None,
+                    reply_to_id,
                 },
+            },
+        ));
+    }
+
+    fn clear_server_channel_selection(&mut self, index: usize) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        let Conn::Online(epoch) = server.chat.connection else {
+            return;
+        };
+        let origin = server.origin.clone();
+        let generation = server.generation;
+        let _ = self.commands.send(Command::Text(
+            origin,
+            generation,
+            text::Command::Request {
+                epoch,
+                request: TextRequest::ClearSelection,
             },
         ));
     }
@@ -1593,9 +1851,15 @@ impl ShellState {
             })
             .map(|c| c.id.clone());
         let Some(channel_id) = first_text else {
+            if self.selected == Some(index) && self.servers[index].chat.direct.open.is_none() {
+                self.clear_composer_context();
+            }
             self.servers[index].chat.conversation = None;
             return true;
         };
+        if self.selected == Some(index) && self.servers[index].chat.direct.open.is_none() {
+            self.clear_composer_context();
+        }
         let origin = self.servers[index].origin.clone();
         let name = self.servers[index]
             .channel_name(&channel_id)
@@ -1641,17 +1905,25 @@ impl ShellState {
             self.servers[index].chat.direct.warning = None;
         }
         self.dm_picker_open = false;
+        let same_channel = was_direct.is_none()
+            && self.servers[index]
+                .chat
+                .conversation
+                .as_ref()
+                .is_some_and(|conversation| conversation.channel_id == channel_id);
+        if same_channel {
+            self.read_page(index, None);
+            cx.notify();
+            return;
+        }
         if was_direct.is_none()
             && let Some(conversation) = &self.servers[index].chat.conversation
+            && !current.is_empty()
         {
-            if conversation.channel_id == channel_id {
-                return;
-            }
-            if !current.is_empty() {
-                self.drafts
-                    .insert(Self::draft_key(&origin, &conversation.channel_id), current);
-            }
+            self.drafts
+                .insert(Self::draft_key(&origin, &conversation.channel_id), current);
         }
+        self.clear_composer_context();
         let draft = self
             .drafts
             .remove(&Self::draft_key(&origin, &channel_id))
@@ -1713,7 +1985,9 @@ impl ShellState {
                     self.drafts.insert(key, draft);
                 }
             }
+            self.clear_server_channel_selection(old_idx);
         }
+        self.clear_composer_context();
         self.selected = Some(index);
         let (draft, placeholder) = if let Some(open) = self.servers[index].chat.direct.open.as_ref()
         {
@@ -1752,6 +2026,8 @@ impl ShellState {
         self.request_direct_list(index);
         if self.servers[index].chat.direct.open.is_some() {
             self.read_direct(index, None);
+        } else if !self.dm_view && self.servers[index].chat.conversation.is_some() {
+            self.read_page(index, None);
         }
         let palette = self.palette();
         self.composer
@@ -1775,22 +2051,29 @@ impl ShellState {
             if !self.direct_available(index) {
                 return;
             }
-            let Conn::Online(epoch) = self.servers[index].chat.connection else {
-                return;
+            let (epoch, conversation_id, origin, generation) = {
+                let server = &self.servers[index];
+                let Conn::Online(epoch) = server.chat.connection else {
+                    return;
+                };
+                let Some(open) = server.chat.direct.open.as_ref() else {
+                    return;
+                };
+                (
+                    epoch,
+                    open.conversation_id.clone(),
+                    server.origin.clone(),
+                    server.generation,
+                )
             };
-            let conversation_id = self.servers[index]
-                .chat
-                .direct
-                .open
-                .as_ref()
-                .map(|open| open.conversation_id.clone())
-                .unwrap_or_default();
-            let origin = self.servers[index].origin.clone();
-            let generation = self.servers[index].generation;
+            let reply_to_id = self.pending_reply.take().map(|reply| reply.id);
+            self.pending_mentions.clear();
+            self.mention_picker_open = false;
             let item = DirectPending {
                 id: Uuid::new_v4().to_string(),
                 conversation_id: conversation_id.clone(),
                 body: body.clone(),
+                reply_to_id,
                 status: SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT),
             };
             let _ = self.commands.send(Command::Text(
@@ -1802,7 +2085,7 @@ impl ShellState {
                         conversation_id,
                         send_id: item.id.clone(),
                         body,
-                        reply_to_id: None,
+                        reply_to_id,
                     },
                 },
             ));
@@ -1823,32 +2106,47 @@ impl ShellState {
         if self.servers[index].selected_channel_archived() {
             return;
         }
-        let server = &self.servers[index];
-        let Conn::Online(epoch) = server.chat.connection else {
-            return;
+        let (epoch, origin, generation, channel_id) = {
+            let server = &self.servers[index];
+            let Conn::Online(epoch) = server.chat.connection else {
+                return;
+            };
+            let Some(conversation) = &server.chat.conversation else {
+                return;
+            };
+            (
+                epoch,
+                server.origin.clone(),
+                server.generation,
+                conversation.channel_id.clone(),
+            )
         };
-        let Some(conversation) = &server.chat.conversation else {
-            return;
-        };
+        let reply_to_id = self.pending_reply.take().map(|reply| reply.id);
+        let mentions: Vec<String> = self
+            .pending_mentions
+            .drain(..)
+            .map(|chip| chip.id)
+            .collect();
+        self.mention_picker_open = false;
         let item = PendingSend {
             id: Uuid::new_v4().to_string(),
-            channel_id: conversation.channel_id.clone(),
-            body,
+            channel_id: channel_id.clone(),
+            body: body.clone(),
+            reply_to_id,
+            mentions: mentions.clone(),
             status: SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT),
         };
-        let origin = server.origin.clone();
-        let generation = server.generation;
         let _ = self.commands.send(Command::Text(
             origin,
             generation,
             text::Command::Request {
                 epoch,
                 request: TextRequest::Send {
-                    channel_id: item.channel_id.clone(),
+                    channel_id,
                     send_id: item.id.clone(),
-                    body: item.body.clone(),
-                    reply_to_id: None,
-                    mentions: Vec::new(),
+                    body,
+                    reply_to_id,
+                    mentions,
                 },
             },
         ));
@@ -1870,7 +2168,7 @@ impl ShellState {
         };
         let origin = self.servers[index].origin.clone();
         let generation = self.servers[index].generation;
-        let (channel_id, body) = {
+        let (channel_id, body, reply_to_id, mentions) = {
             let Some(item) = self.servers[index]
                 .chat
                 .pending
@@ -1880,7 +2178,12 @@ impl ShellState {
                 return;
             };
             item.status = SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT);
-            (item.channel_id.clone(), item.body.clone())
+            (
+                item.channel_id.clone(),
+                item.body.clone(),
+                item.reply_to_id,
+                item.mentions.clone(),
+            )
         };
         let _ = self.commands.send(Command::Text(
             origin,
@@ -1891,8 +2194,8 @@ impl ShellState {
                     channel_id,
                     send_id: send_id.to_owned(),
                     body,
-                    reply_to_id: None,
-                    mentions: Vec::new(),
+                    reply_to_id,
+                    mentions,
                 },
             },
         ));
@@ -1989,7 +2292,12 @@ impl ShellState {
                     open.awaiting = None;
                 }
                 self.set_channels(index, channels, cx);
-                self.read_page(index, None);
+                if self.selected == Some(index)
+                    && !self.dm_view
+                    && self.servers[index].chat.direct.open.is_none()
+                {
+                    self.read_page(index, None);
+                }
                 self.reconcile_server(index);
                 self.request_direct_list(index);
                 if self.selected == Some(index) && self.servers[index].chat.direct.open.is_some() {
@@ -2039,6 +2347,7 @@ impl ShellState {
                     return;
                 };
                 let reveal_older = before.is_some();
+                let latest_id = messages.iter().map(|message| message.id).max();
                 let matched = {
                     let server = &mut self.servers[index];
                     if let Some(conversation) = server
@@ -2061,9 +2370,33 @@ impl ShellState {
                 };
                 if matched && !reveal_older {
                     self.servers[index].chat.scroll.scroll_to_bottom();
+                    let read_id = latest_id.or_else(|| {
+                        self.servers[index]
+                            .chat
+                            .channel_summaries
+                            .get(&channel_id)
+                            .and_then(|summary| summary.latest_message_id)
+                    });
+                    if self.selected == Some(index)
+                        && !self.dm_view
+                        && self.servers[index].chat.direct.open.is_none()
+                        && self.servers[index]
+                            .chat
+                            .conversation
+                            .as_ref()
+                            .is_some_and(|conversation| conversation.channel_id == channel_id)
+                    {
+                        let origin = self.servers[index].origin.clone();
+                        self.mark_channel_read(&origin, &channel_id, read_id);
+                    }
                 }
             }
-            TextEvent::Message { message } => self.insert_message(index, message),
+            TextEvent::Message { message } => {
+                let channel_id = message.channel_id.clone();
+                let message_id = message.id;
+                self.insert_message(index, message);
+                self.note_selected_channel_message(index, &channel_id, message_id);
+            }
             TextEvent::Accepted { send_id, message } => {
                 let removed = self.servers[index]
                     .chat
@@ -2083,7 +2416,10 @@ impl ShellState {
                         Some("Send confirmed. The server no longer retains this message.".into());
                 }
                 if let Some(message) = message {
+                    let channel_id = message.channel_id.clone();
+                    let message_id = message.id;
                     self.insert_message(index, message);
+                    self.note_selected_channel_message(index, &channel_id, message_id);
                 }
             }
             TextEvent::Reconciled { confirmed } => {
@@ -2166,11 +2502,52 @@ impl ShellState {
                 None => {}
             },
             TextEvent::Channels { channels } => {
-                if self.set_channels(index, channels, cx) {
+                if self.set_channels(index, channels, cx)
+                    && self.selected == Some(index)
+                    && !self.dm_view
+                    && self.servers[index].chat.direct.open.is_none()
+                {
                     self.read_page(index, None);
                 }
             }
-            TextEvent::ChannelSummaries { .. } | TextEvent::ChannelActivity { .. } => {}
+            TextEvent::ChannelSummaries { channels } => {
+                self.servers[index].chat.channel_summaries = channels
+                    .into_iter()
+                    .map(|summary| (summary.channel_id.clone(), summary))
+                    .collect();
+            }
+            TextEvent::ChannelActivity {
+                channel_id,
+                message_id,
+                mentions_caller,
+            } => {
+                {
+                    let server = &mut self.servers[index];
+                    let summary = server
+                        .chat
+                        .channel_summaries
+                        .entry(channel_id.clone())
+                        .or_insert_with(|| ChannelSummary {
+                            channel_id: channel_id.clone(),
+                            latest_message_id: None,
+                            latest_mention_id: None,
+                        });
+                    if summary
+                        .latest_message_id
+                        .is_none_or(|latest| message_id > latest)
+                    {
+                        summary.latest_message_id = Some(message_id);
+                    }
+                    if mentions_caller
+                        && summary
+                            .latest_mention_id
+                            .is_none_or(|latest| message_id > latest)
+                    {
+                        summary.latest_mention_id = Some(message_id);
+                    }
+                }
+                self.note_selected_channel_message(index, &channel_id, message_id);
+            }
             TextEvent::VoicePresence { rooms } => {
                 self.servers[index].chat.voice_presence = Some(
                     rooms
@@ -5206,6 +5583,291 @@ fn rename_member_in_server(server: &mut ShellServer, member_id: &str, new_name: 
     }
 }
 
+fn channel_marker_badge(
+    palette: Palette,
+    channel_id: &str,
+    marker: ChannelMarker,
+) -> gpui::AnyElement {
+    let (suffix, symbol, color) = match marker {
+        ChannelMarker::Mention => ("mention", "@", palette.accent),
+        ChannelMarker::Unread => ("unread", "•", palette.text),
+    };
+    div()
+        .id(format!("channel-{suffix}-{channel_id}"))
+        .min_w(px(16.0))
+        .flex()
+        .justify_center()
+        .text_sm()
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(col(color))
+        .child(symbol)
+        .into_any_element()
+}
+
+fn reply_quote_text(reply: &ReplyPreview) -> String {
+    format!("↪ {}: {}", reply.author_name, reply.excerpt)
+}
+
+fn message_row(
+    palette: Palette,
+    index: usize,
+    row: MessageRowSnapshot,
+    anchor: Option<ScrollAnchor>,
+    anchors: &HashMap<i64, ScrollAnchor>,
+    can_reply: bool,
+    highlighted: bool,
+    cx: &mut Context<ShellState>,
+) -> gpui::AnyElement {
+    let MessageRowSnapshot {
+        id,
+        author_id,
+        author_name,
+        body,
+        short_timestamp,
+        is_you,
+        avatar,
+        reply_to,
+    } = row;
+    let mut header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(div().child(author_name.clone()))
+        .when(is_you, |this| {
+            this.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("(You)"),
+            )
+        })
+        .when(short_timestamp.is_some(), |this| {
+            this.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child(short_timestamp.unwrap_or_default()),
+            )
+        });
+    if can_reply {
+        let reply_target = id;
+        let reply_author = author_name.clone();
+        let reply_body = body.clone();
+        header = header.child(div().flex_1()).child(
+            div()
+                .id(format!("reply-{index}-{id}"))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(col(palette.muted()))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    if this.start_reply(index, reply_target, reply_author.clone(), &reply_body) {
+                        this.focus_composer = true;
+                    }
+                    cx.notify();
+                }))
+                .child("Reply"),
+        );
+    }
+    let mut inner = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(header);
+    if let Some(reply) = reply_to {
+        let target_id = reply.id;
+        let anchor = anchors.get(&target_id).cloned();
+        let mut quote = div()
+            .id(format!("reply-quote-{index}-{id}"))
+            .flex()
+            .flex_col()
+            .border_l_2()
+            .border_color(col(palette.outline()))
+            .pl_2()
+            .text_sm()
+            .text_color(col(palette.muted()))
+            .child(reply_quote_text(&reply));
+        if let Some(anchor) = anchor {
+            quote = quote
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    if this.jump_to_reply(index, target_id) {
+                        anchor.scroll_to(window, cx);
+                    }
+                    cx.notify();
+                }));
+        }
+        inner = inner.child(quote);
+    }
+    inner = inner.child(div().child(body));
+    div()
+        .id(format!("message-{index}-{id}"))
+        .flex()
+        .flex_row()
+        .gap_3()
+        .py_1()
+        .rounded_md()
+        .when(highlighted, |this| {
+            this.bg(col(palette.selection_fill()))
+                .border_l_2()
+                .border_color(col(palette.accent))
+                .pl_2()
+        })
+        .when(anchor.is_some(), |this| this.anchor_scroll(anchor))
+        .child(avatar_element(
+            avatar.as_ref(),
+            &author_id,
+            &author_name,
+            28.0,
+            false,
+        ))
+        .child(inner)
+        .into_any_element()
+}
+
+fn composer_extras(
+    palette: Palette,
+    index: usize,
+    pending_reply: Option<PendingReply>,
+    mentions: &[MentionChip],
+    mention_picker_open: bool,
+    mention_members: &[MentionChip],
+    can_mention: bool,
+    cx: &mut Context<ShellState>,
+) -> Vec<gpui::AnyElement> {
+    let mut extras = Vec::new();
+    if let Some(reply) = pending_reply {
+        extras.push(
+            div()
+                .id("reply-preview")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(col(palette.outline()))
+                .bg(col(palette.window_fill()))
+                .px_3()
+                .py_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child(format!(
+                            "↪ Replying to {}: {}",
+                            reply.author_name, reply.excerpt
+                        )),
+                )
+                .child(
+                    div()
+                        .id("reply-cancel")
+                        .cursor_pointer()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(col(palette.outline()))
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(col(palette.text))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.cancel_reply();
+                            cx.notify();
+                        }))
+                        .child("Cancel"),
+                )
+                .into_any_element(),
+        );
+    }
+    if !mentions.is_empty() {
+        let mut chips = div()
+            .id("mention-chips")
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_1();
+        for chip in mentions {
+            let remove_id = chip.id.clone();
+            chips = chips.child(
+                div()
+                    .id(format!("mention-chip-{}", chip.id))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(col(palette.outline()))
+                    .bg(col(palette.window_fill()))
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(col(palette.text))
+                    .child(format!("@{}", chip.display_name))
+                    .child(
+                        div()
+                            .id(format!("mention-remove-{}", chip.id))
+                            .cursor_pointer()
+                            .text_color(col(palette.muted()))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.remove_mention(&remove_id);
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+        extras.push(chips.into_any_element());
+    }
+    if can_mention && mention_picker_open {
+        let mut picker = div()
+            .id("mention-picker")
+            .flex()
+            .flex_col()
+            .max_h(px(160.0))
+            .overflow_y_scroll()
+            .rounded_md()
+            .border_1()
+            .border_color(col(palette.outline()))
+            .bg(col(palette.window_fill()))
+            .p_1()
+            .text_sm()
+            .text_color(col(palette.text));
+        if mention_members.is_empty() {
+            picker = picker.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_color(col(palette.muted()))
+                    .child("No other members."),
+            );
+        } else {
+            for member in mention_members {
+                let member_id = member.id.clone();
+                picker = picker.child(
+                    div()
+                        .id(format!("mention-option-{}", member.id))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.add_mention(index, member_id.clone(), cx);
+                        }))
+                        .child(format!("@{}", member.display_name)),
+                );
+            }
+        }
+        extras.push(picker.into_any_element());
+    }
+    extras
+}
+
 impl Render for ShellState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.focus_composer {
@@ -5610,14 +6272,7 @@ impl Render for ShellState {
                                 .child(warning.clone()),
                         );
                     }
-                    let visible: Vec<(
-                        String,
-                        String,
-                        String,
-                        Option<String>,
-                        bool,
-                        Option<Arc<Image>>,
-                    )> = open
+                    let visible: Vec<MessageRowSnapshot> = open
                         .messages
                         .values()
                         .map(|visible| {
@@ -5629,15 +6284,22 @@ impl Render for ShellState {
                                             .then(|| other_avatar.clone())
                                             .flatten()
                                     });
-                            (
+                            MessageRowSnapshot {
+                                id: visible.message.id,
                                 author_id,
-                                visible.message.author_name.clone(),
-                                visible.message.body.clone(),
-                                visible.short_timestamp.clone(),
-                                visible.message.author_id == server.self_id,
+                                author_name: visible.message.author_name.clone(),
+                                body: visible.message.body.clone(),
+                                short_timestamp: visible.short_timestamp.clone(),
+                                is_you: visible.message.author_id == server.self_id,
                                 avatar,
-                            )
+                                reply_to: visible.message.reply_to.clone(),
+                            }
                         })
+                        .collect();
+                    let anchors: HashMap<i64, ScrollAnchor> = open
+                        .messages
+                        .keys()
+                        .map(|id| (*id, ScrollAnchor::for_handle(open.scroll.clone())))
                         .collect();
                     let pending_rows: Vec<(String, String, String, bool)> = server
                         .chat
@@ -5724,54 +6386,18 @@ impl Render for ShellState {
                                 .child("No messages yet."),
                         );
                     }
-                    for (author_id, author_name, body, short_ts, is_you, avatar) in visible {
-                        messages_column = messages_column.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_3()
-                                .py_1()
-                                .child(avatar_element(
-                                    avatar.as_ref(),
-                                    &author_id,
-                                    &author_name,
-                                    28.0,
-                                    false,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(div().child(author_name.clone()))
-                                                .when(is_you, |this| {
-                                                    this.child(
-                                                        div()
-                                                            .text_sm()
-                                                            .text_color(col(palette.muted()))
-                                                            .child("(You)"),
-                                                    )
-                                                })
-                                                .when(short_ts.is_some(), |this| {
-                                                    this.child(
-                                                        div()
-                                                            .text_sm()
-                                                            .text_color(col(palette.muted()))
-                                                            .child(short_ts.clone().unwrap()),
-                                                    )
-                                                }),
-                                        )
-                                        .child(div().child(body)),
-                                ),
-                        );
+                    for row in visible {
+                        let id = row.id;
+                        messages_column = messages_column.child(message_row(
+                            palette,
+                            index,
+                            row,
+                            anchors.get(&id).cloned(),
+                            &anchors,
+                            available,
+                            self.highlight_message == Some(id),
+                            cx,
+                        ));
                     }
                     for (send_id, body, status_text, retryable) in pending_rows {
                         let mut row = div()
@@ -5832,15 +6458,33 @@ impl Render for ShellState {
                     );
                     if available {
                         let sendable = online && !self.composer.read(cx).content.trim().is_empty();
-                        column = column.child(
+                        let extras = composer_extras(
+                            palette,
+                            index,
+                            self.pending_reply.clone(),
+                            &[],
+                            false,
+                            &[],
+                            false,
+                            cx,
+                        );
+                        let mut composer_block = div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .px_4()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(col(palette.outline()));
+                        for extra in extras {
+                            composer_block = composer_block.child(extra);
+                        }
+                        composer_block = composer_block.child(
                             div()
                                 .flex()
                                 .flex_row()
+                                .items_center()
                                 .gap_2()
-                                .px_4()
-                                .py_3()
-                                .border_t_1()
-                                .border_color(col(palette.outline()))
                                 .child(div().flex_1().child(self.composer.clone()))
                                 .child(
                                     div()
@@ -5867,6 +6511,7 @@ impl Render for ShellState {
                                         .child("Send"),
                                 ),
                         );
+                        column = column.child(composer_block);
                     }
                 } else if self.dm_view {
                     column = column.child(
@@ -6013,14 +6658,7 @@ impl Render for ShellState {
                     }
 
                     // Snapshot rows (owned) so listeners can borrow freely.
-                    let visible: Vec<(
-                        String,
-                        String,
-                        String,
-                        Option<String>,
-                        bool,
-                        Option<Arc<Image>>,
-                    )> = conversation
+                    let visible: Vec<MessageRowSnapshot> = conversation
                         .messages
                         .values()
                         .map(|visible| {
@@ -6032,15 +6670,22 @@ impl Render for ShellState {
                                 .and_then(|member| member.avatar.as_deref())
                                 .and_then(|url| self.thumbnails.get(url))
                                 .cloned();
-                            (
+                            MessageRowSnapshot {
+                                id: visible.message.id,
                                 author_id,
-                                visible.message.author_name.clone(),
-                                visible.message.body.clone(),
-                                visible.short_timestamp.clone(),
-                                visible.message.author_id == server.self_id,
+                                author_name: visible.message.author_name.clone(),
+                                body: visible.message.body.clone(),
+                                short_timestamp: visible.short_timestamp.clone(),
+                                is_you: visible.message.author_id == server.self_id,
                                 avatar,
-                            )
+                                reply_to: visible.message.reply_to.clone(),
+                            }
                         })
+                        .collect();
+                    let anchors: HashMap<i64, ScrollAnchor> = conversation
+                        .messages
+                        .keys()
+                        .map(|id| (*id, ScrollAnchor::for_handle(server.chat.scroll.clone())))
                         .collect();
                     let pending_rows: Vec<(String, String, String, bool)> = server
                         .chat
@@ -6128,54 +6773,18 @@ impl Render for ShellState {
                                 .child("No messages yet."),
                         );
                     }
-                    for (author_id, author_name, body, short_ts, is_you, avatar) in visible {
-                        messages_column = messages_column.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap_3()
-                                .py_1()
-                                .child(avatar_element(
-                                    avatar.as_ref(),
-                                    &author_id,
-                                    &author_name,
-                                    28.0,
-                                    false,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(div().child(author_name.clone()))
-                                                .when(is_you, |this| {
-                                                    this.child(
-                                                        div()
-                                                            .text_sm()
-                                                            .text_color(col(palette.muted()))
-                                                            .child("(You)"),
-                                                    )
-                                                })
-                                                .when(short_ts.is_some(), |this| {
-                                                    this.child(
-                                                        div()
-                                                            .text_sm()
-                                                            .text_color(col(palette.muted()))
-                                                            .child(short_ts.clone().unwrap()),
-                                                    )
-                                                }),
-                                        )
-                                        .child(div().child(body)),
-                                ),
-                        );
+                    for row in visible {
+                        let id = row.id;
+                        messages_column = messages_column.child(message_row(
+                            palette,
+                            index,
+                            row,
+                            anchors.get(&id).cloned(),
+                            &anchors,
+                            !archived,
+                            self.highlight_message == Some(id),
+                            cx,
+                        ));
                     }
                     for (send_id, body, status_text, retryable) in pending_rows {
                         let mut row = div()
@@ -6239,16 +6848,61 @@ impl Render for ShellState {
 
                     if !archived {
                         let sendable = online && !self.composer.read(cx).content.trim().is_empty();
-                        column = column.child(
+                        let mention_members: Vec<MentionChip> = server
+                            .members
+                            .iter()
+                            .filter(|member| member.id != server.self_id)
+                            .map(|member| MentionChip {
+                                id: member.id.clone(),
+                                display_name: member.display_name.clone(),
+                            })
+                            .collect();
+                        let extras = composer_extras(
+                            palette,
+                            index,
+                            self.pending_reply.clone(),
+                            &self.pending_mentions,
+                            self.mention_picker_open,
+                            &mention_members,
+                            true,
+                            cx,
+                        );
+                        let mut composer_block = div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .px_4()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(col(palette.outline()));
+                        for extra in extras {
+                            composer_block = composer_block.child(extra);
+                        }
+                        let mention_button = div()
+                            .id("mention-btn")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .px_3()
+                            .py_2()
+                            .when(self.mention_picker_open, |this| {
+                                this.bg(col(palette.selection_fill()))
+                            })
+                            .text_color(col(palette.text))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.toggle_mention_picker(index);
+                                cx.notify();
+                            }))
+                            .child("@");
+                        composer_block = composer_block.child(
                             div()
                                 .flex()
                                 .flex_row()
+                                .items_center()
                                 .gap_2()
-                                .px_4()
-                                .py_3()
-                                .border_t_1()
-                                .border_color(col(palette.outline()))
                                 .child(div().flex_1().child(self.composer.clone()))
+                                .child(mention_button)
                                 .child(
                                     div()
                                         .id("send-btn")
@@ -6274,6 +6928,7 @@ impl Render for ShellState {
                                         .child("Send"),
                                 ),
                         );
+                        column = column.child(composer_block);
                     }
                 } else if server.text_channels().next().is_none()
                     && server.archived_channels().next().is_none()
@@ -7041,21 +7696,34 @@ impl Render for ShellState {
                 for (id, name) in &text_rows {
                     let row_id = id.clone();
                     let is_selected = selected_id_now.as_deref() == Some(id.as_str());
-                    sidebar = sidebar.child(
-                        div()
-                            .id(format!("channel-{row_id}"))
-                            .w_full()
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(is_selected, |this| this.bg(col(palette.selection_fill())))
-                            .text_color(col(palette.text))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.select_channel(row_id.clone(), cx);
-                            }))
-                            .child(format!("# {name}")),
-                    );
+                    let marker = self.channel_marker(self.selected.unwrap_or(0), id);
+                    let mut row = div()
+                        .id(format!("channel-{row_id}"))
+                        .w_full()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .when(is_selected, |this| this.bg(col(palette.selection_fill())))
+                        .text_color(col(palette.text))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.select_channel(row_id.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("# {name}")),
+                        );
+                    if let Some(marker) = marker {
+                        row = row.child(channel_marker_badge(palette, id, marker));
+                    }
+                    sidebar = sidebar.child(row);
                 }
                 if !archived_rows.is_empty() {
                     sidebar = sidebar.child(
@@ -7067,21 +7735,34 @@ impl Render for ShellState {
                     for (id, name) in &archived_rows {
                         let row_id = id.clone();
                         let is_selected = selected_id_now.as_deref() == Some(id.as_str());
-                        sidebar = sidebar.child(
-                            div()
-                                .id(format!("archived-channel-{row_id}"))
-                                .w_full()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .when(is_selected, |this| this.bg(col(palette.selection_fill())))
-                                .text_color(col(palette.muted()))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.select_channel(row_id.clone(), cx);
-                                }))
-                                .child(format!("# {name}")),
-                        );
+                        let marker = self.channel_marker(self.selected.unwrap_or(0), id);
+                        let mut row = div()
+                            .id(format!("archived-channel-{row_id}"))
+                            .w_full()
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .when(is_selected, |this| this.bg(col(palette.selection_fill())))
+                            .text_color(col(palette.muted()))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.select_channel(row_id.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("# {name}")),
+                            );
+                        if let Some(marker) = marker {
+                            row = row.child(channel_marker_badge(palette, id, marker));
+                        }
+                        sidebar = sidebar.child(row);
                     }
                 }
                 sidebar = sidebar.child(
@@ -7426,20 +8107,27 @@ impl Render for ShellState {
                 for (id, name) in &chip_rows {
                     let row_id = id.clone();
                     let is_selected = selected_id_now.as_deref() == Some(id.as_str());
-                    chips = chips.child(
-                        div()
-                            .id(format!("chip-{row_id}"))
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(is_selected, |this| this.bg(col(palette.selection_fill())))
-                            .text_color(col(palette.text))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.select_channel(row_id.clone(), cx);
-                            }))
-                            .child(format!("# {name}")),
-                    );
+                    let marker = self.channel_marker(self.selected.unwrap_or(0), id);
+                    let mut chip = div()
+                        .id(format!("chip-{row_id}"))
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .when(is_selected, |this| this.bg(col(palette.selection_fill())))
+                        .text_color(col(palette.text))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.select_channel(row_id.clone(), cx);
+                        }))
+                        .child(format!("# {name}"));
+                    if let Some(marker) = marker {
+                        chip = chip.child(channel_marker_badge(palette, id, marker));
+                    }
+                    chips = chips.child(chip);
                 }
                 let dm_section = div()
                     .id("dm-narrow-scroll")
@@ -7763,6 +8451,16 @@ fn load_dm_reads(directory: &std::path::Path) -> HashMap<String, i64> {
         return HashMap::new();
     }
     std::fs::read(directory.join("dm-reads.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn load_channel_reads(directory: &std::path::Path) -> HashMap<String, i64> {
+    if directory.as_os_str().is_empty() {
+        return HashMap::new();
+    }
+    std::fs::read(directory.join("channel-reads.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -8389,6 +9087,36 @@ mod dm_tests {
             expires_in_ms: Some(60_000),
             reply_to: None,
         }
+    }
+
+    fn text_channel(id: &str, name: &str, archived: bool) -> Channel {
+        Channel {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            kind: ChannelKind::Text,
+            archived,
+        }
+    }
+
+    fn channel_message(
+        id: i64,
+        channel_id: &str,
+        author_id: &str,
+        author_name: &str,
+        body: &str,
+        reply_to: Option<ReplyPreview>,
+    ) -> VisibleMessage {
+        VisibleMessage::from(TextMessage {
+            id,
+            channel_id: channel_id.to_owned(),
+            author_id: author_id.to_owned(),
+            author_name: author_name.to_owned(),
+            body: body.to_owned(),
+            sent_at_unix_ms: Some(1_700_000_000_000 + id),
+            expires_in_ms: None,
+            reply_to,
+            mentions: Vec::new(),
+        })
     }
 
     fn conversation(
@@ -9559,5 +10287,985 @@ mod dm_tests {
         assert_eq!(slider_gain_from_x(5.0, 10.0, 100.0), 0.0);
         assert_eq!(slider_gain_from_x(200.0, 10.0, 100.0), 2.0);
         assert_eq!(slider_gain_from_x(10.0, 10.0, 0.0), 1.0);
+    }
+
+    #[gpui::test]
+    fn reply_composer_channel_and_dm_retries_and_clears_on_switch(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![
+                text_channel("general", "General", false),
+                text_channel("random", "Random", false),
+            ];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    channel_message(1, "general", "bob", "Bob", "hello   world", None),
+                )]),
+                loaded: true,
+                ..Conversation::default()
+            });
+            state.composer.update(cx, |input, cx| {
+                input.set_content("channel reply".into(), String::new(), cx)
+            });
+            assert!(state.start_reply(0, 1, "Bob".into(), "hello   world"));
+            assert_eq!(
+                state
+                    .pending_reply
+                    .as_ref()
+                    .map(|reply| reply.excerpt.as_str()),
+                Some("hello world")
+            );
+            assert!(state.jump_to_reply(0, 1));
+            assert_eq!(state.highlight_message, Some(1));
+            assert!(!state.jump_to_reply(0, 99));
+            assert_eq!(state.highlight_message, Some(1));
+            state.add_mention(0, "bob".into(), cx);
+            assert_eq!(
+                state.pending_mentions,
+                vec![MentionChip {
+                    id: "bob".into(),
+                    display_name: "Bob".into(),
+                }]
+            );
+            assert!(state.composer.read(cx).content.contains("@Bob "));
+            state.submit_composer(cx);
+            assert!(state.pending_reply.is_none());
+            assert!(state.pending_mentions.is_empty());
+            assert_eq!(state.servers[0].chat.pending.len(), 1);
+            assert_eq!(state.servers[0].chat.pending[0].reply_to_id, Some(1));
+            assert_eq!(state.servers[0].chat.pending[0].mentions, vec!["bob"]);
+        });
+        let send_id = match receiver.try_recv().expect("channel send") {
+            Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request:
+                        TextRequest::Send {
+                            channel_id,
+                            send_id,
+                            body,
+                            reply_to_id,
+                            mentions,
+                        },
+                    ..
+                },
+            ) => {
+                assert_eq!(channel_id, "general");
+                assert_eq!(reply_to_id, Some(1));
+                assert_eq!(mentions, vec!["bob"]);
+                assert!(body.contains("@Bob "));
+                send_id
+            }
+            _ => panic!("expected channel send"),
+        };
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::Rejected {
+                    send_id: Some(send_id.clone()),
+                    message: "rejected".into(),
+                },
+                cx,
+            );
+            let item = &state.servers[0].chat.pending[0];
+            assert!(matches!(item.status, SendStatus::Failed(_)));
+            assert_eq!(item.reply_to_id, Some(1));
+            assert_eq!(item.mentions, vec!["bob"]);
+            state.retry_pending(0, &send_id);
+        });
+        match receiver.try_recv().expect("channel retry") {
+            Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request:
+                        TextRequest::Send {
+                            reply_to_id,
+                            mentions,
+                            ..
+                        },
+                    ..
+                },
+            ) => {
+                assert_eq!(reply_to_id, Some(1));
+                assert_eq!(mentions, vec!["bob"]);
+            }
+            _ => panic!("expected channel retry"),
+        }
+        state.update(cx, |state, cx| {
+            state.composer.update(cx, |input, cx| {
+                input.set_content("draft".into(), String::new(), cx)
+            });
+            assert!(state.start_reply(0, 1, "Bob".into(), "hello   world"));
+            state.cancel_reply();
+            assert!(state.pending_reply.is_none());
+            assert!(state.start_reply(0, 1, "Bob".into(), "hello   world"));
+            state.add_mention(0, "carol".into(), cx);
+            let _ = state.jump_to_reply(0, 1);
+            state.select_channel("random".into(), cx);
+            assert!(state.pending_reply.is_none());
+            assert!(state.pending_mentions.is_empty());
+            assert!(state.highlight_message.is_none());
+            assert!(!state.mention_picker_open);
+        });
+        while receiver.try_recv().is_ok() {}
+
+        state.update(cx, |state, cx| {
+            state.servers[0].chat.direct.conversations = vec![
+                conversation("c-bob", member("bob", "Bob"), true, None),
+                conversation("c-carol", member("carol", "Carol"), true, None),
+            ];
+            let mut dm = DirectChat::new("c-bob".into());
+            dm.messages.insert(
+                10,
+                DirectVisible::from(message(
+                    10,
+                    "c-bob",
+                    "bob",
+                    "Bob",
+                    "dm target",
+                    1_700_000_000_000,
+                )),
+            );
+            dm.loaded = true;
+            dm.oldest = Some(10);
+            state.servers[0].chat.direct.open = Some(dm);
+            state.composer.update(cx, |input, cx| {
+                input.set_content("dm reply".into(), String::new(), cx)
+            });
+            assert!(state.start_reply(0, 10, "Bob".into(), "dm target"));
+            assert_eq!(
+                state
+                    .pending_reply
+                    .as_ref()
+                    .map(|reply| reply.excerpt.as_str()),
+                Some("dm target")
+            );
+            state.add_mention(0, "bob".into(), cx);
+            assert!(state.pending_mentions.is_empty());
+            assert_eq!(state.composer.read(cx).content, "dm reply");
+            state.submit_composer(cx);
+            assert!(state.pending_reply.is_none());
+            assert_eq!(
+                state.servers[0].chat.direct.pending[0].reply_to_id,
+                Some(10)
+            );
+        });
+        let dm_send_id = match receiver.try_recv().expect("dm send") {
+            Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request:
+                        TextRequest::DirectSend {
+                            conversation_id,
+                            send_id,
+                            body,
+                            reply_to_id,
+                        },
+                    ..
+                },
+            ) => {
+                assert_eq!(conversation_id, "c-bob");
+                assert_eq!(body, "dm reply");
+                assert_eq!(reply_to_id, Some(10));
+                send_id
+            }
+            _ => panic!("expected dm send"),
+        };
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::Rejected {
+                    send_id: Some(dm_send_id.clone()),
+                    message: "dm rejected".into(),
+                },
+                cx,
+            );
+            assert!(matches!(
+                state.servers[0].chat.direct.pending[0].status,
+                SendStatus::Failed(_)
+            ));
+            state.retry_direct_pending(0, &dm_send_id);
+        });
+        match receiver.try_recv().expect("dm retry") {
+            Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request: TextRequest::DirectSend { reply_to_id, .. },
+                    ..
+                },
+            ) => assert_eq!(reply_to_id, Some(10)),
+            _ => panic!("expected dm retry"),
+        }
+        state.update(cx, |state, cx| {
+            state.composer.update(cx, |input, cx| {
+                input.set_content("again".into(), String::new(), cx)
+            });
+            assert!(state.start_reply(0, 10, "Bob".into(), "dm target"));
+            assert!(state.jump_to_reply(0, 10));
+            state.select_dm(0, "c-carol".into(), cx);
+            assert!(state.pending_reply.is_none());
+            assert!(state.highlight_message.is_none());
+            assert_eq!(
+                state.servers[0]
+                    .chat
+                    .direct
+                    .open
+                    .as_ref()
+                    .map(|open| open.conversation_id.as_str()),
+                Some("c-carol")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn mention_chips_filter_self_cap_at_sixteen_remove_and_clear_on_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![
+                text_channel("general", "General", false),
+                text_channel("random", "Random", false),
+            ];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                loaded: true,
+                ..Conversation::default()
+            });
+            state.servers[0].members = vec![member("me", "Me")];
+            for index in 0..17 {
+                state.servers[0]
+                    .members
+                    .push(member(&format!("m{index}"), &format!("M{index}")));
+            }
+            state.composer.update(cx, |input, cx| {
+                input.set_content(String::new(), String::new(), cx)
+            });
+            state.toggle_mention_picker(0);
+            assert!(state.mention_picker_open);
+            state.add_mention(0, "me".into(), cx);
+            assert!(state.pending_mentions.is_empty());
+            for index in 0..16 {
+                state.add_mention(0, format!("m{index}"), cx);
+                assert_eq!(state.pending_mentions.len(), index + 1);
+                assert!(
+                    state
+                        .pending_mentions
+                        .iter()
+                        .any(|chip| chip.id == format!("m{index}"))
+                );
+            }
+            assert_eq!(state.pending_mentions.len(), 16);
+            state.add_mention(0, "m16".into(), cx);
+            assert_eq!(state.pending_mentions.len(), 16);
+            state.remove_mention("m0");
+            assert_eq!(state.pending_mentions.len(), 15);
+            assert!(state.composer.read(cx).content.contains("@M0 "));
+            state.submit_composer(cx);
+        });
+        match receiver.try_recv().expect("send after mention removal") {
+            Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request: TextRequest::Send { mentions, .. },
+                    ..
+                },
+            ) => {
+                assert_eq!(mentions.len(), 15);
+                assert!(!mentions.iter().any(|id| id == "m0"));
+            }
+            _ => panic!("expected channel send"),
+        }
+        state.update(cx, |state, cx| {
+            state.add_mention(0, "m1".into(), cx);
+            state.mention_picker_open = true;
+            state.select_channel("random".into(), cx);
+            assert!(state.pending_mentions.is_empty());
+            assert!(!state.mention_picker_open);
+
+            state.servers[0].chat.direct.conversations =
+                vec![conversation("c-bob", member("bob", "Bob"), true, None)];
+            state.select_dm(0, "c-bob".into(), cx);
+            state.toggle_mention_picker(0);
+            assert!(!state.mention_picker_open);
+            state.add_mention(0, "m1".into(), cx);
+            assert!(state.pending_mentions.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn switching_server_clears_reply_mention_and_highlight(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    channel_message(1, "general", "bob", "Bob", "hi", None),
+                )]),
+                loaded: true,
+                ..Conversation::default()
+            });
+            let origin_b = Origin::parse("https://other.example").unwrap();
+            let mut second = server(&Options { origin: origin_b });
+            second.chat.connection = Conn::Online(8);
+            second.channels = vec![text_channel("general", "General", false)];
+            second.chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                loaded: true,
+                ..Conversation::default()
+            });
+            state.servers.push(second);
+            assert!(state.start_reply(0, 1, "Bob".into(), "hi"));
+            state.add_mention(0, "bob".into(), cx);
+            assert!(state.jump_to_reply(0, 1));
+            state.switch_server(1, cx);
+            assert_eq!(state.selected, Some(1));
+            assert!(state.pending_reply.is_none());
+            assert!(state.pending_mentions.is_empty());
+            assert!(state.highlight_message.is_none());
+            assert!(!state.mention_picker_open);
+        });
+    }
+
+    #[gpui::test]
+    fn channel_markers_track_selected_reads_activity_persistence_and_origins(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin_a = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![
+                text_channel("general", "General", false),
+                text_channel("random", "Random", false),
+                text_channel("old", "Old", true),
+            ];
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaries {
+                    channels: vec![
+                        ChannelSummary {
+                            channel_id: "general".into(),
+                            latest_message_id: Some(10),
+                            latest_mention_id: Some(10),
+                        },
+                        ChannelSummary {
+                            channel_id: "random".into(),
+                            latest_message_id: Some(4),
+                            latest_mention_id: None,
+                        },
+                        ChannelSummary {
+                            channel_id: "old".into(),
+                            latest_message_id: Some(7),
+                            latest_mention_id: Some(7),
+                        },
+                    ],
+                },
+                cx,
+            );
+            assert_eq!(
+                state.channel_marker(0, "general"),
+                Some(ChannelMarker::Mention)
+            );
+            assert_eq!(
+                state.channel_marker(0, "random"),
+                Some(ChannelMarker::Unread)
+            );
+            assert_eq!(state.channel_marker(0, "old"), Some(ChannelMarker::Mention));
+
+            state.select_channel("general".into(), cx);
+            state.apply_text_event(
+                0,
+                TextEvent::History {
+                    channel_id: "general".into(),
+                    before: None,
+                    messages: vec![
+                        channel_message(10, "general", "bob", "Bob", "latest", None).message,
+                    ],
+                    has_more: false,
+                },
+                cx,
+            );
+            assert_eq!(state.channel_marker(0, "general"), None);
+            assert_eq!(
+                state.channel_marker(0, "random"),
+                Some(ChannelMarker::Unread)
+            );
+            assert_eq!(
+                state
+                    .channel_reads
+                    .get(&ShellState::channel_read_key(&origin_a, "general")),
+                Some(&10)
+            );
+
+            state.apply_text_event(
+                0,
+                TextEvent::Accepted {
+                    send_id: "own".into(),
+                    message: Some(TextMessage {
+                        id: 11,
+                        channel_id: "general".into(),
+                        author_id: "me".into(),
+                        author_name: "Me".into(),
+                        body: "mine".into(),
+                        sent_at_unix_ms: Some(1_700_000_000_011),
+                        expires_in_ms: None,
+                        reply_to: None,
+                        mentions: Vec::new(),
+                    }),
+                },
+                cx,
+            );
+            assert_eq!(state.channel_marker(0, "general"), None);
+            assert_eq!(
+                state
+                    .channel_reads
+                    .get(&ShellState::channel_read_key(&origin_a, "general")),
+                Some(&11)
+            );
+
+            state.select_channel("random".into(), cx);
+            state.apply_text_event(
+                0,
+                TextEvent::History {
+                    channel_id: "random".into(),
+                    before: None,
+                    messages: vec![
+                        channel_message(4, "random", "bob", "Bob", "earlier", None).message,
+                    ],
+                    has_more: false,
+                },
+                cx,
+            );
+            assert_eq!(state.channel_marker(0, "random"), None);
+            state.apply_text_event(
+                0,
+                TextEvent::Message {
+                    message: TextMessage {
+                        id: 5,
+                        channel_id: "random".into(),
+                        author_id: "bob".into(),
+                        author_name: "Bob".into(),
+                        body: "live".into(),
+                        sent_at_unix_ms: Some(1_700_000_000_005),
+                        expires_in_ms: None,
+                        reply_to: None,
+                        mentions: Vec::new(),
+                    },
+                },
+                cx,
+            );
+            assert_eq!(
+                state
+                    .channel_reads
+                    .get(&ShellState::channel_read_key(&origin_a, "random")),
+                Some(&5)
+            );
+            assert_eq!(state.channel_marker(0, "random"), None);
+
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelActivity {
+                    channel_id: "general".into(),
+                    message_id: 12,
+                    mentions_caller: false,
+                },
+                cx,
+            );
+            assert_eq!(
+                state.channel_marker(0, "general"),
+                Some(ChannelMarker::Unread)
+            );
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelActivity {
+                    channel_id: "general".into(),
+                    message_id: 13,
+                    mentions_caller: true,
+                },
+                cx,
+            );
+            assert_eq!(
+                state.channel_marker(0, "general"),
+                Some(ChannelMarker::Mention)
+            );
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelActivity {
+                    channel_id: "general".into(),
+                    message_id: 14,
+                    mentions_caller: false,
+                },
+                cx,
+            );
+            assert_eq!(
+                state.channel_marker(0, "general"),
+                Some(ChannelMarker::Mention)
+            );
+
+            state.select_channel("general".into(), cx);
+            state.apply_text_event(
+                0,
+                TextEvent::History {
+                    channel_id: "general".into(),
+                    before: None,
+                    messages: vec![
+                        channel_message(14, "general", "bob", "Bob", "newer", None).message,
+                    ],
+                    has_more: false,
+                },
+                cx,
+            );
+            assert_eq!(state.channel_marker(0, "general"), None);
+            assert_eq!(
+                state
+                    .channel_reads
+                    .get(&ShellState::channel_read_key(&origin_a, "general")),
+                Some(&14)
+            );
+
+            state.select_channel("old".into(), cx);
+            state.apply_text_event(
+                0,
+                TextEvent::History {
+                    channel_id: "old".into(),
+                    before: None,
+                    messages: vec![
+                        channel_message(7, "old", "bob", "Bob", "archived", None).message,
+                    ],
+                    has_more: false,
+                },
+                cx,
+            );
+            assert_eq!(state.channel_marker(0, "old"), None);
+            assert_eq!(
+                state
+                    .channel_reads
+                    .get(&ShellState::channel_read_key(&origin_a, "old")),
+                Some(&7)
+            );
+
+            let origin_b = Origin::parse("https://other.example").unwrap();
+            let mut second = server(&Options { origin: origin_b });
+            second.channels = vec![text_channel("general", "General", false)];
+            second.chat.connection = Conn::Online(8);
+            second.chat.channel_summaries = HashMap::from([(
+                "general".into(),
+                ChannelSummary {
+                    channel_id: "general".into(),
+                    latest_message_id: Some(3),
+                    latest_mention_id: Some(3),
+                },
+            )]);
+            state.servers.push(second);
+            assert_eq!(
+                state.channel_marker(1, "general"),
+                Some(ChannelMarker::Mention)
+            );
+        });
+
+        let reads = load_channel_reads(dir.path());
+        assert_eq!(
+            reads.get(&ShellState::channel_read_key(&origin_a, "general")),
+            Some(&14)
+        );
+        assert_eq!(
+            reads.get(&ShellState::channel_read_key(&origin_a, "random")),
+            Some(&5)
+        );
+        assert_eq!(
+            reads.get(&ShellState::channel_read_key(&origin_a, "old")),
+            Some(&7)
+        );
+
+        let (reloaded, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        reloaded.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaries {
+                    channels: vec![
+                        ChannelSummary {
+                            channel_id: "general".into(),
+                            latest_message_id: Some(14),
+                            latest_mention_id: Some(13),
+                        },
+                        ChannelSummary {
+                            channel_id: "random".into(),
+                            latest_message_id: Some(5),
+                            latest_mention_id: None,
+                        },
+                    ],
+                },
+                cx,
+            );
+            assert_eq!(state.channel_marker(0, "general"), None);
+            assert_eq!(state.channel_marker(0, "random"), None);
+        });
+    }
+
+    #[gpui::test]
+    fn typing_mention_text_without_chip_sends_no_mentions(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                loaded: true,
+                ..Conversation::default()
+            });
+            state.composer.update(cx, |input, cx| {
+                input.set_content("@Bob hello".into(), String::new(), cx)
+            });
+            state.submit_composer(cx);
+        });
+        match receiver.try_recv().expect("channel send") {
+            Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request: TextRequest::Send { mentions, .. },
+                    ..
+                },
+            ) => assert!(mentions.is_empty()),
+            _ => panic!("expected channel send"),
+        }
+    }
+
+    #[gpui::test]
+    fn archived_channel_blocks_sending(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![text_channel("old", "Old", true)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "old".into(),
+                loaded: true,
+                ..Conversation::default()
+            });
+            state.composer.update(cx, |input, cx| {
+                input.set_content("blocked".into(), String::new(), cx)
+            });
+            state.submit_composer(cx);
+            assert_eq!(state.composer.read(cx).content, "blocked");
+            assert!(state.servers[0].chat.pending.is_empty());
+        });
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn reply_quote_text_and_visible_rows_preserve_preview_or_expired_fallback() {
+        let preview = ReplyPreview {
+            id: 1,
+            author_id: "bob".into(),
+            author_name: "Bob".into(),
+            excerpt: "hello".into(),
+            sent_at_unix_ms: Some(1_700_000_000_001),
+        };
+        assert_eq!(reply_quote_text(&preview), "↪ Bob: hello");
+        let visible = VisibleMessage::from(TextMessage {
+            id: 2,
+            channel_id: "general".into(),
+            author_id: "me".into(),
+            author_name: "Me".into(),
+            body: "channel reply".into(),
+            sent_at_unix_ms: Some(1_700_000_000_002),
+            expires_in_ms: None,
+            reply_to: Some(preview.clone()),
+            mentions: Vec::new(),
+        });
+        assert_eq!(visible.message.reply_to, Some(preview.clone()));
+        let direct = DirectVisible::from(DirectMessage {
+            id: 3,
+            conversation_id: "c-bob".into(),
+            author_id: "me".into(),
+            author_name: "Me".into(),
+            body: "dm reply".into(),
+            sent_at_unix_ms: Some(1_700_000_000_003),
+            expires_in_ms: None,
+            reply_to: Some(preview),
+        });
+        assert_eq!(
+            direct.message.reply_to.as_ref().map(|reply| reply.id),
+            Some(1)
+        );
+        let expired = VisibleMessage::from(TextMessage {
+            id: 4,
+            channel_id: "general".into(),
+            author_id: "me".into(),
+            author_name: "Me".into(),
+            body: "ordinary".into(),
+            sent_at_unix_ms: Some(1_700_000_000_004),
+            expires_in_ms: None,
+            reply_to: None,
+            mentions: Vec::new(),
+        });
+        assert!(expired.message.reply_to.is_none());
+    }
+
+    #[gpui::test]
+    fn view_switches_clear_selection_reload_and_background_history_does_not_mark(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_b = Origin::parse("https://other.example").unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin_a = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
+        state.update(cx, |state, _cx| {
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                loaded: true,
+                ..Conversation::default()
+            });
+            state.servers[0].chat.direct.conversations =
+                vec![conversation("c-bob", member("bob", "Bob"), true, None)];
+            let mut second = server(&Options {
+                origin: origin_b.clone(),
+            });
+            second.chat.connection = Conn::Online(8);
+            second.channels = vec![text_channel("general", "General", false)];
+            second.chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                awaiting: Some(1),
+                ..Conversation::default()
+            });
+            second.chat.expected.push_back(Expected::History(1));
+            second.chat.channel_summaries = HashMap::from([(
+                "general".into(),
+                ChannelSummary {
+                    channel_id: "general".into(),
+                    latest_message_id: Some(10),
+                    latest_mention_id: Some(10),
+                },
+            )]);
+            second.chat.direct.conversations =
+                vec![conversation("c-bob", member("bob", "Bob"), true, None)];
+            state.servers.push(second);
+        });
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                1,
+                TextEvent::History {
+                    channel_id: "general".into(),
+                    before: None,
+                    messages: vec![
+                        channel_message(10, "general", "bob", "Bob", "background", None).message,
+                    ],
+                    has_more: false,
+                },
+                cx,
+            );
+            assert_eq!(
+                state.channel_marker(1, "general"),
+                Some(ChannelMarker::Mention)
+            );
+            assert!(
+                state
+                    .channel_reads
+                    .get(&ShellState::channel_read_key(&origin_b, "general"))
+                    .is_none()
+            );
+        });
+        while receiver.try_recv().is_ok() {}
+
+        state.update(cx, |state, cx| state.switch_server(1, cx));
+        let mut cleared_a = false;
+        let mut read_b = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(origin, _, text::Command::Request { request, .. }) = command {
+                if origin == origin_a && matches!(request, TextRequest::ClearSelection) {
+                    cleared_a = true;
+                }
+                if origin == origin_b
+                    && matches!(request, TextRequest::Read { channel_id, .. } if channel_id == "general")
+                {
+                    read_b = true;
+                }
+            }
+        }
+        assert!(cleared_a, "leaving server A should clear its selection");
+        assert!(read_b, "returning to server B should load its channel");
+
+        while receiver.try_recv().is_ok() {}
+        state.update(cx, |state, cx| state.select_channel("general".into(), cx));
+        let mut reread_b = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(origin, _, text::Command::Request { request, .. }) = command
+                && origin == origin_b
+                && matches!(request, TextRequest::Read { channel_id, .. } if channel_id == "general")
+            {
+                reread_b = true;
+            }
+        }
+        assert!(
+            reread_b,
+            "re-clicking selected channel should reload history"
+        );
+
+        while receiver.try_recv().is_ok() {}
+        state.update(cx, |state, cx| state.open_dm_view(cx));
+        let mut cleared_for_dm_view = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(origin, _, text::Command::Request { request, .. }) = command
+                && origin == origin_b
+                && matches!(request, TextRequest::ClearSelection)
+            {
+                cleared_for_dm_view = true;
+            }
+        }
+        assert!(cleared_for_dm_view);
+        while receiver.try_recv().is_ok() {}
+        state.update(cx, |state, cx| state.leave_dm_view(cx));
+        let mut read_after_dm = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(origin, _, text::Command::Request { request, .. }) = command
+                && origin == origin_b
+                && matches!(request, TextRequest::Read { channel_id, .. } if channel_id == "general")
+            {
+                read_after_dm = true;
+            }
+        }
+        assert!(read_after_dm, "leaving DM view should reload channel");
+
+        while receiver.try_recv().is_ok() {}
+        state.update(cx, |state, cx| {
+            state.open_member_dm(1, "bob".into(), cx);
+        });
+        let mut cleared_for_dm = false;
+        let mut read_dm = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(origin, _, text::Command::Request { request, .. }) = command {
+                if origin == origin_b && matches!(request, TextRequest::ClearSelection) {
+                    cleared_for_dm = true;
+                }
+                if origin == origin_b
+                    && matches!(request, TextRequest::DirectRead { conversation_id, .. } if conversation_id == "c-bob")
+                {
+                    read_dm = true;
+                }
+            }
+        }
+        assert!(cleared_for_dm);
+        assert!(read_dm);
+    }
+
+    #[gpui::test]
+    fn in_flight_channel_history_does_not_mark_read_while_dm_open(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.direct.conversations =
+                vec![conversation("c-bob", member("bob", "Bob"), true, None)];
+            state.select_channel("general".into(), cx);
+            assert!(
+                state.servers[0]
+                    .chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|conversation| conversation.awaiting.is_some())
+            );
+            state.select_dm(0, "c-bob".into(), cx);
+            assert!(state.servers[0].chat.direct.open.is_some());
+            state.apply_text_event(
+                0,
+                TextEvent::History {
+                    channel_id: "general".into(),
+                    before: None,
+                    messages: vec![
+                        channel_message(10, "general", "bob", "Bob", "late", None).message,
+                    ],
+                    has_more: false,
+                },
+                cx,
+            );
+            assert!(
+                state
+                    .channel_reads
+                    .get(&ShellState::channel_read_key(&origin, "general"))
+                    .is_none()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn dm_list_view_without_open_dm_does_not_mark_channel_read(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                awaiting: Some(1),
+                ..Conversation::default()
+            });
+            state.servers[0]
+                .chat
+                .expected
+                .push_back(Expected::History(1));
+            state.servers[0].chat.channel_summaries = HashMap::from([(
+                "general".into(),
+                ChannelSummary {
+                    channel_id: "general".into(),
+                    latest_message_id: Some(10),
+                    latest_mention_id: Some(10),
+                },
+            )]);
+            state.open_dm_view(cx);
+            assert!(state.dm_view);
+            assert!(state.servers[0].chat.direct.open.is_none());
+            state.apply_text_event(
+                0,
+                TextEvent::History {
+                    channel_id: "general".into(),
+                    before: None,
+                    messages: vec![
+                        channel_message(10, "general", "bob", "Bob", "late", None).message,
+                    ],
+                    has_more: false,
+                },
+                cx,
+            );
+            assert!(
+                state
+                    .channel_reads
+                    .get(&ShellState::channel_read_key(&origin, "general"))
+                    .is_none()
+            );
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelActivity {
+                    channel_id: "general".into(),
+                    message_id: 11,
+                    mentions_caller: false,
+                },
+                cx,
+            );
+            assert!(
+                state
+                    .channel_reads
+                    .get(&ShellState::channel_read_key(&origin, "general"))
+                    .is_none()
+            );
+            assert_eq!(
+                state.channel_marker(0, "general"),
+                Some(ChannelMarker::Mention)
+            );
+        });
     }
 }
