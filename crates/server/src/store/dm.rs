@@ -1,10 +1,12 @@
 use sqlx::PgConnection;
 use uuid::Uuid;
-use voice_protocol::{DirectConversation, DirectMessage};
+use voice_protocol::{Attachment, DirectConversation, DirectMessage};
 
-use super::text::{
-    PAGE_SIZE, is_active, lock_active_member, parse_send_id, reply_preview, validate_body,
+use super::attachments::{
+    attach_direct_attachments, load_direct_attachments, parse_attachment_ids,
+    validate_body_with_attachments,
 };
+use super::text::{PAGE_SIZE, is_active, lock_active_member, parse_send_id, reply_preview};
 use super::{Store, TextError, avatar_url, membership};
 
 pub(crate) struct DirectHistoryPage {
@@ -126,11 +128,20 @@ impl Store {
         .bind(retention_days)
         .fetch_all(&mut *transaction)
         .await?;
-        transaction.commit().await?;
-        Ok(rows
+        let message_ids: Vec<i64> = rows.iter().filter_map(|row| row.message_id).collect();
+        let mut attachments = load_direct_attachments(&mut transaction, &message_ids).await?;
+        let conversations = rows
             .into_iter()
-            .map(ConversationRow::into_conversation)
-            .collect())
+            .map(|row| {
+                let attachments = row
+                    .message_id
+                    .and_then(|id| attachments.remove(&id))
+                    .unwrap_or_default();
+                row.into_conversation(attachments)
+            })
+            .collect();
+        transaction.commit().await?;
+        Ok(conversations)
     }
 
     pub(crate) async fn direct_history(
@@ -176,14 +187,24 @@ impl Store {
         .bind((PAGE_SIZE + 1) as i64)
         .fetch_all(&mut *transaction)
         .await?;
-        transaction.commit().await?;
         let has_more = rows.len() > PAGE_SIZE;
         if has_more {
             rows.pop();
         }
+        let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+        let mut attachments = load_direct_attachments(&mut transaction, &ids).await?;
+        let messages = rows
+            .into_iter()
+            .rev()
+            .map(|row| {
+                let id = row.id;
+                row.into_message(attachments.remove(&id).unwrap_or_default())
+            })
+            .collect();
+        transaction.commit().await?;
         Ok(DirectHistoryPage {
             conversation_id,
-            messages: rows.into_iter().rev().map(DirectMessage::from).collect(),
+            messages,
             has_more,
         })
     }
@@ -195,6 +216,7 @@ impl Store {
         send_id: &str,
         body: String,
         reply_to: Option<i64>,
+        attachments: &[String],
         retention_days: Option<i32>,
     ) -> Result<Option<DirectMessage>, TextError> {
         let mut transaction = self.0.begin().await?;
@@ -216,7 +238,8 @@ impl Store {
             return Ok(message);
         }
 
-        validate_body(&body)?;
+        let attachment_ids = parse_attachment_ids(attachments)?;
+        validate_body_with_attachments(&body, attachment_ids.len())?;
         let parse = || TextError::Rejected("This direct-message conversation is unavailable.");
         let conversation_id = Uuid::parse_str(conversation_id).map_err(|_| parse())?;
         let Some(other_id) =
@@ -293,6 +316,14 @@ impl Store {
         .bind(reply_to)
         .fetch_one(&mut *transaction)
         .await?;
+        attach_direct_attachments(
+            &mut transaction,
+            member_id,
+            conversation_id,
+            id,
+            &attachment_ids,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO direct_send_receipts (membership_id, send_id, message_id)
              VALUES ($1, $2, $3)",
@@ -313,7 +344,7 @@ async fn last_direct_message(
     conversation_id: Uuid,
     retention_days: Option<i32>,
 ) -> Result<Option<DirectMessage>, sqlx::Error> {
-    Ok(sqlx::query_as::<_, DirectMessageRow>(
+    let row = sqlx::query_as::<_, DirectMessageRow>(
         "SELECT dm.id, dm.conversation_id, dm.author_id, dm.author_name, dm.body,
                 floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
                 (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms,
@@ -332,9 +363,16 @@ async fn last_direct_message(
     )
     .bind(conversation_id)
     .bind(retention_days)
-    .fetch_optional(connection)
-    .await?
-    .map(DirectMessage::from))
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id = row.id;
+    let mut attachments = load_direct_attachments(&mut *connection, &[id]).await?;
+    Ok(Some(
+        row.into_message(attachments.remove(&id).unwrap_or_default()),
+    ))
 }
 
 async fn retained_direct_message(
@@ -342,7 +380,7 @@ async fn retained_direct_message(
     id: i64,
     retention_days: Option<i32>,
 ) -> Result<Option<DirectMessage>, sqlx::Error> {
-    Ok(sqlx::query_as::<_, DirectMessageRow>(
+    let row = sqlx::query_as::<_, DirectMessageRow>(
         "SELECT dm.id, dm.conversation_id, dm.author_id, dm.author_name, dm.body,
                 floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
                 (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms,
@@ -360,9 +398,16 @@ async fn retained_direct_message(
     )
     .bind(id)
     .bind(retention_days)
-    .fetch_optional(connection)
-    .await?
-    .map(DirectMessage::from))
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id = row.id;
+    let mut attachments = load_direct_attachments(&mut *connection, &[id]).await?;
+    Ok(Some(
+        row.into_message(attachments.remove(&id).unwrap_or_default()),
+    ))
 }
 
 /// The other participant's id, but only when `member_id` is a participant.
@@ -402,24 +447,25 @@ struct DirectMessageRow {
     reply_sent_at_unix_ms: Option<i64>,
 }
 
-impl From<DirectMessageRow> for DirectMessage {
-    fn from(row: DirectMessageRow) -> Self {
+impl DirectMessageRow {
+    fn into_message(self, attachments: Vec<Attachment>) -> DirectMessage {
         let reply_to = reply_preview(
-            row.reply_id,
-            row.reply_author_id,
-            row.reply_author_name,
-            row.reply_body,
-            row.reply_sent_at_unix_ms,
+            self.reply_id,
+            self.reply_author_id,
+            self.reply_author_name,
+            self.reply_body,
+            self.reply_sent_at_unix_ms,
         );
-        Self {
-            id: row.id,
-            conversation_id: row.conversation_id.to_string(),
-            author_id: row.author_id.to_string(),
-            author_name: row.author_name,
-            body: row.body,
-            sent_at_unix_ms: Some(row.sent_at_unix_ms),
-            expires_in_ms: row.expires_in_ms,
+        DirectMessage {
+            id: self.id,
+            conversation_id: self.conversation_id.to_string(),
+            author_id: self.author_id.to_string(),
+            author_name: self.author_name,
+            body: self.body,
+            sent_at_unix_ms: Some(self.sent_at_unix_ms),
+            expires_in_ms: self.expires_in_ms,
             reply_to,
+            attachments,
         }
     }
 }
@@ -447,7 +493,7 @@ struct ConversationRow {
 }
 
 impl ConversationRow {
-    fn into_conversation(self) -> DirectConversation {
+    fn into_conversation(self, attachments: Vec<Attachment>) -> DirectConversation {
         let avatar = self
             .other_thumbnail_hash
             .as_deref()
@@ -467,6 +513,7 @@ impl ConversationRow {
                 self.reply_body,
                 self.reply_sent_at_unix_ms,
             ),
+            attachments,
         });
         DirectConversation {
             id: self.conversation_id.to_string(),

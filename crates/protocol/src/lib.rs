@@ -21,6 +21,10 @@ pub struct ResetPasswordRequest {
     pub password: String,
 }
 
+fn default_upload_max_bytes() -> u64 {
+    8 * 1024 * 1024
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Home {
     pub server_name: String,
@@ -29,6 +33,8 @@ pub struct Home {
     pub channels: Vec<Channel>,
     pub server_icon: Option<String>,
     pub theme: Option<ServerTheme>,
+    #[serde(default = "default_upload_max_bytes")]
+    pub upload_max_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,6 +118,41 @@ pub struct ChannelSummary {
     pub latest_mention_id: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+    Image,
+    Audio,
+    Video,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    pub kind: AttachmentKind,
+    pub name: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AttachmentDraft {
+    pub id: String,
+    pub kind: AttachmentKind,
+    pub name: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextMessage {
     pub id: i64,
@@ -126,6 +167,8 @@ pub struct TextMessage {
     pub reply_to: Option<ReplyPreview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -140,6 +183,8 @@ pub struct DirectMessage {
     pub expires_in_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<ReplyPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -168,6 +213,8 @@ pub enum TextRequest {
         reply_to_id: Option<i64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mentions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
     Reconcile {
         send_ids: Vec<String>,
@@ -186,6 +233,8 @@ pub enum TextRequest {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply_to_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
 }
 

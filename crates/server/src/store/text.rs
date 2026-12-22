@@ -2,8 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use sqlx::{PgConnection, postgres::PgListener};
 use uuid::Uuid;
-use voice_protocol::{Channel, ChannelSummary, ReplyPreview, TextMessage};
+use voice_protocol::{Attachment, Channel, ChannelSummary, ReplyPreview, TextMessage};
 
+use super::attachments::{
+    attach_text_attachments, load_text_attachments, parse_attachment_ids,
+    validate_body_with_attachments,
+};
 use super::{ChannelRow, DatabaseError, Store};
 
 pub(super) const PAGE_SIZE: usize = 50;
@@ -165,12 +169,16 @@ impl Store {
         }
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         let mut mentions = text_mentions(&mut transaction, &ids).await?;
+        let mut attachments = load_text_attachments(&mut transaction, &ids).await?;
         let messages = rows
             .into_iter()
             .rev()
             .map(|row| {
                 let id = row.id;
-                row.into_message(mentions.remove(&id).unwrap_or_default())
+                row.into_message(
+                    mentions.remove(&id).unwrap_or_default(),
+                    attachments.remove(&id).unwrap_or_default(),
+                )
             })
             .collect();
         transaction.commit().await?;
@@ -189,6 +197,7 @@ impl Store {
         body: String,
         reply_to: Option<i64>,
         mentions: &[String],
+        attachments: &[String],
         retention_days: Option<i32>,
     ) -> Result<Option<TextMessage>, TextError> {
         let mut transaction = self.0.begin().await?;
@@ -217,7 +226,8 @@ impl Store {
         }
 
         let channel_id = parse_channel_id(channel_id)?;
-        validate_body(&body)?;
+        let attachment_ids = parse_attachment_ids(attachments)?;
+        validate_body_with_attachments(&body, attachment_ids.len())?;
 
         // Serialize against archiving and assign IDs in commit order within each channel.
         let archived = sqlx::query_scalar::<_, bool>(
@@ -276,6 +286,8 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         }
+        attach_text_attachments(&mut transaction, member_id, channel_id, id, &attachment_ids)
+            .await?;
         // PostgreSQL publishes only at commit, even if our commit reply is lost.
         sqlx::query(
             "WITH receipt AS (
@@ -385,20 +397,22 @@ impl Store {
     }
 
     pub(crate) async fn prune_text(&self, retention_days: i32) -> Result<(), DatabaseError> {
+        let mut transaction = self.0.begin().await?;
         sqlx::query(
             "DELETE FROM text_messages
              WHERE created_at <= statement_timestamp() - make_interval(days => $1)",
         )
         .bind(retention_days)
-        .execute(&self.0)
+        .execute(&mut *transaction)
         .await?;
         sqlx::query(
             "DELETE FROM direct_messages
              WHERE created_at <= statement_timestamp() - make_interval(days => $1)",
         )
         .bind(retention_days)
-        .execute(&self.0)
+        .execute(&mut *transaction)
         .await?;
+        transaction.commit().await?;
         Ok(())
     }
 }
@@ -489,9 +503,11 @@ async fn retained_message(
     };
     let id = row.id;
     let mut mentions = text_mentions(&mut *connection, &[id]).await?;
-    Ok(Some(
-        row.into_message(mentions.remove(&id).unwrap_or_default()),
-    ))
+    let mut attachments = load_text_attachments(&mut *connection, &[id]).await?;
+    Ok(Some(row.into_message(
+        mentions.remove(&id).unwrap_or_default(),
+        attachments.remove(&id).unwrap_or_default(),
+    )))
 }
 
 async fn filter_mentions(
@@ -590,7 +606,7 @@ struct MessageRow {
 }
 
 impl MessageRow {
-    fn into_message(self, mentions: Vec<String>) -> TextMessage {
+    fn into_message(self, mentions: Vec<String>, attachments: Vec<Attachment>) -> TextMessage {
         let reply_to = reply_preview(
             self.reply_id,
             self.reply_author_id,
@@ -608,6 +624,7 @@ impl MessageRow {
             expires_in_ms: self.expires_in_ms,
             reply_to,
             mentions,
+            attachments,
         }
     }
 }

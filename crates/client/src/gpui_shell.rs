@@ -1709,6 +1709,7 @@ impl ShellState {
                     send_id: send_id.to_owned(),
                     body,
                     reply_to_id,
+                    attachments: Vec::new(),
                 },
             },
         ));
@@ -2086,6 +2087,7 @@ impl ShellState {
                         send_id: item.id.clone(),
                         body,
                         reply_to_id,
+                        attachments: Vec::new(),
                     },
                 },
             ));
@@ -2147,6 +2149,7 @@ impl ShellState {
                     body,
                     reply_to_id,
                     mentions,
+                    attachments: Vec::new(),
                 },
             },
         ));
@@ -2196,6 +2199,7 @@ impl ShellState {
                     body,
                     reply_to_id,
                     mentions,
+                    attachments: Vec::new(),
                 },
             },
         ));
@@ -2802,6 +2806,7 @@ impl ShellState {
             channels,
             server_icon,
             theme,
+            upload_max_bytes: _,
         } = ready.home;
         let self_id = membership.id.clone();
         // A refresh proves the server is reachable again; allow one retry
@@ -9086,6 +9091,7 @@ mod dm_tests {
             sent_at_unix_ms: Some(sent),
             expires_in_ms: Some(60_000),
             reply_to: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -9116,6 +9122,7 @@ mod dm_tests {
             expires_in_ms: None,
             reply_to,
             mentions: Vec::new(),
+            attachments: Vec::new(),
         })
     }
 
@@ -9892,6 +9899,7 @@ mod dm_tests {
                 expires_in_ms: None,
                 reply_to: None,
                 mentions: Vec::new(),
+                attachments: Vec::new(),
             })
         };
         shell.chat.conversation = Some(Conversation {
@@ -10041,6 +10049,7 @@ mod dm_tests {
                 channels: Vec::new(),
                 server_icon: None,
                 theme: None,
+                upload_max_bytes: 8 * 1024 * 1024,
             };
             state.apply(
                 Reply::DisplayNameChanged {
@@ -10158,6 +10167,7 @@ mod dm_tests {
                         expires_in_ms: None,
                         reply_to: None,
                         mentions: Vec::new(),
+                        attachments: Vec::new(),
                     }),
                 )]),
                 oldest: Some(1),
@@ -10183,6 +10193,7 @@ mod dm_tests {
                         expires_in_ms: None,
                         reply_to: None,
                         mentions: Vec::new(),
+                        attachments: Vec::new(),
                     }),
                 )]),
                 oldest: Some(1),
@@ -10205,6 +10216,7 @@ mod dm_tests {
                 channels: Vec::new(),
                 server_icon: None,
                 theme: None,
+                upload_max_bytes: 8 * 1024 * 1024,
             };
             state.apply(
                 Reply::DisplayNameChanged {
@@ -10350,6 +10362,7 @@ mod dm_tests {
                             body,
                             reply_to_id,
                             mentions,
+                            attachments: _,
                         },
                     ..
                 },
@@ -10466,6 +10479,7 @@ mod dm_tests {
                             send_id,
                             body,
                             reply_to_id,
+                            attachments: _,
                         },
                     ..
                 },
@@ -10724,6 +10738,7 @@ mod dm_tests {
                         expires_in_ms: None,
                         reply_to: None,
                         mentions: Vec::new(),
+                        attachments: Vec::new(),
                     }),
                 },
                 cx,
@@ -10763,6 +10778,7 @@ mod dm_tests {
                         expires_in_ms: None,
                         reply_to: None,
                         mentions: Vec::new(),
+                        attachments: Vec::new(),
                     },
                 },
                 cx,
@@ -10985,6 +11001,7 @@ mod dm_tests {
             expires_in_ms: None,
             reply_to: Some(preview.clone()),
             mentions: Vec::new(),
+            attachments: Vec::new(),
         });
         assert_eq!(visible.message.reply_to, Some(preview.clone()));
         let direct = DirectVisible::from(DirectMessage {
@@ -10996,6 +11013,7 @@ mod dm_tests {
             sent_at_unix_ms: Some(1_700_000_000_003),
             expires_in_ms: None,
             reply_to: Some(preview),
+            attachments: Vec::new(),
         });
         assert_eq!(
             direct.message.reply_to.as_ref().map(|reply| reply.id),
@@ -11011,6 +11029,7 @@ mod dm_tests {
             expires_in_ms: None,
             reply_to: None,
             mentions: Vec::new(),
+            attachments: Vec::new(),
         });
         assert!(expired.message.reply_to.is_none());
     }

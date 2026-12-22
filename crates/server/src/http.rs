@@ -1,4 +1,5 @@
 mod appearance;
+mod attachments;
 mod text;
 mod voice;
 
@@ -39,8 +40,24 @@ struct AppState {
     server_name: String,
     text: text::TextState,
     voice: Option<voice::VoiceState>,
+    attachments: AttachmentLimits,
     hash_slots: Arc<tokio::sync::Semaphore>,
     dummy_hash: String,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AttachmentLimits {
+    pub(crate) upload_max_bytes: u64,
+    pub(crate) storage_max_bytes: u64,
+}
+
+impl Default for AttachmentLimits {
+    fn default() -> Self {
+        Self {
+            upload_max_bytes: 8 * 1024 * 1024,
+            storage_max_bytes: 1024 * 1024 * 1024,
+        }
+    }
 }
 
 pub(crate) struct MediaSettings {
@@ -57,6 +74,7 @@ impl AppState {
             channels: contents.channels,
             server_icon: contents.server_icon,
             theme: contents.theme,
+            upload_max_bytes: self.attachments.upload_max_bytes,
         }
     }
 }
@@ -66,6 +84,7 @@ pub(crate) async fn serve(
     listen: &str,
     server_name: String,
     retention_days: Option<i32>,
+    attachment_limits: AttachmentLimits,
     media: anyhow::Result<MediaSettings>,
 ) -> anyhow::Result<()> {
     if let Some(days) = retention_days {
@@ -74,6 +93,10 @@ pub(crate) async fn serve(
             .await
             .context("Could not prune expired text at startup")?;
     }
+    store
+        .prune_expired_attachment_drafts()
+        .await
+        .context("Could not prune expired attachment drafts at startup")?;
     let updates = store
         .listen_text()
         .await
@@ -91,6 +114,7 @@ pub(crate) async fn serve(
         server_name,
         text: text::TextState::new(retention_days, presence),
         voice,
+        attachments: attachment_limits,
         hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         dummy_hash: hash_password("voice-dummy-password-for-timing")
             .map_err(|_| anyhow::anyhow!("Could not initialize password verifier"))?,
@@ -147,6 +171,23 @@ pub(crate) async fn serve(
                 .layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route("/v1/home", get(home))
+        .route(
+            "/v1/channels/{id}/attachments",
+            post(attachments::upload_channel).layer(DefaultBodyLimit::max(
+                usize::try_from(attachment_limits.upload_max_bytes)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(4096),
+            )),
+        )
+        .route(
+            "/v1/direct/{id}/attachments",
+            post(attachments::upload_direct).layer(DefaultBodyLimit::max(
+                usize::try_from(attachment_limits.upload_max_bytes)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(4096),
+            )),
+        )
+        .route("/v1/attachments/{id}", get(attachments::get_attachment))
         .route("/v1/text", get(text::upgrade))
         .route("/v1/voice", get(voice::upgrade))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "This endpoint does not exist.") })
@@ -163,11 +204,14 @@ pub(crate) async fn serve(
         .with_context(|| format!("Could not listen on {listen} (VOICE_LISTEN)"))?;
     eprintln!("Listening on {}", listener.local_addr()?);
     let forwarding = tokio::spawn(text::forward_live(Arc::clone(&state), updates));
-    let pruning = retention_days.map(|days| tokio::spawn(text::prune_periodically(state, days)));
+    let pruning =
+        retention_days.map(|days| tokio::spawn(text::prune_periodically(Arc::clone(&state), days)));
+    let attachment_cleanup = tokio::spawn(attachments::prune_periodically(Arc::clone(&state)));
     let result = axum::serve(listener, app)
         .await
         .context("HTTP server stopped");
     forwarding.abort();
+    attachment_cleanup.abort();
     if let Some(task) = pruning {
         task.abort();
     }
@@ -884,6 +928,7 @@ mod tests {
             server_name: "test".to_owned(),
             text: TextState::new(None, broadcast::channel(64).0),
             voice: None,
+            attachments: crate::http::AttachmentLimits::default(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             dummy_hash: hash_password("voice-dummy-password-for-timing")
                 .map(|_| String::new())

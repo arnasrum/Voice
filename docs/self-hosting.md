@@ -73,6 +73,8 @@ Rename, archive, and restore voice channels by UUID using the same commands as f
 
 The server keeps text messages indefinitely by default. To expire older messages in both active and archived channels, set `VOICE_TEXT_RETENTION_DAYS` to a whole number from 1 to 36,500 in `.env` and apply the change with `docker compose up -d`. Back up the database before enabling or shortening retention. Expiration removes message content; send IDs are retained so reconnecting clients cannot accidentally recreate expired messages.
 
+Attachment uploads are stored in PostgreSQL. Set `VOICE_UPLOAD_MAX_BYTES` (1024–67108864 bytes, default 8388608) for the per-file limit and `VOICE_STORAGE_MAX_BYTES` (0 disables new uploads; default 1073741824, up to 1099511627776) for total attachment storage, then recreate the server container. Pending upload drafts expire after one hour; attachment bytes follow message retention and are deleted with expired messages.
+
 From a machine that can reach PostgreSQL, use a `pg_dump` client at least as new as the database server. Configure a libpq connection service called `voice` with the same database and TLS settings. Store backups somewhere private; they contain membership data and messages.
 
 ```sh

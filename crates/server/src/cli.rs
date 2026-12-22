@@ -166,11 +166,13 @@ pub(crate) async fn run() -> Result<()> {
             let listen = setting("VOICE_LISTEN", "0.0.0.0:8080")?;
             let server_name = setting("VOICE_SERVER_NAME", "Voice")?;
             let retention_days = text_retention_days()?;
+            let attachment_limits = attachment_limits()?;
             http::serve(
                 store,
                 &listen,
                 server_name,
                 retention_days,
+                attachment_limits,
                 media_settings(),
             )
             .await
@@ -321,6 +323,47 @@ fn media_settings() -> Result<http::MediaSettings> {
     Ok(http::MediaSettings { listen, advertise })
 }
 
+const MIN_UPLOAD_MAX_BYTES: u64 = 1024;
+const MAX_UPLOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_UPLOAD_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const DEFAULT_STORAGE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_STORAGE_MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+
+fn attachment_limits() -> Result<http::AttachmentLimits> {
+    let upload = setting("VOICE_UPLOAD_MAX_BYTES", "")?;
+    let storage = setting("VOICE_STORAGE_MAX_BYTES", "")?;
+    parse_attachment_limits(&upload, &storage)
+}
+
+fn parse_attachment_limits(upload: &str, storage: &str) -> Result<http::AttachmentLimits> {
+    let upload_max_bytes = if upload.is_empty() {
+        DEFAULT_UPLOAD_MAX_BYTES
+    } else {
+        upload
+            .parse::<u64>()
+            .ok()
+            .filter(|value| (MIN_UPLOAD_MAX_BYTES..=MAX_UPLOAD_MAX_BYTES).contains(value))
+            .ok_or_else(|| {
+                anyhow!("VOICE_UPLOAD_MAX_BYTES must be between 1024 and 67108864 bytes.")
+            })?
+    };
+    let storage_max_bytes = if storage.is_empty() {
+        DEFAULT_STORAGE_MAX_BYTES
+    } else {
+        storage
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value <= MAX_STORAGE_MAX_BYTES)
+            .ok_or_else(|| {
+                anyhow!("VOICE_STORAGE_MAX_BYTES must be between 0 and 1099511627776 bytes.")
+            })?
+    };
+    Ok(http::AttachmentLimits {
+        upload_max_bytes,
+        storage_max_bytes,
+    })
+}
+
 fn text_retention_days() -> Result<Option<i32>> {
     let value = setting("VOICE_TEXT_RETENTION_DAYS", "")?;
     if value.is_empty() {
@@ -367,4 +410,30 @@ fn print_json(value: &impl Serialize) -> Result<()> {
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, value).context("Could not write JSON output")?;
     writeln!(stdout).context("Could not finish writing JSON output")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_limits_parse_defaults_boundaries_and_empty_values() {
+        let defaults = parse_attachment_limits("", "").unwrap();
+        assert_eq!(defaults.upload_max_bytes, 8 * 1024 * 1024);
+        assert_eq!(defaults.storage_max_bytes, 1024 * 1024 * 1024);
+
+        let bounds = parse_attachment_limits("1024", "0").unwrap();
+        assert_eq!(bounds.upload_max_bytes, 1024);
+        assert_eq!(bounds.storage_max_bytes, 0);
+
+        let maximum = parse_attachment_limits("67108864", "1099511627776").unwrap();
+        assert_eq!(maximum.upload_max_bytes, 67_108_864);
+        assert_eq!(maximum.storage_max_bytes, 1_099_511_627_776);
+
+        assert!(parse_attachment_limits("1023", "").is_err());
+        assert!(parse_attachment_limits("67108865", "").is_err());
+        assert!(parse_attachment_limits("1024.5", "").is_err());
+        assert!(parse_attachment_limits("1024", "1099511627777").is_err());
+        assert!(parse_attachment_limits("1024", "-1").is_err());
+    }
 }

@@ -39,6 +39,10 @@ impl TextState {
             presence,
         }
     }
+
+    pub(super) fn retention_days(&self) -> Option<i32> {
+        self.retention_days
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +342,7 @@ async fn handle_request(
             body,
             reply_to_id,
             mentions,
+            attachments,
         } => {
             let message = match state
                 .store
@@ -348,6 +353,7 @@ async fn handle_request(
                     body,
                     reply_to_id,
                     &mentions,
+                    &attachments,
                     retention,
                 )
                 .await
@@ -402,6 +408,7 @@ async fn handle_request(
             send_id,
             body,
             reply_to_id,
+            attachments,
         } => match state
             .store
             .send_direct(
@@ -410,6 +417,7 @@ async fn handle_request(
                 &send_id,
                 body,
                 reply_to_id,
+                &attachments,
                 retention,
             )
             .await
@@ -589,6 +597,7 @@ mod tests {
             server_name: "test".to_owned(),
             text: TextState::new(None, broadcast::channel(64).0),
             voice: None,
+            attachments: crate::http::AttachmentLimits::default(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             dummy_hash: hash_password("voice-dummy-password-for-timing")
                 .map(|_| String::new())
@@ -660,6 +669,7 @@ mod tests {
                 send_id: Uuid::new_v4().to_string(),
                 body: "hello".into(),
                 reply_to_id: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -742,6 +752,7 @@ mod tests {
                     send_id: Uuid::new_v4().to_string(),
                     body: "peek".into(),
                     reply_to_id: None,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -758,6 +769,7 @@ mod tests {
                     send_id: Uuid::new_v4().to_string(),
                     body: "peek".into(),
                     reply_to_id: None,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -788,6 +800,7 @@ mod tests {
                     send_id: Uuid::new_v4().to_string(),
                     body: "blocked".into(),
                     reply_to_id: None,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -814,6 +827,7 @@ mod tests {
             server_name: "test".to_owned(),
             text: TextState::new(None, broadcast::channel(64).0),
             voice: None,
+            attachments: crate::http::AttachmentLimits::default(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             dummy_hash: crate::http::hash_password("voice-dummy-password-for-timing")
                 .map(|_| String::new())
@@ -917,6 +931,7 @@ mod tests {
                 body: "hello".into(),
                 reply_to_id: None,
                 mentions: vec![b.to_string()],
+                attachments: Vec::new(),
             },
         )
         .await;
@@ -967,6 +982,7 @@ mod tests {
                 body: "reply".into(),
                 reply_to_id: Some(original.id),
                 mentions: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await;
@@ -1006,6 +1022,7 @@ mod tests {
                 body: "followup".into(),
                 reply_to_id: None,
                 mentions: Vec::new(),
+                attachments: Vec::new(),
             },
         )
         .await;
