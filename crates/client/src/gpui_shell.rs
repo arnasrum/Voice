@@ -24,15 +24,17 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 use voice_protocol::{
-    Channel, ChannelKind, ChannelSummary, DirectConversation, DirectMessage, Home, JoinRequest,
-    Membership, ReplyPreview, ResetPasswordRequest, ServerTheme, SignInRequest, TextEvent,
-    TextMessage, TextRequest, UpgradeRequest, VoiceParticipant,
+    Attachment, AttachmentDraft, AttachmentKind, Channel, ChannelKind, ChannelSummary,
+    DirectConversation, DirectMessage, Home, JoinRequest, Membership, ReplyPreview,
+    ResetPasswordRequest, ServerTheme, SignInRequest, TextEvent, TextMessage, TextRequest,
+    UpgradeRequest, VoiceParticipant,
 };
 
 use crate::{
-    api::{ApiError, ORIGIN_ERROR, Origin},
+    api::{ApiError, AttachmentError, ORIGIN_ERROR, Origin, UploadTarget},
     audio::{self, AudioSettings, DeviceChoice, DeviceLists, LocalPlayback, MicTest, SampleState},
     call::{VoiceBar, VoiceChannel},
+    media,
     profile::{Profile, ProfileError},
     text, voice,
     worker::{
@@ -538,7 +540,49 @@ enum Expected {
     },
 }
 
+const MAX_MESSAGE_ATTACHMENTS: usize = 4;
+const MAX_ATTACHMENT_FETCHES: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StagedAttachment {
+    id: String,
+    name: String,
+    content_type: String,
+    bytes: Vec<u8>,
+}
+
+struct PendingAttachment {
+    id: String,
+    name: String,
+    content_type: String,
+    bytes: Vec<u8>,
+    uploading: bool,
+    uploaded: Option<AttachmentDraft>,
+    failed: Option<String>,
+}
+
+impl PendingAttachment {
+    fn from_staged(staged: StagedAttachment) -> Self {
+        Self {
+            id: staged.id,
+            name: staged.name,
+            content_type: staged.content_type,
+            bytes: staged.bytes,
+            uploading: false,
+            uploaded: None,
+            failed: None,
+        }
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.uploaded
+            .as_ref()
+            .map_or(self.bytes.len() as u64, |draft| draft.size_bytes)
+    }
+}
+
 enum SendStatus {
+    Uploading,
     Pending(Instant),
     Unconfirmed,
     Failed(String),
@@ -550,6 +594,7 @@ struct PendingSend {
     body: String,
     reply_to_id: Option<i64>,
     mentions: Vec<String>,
+    attachments: Vec<PendingAttachment>,
     status: SendStatus,
 }
 
@@ -558,7 +603,19 @@ struct DirectPending {
     conversation_id: String,
     body: String,
     reply_to_id: Option<i64>,
+    attachments: Vec<PendingAttachment>,
     status: SendStatus,
+}
+
+struct ActiveAudio {
+    key: String,
+    paused: bool,
+    control: Box<dyn media::AudioControl>,
+}
+
+struct VideoPlayback {
+    temp: media::TempVideoFile,
+    launch: media::OpenVideo,
 }
 
 const MAX_MENTIONS: usize = 16;
@@ -583,7 +640,21 @@ enum ChannelMarker {
 }
 
 #[derive(Clone)]
+struct AttachmentRow {
+    attachment: Attachment,
+    image: Option<Arc<Image>>,
+    image_failed: bool,
+    audio_busy: bool,
+    audio_playing: bool,
+    audio_paused: bool,
+    video_busy: bool,
+    video_ready: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
 struct MessageRowSnapshot {
+    origin: Origin,
     id: i64,
     author_id: String,
     author_name: String,
@@ -592,6 +663,7 @@ struct MessageRowSnapshot {
     is_you: bool,
     avatar: Option<Arc<Image>>,
     reply_to: Option<ReplyPreview>,
+    attachments: Vec<AttachmentRow>,
 }
 
 fn reply_excerpt(body: &str) -> String {
@@ -763,6 +835,41 @@ impl Default for ChatData {
     }
 }
 
+fn attachment_media_key(origin: &Origin, id: &str) -> String {
+    format!("{}|{id}", origin.as_str())
+}
+
+fn attachment_display_name(raw: &str) -> String {
+    let name = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(200)
+        .collect::<String>();
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        "attachment".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn direct_list_preview(last: Option<&DirectMessage>) -> String {
+    let Some(message) = last else {
+        return "No messages yet".to_owned();
+    };
+    if message.body.trim().is_empty() && !message.attachments.is_empty() {
+        match message.attachments.len() {
+            1 => "1 attachment".to_owned(),
+            count => format!("{count} attachments"),
+        }
+    } else {
+        message.body.clone()
+    }
+}
+
 const MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Read a picked image on a background executor with the same 2 MiB cap
@@ -827,6 +934,7 @@ struct ShellServer {
     membership: Option<Membership>,
     self_id: String,
     generation: u64,
+    upload_max_bytes: u64,
     signed_out: bool,
     removed: Option<bool>,
     unavailable: Option<String>,
@@ -983,6 +1091,20 @@ struct ShellState {
     pending_reply: Option<PendingReply>,
     pending_mentions: Vec<MentionChip>,
     mention_picker_open: bool,
+    staged_attachments: Vec<StagedAttachment>,
+    attachment_error: Option<String>,
+    attachment_picking: bool,
+    attachment_pick_serial: u64,
+    media_images: HashMap<String, Arc<Image>>,
+    media_image_failed: HashSet<String>,
+    media_audio_bytes: HashMap<String, Vec<u8>>,
+    media_pending: HashSet<String>,
+    media_errors: HashMap<String, String>,
+    audio_playback: Option<ActiveAudio>,
+    audio_requested: Option<String>,
+    video_playbacks: HashMap<String, VideoPlayback>,
+    audio_starter: fn(Vec<u8>) -> Result<Box<dyn media::AudioControl>, String>,
+    video_opener: fn(&std::path::Path) -> Result<media::OpenVideo, String>,
     highlight_message: Option<i64>,
     dm_filter: Option<Origin>,
     dm_view: bool,
@@ -1152,6 +1274,20 @@ impl ShellState {
             pending_reply: None,
             pending_mentions: Vec::new(),
             mention_picker_open: false,
+            staged_attachments: Vec::new(),
+            attachment_error: None,
+            attachment_picking: false,
+            attachment_pick_serial: 0,
+            media_images: HashMap::new(),
+            media_image_failed: HashSet::new(),
+            media_audio_bytes: HashMap::new(),
+            media_pending: HashSet::new(),
+            media_errors: HashMap::new(),
+            audio_playback: None,
+            audio_requested: None,
+            video_playbacks: HashMap::new(),
+            audio_starter: media::start_inline_audio,
+            video_opener: media::open_video_file,
             highlight_message: None,
             dm_filter: None,
             dm_view: open_dms,
@@ -1260,10 +1396,527 @@ impl ShellState {
         }
     }
 
+    fn current_attachment_target(&self) -> Option<(usize, Origin, UploadTarget)> {
+        let index = self.selected?;
+        let server = self.servers.get(index)?;
+        if server.signed_out
+            || server.removed.is_some()
+            || server.unavailable.is_some()
+            || server.membership.is_none()
+        {
+            return None;
+        }
+        if let Some(open) = server.chat.direct.open.as_ref() {
+            if !self.direct_available(index) {
+                return None;
+            }
+            return Some((
+                index,
+                server.origin.clone(),
+                UploadTarget::Direct(open.conversation_id.clone()),
+            ));
+        }
+        let channel_id = server.chat.conversation.as_ref()?.channel_id.clone();
+        if server
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .is_none_or(|channel| channel.archived)
+        {
+            return None;
+        }
+        Some((
+            index,
+            server.origin.clone(),
+            UploadTarget::Channel(channel_id),
+        ))
+    }
+
+    fn stage_attachment(&mut self, name: String, bytes: Vec<u8>) -> bool {
+        let Some((index, _, _)) = self.current_attachment_target() else {
+            let message = if self
+                .selected
+                .and_then(|index| self.servers.get(index))
+                .is_some_and(|server| {
+                    server.chat.direct.open.is_none() && server.selected_channel_archived()
+                }) {
+                "Archived channels are read-only."
+            } else {
+                "Attachments are unavailable here."
+            };
+            self.attachment_error = Some(message.to_owned());
+            return false;
+        };
+        if self.staged_attachments.len() >= MAX_MESSAGE_ATTACHMENTS {
+            self.attachment_error = Some("Attach at most four files per message.".to_owned());
+            return false;
+        }
+        if bytes.is_empty() {
+            self.attachment_error = Some("The selected file is empty.".to_owned());
+            return false;
+        }
+        let limit = self.servers[index].upload_max_bytes;
+        if bytes.len() as u64 > limit {
+            self.attachment_error = Some(format!(
+                "That file is too large ({} limit).",
+                media::format_size(limit)
+            ));
+            return false;
+        }
+        let name = attachment_display_name(&name);
+        let content_type = media::attachment_content_type(&name, &bytes).to_owned();
+        self.staged_attachments.push(StagedAttachment {
+            id: Uuid::new_v4().to_string(),
+            name,
+            content_type,
+            bytes,
+        });
+        self.attachment_error = None;
+        true
+    }
+
+    fn remove_staged_attachment(&mut self, id: &str) {
+        self.staged_attachments.retain(|staged| staged.id != id);
+        if self.staged_attachments.is_empty() {
+            self.attachment_error = None;
+        }
+    }
+
+    fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        if self.attachment_picking {
+            return;
+        }
+        let Some((index, origin, target)) = self.current_attachment_target() else {
+            self.attachment_error = Some("Attachments are unavailable here.".to_owned());
+            cx.notify();
+            return;
+        };
+        if self.staged_attachments.len() >= MAX_MESSAGE_ATTACHMENTS {
+            self.attachment_error = Some("Attach at most four files per message.".to_owned());
+            cx.notify();
+            return;
+        }
+        let capacity = MAX_MESSAGE_ATTACHMENTS - self.staged_attachments.len();
+        let max_bytes = self.servers[index].upload_max_bytes;
+        let serial = self.attachment_pick_serial;
+        self.attachment_picking = true;
+        self.attachment_error = None;
+        cx.notify();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let selected = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                _ => Vec::new(),
+            };
+            if selected.is_empty() {
+                let _ = this.update(cx, |state, cx| {
+                    if state.attachment_pick_serial == serial {
+                        state.attachment_picking = false;
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            let too_many = selected.len() > capacity;
+            let paths: Vec<PathBuf> = selected.into_iter().take(capacity).collect();
+            let outcomes = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let name = media::attachment_file_name(&path);
+                            media::read_attachment_file(&path, max_bytes).map(|bytes| (name, bytes))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.attachment_pick_serial != serial {
+                    return;
+                }
+                state.attachment_picking = false;
+                if state.current_attachment_target().is_none_or(
+                    |(_, current_origin, current_target)| {
+                        current_origin != origin || current_target != target
+                    },
+                ) {
+                    state.attachment_error = Some("Attachments are unavailable here.".to_owned());
+                    cx.notify();
+                    return;
+                }
+                for outcome in outcomes {
+                    match outcome {
+                        Ok((name, bytes)) => {
+                            if !state.stage_attachment(name, bytes) {
+                                break;
+                            }
+                        }
+                        Err(message) => {
+                            state.attachment_error = Some(message);
+                            break;
+                        }
+                    }
+                }
+                if too_many && state.attachment_error.is_none() {
+                    state.attachment_error =
+                        Some("Attach at most four files per message.".to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn attachment_is_live(&self, origin: &Origin, id: &str) -> bool {
+        self.live_attachment_keys()
+            .contains(&attachment_media_key(origin, id))
+    }
+
+    fn live_attachment_keys(&self) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        let Some(server) = self.selected.and_then(|index| self.servers.get(index)) else {
+            return keys;
+        };
+        let mut collect = |attachments: &[Attachment]| {
+            for attachment in attachments {
+                keys.insert(attachment_media_key(&server.origin, &attachment.id));
+            }
+        };
+        if self.dm_view {
+            if let Some(open) = &server.chat.direct.open {
+                for visible in open.messages.values() {
+                    collect(&visible.message.attachments);
+                }
+            }
+        } else {
+            if let Some(conversation) = &server.chat.conversation {
+                for visible in conversation.messages.values() {
+                    collect(&visible.message.attachments);
+                }
+            }
+            if let Some(open) = &server.chat.direct.open {
+                for visible in open.messages.values() {
+                    collect(&visible.message.attachments);
+                }
+            }
+        }
+        keys
+    }
+
+    fn live_attachment(&self, origin: &Origin, id: &str) -> Option<Attachment> {
+        for server in &self.servers {
+            if &server.origin != origin {
+                continue;
+            }
+            if let Some(conversation) = &server.chat.conversation {
+                for visible in conversation.messages.values() {
+                    if let Some(attachment) = visible
+                        .message
+                        .attachments
+                        .iter()
+                        .find(|attachment| attachment.id == id)
+                    {
+                        return Some(attachment.clone());
+                    }
+                }
+            }
+            if let Some(open) = &server.chat.direct.open {
+                for visible in open.messages.values() {
+                    if let Some(attachment) = visible
+                        .message
+                        .attachments
+                        .iter()
+                        .find(|attachment| attachment.id == id)
+                    {
+                        return Some(attachment.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn prune_media_state(&mut self) {
+        let live = self.live_attachment_keys();
+        self.media_images.retain(|key, _| live.contains(key));
+        self.media_image_failed.retain(|key| live.contains(key));
+        self.media_audio_bytes.retain(|key, _| live.contains(key));
+        self.media_pending.retain(|key| live.contains(key));
+        self.media_errors.retain(|key, _| live.contains(key));
+        if self
+            .audio_playback
+            .as_ref()
+            .is_some_and(|active| !live.contains(&active.key))
+        {
+            if let Some(active) = self.audio_playback.as_ref() {
+                active.control.stop();
+            }
+            self.audio_playback = None;
+        }
+        if self
+            .audio_requested
+            .as_ref()
+            .is_some_and(|key| !live.contains(key))
+        {
+            self.audio_requested = None;
+        }
+        self.video_playbacks.retain(|key, _| live.contains(key));
+    }
+
+    fn attachment_rows(&self, origin: &Origin, attachments: &[Attachment]) -> Vec<AttachmentRow> {
+        attachments
+            .iter()
+            .map(|attachment| {
+                let key = attachment_media_key(origin, &attachment.id);
+                let (audio_playing, audio_paused) = match &self.audio_playback {
+                    Some(active) if active.key == key => (true, active.paused),
+                    _ => (false, false),
+                };
+                let busy = self.media_pending.contains(&key);
+                AttachmentRow {
+                    attachment: attachment.clone(),
+                    image: self.media_images.get(&key).cloned(),
+                    image_failed: self.media_image_failed.contains(&key),
+                    audio_busy: busy && attachment.kind == AttachmentKind::Audio,
+                    audio_playing,
+                    audio_paused,
+                    video_busy: busy && attachment.kind == AttachmentKind::Video,
+                    video_ready: self.video_playbacks.contains_key(&key),
+                    error: self.media_errors.get(&key).cloned(),
+                }
+            })
+            .collect()
+    }
+
+    fn ensure_attachment_images(&mut self) {
+        let mut candidates: Vec<(Origin, Attachment)> = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(server) = self.selected.and_then(|index| self.servers.get(index)) {
+            let mut collect = |attachment: &Attachment| {
+                if attachment.kind == AttachmentKind::Image {
+                    let key = attachment_media_key(&server.origin, &attachment.id);
+                    if seen.insert(key) {
+                        candidates.push((server.origin.clone(), attachment.clone()));
+                    }
+                }
+            };
+            if self.dm_view {
+                if let Some(open) = &server.chat.direct.open {
+                    for visible in open.messages.values() {
+                        for attachment in &visible.message.attachments {
+                            collect(attachment);
+                        }
+                    }
+                }
+            } else {
+                if let Some(conversation) = &server.chat.conversation {
+                    for visible in conversation.messages.values() {
+                        for attachment in &visible.message.attachments {
+                            collect(attachment);
+                        }
+                    }
+                }
+                if let Some(open) = &server.chat.direct.open {
+                    for visible in open.messages.values() {
+                        for attachment in &visible.message.attachments {
+                            collect(attachment);
+                        }
+                    }
+                }
+            }
+        }
+        for (origin, attachment) in candidates {
+            let key = attachment_media_key(&origin, &attachment.id);
+            if self.media_images.contains_key(&key)
+                || self.media_image_failed.contains(&key)
+                || self.media_pending.contains(&key)
+            {
+                continue;
+            }
+            if self.media_pending.len() >= MAX_ATTACHMENT_FETCHES {
+                break;
+            }
+            if origin.asset_endpoint(&attachment.url).is_none() {
+                self.media_image_failed.insert(key);
+                continue;
+            }
+            self.media_pending.insert(key.clone());
+            if self
+                .commands
+                .send(Command::FetchAttachment {
+                    origin,
+                    attachment_id: attachment.id,
+                    kind: AttachmentKind::Image,
+                    url: attachment.url,
+                })
+                .is_err()
+            {
+                self.media_pending.remove(&key);
+                self.media_image_failed.insert(key);
+            }
+        }
+    }
+
+    fn start_audio_playback(&mut self, key: &str) {
+        let Some(bytes) = self.media_audio_bytes.get(key).cloned() else {
+            return;
+        };
+        match (self.audio_starter)(bytes) {
+            Ok(control) => {
+                self.audio_playback = Some(ActiveAudio {
+                    key: key.to_owned(),
+                    paused: false,
+                    control,
+                });
+                self.media_errors.remove(key);
+            }
+            Err(message) => {
+                self.audio_playback = None;
+                self.media_errors.insert(key.to_owned(), message);
+            }
+        }
+    }
+
+    fn toggle_attachment_audio(
+        &mut self,
+        origin: Origin,
+        attachment: Attachment,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.attachment_is_live(&origin, &attachment.id) {
+            return;
+        }
+        let key = attachment_media_key(&origin, &attachment.id);
+        if self
+            .audio_playback
+            .as_ref()
+            .is_some_and(|active| active.key == key && active.control.finished())
+        {
+            self.audio_playback = None;
+        }
+        if let Some(active) = self.audio_playback.as_mut() {
+            if active.key == key {
+                if active.paused {
+                    active.control.resume();
+                    active.paused = false;
+                } else {
+                    active.control.pause();
+                    active.paused = true;
+                }
+                cx.notify();
+                return;
+            }
+            active.control.stop();
+            self.audio_playback = None;
+            self.audio_requested = None;
+        }
+        self.audio_requested = None;
+        if self.media_audio_bytes.contains_key(&key) {
+            self.media_errors.remove(&key);
+            self.start_audio_playback(&key);
+            cx.notify();
+            return;
+        }
+        if self.media_pending.contains(&key) {
+            self.audio_requested = Some(key);
+            cx.notify();
+            return;
+        }
+        if origin.asset_endpoint(&attachment.url).is_none() {
+            self.media_errors
+                .insert(key, "That audio URL is not on this server.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.media_errors.remove(&key);
+        self.audio_requested = Some(key.clone());
+        self.media_pending.insert(key.clone());
+        if self
+            .commands
+            .send(Command::FetchAttachment {
+                origin,
+                attachment_id: attachment.id,
+                kind: AttachmentKind::Audio,
+                url: attachment.url,
+            })
+            .is_err()
+        {
+            self.media_pending.remove(&key);
+            self.audio_requested = None;
+            self.media_errors
+                .insert(key, "The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn play_attachment_video(
+        &mut self,
+        origin: Origin,
+        attachment: Attachment,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.attachment_is_live(&origin, &attachment.id) {
+            return;
+        }
+        let key = attachment_media_key(&origin, &attachment.id);
+        if let Some(playback) = self.video_playbacks.get(&key) {
+            let path = playback.temp.path().to_path_buf();
+            match (self.video_opener)(&path) {
+                Ok(launch) => {
+                    if let Some(playback) = self.video_playbacks.get_mut(&key) {
+                        playback.launch = launch;
+                    }
+                    self.media_errors.remove(&key);
+                }
+                Err(message) => {
+                    self.media_errors.insert(key, message);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if self.media_pending.contains(&key) {
+            return;
+        }
+        if origin.asset_endpoint(&attachment.url).is_none() {
+            self.media_errors
+                .insert(key, "That video URL is not on this server.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.media_errors.remove(&key);
+        self.media_pending.insert(key.clone());
+        if self
+            .commands
+            .send(Command::FetchAttachment {
+                origin,
+                attachment_id: attachment.id,
+                kind: AttachmentKind::Video,
+                url: attachment.url,
+            })
+            .is_err()
+        {
+            self.media_pending.remove(&key);
+            self.media_errors
+                .insert(key, "The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
     fn clear_composer_context(&mut self) {
         self.pending_reply = None;
         self.pending_mentions.clear();
         self.mention_picker_open = false;
+        self.staged_attachments.clear();
+        self.attachment_error = None;
+        self.attachment_picking = false;
+        self.attachment_pick_serial = self.attachment_pick_serial.wrapping_add(1);
         self.highlight_message = None;
     }
 
@@ -1529,6 +2182,7 @@ impl ShellState {
         self.servers[index].chat.direct.open = Some(DirectChat::new(conversation_id.clone()));
         self.dm_picker_open = false;
         self.servers[index].chat.direct.warning = None;
+        self.prune_media_state();
         if self.selected == Some(index)
             && let Some(last) = conversation.last_message.as_ref()
             && last.author_id != self_id
@@ -1559,6 +2213,7 @@ impl ShellState {
         self.show_join = false;
         self.show_settings = false;
         self.stop_device_tests();
+        self.prune_media_state();
         cx.notify();
     }
 
@@ -1588,6 +2243,7 @@ impl ShellState {
             server.chat.direct.opening = None;
             server.chat.direct.warning = None;
         }
+        self.prune_media_state();
         if let Some(index) = self.selected {
             let origin = self.servers[index].origin.clone();
             let channel = self.servers[index]
@@ -1677,42 +2333,22 @@ impl ShellState {
     }
 
     fn retry_direct_pending(&mut self, index: usize, send_id: &str) {
-        let Conn::Online(epoch) = self.servers[index].chat.connection else {
+        let all_uploaded = self.servers[index]
+            .chat
+            .direct
+            .pending
+            .iter()
+            .find(|item| item.id == send_id)
+            .is_some_and(|item| {
+                item.attachments
+                    .iter()
+                    .all(|attachment| attachment.uploaded.is_some())
+            });
+        if !all_uploaded {
+            self.spawn_pending_uploads(index, send_id, true);
             return;
-        };
-        let origin = self.servers[index].origin.clone();
-        let generation = self.servers[index].generation;
-        let (conversation_id, body, reply_to_id) = {
-            let Some(item) = self.servers[index]
-                .chat
-                .direct
-                .pending
-                .iter_mut()
-                .find(|item| item.id == send_id)
-            else {
-                return;
-            };
-            item.status = SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT);
-            (
-                item.conversation_id.clone(),
-                item.body.clone(),
-                item.reply_to_id,
-            )
-        };
-        let _ = self.commands.send(Command::Text(
-            origin,
-            generation,
-            text::Command::Request {
-                epoch,
-                request: TextRequest::DirectSend {
-                    conversation_id,
-                    send_id: send_id.to_owned(),
-                    body,
-                    reply_to_id,
-                    attachments: Vec::new(),
-                },
-            },
-        ));
+        }
+        self.dispatch_pending(index, send_id, true);
     }
 
     fn clear_server_channel_selection(&mut self, index: usize) {
@@ -1791,7 +2427,13 @@ impl ShellState {
             .chat
             .pending
             .iter()
-            .filter(|item| !matches!(item.status, SendStatus::Pending(_)))
+            .filter(|item| {
+                !matches!(item.status, SendStatus::Pending(_) | SendStatus::Uploading)
+                    && item
+                        .attachments
+                        .iter()
+                        .all(|attachment| attachment.uploaded.is_some())
+            })
             .map(|item| item.id.clone())
             .chain(
                 server
@@ -1799,7 +2441,13 @@ impl ShellState {
                     .direct
                     .pending
                     .iter()
-                    .filter(|item| !matches!(item.status, SendStatus::Pending(_)))
+                    .filter(|item| {
+                        !matches!(item.status, SendStatus::Pending(_) | SendStatus::Uploading)
+                            && item
+                                .attachments
+                                .iter()
+                                .all(|attachment| attachment.uploaded.is_some())
+                    })
                     .map(|item| item.id.clone()),
             )
             .collect();
@@ -1856,6 +2504,7 @@ impl ShellState {
                 self.clear_composer_context();
             }
             self.servers[index].chat.conversation = None;
+            self.prune_media_state();
             return true;
         };
         if self.selected == Some(index) && self.servers[index].chat.direct.open.is_none() {
@@ -1874,6 +2523,7 @@ impl ShellState {
             channel_id,
             ..Conversation::default()
         });
+        self.prune_media_state();
         if self.selected == Some(index) && self.servers[index].chat.direct.open.is_none() {
             self.composer.update(cx, |input, cx| {
                 input.set_content(draft, format!("Message #{name}"), cx)
@@ -1937,6 +2587,7 @@ impl ShellState {
             channel_id: channel_id.clone(),
             ..Conversation::default()
         });
+        self.prune_media_state();
         self.servers[index].chat.warning = None;
         self.servers[index].chat.notice = None;
         self.composer.update(cx, |input, cx| {
@@ -2037,7 +2688,432 @@ impl ShellState {
         if self.show_settings {
             self.sync_theme_form(cx);
         }
+        self.prune_media_state();
         cx.notify();
+    }
+
+    fn spawn_pending_uploads(&mut self, index: usize, send_id: &str, direct: bool) {
+        let origin = self.servers[index].origin.clone();
+        let mut requests: Vec<(String, String, String, Vec<u8>)> = Vec::new();
+        let mut ready = false;
+        let target: UploadTarget;
+        if direct {
+            let Some(item) = self.servers[index]
+                .chat
+                .direct
+                .pending
+                .iter_mut()
+                .find(|item| item.id == send_id)
+            else {
+                return;
+            };
+            target = UploadTarget::Direct(item.conversation_id.clone());
+            if item.attachments.is_empty()
+                || item
+                    .attachments
+                    .iter()
+                    .all(|attachment| attachment.uploaded.is_some())
+            {
+                ready = true;
+            } else {
+                item.status = SendStatus::Uploading;
+                for attachment in &mut item.attachments {
+                    if attachment.uploaded.is_none() && !attachment.uploading {
+                        attachment.uploading = true;
+                        attachment.failed = None;
+                        requests.push((
+                            attachment.id.clone(),
+                            attachment.name.clone(),
+                            attachment.content_type.clone(),
+                            attachment.bytes.clone(),
+                        ));
+                    }
+                }
+            }
+        } else {
+            let Some(item) = self.servers[index]
+                .chat
+                .pending
+                .iter_mut()
+                .find(|item| item.id == send_id)
+            else {
+                return;
+            };
+            target = UploadTarget::Channel(item.channel_id.clone());
+            if item.attachments.is_empty()
+                || item
+                    .attachments
+                    .iter()
+                    .all(|attachment| attachment.uploaded.is_some())
+            {
+                ready = true;
+            } else {
+                item.status = SendStatus::Uploading;
+                for attachment in &mut item.attachments {
+                    if attachment.uploaded.is_none() && !attachment.uploading {
+                        attachment.uploading = true;
+                        attachment.failed = None;
+                        requests.push((
+                            attachment.id.clone(),
+                            attachment.name.clone(),
+                            attachment.content_type.clone(),
+                            attachment.bytes.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        if ready {
+            self.dispatch_pending(index, send_id, direct);
+            return;
+        }
+        for (client_id, name, content_type, bytes) in requests {
+            if self
+                .commands
+                .send(Command::UploadAttachment {
+                    origin: origin.clone(),
+                    client_id: client_id.clone(),
+                    target: target.clone(),
+                    name,
+                    content_type,
+                    bytes,
+                })
+                .is_err()
+            {
+                if let Some((attachments, status)) =
+                    self.pending_attachments_mut(index, send_id, direct)
+                {
+                    if let Some(attachment) =
+                        attachments.iter_mut().find(|item| item.id == client_id)
+                    {
+                        attachment.uploading = false;
+                        attachment.failed = Some("The background worker stopped.".to_owned());
+                    }
+                    *status = SendStatus::Failed("The background worker stopped.".to_owned());
+                }
+                return;
+            }
+        }
+    }
+
+    fn pending_attachments_mut(
+        &mut self,
+        index: usize,
+        send_id: &str,
+        direct: bool,
+    ) -> Option<(&mut Vec<PendingAttachment>, &mut SendStatus)> {
+        if direct {
+            let item = self.servers[index]
+                .chat
+                .direct
+                .pending
+                .iter_mut()
+                .find(|item| item.id == send_id)?;
+            Some((&mut item.attachments, &mut item.status))
+        } else {
+            let item = self.servers[index]
+                .chat
+                .pending
+                .iter_mut()
+                .find(|item| item.id == send_id)?;
+            Some((&mut item.attachments, &mut item.status))
+        }
+    }
+
+    fn dispatch_pending(&mut self, index: usize, send_id: &str, direct: bool) {
+        let Conn::Online(epoch) = self.servers[index].chat.connection else {
+            if let Some((_, status)) = self.pending_attachments_mut(index, send_id, direct) {
+                *status = SendStatus::Unconfirmed;
+            }
+            return;
+        };
+        let origin = self.servers[index].origin.clone();
+        let generation = self.servers[index].generation;
+        let request = if direct {
+            let Some(item) = self.servers[index]
+                .chat
+                .direct
+                .pending
+                .iter_mut()
+                .find(|item| item.id == send_id)
+            else {
+                return;
+            };
+            if !item
+                .attachments
+                .iter()
+                .all(|attachment| attachment.uploaded.is_some())
+            {
+                return;
+            }
+            item.status = SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT);
+            TextRequest::DirectSend {
+                conversation_id: item.conversation_id.clone(),
+                send_id: item.id.clone(),
+                body: item.body.clone(),
+                reply_to_id: item.reply_to_id,
+                attachments: item
+                    .attachments
+                    .iter()
+                    .filter_map(|attachment| {
+                        attachment.uploaded.as_ref().map(|draft| draft.id.clone())
+                    })
+                    .collect(),
+            }
+        } else {
+            let Some(item) = self.servers[index]
+                .chat
+                .pending
+                .iter_mut()
+                .find(|item| item.id == send_id)
+            else {
+                return;
+            };
+            if !item
+                .attachments
+                .iter()
+                .all(|attachment| attachment.uploaded.is_some())
+            {
+                return;
+            }
+            item.status = SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT);
+            TextRequest::Send {
+                channel_id: item.channel_id.clone(),
+                send_id: item.id.clone(),
+                body: item.body.clone(),
+                reply_to_id: item.reply_to_id,
+                mentions: item.mentions.clone(),
+                attachments: item
+                    .attachments
+                    .iter()
+                    .filter_map(|attachment| {
+                        attachment.uploaded.as_ref().map(|draft| draft.id.clone())
+                    })
+                    .collect(),
+            }
+        };
+        if self
+            .commands
+            .send(Command::Text(
+                origin,
+                generation,
+                text::Command::Request { epoch, request },
+            ))
+            .is_err()
+        {
+            if let Some((_, status)) = self.pending_attachments_mut(index, send_id, direct) {
+                *status = SendStatus::Failed("The background worker stopped.".to_owned());
+            }
+        }
+    }
+
+    fn apply_attachment_uploaded(
+        &mut self,
+        index: usize,
+        client_id: &str,
+        result: Result<AttachmentDraft, AttachmentError>,
+        cx: &mut Context<Self>,
+    ) {
+        let update = |attachments: &mut [PendingAttachment], status: &mut SendStatus| -> bool {
+            let Some(attachment) = attachments.iter_mut().find(|item| item.id == client_id) else {
+                return false;
+            };
+            attachment.uploading = false;
+            match result {
+                Ok(draft) => {
+                    attachment.uploaded = Some(draft);
+                    attachment.bytes.clear();
+                    attachment.failed = None;
+                }
+                Err(error) => {
+                    let message = error.message().to_owned();
+                    attachment.failed = Some(message.clone());
+                    *status = SendStatus::Failed(message);
+                    return false;
+                }
+            }
+            attachments
+                .iter()
+                .all(|attachment| attachment.uploaded.is_some())
+        };
+        let channel_pos = self.servers[index].chat.pending.iter().position(|item| {
+            item.attachments
+                .iter()
+                .any(|attachment| attachment.id == client_id)
+        });
+        if let Some(position) = channel_pos {
+            let (send_id, ready) = {
+                let item = &mut self.servers[index].chat.pending[position];
+                let ready = update(&mut item.attachments, &mut item.status);
+                (item.id.clone(), ready)
+            };
+            if ready {
+                self.dispatch_pending(index, &send_id, false);
+            }
+            cx.notify();
+            return;
+        }
+        let direct_pos = self.servers[index]
+            .chat
+            .direct
+            .pending
+            .iter()
+            .position(|item| {
+                item.attachments
+                    .iter()
+                    .any(|attachment| attachment.id == client_id)
+            });
+        if let Some(position) = direct_pos {
+            let (send_id, ready) = {
+                let item = &mut self.servers[index].chat.direct.pending[position];
+                let ready = update(&mut item.attachments, &mut item.status);
+                (item.id.clone(), ready)
+            };
+            if ready {
+                self.dispatch_pending(index, &send_id, true);
+            }
+            cx.notify();
+        }
+    }
+
+    fn apply_attachment_fetched(
+        &mut self,
+        origin: Origin,
+        attachment_id: String,
+        kind: AttachmentKind,
+        result: Result<Vec<u8>, AttachmentError>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = attachment_media_key(&origin, &attachment_id);
+        if !self.attachment_is_live(&origin, &attachment_id) {
+            self.media_pending.remove(&key);
+            if self.audio_requested.as_deref() == Some(key.as_str()) {
+                self.audio_requested = None;
+            }
+            return;
+        }
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.media_pending.remove(&key);
+                let message = error.message().to_owned();
+                match kind {
+                    AttachmentKind::Image => {
+                        self.media_image_failed.insert(key);
+                    }
+                    AttachmentKind::Audio => {
+                        if self.audio_requested.as_deref() == Some(key.as_str()) {
+                            self.audio_requested = None;
+                        }
+                        self.media_errors.insert(key, message);
+                    }
+                    AttachmentKind::Video => {
+                        self.media_errors.insert(key, message);
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        };
+        match kind {
+            AttachmentKind::Image => {
+                let task_origin = origin;
+                let task_id = attachment_id;
+                let task_key = key;
+                cx.spawn(async move |this, cx| {
+                    let decoded = cx
+                        .background_executor()
+                        .spawn(async move { media::decode_attachment_image(&bytes) })
+                        .await;
+                    let _ = this.update(cx, |state, cx| {
+                        state.media_pending.remove(&task_key);
+                        if !state.attachment_is_live(&task_origin, &task_id) {
+                            return;
+                        }
+                        match decoded {
+                            Ok(image) => {
+                                state.media_images.insert(task_key.clone(), image);
+                                state.media_errors.remove(&task_key);
+                            }
+                            Err(_) => {
+                                state.media_image_failed.insert(task_key.clone());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            AttachmentKind::Audio => {
+                self.media_pending.remove(&key);
+                self.media_audio_bytes.insert(key.clone(), bytes);
+                self.media_errors.remove(&key);
+                if self.audio_requested.as_deref() == Some(key.as_str()) {
+                    self.audio_requested = None;
+                    if let Some(active) = self.audio_playback.as_ref() {
+                        if active.key != key {
+                            active.control.stop();
+                        }
+                    }
+                    if self
+                        .audio_playback
+                        .as_ref()
+                        .is_some_and(|active| active.key != key)
+                    {
+                        self.audio_playback = None;
+                    }
+                    self.start_audio_playback(&key);
+                }
+                cx.notify();
+            }
+            AttachmentKind::Video => {
+                let Some(attachment) = self.live_attachment(&origin, &attachment_id) else {
+                    self.media_pending.remove(&key);
+                    return;
+                };
+                let media_type = attachment.media_type;
+                let task_origin = origin;
+                let task_id = attachment_id;
+                let task_key = key;
+                cx.spawn(async move |this, cx| {
+                    let created = cx
+                        .background_executor()
+                        .spawn(async move {
+                            media::validate_video_bytes(&media_type, &bytes)?;
+                            media::TempVideoFile::create(&bytes, &media_type)
+                        })
+                        .await;
+                    let _ = this.update(cx, |state, cx| {
+                        state.media_pending.remove(&task_key);
+                        if !state.attachment_is_live(&task_origin, &task_id) {
+                            return;
+                        }
+                        match created {
+                            Ok(temp) => {
+                                let path = temp.path().to_path_buf();
+                                match (state.video_opener)(&path) {
+                                    Ok(launch) => {
+                                        state.video_playbacks.insert(
+                                            task_key.clone(),
+                                            VideoPlayback { temp, launch },
+                                        );
+                                        state.media_errors.remove(&task_key);
+                                    }
+                                    Err(message) => {
+                                        state.media_errors.insert(task_key.clone(), message);
+                                    }
+                                }
+                            }
+                            Err(message) => {
+                                state.media_errors.insert(task_key.clone(), message);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     fn submit_composer(&mut self, cx: &mut Context<Self>) {
@@ -2045,7 +3121,7 @@ impl ShellState {
             return;
         };
         let body = self.composer.read(cx).content.clone();
-        if body.trim().is_empty() {
+        if body.trim().is_empty() && self.staged_attachments.is_empty() {
             return;
         }
         if self.servers[index].chat.direct.open.is_some() {
@@ -2070,32 +3146,50 @@ impl ShellState {
             let reply_to_id = self.pending_reply.take().map(|reply| reply.id);
             self.pending_mentions.clear();
             self.mention_picker_open = false;
+            let staged = std::mem::take(&mut self.staged_attachments);
+            let attachments: Vec<PendingAttachment> = staged
+                .into_iter()
+                .map(PendingAttachment::from_staged)
+                .collect();
+            let has_attachments = !attachments.is_empty();
             let item = DirectPending {
                 id: Uuid::new_v4().to_string(),
                 conversation_id: conversation_id.clone(),
                 body: body.clone(),
                 reply_to_id,
-                status: SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT),
-            };
-            let _ = self.commands.send(Command::Text(
-                origin,
-                generation,
-                text::Command::Request {
-                    epoch,
-                    request: TextRequest::DirectSend {
-                        conversation_id,
-                        send_id: item.id.clone(),
-                        body,
-                        reply_to_id,
-                        attachments: Vec::new(),
-                    },
+                attachments,
+                status: if has_attachments {
+                    SendStatus::Uploading
+                } else {
+                    SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT)
                 },
-            ));
+            };
+            let send_id = item.id.clone();
+            if !has_attachments {
+                let _ = self.commands.send(Command::Text(
+                    origin,
+                    generation,
+                    text::Command::Request {
+                        epoch,
+                        request: TextRequest::DirectSend {
+                            conversation_id,
+                            send_id: item.id.clone(),
+                            body,
+                            reply_to_id,
+                            attachments: Vec::new(),
+                        },
+                    },
+                ));
+            }
             if let Some(open) = self.servers[index].chat.direct.open.as_mut() {
                 open.scroll.scroll_to_bottom();
             }
             self.servers[index].chat.direct.pending.push(item);
+            if has_attachments {
+                self.spawn_pending_uploads(index, &send_id, true);
+            }
             self.servers[index].chat.direct.warning = None;
+            self.attachment_error = None;
             let composer = self.composer.clone();
             composer.update(cx, |input, cx| {
                 let placeholder = input.placeholder.clone();
@@ -2130,30 +3224,48 @@ impl ShellState {
             .map(|chip| chip.id)
             .collect();
         self.mention_picker_open = false;
+        let staged = std::mem::take(&mut self.staged_attachments);
+        let attachments: Vec<PendingAttachment> = staged
+            .into_iter()
+            .map(PendingAttachment::from_staged)
+            .collect();
+        let has_attachments = !attachments.is_empty();
         let item = PendingSend {
             id: Uuid::new_v4().to_string(),
             channel_id: channel_id.clone(),
             body: body.clone(),
             reply_to_id,
             mentions: mentions.clone(),
-            status: SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT),
-        };
-        let _ = self.commands.send(Command::Text(
-            origin,
-            generation,
-            text::Command::Request {
-                epoch,
-                request: TextRequest::Send {
-                    channel_id,
-                    send_id: item.id.clone(),
-                    body,
-                    reply_to_id,
-                    mentions,
-                    attachments: Vec::new(),
-                },
+            attachments,
+            status: if has_attachments {
+                SendStatus::Uploading
+            } else {
+                SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT)
             },
-        ));
+        };
+        let send_id = item.id.clone();
+        if !has_attachments {
+            let _ = self.commands.send(Command::Text(
+                origin,
+                generation,
+                text::Command::Request {
+                    epoch,
+                    request: TextRequest::Send {
+                        channel_id,
+                        send_id: item.id.clone(),
+                        body,
+                        reply_to_id,
+                        mentions,
+                        attachments: Vec::new(),
+                    },
+                },
+            ));
+        }
         self.servers[index].chat.pending.push(item);
+        if has_attachments {
+            self.spawn_pending_uploads(index, &send_id, false);
+        }
+        self.attachment_error = None;
         self.servers[index].chat.notice = None;
         self.servers[index].chat.scroll.scroll_to_bottom();
         let composer = self.composer.clone();
@@ -2166,43 +3278,21 @@ impl ShellState {
     }
 
     fn retry_pending(&mut self, index: usize, send_id: &str) {
-        let Conn::Online(epoch) = self.servers[index].chat.connection else {
+        let all_uploaded = self.servers[index]
+            .chat
+            .pending
+            .iter()
+            .find(|item| item.id == send_id)
+            .is_some_and(|item| {
+                item.attachments
+                    .iter()
+                    .all(|attachment| attachment.uploaded.is_some())
+            });
+        if !all_uploaded {
+            self.spawn_pending_uploads(index, send_id, false);
             return;
-        };
-        let origin = self.servers[index].origin.clone();
-        let generation = self.servers[index].generation;
-        let (channel_id, body, reply_to_id, mentions) = {
-            let Some(item) = self.servers[index]
-                .chat
-                .pending
-                .iter_mut()
-                .find(|item| item.id == send_id)
-            else {
-                return;
-            };
-            item.status = SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT);
-            (
-                item.channel_id.clone(),
-                item.body.clone(),
-                item.reply_to_id,
-                item.mentions.clone(),
-            )
-        };
-        let _ = self.commands.send(Command::Text(
-            origin,
-            generation,
-            text::Command::Request {
-                epoch,
-                request: TextRequest::Send {
-                    channel_id,
-                    send_id: send_id.to_owned(),
-                    body,
-                    reply_to_id,
-                    mentions,
-                    attachments: Vec::new(),
-                },
-            },
-        ));
+        }
+        self.dispatch_pending(index, send_id, false);
     }
 
     fn expire_pending_all(&mut self) -> bool {
@@ -2246,6 +3336,7 @@ impl ShellState {
             }
             if expired {
                 changed = true;
+                self.prune_media_state();
                 self.reconcile_server(index);
             }
         }
@@ -2296,6 +3387,7 @@ impl ShellState {
                     open.awaiting = None;
                 }
                 self.set_channels(index, channels, cx);
+                self.prune_media_state();
                 if self.selected == Some(index)
                     && !self.dm_view
                     && self.servers[index].chat.direct.open.is_none()
@@ -2712,6 +3804,7 @@ impl ShellState {
                     if self.selected == Some(index) && before.is_none() {
                         self.mark_dm_read(&origin, &conversation_id, latest_sent_at);
                     }
+                    self.prune_media_state();
                 }
             }
             TextEvent::DirectAccepted { send_id, message } => {
@@ -2806,7 +3899,7 @@ impl ShellState {
             channels,
             server_icon,
             theme,
-            upload_max_bytes: _,
+            upload_max_bytes,
         } = ready.home;
         let self_id = membership.id.clone();
         // A refresh proves the server is reachable again; allow one retry
@@ -2833,6 +3926,7 @@ impl ShellState {
             membership: Some(membership),
             self_id,
             generation,
+            upload_max_bytes,
             signed_out: false,
             removed: None,
             unavailable: None,
@@ -3124,6 +4218,7 @@ impl ShellState {
         };
         self.servers.remove(index);
         self.prune_thumbnails();
+        self.prune_media_state();
         match self.selected {
             Some(selected) if selected == index => {
                 self.selected =
@@ -3267,7 +4362,47 @@ impl ShellState {
     /// mic level meter, mic-test error, playback completion.
     fn periodic_tick(&mut self) -> bool {
         self.tick_count += 1;
-        let mut changed = self.tick_count % 5 == 0 && self.expire_pending_all();
+        let mut changed = false;
+        let mut audio_finished = false;
+        let mut audio_failure = None;
+        if let Some(active) = self.audio_playback.as_mut() {
+            if active.control.finished() {
+                if let Some(error) = active.control.take_error() {
+                    audio_failure = Some((active.key.clone(), error));
+                } else {
+                    audio_finished = true;
+                }
+            } else if let Some(error) = active.control.take_error() {
+                audio_failure = Some((active.key.clone(), error));
+            }
+        }
+        if audio_finished {
+            self.audio_playback = None;
+            changed = true;
+        }
+        if let Some((key, error)) = audio_failure {
+            self.audio_playback = None;
+            self.media_errors.insert(key, error);
+            changed = true;
+        }
+        let video_failures: Vec<(String, String)> = self
+            .video_playbacks
+            .iter()
+            .filter_map(|(key, playback)| {
+                playback
+                    .launch
+                    .take_error()
+                    .map(|error| (key.clone(), error))
+            })
+            .collect();
+        for (key, error) in video_failures {
+            self.video_playbacks.remove(&key);
+            self.media_errors.insert(key, error);
+            changed = true;
+        }
+        if self.tick_count % 5 == 0 && self.expire_pending_all() {
+            changed = true;
+        }
         let recording = self
             .mic_test
             .as_ref()
@@ -4428,6 +5563,7 @@ impl ShellState {
                             membership: None,
                             self_id: String::new(),
                             generation: 0,
+                            upload_max_bytes: 0,
                             signed_out,
                             removed: None,
                             unavailable: None,
@@ -4669,6 +5805,7 @@ impl ShellState {
                                 membership: None,
                                 self_id: String::new(),
                                 generation: 0,
+                                upload_max_bytes: 0,
                                 signed_out: false,
                                 removed: None,
                                 unavailable: Some(error.message().to_owned()),
@@ -4683,6 +5820,7 @@ impl ShellState {
                         }
                     }
                     self.prune_thumbnails();
+                    self.prune_media_state();
                     self.loaded = true;
                 }
             }
@@ -4690,6 +5828,23 @@ impl ShellState {
                 if let Some(index) = self.servers.iter().position(|s| s.origin == origin) {
                     self.apply_text_update(index, update, cx);
                 }
+            }
+            Reply::AttachmentUploaded {
+                origin,
+                client_id,
+                result,
+            } => {
+                if let Some(index) = self.servers.iter().position(|s| s.origin == origin) {
+                    self.apply_attachment_uploaded(index, &client_id, result, cx);
+                }
+            }
+            Reply::AttachmentFetched {
+                origin,
+                attachment_id,
+                kind,
+                result,
+            } => {
+                self.apply_attachment_fetched(origin, attachment_id, kind, result, cx);
             }
             Reply::Voice { id, update } => {
                 self.voice.update(id, update);
@@ -4776,6 +5931,7 @@ impl ShellState {
                     server.chat = ChatData::default();
                 }
                 self.prune_thumbnails();
+                self.prune_media_state();
             }
         }
         if self.voice.target().is_none() {
@@ -4975,9 +6131,7 @@ fn aggregate_direct_rows(
                     id: conversation.id.clone(),
                     member_id: conversation.member.id.clone(),
                     display_name: conversation.member.display_name.clone(),
-                    preview: last
-                        .map(|message| message.body.clone())
-                        .unwrap_or_else(|| "No messages yet".to_owned()),
+                    preview: direct_list_preview(last),
                     unread,
                     available: conversation.available,
                     avatar: conversation
@@ -5613,6 +6767,190 @@ fn reply_quote_text(reply: &ReplyPreview) -> String {
     format!("↪ {}: {}", reply.author_name, reply.excerpt)
 }
 
+fn message_body_visible(body: &str, has_attachments: bool) -> bool {
+    !body.trim().is_empty() || !has_attachments
+}
+
+fn attachment_card(
+    palette: Palette,
+    _index: usize,
+    message_id: i64,
+    position: usize,
+    origin: &Origin,
+    row: AttachmentRow,
+    cx: &mut Context<ShellState>,
+) -> gpui::AnyElement {
+    let attachment = row.attachment.clone();
+    let size = media::format_size(attachment.size_bytes);
+    let suffix = format!("{message_id}-{}", attachment.id);
+    match attachment.kind {
+        AttachmentKind::Image => {
+            if let Some(image) = row.image {
+                return div()
+                    .id(format!("attachment-image-{position}-{suffix}"))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        img(image)
+                            .max_w(px(320.0))
+                            .max_h(px(220.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(col(palette.muted()))
+                            .child(format!("{} · {}", attachment.name, size)),
+                    )
+                    .into_any_element();
+            }
+            let label = if row.image_failed {
+                format!("{} · {} · image unavailable", attachment.name, size)
+            } else {
+                format!("{} · {} · loading image…", attachment.name, size)
+            };
+            div()
+                .id(format!("attachment-placeholder-{position}-{suffix}"))
+                .rounded_md()
+                .border_1()
+                .border_color(col(palette.outline()))
+                .bg(col(palette.window_fill()))
+                .px_3()
+                .py_2()
+                .text_sm()
+                .text_color(col(palette.muted()))
+                .child(label)
+                .into_any_element()
+        }
+        AttachmentKind::Audio => {
+            let button_label = if row.audio_busy {
+                "Loading…"
+            } else if row.audio_playing && !row.audio_paused {
+                "Pause"
+            } else if row.audio_playing && row.audio_paused {
+                "Resume"
+            } else {
+                "Play"
+            };
+            let click_origin = origin.clone();
+            let click_attachment = attachment.clone();
+            let mut card = div()
+                .id(format!("audio-card-{position}-{suffix}"))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(col(palette.outline()))
+                .bg(col(palette.window_fill()))
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.text))
+                        .child(format!("Audio · {} · {}", attachment.name, size)),
+                )
+                .child(
+                    div()
+                        .id(format!("audio-toggle-{position}-{suffix}"))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(col(palette.outline()))
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(col(palette.text))
+                        .when(row.audio_busy, |this| this.opacity(0.6))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.toggle_attachment_audio(
+                                click_origin.clone(),
+                                click_attachment.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(button_label),
+                );
+            if let Some(error) = row.error {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(col((219, 105, 105)))
+                        .child(error),
+                );
+            }
+            card.into_any_element()
+        }
+        AttachmentKind::Video => {
+            let button_label = if row.video_busy {
+                "Loading…"
+            } else if row.video_ready {
+                "Play again"
+            } else {
+                "Play"
+            };
+            let click_origin = origin.clone();
+            let click_attachment = attachment.clone();
+            let mut card = div()
+                .id(format!("video-card-{position}-{suffix}"))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(col(palette.outline()))
+                .bg(col(palette.window_fill()))
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.text))
+                        .child(format!("Video · {} · {}", attachment.name, size)),
+                )
+                .child(
+                    div()
+                        .id(format!("video-play-{position}-{suffix}"))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(col(palette.outline()))
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(col(palette.text))
+                        .when(row.video_busy, |this| this.opacity(0.6))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.play_attachment_video(
+                                click_origin.clone(),
+                                click_attachment.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(button_label),
+                );
+            if let Some(error) = row.error {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(col((219, 105, 105)))
+                        .child(error),
+                );
+            }
+            card.into_any_element()
+        }
+    }
+}
+
 fn message_row(
     palette: Palette,
     index: usize,
@@ -5624,6 +6962,7 @@ fn message_row(
     cx: &mut Context<ShellState>,
 ) -> gpui::AnyElement {
     let MessageRowSnapshot {
+        origin,
         id,
         author_id,
         author_name,
@@ -5632,7 +6971,9 @@ fn message_row(
         is_you,
         avatar,
         reply_to,
+        attachments,
     } = row;
+    let body_visible = message_body_visible(&body, !attachments.is_empty());
     let mut header = div()
         .flex()
         .flex_row()
@@ -5706,7 +7047,23 @@ fn message_row(
         }
         inner = inner.child(quote);
     }
-    inner = inner.child(div().child(body));
+    if body_visible {
+        inner = inner.child(div().child(body));
+    }
+    if !attachments.is_empty() {
+        let mut cards = div()
+            .id(format!("attachments-{index}-{id}"))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .mt_1();
+        for (position, attachment) in attachments.into_iter().enumerate() {
+            cards = cards.child(attachment_card(
+                palette, index, id, position, &origin, attachment, cx,
+            ));
+        }
+        inner = inner.child(cards);
+    }
     div()
         .id(format!("message-{index}-{id}"))
         .flex()
@@ -5730,6 +7087,80 @@ fn message_row(
         ))
         .child(inner)
         .into_any_element()
+}
+
+fn attachment_extras(
+    palette: Palette,
+    staged: &[StagedAttachment],
+    error: Option<&str>,
+    picking: bool,
+    cx: &mut Context<ShellState>,
+) -> Vec<gpui::AnyElement> {
+    let mut extras = Vec::new();
+    if !staged.is_empty() {
+        let mut chips = div()
+            .id("staged-attachments")
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_2();
+        for attachment in staged {
+            let remove_id = attachment.id.clone();
+            chips = chips.child(
+                div()
+                    .id(format!("staged-attachment-{}", attachment.id))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(col(palette.outline()))
+                    .bg(col(palette.window_fill()))
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(col(palette.text))
+                    .child(format!(
+                        "{} · {}",
+                        attachment.name,
+                        media::format_size(attachment.bytes.len() as u64)
+                    ))
+                    .child(
+                        div()
+                            .id(format!("attachment-remove-{}", attachment.id))
+                            .cursor_pointer()
+                            .text_color(col(palette.muted()))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.remove_staged_attachment(&remove_id);
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+        extras.push(chips.into_any_element());
+    }
+    if let Some(error) = error {
+        extras.push(
+            div()
+                .id("attachment-error")
+                .text_sm()
+                .text_color(col((219, 105, 105)))
+                .child(error.to_owned())
+                .into_any_element(),
+        );
+    }
+    if picking {
+        extras.push(
+            div()
+                .text_xs()
+                .text_color(col(palette.muted()))
+                .child("Choosing files…")
+                .into_any_element(),
+        );
+    }
+    extras
 }
 
 fn composer_extras(
@@ -5915,6 +7346,7 @@ impl Render for ShellState {
             window.focus(&self.display_name_input.read(cx).focus_handle(cx), cx);
         }
         self.ensure_thumbnails();
+        self.ensure_attachment_images();
         let palette = self.palette();
         self.sync_form_palette(palette, cx);
         let default = Palette::DEFAULT;
@@ -6290,6 +7722,7 @@ impl Render for ShellState {
                                             .flatten()
                                     });
                             MessageRowSnapshot {
+                                origin: server.origin.clone(),
                                 id: visible.message.id,
                                 author_id,
                                 author_name: visible.message.author_name.clone(),
@@ -6298,6 +7731,8 @@ impl Render for ShellState {
                                 is_you: visible.message.author_id == server.self_id,
                                 avatar,
                                 reply_to: visible.message.reply_to.clone(),
+                                attachments: self
+                                    .attachment_rows(&server.origin, &visible.message.attachments),
                             }
                         })
                         .collect();
@@ -6306,32 +7741,42 @@ impl Render for ShellState {
                         .keys()
                         .map(|id| (*id, ScrollAnchor::for_handle(open.scroll.clone())))
                         .collect();
-                    let pending_rows: Vec<(String, String, String, bool)> = server
-                        .chat
-                        .direct
-                        .pending
-                        .iter()
-                        .filter(|item| item.conversation_id == conversation_id)
-                        .map(|item| {
-                            let (text, retryable) = match &item.status {
-                                SendStatus::Pending(_) => {
-                                    ("Pending — waiting for confirmation".to_owned(), false)
-                                }
-                                SendStatus::Unconfirmed => {
-                                    ("Unconfirmed — not yet confirmed".to_owned(), true)
-                                }
-                                SendStatus::Failed(message) => {
-                                    (format!("Failed — {message}"), true)
-                                }
-                            };
-                            (
-                                item.id.clone(),
-                                item.body.clone(),
-                                text,
-                                retryable && available,
-                            )
-                        })
-                        .collect();
+                    let pending_rows: Vec<(String, String, Vec<(String, u64)>, String, bool)> =
+                        server
+                            .chat
+                            .direct
+                            .pending
+                            .iter()
+                            .filter(|item| item.conversation_id == conversation_id)
+                            .map(|item| {
+                                let (text, retryable) = match &item.status {
+                                    SendStatus::Uploading => {
+                                        ("Uploading attachments…".to_owned(), false)
+                                    }
+                                    SendStatus::Pending(_) => {
+                                        ("Pending — waiting for confirmation".to_owned(), false)
+                                    }
+                                    SendStatus::Unconfirmed => {
+                                        ("Unconfirmed — not yet confirmed".to_owned(), true)
+                                    }
+                                    SendStatus::Failed(message) => {
+                                        (format!("Failed — {message}"), true)
+                                    }
+                                };
+                                (
+                                    item.id.clone(),
+                                    item.body.clone(),
+                                    item.attachments
+                                        .iter()
+                                        .map(|attachment| {
+                                            (attachment.name.clone(), attachment.size_bytes())
+                                        })
+                                        .collect(),
+                                    text,
+                                    retryable && available,
+                                )
+                            })
+                            .collect();
                     let online = matches!(server.chat.connection, Conn::Online(_));
                     let mut messages_column = div().flex().flex_col().gap_2().px_4().py_3();
                     if open.awaiting.is_some() && !open.loaded {
@@ -6404,29 +7849,40 @@ impl Render for ShellState {
                             cx,
                         ));
                     }
-                    for (send_id, body, status_text, retryable) in pending_rows {
-                        let mut row = div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .py_1()
-                            .child(
-                                div().child(
-                                    server
-                                        .members
-                                        .iter()
-                                        .find(|member| member.id == server.self_id)
-                                        .map(|member| member.display_name.clone())
-                                        .unwrap_or_default(),
-                                ),
-                            )
-                            .child(div().child(body))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(col(palette.muted()))
-                                    .child(status_text),
-                            );
+                    for (send_id, body, files, status_text, retryable) in pending_rows {
+                        let mut row = div().flex().flex_col().gap_1().py_1().child(
+                            div().child(
+                                server
+                                    .members
+                                    .iter()
+                                    .find(|member| member.id == server.self_id)
+                                    .map(|member| member.display_name.clone())
+                                    .unwrap_or_default(),
+                            ),
+                        );
+                        if !body.trim().is_empty() {
+                            row = row.child(div().child(body));
+                        }
+                        if !files.is_empty() {
+                            let mut list = div().flex().flex_col().gap_1();
+                            for (name, size) in files {
+                                list = list.child(
+                                    div().text_sm().text_color(col(palette.muted())).child(
+                                        format!(
+                                            "Attachment: {name} · {}",
+                                            media::format_size(size)
+                                        ),
+                                    ),
+                                );
+                            }
+                            row = row.child(list);
+                        }
+                        row = row.child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child(status_text),
+                        );
                         if retryable {
                             let retry_id = send_id.clone();
                             row = row.child(
@@ -6462,7 +7918,9 @@ impl Render for ShellState {
                             .child(messages_column),
                     );
                     if available {
-                        let sendable = online && !self.composer.read(cx).content.trim().is_empty();
+                        let sendable = online
+                            && (!self.composer.read(cx).content.trim().is_empty()
+                                || !self.staged_attachments.is_empty());
                         let extras = composer_extras(
                             palette,
                             index,
@@ -6484,6 +7942,29 @@ impl Render for ShellState {
                         for extra in extras {
                             composer_block = composer_block.child(extra);
                         }
+                        for extra in attachment_extras(
+                            palette,
+                            &self.staged_attachments,
+                            self.attachment_error.as_deref(),
+                            self.attachment_picking,
+                            cx,
+                        ) {
+                            composer_block = composer_block.child(extra);
+                        }
+                        let dm_attach_button = div()
+                            .id("dm-attach-btn")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .px_3()
+                            .py_2()
+                            .text_color(col(palette.text))
+                            .when(self.attachment_picking, |this| this.opacity(0.5))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.pick_attachments(cx);
+                            }))
+                            .child("Attach");
                         composer_block = composer_block.child(
                             div()
                                 .flex()
@@ -6491,6 +7972,7 @@ impl Render for ShellState {
                                 .items_center()
                                 .gap_2()
                                 .child(div().flex_1().child(self.composer.clone()))
+                                .child(dm_attach_button)
                                 .child(
                                     div()
                                         .id("dm-send-btn")
@@ -6676,6 +8158,7 @@ impl Render for ShellState {
                                 .and_then(|url| self.thumbnails.get(url))
                                 .cloned();
                             MessageRowSnapshot {
+                                origin: server.origin.clone(),
                                 id: visible.message.id,
                                 author_id,
                                 author_name: visible.message.author_name.clone(),
@@ -6684,6 +8167,8 @@ impl Render for ShellState {
                                 is_you: visible.message.author_id == server.self_id,
                                 avatar,
                                 reply_to: visible.message.reply_to.clone(),
+                                attachments: self
+                                    .attachment_rows(&server.origin, &visible.message.attachments),
                             }
                         })
                         .collect();
@@ -6692,31 +8177,41 @@ impl Render for ShellState {
                         .keys()
                         .map(|id| (*id, ScrollAnchor::for_handle(server.chat.scroll.clone())))
                         .collect();
-                    let pending_rows: Vec<(String, String, String, bool)> = server
-                        .chat
-                        .pending
-                        .iter()
-                        .filter(|item| item.channel_id == channel_id)
-                        .map(|item| {
-                            let (text, retryable) = match &item.status {
-                                SendStatus::Pending(_) => {
-                                    ("Pending — waiting for confirmation".to_owned(), false)
-                                }
-                                SendStatus::Unconfirmed => {
-                                    ("Unconfirmed — not yet confirmed".to_owned(), true)
-                                }
-                                SendStatus::Failed(message) => {
-                                    (format!("Failed — {message}"), true)
-                                }
-                            };
-                            (
-                                item.id.clone(),
-                                item.body.clone(),
-                                text,
-                                retryable && !archived,
-                            )
-                        })
-                        .collect();
+                    let pending_rows: Vec<(String, String, Vec<(String, u64)>, String, bool)> =
+                        server
+                            .chat
+                            .pending
+                            .iter()
+                            .filter(|item| item.channel_id == channel_id)
+                            .map(|item| {
+                                let (text, retryable) = match &item.status {
+                                    SendStatus::Uploading => {
+                                        ("Uploading attachments…".to_owned(), false)
+                                    }
+                                    SendStatus::Pending(_) => {
+                                        ("Pending — waiting for confirmation".to_owned(), false)
+                                    }
+                                    SendStatus::Unconfirmed => {
+                                        ("Unconfirmed — not yet confirmed".to_owned(), true)
+                                    }
+                                    SendStatus::Failed(message) => {
+                                        (format!("Failed — {message}"), true)
+                                    }
+                                };
+                                (
+                                    item.id.clone(),
+                                    item.body.clone(),
+                                    item.attachments
+                                        .iter()
+                                        .map(|attachment| {
+                                            (attachment.name.clone(), attachment.size_bytes())
+                                        })
+                                        .collect(),
+                                    text,
+                                    retryable && !archived,
+                                )
+                            })
+                            .collect();
                     let online = matches!(server.chat.connection, Conn::Online(_));
                     let mut messages_column = div().flex().flex_col().gap_2().px_4().py_3();
                     if conversation.awaiting.is_some() {
@@ -6791,29 +8286,40 @@ impl Render for ShellState {
                             cx,
                         ));
                     }
-                    for (send_id, body, status_text, retryable) in pending_rows {
-                        let mut row = div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .py_1()
-                            .child(
-                                div().child(
-                                    server
-                                        .members
-                                        .iter()
-                                        .find(|m| m.id == server.self_id)
-                                        .map(|m| m.display_name.clone())
-                                        .unwrap_or_default(),
-                                ),
-                            )
-                            .child(div().child(body))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(col(palette.muted()))
-                                    .child(status_text),
-                            );
+                    for (send_id, body, files, status_text, retryable) in pending_rows {
+                        let mut row = div().flex().flex_col().gap_1().py_1().child(
+                            div().child(
+                                server
+                                    .members
+                                    .iter()
+                                    .find(|m| m.id == server.self_id)
+                                    .map(|m| m.display_name.clone())
+                                    .unwrap_or_default(),
+                            ),
+                        );
+                        if !body.trim().is_empty() {
+                            row = row.child(div().child(body));
+                        }
+                        if !files.is_empty() {
+                            let mut list = div().flex().flex_col().gap_1();
+                            for (name, size) in files {
+                                list = list.child(
+                                    div().text_sm().text_color(col(palette.muted())).child(
+                                        format!(
+                                            "Attachment: {name} · {}",
+                                            media::format_size(size)
+                                        ),
+                                    ),
+                                );
+                            }
+                            row = row.child(list);
+                        }
+                        row = row.child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child(status_text),
+                        );
                         if retryable {
                             let retry_id = send_id.clone();
                             row = row.child(
@@ -6852,7 +8358,9 @@ impl Render for ShellState {
                     );
 
                     if !archived {
-                        let sendable = online && !self.composer.read(cx).content.trim().is_empty();
+                        let sendable = online
+                            && (!self.composer.read(cx).content.trim().is_empty()
+                                || !self.staged_attachments.is_empty());
                         let mention_members: Vec<MentionChip> = server
                             .members
                             .iter()
@@ -6883,6 +8391,29 @@ impl Render for ShellState {
                         for extra in extras {
                             composer_block = composer_block.child(extra);
                         }
+                        for extra in attachment_extras(
+                            palette,
+                            &self.staged_attachments,
+                            self.attachment_error.as_deref(),
+                            self.attachment_picking,
+                            cx,
+                        ) {
+                            composer_block = composer_block.child(extra);
+                        }
+                        let attach_button = div()
+                            .id("attach-btn")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .px_3()
+                            .py_2()
+                            .text_color(col(palette.text))
+                            .when(self.attachment_picking, |this| this.opacity(0.5))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.pick_attachments(cx);
+                            }))
+                            .child("Attach");
                         let mention_button = div()
                             .id("mention-btn")
                             .cursor_pointer()
@@ -6907,6 +8438,7 @@ impl Render for ShellState {
                                 .items_center()
                                 .gap_2()
                                 .child(div().flex_1().child(self.composer.clone()))
+                                .child(attach_button)
                                 .child(mention_button)
                                 .child(
                                     div()
@@ -8833,6 +10365,7 @@ mod tests {
             membership: None,
             self_id: String::new(),
             generation: 0,
+            upload_max_bytes: 0,
             signed_out: false,
             removed: None,
             unavailable: None,
@@ -8997,6 +10530,7 @@ mod appearance_tests {
                 membership: None,
                 self_id: String::new(),
                 generation: 0,
+                upload_max_bytes: 8 * 1024 * 1024,
                 signed_out: false,
                 removed: None,
                 unavailable: None,
@@ -9156,6 +10690,7 @@ mod dm_tests {
             membership: Some(member("me", "Me")),
             self_id: "me".into(),
             generation: 3,
+            upload_max_bytes: 8 * 1024 * 1024,
             signed_out: false,
             removed: None,
             unavailable: None,
@@ -11286,5 +12821,1123 @@ mod dm_tests {
                 Some(ChannelMarker::Mention)
             );
         });
+    }
+
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static FAKE_AUDIO_STOPS: AtomicUsize = AtomicUsize::new(0);
+    static FAKE_AUDIO_FINISHED: AtomicBool = AtomicBool::new(false);
+
+    struct FakeAudioControl;
+
+    impl media::AudioControl for FakeAudioControl {
+        fn pause(&self) {}
+        fn resume(&self) {}
+        fn stop(&self) {
+            FAKE_AUDIO_STOPS.fetch_add(1, Ordering::SeqCst);
+        }
+        fn finished(&self) -> bool {
+            FAKE_AUDIO_FINISHED.load(Ordering::SeqCst)
+        }
+        fn take_error(&self) -> Option<String> {
+            None
+        }
+    }
+
+    fn fake_audio_start(_bytes: Vec<u8>) -> Result<Box<dyn media::AudioControl>, String> {
+        Ok(Box::new(FakeAudioControl))
+    }
+
+    fn failing_audio_start(_bytes: Vec<u8>) -> Result<Box<dyn media::AudioControl>, String> {
+        Err("No audio output".to_owned())
+    }
+
+    struct AsyncErrorAudio;
+
+    impl media::AudioControl for AsyncErrorAudio {
+        fn pause(&self) {}
+        fn resume(&self) {}
+        fn stop(&self) {}
+        fn finished(&self) -> bool {
+            true
+        }
+        fn take_error(&self) -> Option<String> {
+            Some("Audio device lost".to_owned())
+        }
+    }
+
+    fn async_error_audio_start(_bytes: Vec<u8>) -> Result<Box<dyn media::AudioControl>, String> {
+        Ok(Box::new(AsyncErrorAudio))
+    }
+
+    fn fake_video_open(_path: &std::path::Path) -> Result<media::OpenVideo, String> {
+        Ok(media::OpenVideo::default())
+    }
+
+    fn failing_video_open(_path: &std::path::Path) -> Result<media::OpenVideo, String> {
+        Err("No video player".to_owned())
+    }
+
+    fn exiting_video_open(_path: &std::path::Path) -> Result<media::OpenVideo, String> {
+        Ok(media::OpenVideo::errored(
+            "The default video player failed.",
+        ))
+    }
+
+    fn test_mp4() -> Vec<u8> {
+        b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00".to_vec()
+    }
+
+    fn tiny_attachment_png() -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    fn test_attachment(id: &str, kind: AttachmentKind) -> Attachment {
+        let (extension, media_type, width, height) = match kind {
+            AttachmentKind::Image => ("png", "image/png", Some(2), Some(2)),
+            AttachmentKind::Audio => ("ogg", "audio/ogg", None, None),
+            AttachmentKind::Video => ("mp4", "video/mp4", None, None),
+        };
+        Attachment {
+            id: id.to_owned(),
+            kind,
+            name: format!("{id}.{extension}"),
+            media_type: media_type.to_owned(),
+            size_bytes: 1234,
+            url: format!("/v1/attachments/{id}"),
+            width,
+            height,
+        }
+    }
+
+    fn test_draft(id: &str, kind: AttachmentKind) -> AttachmentDraft {
+        let (extension, media_type, width, height) = match kind {
+            AttachmentKind::Image => ("png", "image/png", Some(2), Some(2)),
+            AttachmentKind::Audio => ("ogg", "audio/ogg", None, None),
+            AttachmentKind::Video => ("mp4", "video/mp4", None, None),
+        };
+        AttachmentDraft {
+            id: format!("uploaded-{id}"),
+            kind,
+            name: format!("{id}.{extension}"),
+            media_type: media_type.to_owned(),
+            size_bytes: 1234,
+            width,
+            height,
+        }
+    }
+
+    fn attached_text_message(
+        id: i64,
+        channel_id: &str,
+        body: &str,
+        attachments: Vec<Attachment>,
+        expires_in_ms: Option<i64>,
+    ) -> VisibleMessage {
+        VisibleMessage::from(TextMessage {
+            id,
+            channel_id: channel_id.to_owned(),
+            author_id: "bob".to_owned(),
+            author_name: "Bob".to_owned(),
+            body: body.to_owned(),
+            sent_at_unix_ms: Some(1_700_000_000_000 + id),
+            expires_in_ms,
+            reply_to: None,
+            mentions: Vec::new(),
+            attachments,
+        })
+    }
+
+    fn attached_direct_message(
+        id: i64,
+        body: &str,
+        attachments: Vec<Attachment>,
+        expires_in_ms: Option<i64>,
+    ) -> DirectVisible {
+        DirectVisible::from(DirectMessage {
+            id,
+            conversation_id: "c-bob".to_owned(),
+            author_id: "bob".to_owned(),
+            author_name: "Bob".to_owned(),
+            body: body.to_owned(),
+            sent_at_unix_ms: Some(1_700_000_000_000 + id),
+            expires_in_ms,
+            reply_to: None,
+            attachments,
+        })
+    }
+
+    fn flush_commands(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) {
+        while receiver.try_recv().is_ok() {}
+    }
+
+    #[test]
+    fn attachment_only_messages_hide_the_empty_body_bubble() {
+        assert!(!message_body_visible("", true));
+        assert!(!message_body_visible("   \n", true));
+        assert!(message_body_visible("", false));
+        assert!(message_body_visible("caption", true));
+    }
+
+    #[gpui::test]
+    fn attachment_staging_limits_removal_switching_and_archived_rules(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+        state.update(cx, |state, cx| {
+            let home = Home {
+                server_name: "Server".into(),
+                membership: member("me", "Me"),
+                members: vec![member("me", "Me")],
+                channels: Vec::new(),
+                server_icon: None,
+                theme: None,
+                upload_max_bytes: 1000,
+            };
+            state.upsert_home(
+                origin,
+                ReadyServer {
+                    home,
+                    generation: 4,
+                },
+                cx,
+            );
+            assert_eq!(state.servers[0].upload_max_bytes, 1000);
+            state.servers[0].channels = vec![
+                text_channel("general", "General", false),
+                text_channel("random", "Random", false),
+                text_channel("archived", "Archived", true),
+            ];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                loaded: true,
+                ..Conversation::default()
+            });
+            state.servers[0].chat.direct.conversations = vec![
+                conversation("c-bob", member("bob", "Bob"), true, None),
+                conversation("c-carol", member("carol", "Carol"), true, None),
+            ];
+
+            let png = tiny_attachment_png();
+            assert!(state.stage_attachment("../../photo.png".into(), png.clone()));
+            assert_eq!(state.staged_attachments[0].name, "photo.png");
+            assert_eq!(state.staged_attachments[0].content_type, "image/png");
+            assert!(!state.stage_attachment("empty.png".into(), Vec::new()));
+            assert!(
+                state
+                    .attachment_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("empty"))
+            );
+            assert!(!state.stage_attachment("huge.bin".into(), vec![0u8; 1001]));
+            assert!(
+                state
+                    .attachment_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("too large"))
+            );
+            while state.staged_attachments.len() < 4 {
+                assert!(state.stage_attachment("more.png".into(), png.clone()));
+            }
+            assert!(!state.stage_attachment("fifth.png".into(), png.clone()));
+            assert!(
+                state
+                    .attachment_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("four"))
+            );
+            let remove_id = state.staged_attachments[1].id.clone();
+            state.remove_staged_attachment(&remove_id);
+            assert_eq!(state.staged_attachments.len(), 3);
+            assert!(state.stage_attachment("fourth.png".into(), png.clone()));
+            assert_eq!(state.staged_attachments.len(), 4);
+
+            // Switching channel clears staged files.
+            state.select_channel("random".into(), cx);
+            assert!(state.staged_attachments.is_empty());
+            assert!(state.stage_attachment("channel.png".into(), png.clone()));
+            // Switching to a direct message clears staged files.
+            state.select_dm(0, "c-bob".into(), cx);
+            assert!(state.staged_attachments.is_empty());
+            assert!(state.stage_attachment("dm.png".into(), png.clone()));
+            // Switching DM conversations clears staged files.
+            state.select_dm(0, "c-carol".into(), cx);
+            assert!(state.staged_attachments.is_empty());
+            assert!(state.stage_attachment("dm2.png".into(), png.clone()));
+            // Switching server clears staged files.
+            let other_origin = Origin::parse("https://other.example").unwrap();
+            let mut second = server(&Options {
+                origin: other_origin,
+            });
+            second.chat.connection = Conn::Online(8);
+            state.servers.push(second);
+            state.switch_server(1, cx);
+            assert!(state.staged_attachments.is_empty());
+
+            // Archived channels cannot stage or send attachments.
+            state.switch_server(0, cx);
+            state.servers[0].chat.direct.open = None;
+            state.servers[0].channels = vec![text_channel("archived", "Archived", true)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "archived".into(),
+                loaded: true,
+                ..Conversation::default()
+            });
+            assert!(!state.stage_attachment("archived.png".into(), png.clone()));
+            assert!(
+                state
+                    .attachment_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("Archived"))
+            );
+            state.composer.update(cx, |input, cx| {
+                input.set_content("blocked".into(), String::new(), cx)
+            });
+            state.submit_composer(cx);
+            assert!(state.servers[0].chat.pending.is_empty());
+        });
+        flush_commands(&mut receiver);
+    }
+
+    #[gpui::test]
+    fn attachment_upload_send_failures_retry_reuses_uploaded_ids(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+        let png = tiny_attachment_png();
+        state.update(cx, |state, cx| {
+            state.servers[0].upload_max_bytes = 1024 * 1024;
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                loaded: true,
+                ..Conversation::default()
+            });
+            assert!(state.stage_attachment("one.png".into(), png.clone()));
+            assert!(state.stage_attachment("two.png".into(), png.clone()));
+            assert_eq!(state.staged_attachments.len(), 2);
+            state.composer.update(cx, |input, cx| {
+                input.set_content(String::new(), String::new(), cx)
+            });
+            flush_commands(&mut receiver);
+            state.submit_composer(cx);
+            assert!(state.staged_attachments.is_empty());
+            assert_eq!(state.servers[0].chat.pending.len(), 1);
+            assert!(matches!(
+                state.servers[0].chat.pending[0].status,
+                SendStatus::Uploading
+            ));
+        });
+        let mut uploads = Vec::new();
+        for _ in 0..2 {
+            match receiver.try_recv() {
+                Ok(Command::UploadAttachment {
+                    client_id,
+                    target,
+                    name,
+                    content_type,
+                    bytes,
+                    ..
+                }) => {
+                    assert_eq!(target, UploadTarget::Channel("general".into()));
+                    assert_eq!(content_type, "image/png");
+                    assert_eq!(bytes, png);
+                    uploads.push((client_id, name));
+                }
+                _ => panic!("expected attachment upload"),
+            }
+        }
+        assert!(
+            receiver.try_recv().is_err(),
+            "must not send before uploads finish"
+        );
+        let first = uploads[0].0.clone();
+        let second = uploads[1].0.clone();
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AttachmentUploaded {
+                    origin: origin.clone(),
+                    client_id: first.clone(),
+                    result: Ok(test_draft(&first, AttachmentKind::Image)),
+                },
+                cx,
+            );
+            assert!(matches!(
+                state.servers[0].chat.pending[0].status,
+                SendStatus::Uploading
+            ));
+        });
+        assert!(receiver.try_recv().is_err());
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AttachmentUploaded {
+                    origin: origin.clone(),
+                    client_id: second.clone(),
+                    result: Err(AttachmentError::Rejected("Server rejected second".into())),
+                },
+                cx,
+            );
+            assert!(matches!(
+                &state.servers[0].chat.pending[0].status,
+                SendStatus::Failed(message) if message == "Server rejected second"
+            ));
+        });
+        assert!(receiver.try_recv().is_err(), "upload failure must not send");
+        let send_id = state.read_with(cx, |state, _| state.servers[0].chat.pending[0].id.clone());
+        state.update(cx, |state, _cx| state.retry_pending(0, &send_id));
+        match receiver.try_recv() {
+            Ok(Command::UploadAttachment { client_id, .. }) => {
+                assert_eq!(client_id, second);
+            }
+            _ => panic!("expected retry of only the failed upload"),
+        }
+        assert!(receiver.try_recv().is_err());
+        state.update(cx, |state, cx| {
+            let second_id = second.clone();
+            state.apply(
+                Reply::AttachmentUploaded {
+                    origin: origin.clone(),
+                    client_id: second_id.clone(),
+                    result: Ok(test_draft(&second_id, AttachmentKind::Image)),
+                },
+                cx,
+            );
+        });
+        let attachment_ids = match receiver.try_recv() {
+            Ok(Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request:
+                        TextRequest::Send {
+                            send_id,
+                            body,
+                            attachments,
+                            ..
+                        },
+                    ..
+                },
+            )) => {
+                assert_eq!(
+                    send_id,
+                    state.read_with(cx, |state, _| state.servers[0].chat.pending[0].id.clone())
+                );
+                assert!(body.is_empty());
+                attachments
+            }
+            _ => panic!("expected channel send after uploads"),
+        };
+        assert_eq!(
+            attachment_ids,
+            vec![format!("uploaded-{first}"), format!("uploaded-{second}")]
+        );
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::Rejected {
+                    send_id: Some(send_id.clone()),
+                    message: "rejected".into(),
+                },
+                cx,
+            );
+        });
+        state.update(cx, |state, _cx| state.retry_pending(0, &send_id));
+        match receiver.try_recv() {
+            Ok(Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request: TextRequest::Send { attachments, .. },
+                    ..
+                },
+            )) => assert_eq!(attachments, attachment_ids),
+            _ => panic!("expected retry with reused attachment ids"),
+        }
+        assert!(receiver.try_recv().is_err(), "retry must not re-upload");
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::Accepted {
+                    send_id: send_id.clone(),
+                    message: Some(TextMessage {
+                        id: 99,
+                        channel_id: "general".into(),
+                        author_id: "me".into(),
+                        author_name: "Me".into(),
+                        body: String::new(),
+                        sent_at_unix_ms: Some(1_700_000_000_099),
+                        expires_in_ms: None,
+                        reply_to: None,
+                        mentions: Vec::new(),
+                        attachments: vec![test_attachment("final-one", AttachmentKind::Image)],
+                    }),
+                },
+                cx,
+            );
+            assert!(state.servers[0].chat.pending.is_empty());
+            assert_eq!(
+                state.servers[0]
+                    .chat
+                    .conversation
+                    .as_ref()
+                    .unwrap()
+                    .messages[&99]
+                    .message
+                    .attachments[0]
+                    .id,
+                "final-one"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn direct_attachment_upload_acceptance_and_direct_list_label(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+        let png = tiny_attachment_png();
+        state.update(cx, |state, cx| {
+            state.servers[0].upload_max_bytes = 1024 * 1024;
+            state.servers[0].chat.direct.conversations =
+                vec![conversation("c-bob", member("bob", "Bob"), true, None)];
+            let mut open = DirectChat::new("c-bob".into());
+            open.loaded = true;
+            state.servers[0].chat.direct.open = Some(open);
+            assert!(state.stage_attachment("dm.png".into(), png.clone()));
+            state.composer.update(cx, |input, cx| {
+                input.set_content(String::new(), String::new(), cx)
+            });
+            flush_commands(&mut receiver);
+            state.submit_composer(cx);
+            assert_eq!(state.servers[0].chat.direct.pending.len(), 1);
+        });
+        let client_id = match receiver.try_recv() {
+            Ok(Command::UploadAttachment {
+                client_id, target, ..
+            }) => {
+                assert_eq!(target, UploadTarget::Direct("c-bob".into()));
+                client_id
+            }
+            _ => panic!("expected direct upload"),
+        };
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AttachmentUploaded {
+                    origin: origin.clone(),
+                    client_id: client_id.clone(),
+                    result: Ok(test_draft(&client_id, AttachmentKind::Image)),
+                },
+                cx,
+            );
+        });
+        let send_id = match receiver.try_recv() {
+            Ok(Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request:
+                        TextRequest::DirectSend {
+                            send_id,
+                            attachments,
+                            ..
+                        },
+                    ..
+                },
+            )) => {
+                assert_eq!(attachments, vec![format!("uploaded-{client_id}")]);
+                send_id
+            }
+            _ => panic!("expected direct send"),
+        };
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectAccepted {
+                    send_id,
+                    message: Some(DirectMessage {
+                        id: 50,
+                        conversation_id: "c-bob".into(),
+                        author_id: "me".into(),
+                        author_name: "Me".into(),
+                        body: String::new(),
+                        sent_at_unix_ms: Some(1_700_000_000_050),
+                        expires_in_ms: None,
+                        reply_to: None,
+                        attachments: vec![test_attachment("dm-final", AttachmentKind::Image)],
+                    }),
+                },
+                cx,
+            );
+            assert!(state.servers[0].chat.direct.pending.is_empty());
+            let open = state.servers[0].chat.direct.open.as_ref().unwrap();
+            assert_eq!(open.messages[&50].message.attachments[0].id, "dm-final");
+            assert!(
+                state.servers[0].chat.direct.conversations[0]
+                    .last_message
+                    .as_ref()
+                    .is_some_and(|message| message.attachments.len() == 1)
+            );
+            let rows =
+                aggregate_direct_rows(&state.servers, &HashMap::new(), &HashMap::new(), None);
+            assert_eq!(rows[0].preview, "1 attachment");
+        });
+    }
+
+    #[gpui::test]
+    fn image_fetch_is_same_origin_decoded_and_failures_degrade(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+        let mut evil = test_attachment("evil", AttachmentKind::Image);
+        evil.url = "https://evil.example/image.png".into();
+        let image_one = test_attachment("img1", AttachmentKind::Image);
+        let image_two = test_attachment("img2", AttachmentKind::Image);
+        state.update(cx, |state, _cx| {
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    attached_text_message(
+                        1,
+                        "general",
+                        "",
+                        vec![image_one.clone(), image_two.clone(), evil.clone()],
+                        None,
+                    ),
+                )]),
+                loaded: true,
+                ..Conversation::default()
+            });
+            flush_commands(&mut receiver);
+            state.ensure_attachment_images();
+        });
+        let mut fetched = HashSet::new();
+        while let Ok(command) = receiver.try_recv() {
+            match command {
+                Command::FetchAttachment {
+                    origin: command_origin,
+                    attachment_id,
+                    kind,
+                    url,
+                } => {
+                    assert!(command_origin == origin);
+                    assert_eq!(kind, AttachmentKind::Image);
+                    assert!(url.starts_with('/'));
+                    fetched.insert(attachment_id);
+                }
+                _ => panic!("unexpected command while prefetching images"),
+            }
+        }
+        assert_eq!(fetched.len(), 2);
+        assert!(!fetched.contains("evil"));
+        let evil_key = attachment_media_key(&origin, "evil");
+        assert!(state.read_with(cx, |state, _| {
+            state.media_image_failed.contains(&evil_key)
+        }));
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "img1".into(),
+                    kind: AttachmentKind::Image,
+                    result: Ok(tiny_attachment_png()),
+                },
+                cx,
+            );
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "img2".into(),
+                    kind: AttachmentKind::Image,
+                    result: Ok(b"not a png".to_vec()),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        state.update(cx, |state, _cx| {
+            let rows = state.attachment_rows(
+                &origin,
+                &[image_one.clone(), image_two.clone(), evil.clone()],
+            );
+            assert!(rows[0].image.is_some());
+            assert!(!rows[0].image_failed);
+            assert!(rows[1].image.is_none());
+            assert!(rows[1].image_failed);
+            assert!(rows[2].image_failed);
+        });
+    }
+
+    #[gpui::test]
+    fn audio_fetches_only_on_click_play_pause_stops_other_and_reports_errors(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+        let audio_one = test_attachment("a1", AttachmentKind::Audio);
+        let audio_two = test_attachment("a2", AttachmentKind::Audio);
+        let audio_three = test_attachment("a3", AttachmentKind::Audio);
+        let audio_four = test_attachment("a4", AttachmentKind::Audio);
+        FAKE_AUDIO_STOPS.store(0, Ordering::SeqCst);
+        FAKE_AUDIO_FINISHED.store(false, Ordering::SeqCst);
+        state.update(cx, |state, cx| {
+            state.audio_starter = fake_audio_start;
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    attached_text_message(
+                        1,
+                        "general",
+                        "",
+                        vec![
+                            audio_one.clone(),
+                            audio_two.clone(),
+                            audio_three.clone(),
+                            audio_four.clone(),
+                        ],
+                        None,
+                    ),
+                )]),
+                loaded: true,
+                ..Conversation::default()
+            });
+            flush_commands(&mut receiver);
+            state.ensure_attachment_images();
+            assert!(
+                receiver.try_recv().is_err(),
+                "audio must not fetch until clicked"
+            );
+            assert!(state.media_audio_bytes.is_empty());
+            state.toggle_attachment_audio(origin.clone(), audio_one.clone(), cx);
+            assert!(state.audio_playback.is_none());
+            assert!(
+                state
+                    .media_pending
+                    .contains(&attachment_media_key(&origin, "a1"))
+            );
+        });
+        match receiver.try_recv() {
+            Ok(Command::FetchAttachment {
+                origin: command_origin,
+                attachment_id,
+                kind,
+                ..
+            }) => {
+                assert!(command_origin == origin);
+                assert_eq!(attachment_id, "a1");
+                assert_eq!(kind, AttachmentKind::Audio);
+            }
+            _ => panic!("expected explicit audio fetch"),
+        }
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "a1".into(),
+                    kind: AttachmentKind::Audio,
+                    result: Ok(b"audio-one".to_vec()),
+                },
+                cx,
+            );
+            assert_eq!(
+                state
+                    .audio_playback
+                    .as_ref()
+                    .map(|active| active.key.as_str()),
+                Some(attachment_media_key(&origin, "a1").as_str())
+            );
+            state.toggle_attachment_audio(origin.clone(), audio_one.clone(), cx);
+            assert!(
+                state
+                    .audio_playback
+                    .as_ref()
+                    .is_some_and(|active| active.paused)
+            );
+            state.toggle_attachment_audio(origin.clone(), audio_one.clone(), cx);
+            assert!(
+                state
+                    .audio_playback
+                    .as_ref()
+                    .is_some_and(|active| !active.paused)
+            );
+            state.toggle_attachment_audio(origin.clone(), audio_two.clone(), cx);
+            assert!(state.audio_playback.is_none());
+            assert!(
+                state
+                    .media_pending
+                    .contains(&attachment_media_key(&origin, "a2"))
+            );
+        });
+        assert_eq!(FAKE_AUDIO_STOPS.load(Ordering::SeqCst), 1);
+        match receiver.try_recv() {
+            Ok(Command::FetchAttachment { attachment_id, .. }) => assert_eq!(attachment_id, "a2"),
+            _ => panic!("expected second audio fetch"),
+        }
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "a2".into(),
+                    kind: AttachmentKind::Audio,
+                    result: Ok(b"audio-two".to_vec()),
+                },
+                cx,
+            );
+            assert_eq!(
+                state
+                    .audio_playback
+                    .as_ref()
+                    .map(|active| active.key.as_str()),
+                Some(attachment_media_key(&origin, "a2").as_str())
+            );
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "a3".into(),
+                    kind: AttachmentKind::Audio,
+                    result: Ok(b"audio-three".to_vec()),
+                },
+                cx,
+            );
+            assert_eq!(
+                state
+                    .audio_playback
+                    .as_ref()
+                    .map(|active| active.key.as_str()),
+                Some(attachment_media_key(&origin, "a2").as_str()),
+                "arriving audio bytes must not autoplay"
+            );
+            state.audio_starter = failing_audio_start;
+            state.toggle_attachment_audio(origin.clone(), audio_three.clone(), cx);
+            assert!(state.audio_playback.is_none());
+            let key = attachment_media_key(&origin, "a3");
+            assert_eq!(
+                state.media_errors.get(&key).map(String::as_str),
+                Some("No audio output")
+            );
+            state.toggle_attachment_audio(origin.clone(), audio_four.clone(), cx);
+        });
+        match receiver.try_recv() {
+            Ok(Command::FetchAttachment { attachment_id, .. }) => assert_eq!(attachment_id, "a4"),
+            _ => panic!("expected fourth audio fetch"),
+        }
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin,
+                    attachment_id: "a4".into(),
+                    kind: AttachmentKind::Audio,
+                    result: Err(AttachmentError::Rejected("Audio expired".into())),
+                },
+                cx,
+            );
+        });
+        state.read_with(cx, |state, _| {
+            assert_eq!(
+                state
+                    .media_errors
+                    .get(&attachment_media_key(&state.servers[0].origin, "a4"))
+                    .map(String::as_str),
+                Some("Audio expired")
+            );
+            assert!(state.audio_requested.is_none());
+            assert!(state.media_pending.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn media_expiry_drops_cards_audio_and_video_temp_files_in_both_views(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+        let channel_video = test_attachment("cv", AttachmentKind::Video);
+        let channel_image = test_attachment("ci", AttachmentKind::Image);
+        let channel_audio = test_attachment("ca", AttachmentKind::Audio);
+        let direct_video = test_attachment("dv", AttachmentKind::Video);
+        let direct_image = test_attachment("di", AttachmentKind::Image);
+        let direct_audio = test_attachment("da", AttachmentKind::Audio);
+        state.update(cx, |state, cx| {
+            state.audio_starter = fake_audio_start;
+            state.video_opener = fake_video_open;
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    attached_text_message(
+                        1,
+                        "general",
+                        "",
+                        vec![
+                            channel_video.clone(),
+                            channel_image.clone(),
+                            channel_audio.clone(),
+                        ],
+                        Some(0),
+                    ),
+                )]),
+                loaded: true,
+                ..Conversation::default()
+            });
+            state.servers[0].chat.direct.conversations =
+                vec![conversation("c-bob", member("bob", "Bob"), true, None)];
+            state.servers[0].chat.direct.open = Some(DirectChat {
+                messages: BTreeMap::from([(
+                    2,
+                    attached_direct_message(
+                        2,
+                        "",
+                        vec![
+                            direct_video.clone(),
+                            direct_image.clone(),
+                            direct_audio.clone(),
+                        ],
+                        Some(0),
+                    ),
+                )]),
+                loaded: true,
+                ..DirectChat::new("c-bob".into())
+            });
+            flush_commands(&mut receiver);
+            state.play_attachment_video(origin.clone(), channel_video.clone(), cx);
+            state.play_attachment_video(origin.clone(), direct_video.clone(), cx);
+            assert_eq!(state.media_pending.len(), 2);
+        });
+        let mut video_fetches = 0;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::FetchAttachment {
+                kind: AttachmentKind::Video,
+                ..
+            } = command
+            {
+                video_fetches += 1;
+            }
+        }
+        assert_eq!(video_fetches, 2);
+        let png = tiny_attachment_png();
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "cv".into(),
+                    kind: AttachmentKind::Video,
+                    result: Ok(test_mp4()),
+                },
+                cx,
+            );
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "dv".into(),
+                    kind: AttachmentKind::Video,
+                    result: Ok(test_mp4()),
+                },
+                cx,
+            );
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "ci".into(),
+                    kind: AttachmentKind::Image,
+                    result: Ok(png),
+                },
+                cx,
+            );
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "di".into(),
+                    kind: AttachmentKind::Image,
+                    result: Ok(tiny_attachment_png()),
+                },
+                cx,
+            );
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "ca".into(),
+                    kind: AttachmentKind::Audio,
+                    result: Ok(b"audio".to_vec()),
+                },
+                cx,
+            );
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "da".into(),
+                    kind: AttachmentKind::Audio,
+                    result: Ok(b"audio".to_vec()),
+                },
+                cx,
+            );
+            state.toggle_attachment_audio(origin.clone(), channel_audio.clone(), cx);
+            assert!(state.audio_playback.is_some());
+        });
+        cx.run_until_parked();
+        let paths: Vec<_> = state.read_with(cx, |state, _| {
+            assert_eq!(state.media_images.len(), 2);
+            assert_eq!(state.media_audio_bytes.len(), 2);
+            assert_eq!(state.video_playbacks.len(), 2);
+            state
+                .video_playbacks
+                .values()
+                .map(|playback| playback.temp.path().to_path_buf())
+                .collect()
+        });
+        assert!(paths.iter().all(|path| path.exists()));
+        state.update(cx, |state, _cx| {
+            assert!(state.expire_pending_all());
+            assert!(
+                state.servers[0]
+                    .chat
+                    .conversation
+                    .as_ref()
+                    .unwrap()
+                    .messages
+                    .is_empty()
+            );
+            assert!(
+                state.servers[0]
+                    .chat
+                    .direct
+                    .open
+                    .as_ref()
+                    .unwrap()
+                    .messages
+                    .is_empty()
+            );
+            assert!(state.media_images.is_empty());
+            assert!(state.media_audio_bytes.is_empty());
+            assert!(state.video_playbacks.is_empty());
+            assert!(state.media_pending.is_empty());
+            assert!(state.audio_playback.is_none());
+        });
+        assert!(paths.iter().all(|path| !path.exists()));
+
+        // A video opener failure is reported beside the card and leaves no temp.
+        let failed_video = test_attachment("vf", AttachmentKind::Video);
+        state.update(cx, |state, cx| {
+            state.video_opener = failing_video_open;
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    3,
+                    attached_text_message(3, "general", "", vec![failed_video.clone()], None),
+                )]),
+                loaded: true,
+                ..Conversation::default()
+            });
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "vf".into(),
+                    kind: AttachmentKind::Video,
+                    result: Ok(test_mp4()),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let key = attachment_media_key(&origin, "vf");
+        state.read_with(cx, |state, _| {
+            assert_eq!(
+                state.media_errors.get(&key).map(String::as_str),
+                Some("No video player")
+            );
+            assert!(!state.video_playbacks.contains_key(&key));
+        });
+    }
+
+    #[gpui::test]
+    fn async_audio_and_video_player_failures_are_polled(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+        let audio = test_attachment("aa", AttachmentKind::Audio);
+        let video = test_attachment("av", AttachmentKind::Video);
+        state.update(cx, |state, _cx| {
+            state.audio_starter = async_error_audio_start;
+            state.video_opener = exiting_video_open;
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    attached_text_message(
+                        1,
+                        "general",
+                        "",
+                        vec![audio.clone(), video.clone()],
+                        None,
+                    ),
+                )]),
+                loaded: true,
+                ..Conversation::default()
+            });
+            flush_commands(&mut receiver);
+        });
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "aa".into(),
+                    kind: AttachmentKind::Audio,
+                    result: Ok(b"audio".to_vec()),
+                },
+                cx,
+            );
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "av".into(),
+                    kind: AttachmentKind::Video,
+                    result: Ok(test_mp4()),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let video_path = state.read_with(cx, |state, _| {
+            let key = attachment_media_key(&origin, "av");
+            assert!(state.video_playbacks.contains_key(&key));
+            state.video_playbacks[&key].temp.path().to_path_buf()
+        });
+        assert!(video_path.exists());
+        state.update(cx, |state, cx| {
+            state.toggle_attachment_audio(origin.clone(), audio.clone(), cx);
+            assert!(state.audio_playback.is_some());
+            assert!(state.periodic_tick());
+            assert!(state.audio_playback.is_none());
+            assert_eq!(
+                state
+                    .media_errors
+                    .get(&attachment_media_key(&origin, "aa"))
+                    .map(String::as_str),
+                Some("Audio device lost")
+            );
+            assert_eq!(
+                state
+                    .media_errors
+                    .get(&attachment_media_key(&origin, "av"))
+                    .map(String::as_str),
+                Some("The default video player failed.")
+            );
+            assert!(state.video_playbacks.is_empty());
+        });
+        assert!(!video_path.exists());
     }
 }

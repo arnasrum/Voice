@@ -4,9 +4,9 @@ use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
 use voice_protocol::{
-    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, ChangeDisplayNameRequest,
-    ErrorResponse, Home, JoinRequest, Membership, ResetPasswordRequest, ServerTheme, SignInRequest,
-    UpgradeRequest,
+    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, AttachmentDraft,
+    ChangeDisplayNameRequest, ErrorResponse, Home, JoinRequest, Membership, ResetPasswordRequest,
+    ServerTheme, SignInRequest, UpgradeRequest,
 };
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
@@ -19,6 +19,9 @@ pub const ORIGIN_ERROR: &str =
 /// Cap for thumbnail responses; server re-encodes uploads to PNG and the
 /// largest legitimate icon/avatar fits comfortably below this.
 const MAX_THUMBNAIL_BYTES: usize = 8 * 1024 * 1024;
+/// Server upload limit caps at 64 MiB and image re-encoding can grow a file.
+const MAX_ATTACHMENT_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024 + 1024 * 1024;
+const ATTACHMENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 
 impl Origin {
     pub fn parse(input: &str) -> Option<Self> {
@@ -126,7 +129,7 @@ impl AppearanceError {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApiError {
     SecureConnectionUnavailable,
     ConnectionFailed,
@@ -144,6 +147,45 @@ pub enum ApiError {
     InvalidPasswordReset,
     AdminRequired,
     UnexpectedResponse,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadTarget {
+    Channel(String),
+    Direct(String),
+}
+
+impl UploadTarget {
+    fn path(&self) -> String {
+        match self {
+            Self::Channel(id) => format!("/v1/channels/{id}/attachments"),
+            Self::Direct(id) => format!("/v1/direct/{id}/attachments"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentError {
+    Api(ApiError),
+    Rejected(String),
+}
+
+impl AttachmentError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Api(error) => error.message(),
+            Self::Rejected(message) => message,
+        }
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        matches!(
+            self,
+            Self::Api(
+                ApiError::MembershipUnknown | ApiError::MembershipLost | ApiError::AdminRequired
+            )
+        )
+    }
 }
 
 impl ApiError {
@@ -483,6 +525,103 @@ impl Api {
             .map(|_| ())
     }
 
+    pub async fn upload_attachment(
+        &self,
+        origin: &Origin,
+        token: &str,
+        target: &UploadTarget,
+        name: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<AttachmentDraft, AttachmentError> {
+        let url = origin.endpoint(&target.path());
+        let response = self
+            .0
+            .post(url)
+            .query(&[("name", name)])
+            .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes)
+            .send()
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return Err(AttachmentError::Api(ApiError::transport(error))),
+        };
+        let status = response.status();
+        if status == StatusCode::CREATED {
+            return response
+                .json::<AttachmentDraft>()
+                .await
+                .map_err(|_| AttachmentError::Api(ApiError::UnexpectedResponse));
+        }
+        let message = response
+            .json::<ErrorResponse>()
+            .await
+            .ok()
+            .map(|error| error.message)
+            .unwrap_or_default();
+        Err(match status {
+            StatusCode::UNAUTHORIZED => AttachmentError::Api(ApiError::MembershipUnknown),
+            StatusCode::GONE => AttachmentError::Api(ApiError::MembershipLost),
+            _ if !message.is_empty() => AttachmentError::Rejected(message),
+            _ => AttachmentError::Api(ApiError::UnexpectedResponse),
+        })
+    }
+
+    pub async fn fetch_attachment(
+        &self,
+        origin: &Origin,
+        token: &str,
+        url: &str,
+    ) -> Result<Vec<u8>, AttachmentError> {
+        let url = origin
+            .asset_endpoint(url)
+            .ok_or(AttachmentError::Api(ApiError::UnexpectedResponse))?;
+        let response = self
+            .0
+            .get(url)
+            .timeout(ATTACHMENT_TRANSFER_TIMEOUT)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|error| AttachmentError::Api(ApiError::transport(error)))?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            let message = response
+                .json::<ErrorResponse>()
+                .await
+                .ok()
+                .map(|error| error.message)
+                .unwrap_or_default();
+            return Err(match status {
+                StatusCode::UNAUTHORIZED => AttachmentError::Api(ApiError::MembershipUnknown),
+                StatusCode::GONE => AttachmentError::Api(ApiError::MembershipLost),
+                _ if !message.is_empty() => AttachmentError::Rejected(message),
+                _ => AttachmentError::Api(ApiError::UnexpectedResponse),
+            });
+        }
+        let mut bytes = Vec::new();
+        let mut response = response;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| AttachmentError::Api(ApiError::transport(error)))?
+        {
+            if bytes.len() + chunk.len() > MAX_ATTACHMENT_DOWNLOAD_BYTES {
+                return Err(AttachmentError::Rejected(
+                    "That attachment is too large to download.".to_owned(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(AttachmentError::Api(ApiError::UnexpectedResponse));
+        }
+        Ok(bytes)
+    }
+
     async fn appearance_result(
         response: Result<Response, reqwest::Error>,
         expected: StatusCode,
@@ -648,5 +787,55 @@ mod tests {
         assert!(origin.asset_endpoint("//evil.example/icon.png").is_none());
         assert!(origin.asset_endpoint("v1/relative.png").is_none());
         assert!(origin.asset_endpoint("").is_none());
+    }
+
+    #[test]
+    fn attachment_targets_and_errors_stay_scoped() {
+        assert_eq!(
+            UploadTarget::Channel("channel-id".into()).path(),
+            "/v1/channels/channel-id/attachments"
+        );
+        assert_eq!(
+            UploadTarget::Direct("conversation-id".into()).path(),
+            "/v1/direct/conversation-id/attachments"
+        );
+        let origin = Origin::parse("https://voice.example.com").unwrap();
+        let url = origin
+            .asset_endpoint("/v1/attachments/abc")
+            .expect("same-origin attachment");
+        assert_eq!(url.as_str(), "https://voice.example.com/v1/attachments/abc");
+        assert!(
+            origin
+                .asset_endpoint("https://evil.example/v1/attachments/abc")
+                .is_none()
+        );
+        assert!(
+            origin
+                .asset_endpoint("//evil.example/v1/attachments/abc")
+                .is_none()
+        );
+        let rejected = AttachmentError::Rejected("Archived channel".into());
+        assert_eq!(rejected.message(), "Archived channel");
+        assert!(!rejected.needs_refresh());
+        assert!(AttachmentError::Api(ApiError::MembershipUnknown).needs_refresh());
+        assert!(AttachmentError::Api(ApiError::MembershipLost).needs_refresh());
+    }
+
+    #[tokio::test]
+    async fn attachment_fetch_rejects_external_urls_before_network() {
+        let api = Api::new().unwrap();
+        let origin = Origin::parse("https://voice.example.com").unwrap();
+        for url in [
+            "https://evil.example/v1/attachments/a",
+            "//evil.example/v1/attachments/a",
+            "v1/attachments/a",
+        ] {
+            let error = api
+                .fetch_attachment(&origin, "token", url)
+                .await
+                .err()
+                .expect("external URL must be rejected");
+            assert_eq!(error, AttachmentError::Api(ApiError::UnexpectedResponse));
+        }
     }
 }

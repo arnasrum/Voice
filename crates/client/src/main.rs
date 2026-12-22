@@ -5,6 +5,7 @@ mod audio;
 mod call;
 mod creds;
 mod gpui_shell;
+mod media;
 mod profile;
 mod text;
 mod voice;

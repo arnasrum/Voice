@@ -22,12 +22,13 @@ use tokio::{
 };
 use uuid::Uuid;
 use voice_protocol::{
-    AdminGrantRequest, AdminResetTokenRequest, ChangeDisplayNameRequest, Home, JoinRequest,
-    Membership, ResetPasswordRequest, ServerTheme, SignInRequest, UpgradeRequest,
+    AdminGrantRequest, AdminResetTokenRequest, AttachmentDraft, AttachmentKind,
+    ChangeDisplayNameRequest, Home, JoinRequest, Membership, ResetPasswordRequest, ServerTheme,
+    SignInRequest, UpgradeRequest,
 };
 
 use crate::{
-    api::{Api, ApiError, AppearanceError, Origin},
+    api::{Api, ApiError, AppearanceError, AttachmentError, Origin, UploadTarget},
     audio::{self, AudioSettings},
     creds::{CredentialStore, KeyringStore},
     profile::{Profile, ProfileError, SavedMembership},
@@ -96,6 +97,20 @@ pub enum Command {
     Text(Origin, u64, text::Command),
     Voice(Origin, u64, voice::Command),
     FetchThumbnail(Origin, String),
+    UploadAttachment {
+        origin: Origin,
+        client_id: String,
+        target: UploadTarget,
+        name: String,
+        content_type: String,
+        bytes: Vec<u8>,
+    },
+    FetchAttachment {
+        origin: Origin,
+        attachment_id: String,
+        kind: AttachmentKind,
+        url: String,
+    },
 }
 
 pub enum Reply {
@@ -183,6 +198,17 @@ pub enum Reply {
         origin: Origin,
         action: AppearanceKind,
         result: Result<AppearanceResult, AppearanceError>,
+    },
+    AttachmentUploaded {
+        origin: Origin,
+        client_id: String,
+        result: Result<AttachmentDraft, AttachmentError>,
+    },
+    AttachmentFetched {
+        origin: Origin,
+        attachment_id: String,
+        kind: AttachmentKind,
+        result: Result<Vec<u8>, AttachmentError>,
     },
 }
 
@@ -391,6 +417,42 @@ impl Worker {
                                             state.refresh_home_now(origin);
                                         }
                                     }
+                                    NetworkReply::AttachmentUploaded {
+                                        origin,
+                                        client_id,
+                                        result,
+                                    } => {
+                                        let refresh = result
+                                            .as_ref()
+                                            .is_err_and(|error| error.needs_refresh());
+                                        state.reply(Reply::AttachmentUploaded {
+                                            origin: origin.clone(),
+                                            client_id,
+                                            result,
+                                        });
+                                        if refresh {
+                                            state.refresh_home_now(origin);
+                                        }
+                                    }
+                                    NetworkReply::AttachmentFetched {
+                                        origin,
+                                        attachment_id,
+                                        kind,
+                                        result,
+                                    } => {
+                                        let refresh = result
+                                            .as_ref()
+                                            .is_err_and(|error| error.needs_refresh());
+                                        state.reply(Reply::AttachmentFetched {
+                                            origin: origin.clone(),
+                                            attachment_id,
+                                            kind,
+                                            result,
+                                        });
+                                        if refresh {
+                                            state.refresh_home_now(origin);
+                                        }
+                                    }
                                 }
                             }
                             Some(event) = text_updates.recv() => state.text_update(event),
@@ -481,6 +543,17 @@ enum NetworkReply {
         action: AppearanceKind,
         result: Result<AppearanceResult, AppearanceError>,
     },
+    AttachmentUploaded {
+        origin: Origin,
+        client_id: String,
+        result: Result<AttachmentDraft, AttachmentError>,
+    },
+    AttachmentFetched {
+        origin: Origin,
+        attachment_id: String,
+        kind: AttachmentKind,
+        result: Result<Vec<u8>, AttachmentError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -559,6 +632,20 @@ impl State {
                 self.voice_command(origin, generation, command)
             }
             Command::FetchThumbnail(origin, url) => self.fetch_thumbnail(origin, url),
+            Command::UploadAttachment {
+                origin,
+                client_id,
+                target,
+                name,
+                content_type,
+                bytes,
+            } => self.upload_attachment(origin, client_id, target, name, content_type, bytes),
+            Command::FetchAttachment {
+                origin,
+                attachment_id,
+                kind,
+                url,
+            } => self.fetch_attachment(origin, attachment_id, kind, url),
         }
     }
 
@@ -809,6 +896,78 @@ impl State {
             NetworkReply::Appearance {
                 origin,
                 action: kind,
+                result,
+            }
+        });
+    }
+
+    fn attachment_token_and_api(
+        &mut self,
+        origin: &Origin,
+    ) -> Result<(String, Arc<Api>), AttachmentError> {
+        let token = self
+            .membership(origin)
+            .and_then(|saved| saved.token.clone())
+            .ok_or(AttachmentError::Api(ApiError::MembershipUnknown))?;
+        let api = self.api().map_err(AttachmentError::Api)?;
+        Ok((token, api))
+    }
+
+    fn upload_attachment(
+        &mut self,
+        origin: Origin,
+        client_id: String,
+        target: UploadTarget,
+        name: String,
+        content_type: String,
+        bytes: Vec<u8>,
+    ) {
+        let (token, api) = match self.attachment_token_and_api(&origin) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return self.reply(Reply::AttachmentUploaded {
+                    origin,
+                    client_id,
+                    result: Err(error),
+                });
+            }
+        };
+        self.network.spawn(async move {
+            let result = api
+                .upload_attachment(&origin, &token, &target, &name, &content_type, bytes)
+                .await;
+            NetworkReply::AttachmentUploaded {
+                origin,
+                client_id,
+                result,
+            }
+        });
+    }
+
+    fn fetch_attachment(
+        &mut self,
+        origin: Origin,
+        attachment_id: String,
+        kind: AttachmentKind,
+        url: String,
+    ) {
+        let (token, api) = match self.attachment_token_and_api(&origin) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return self.reply(Reply::AttachmentFetched {
+                    origin,
+                    attachment_id,
+                    kind,
+                    result: Err(error),
+                });
+            }
+        };
+        self.network.spawn(async move {
+            let result = api.fetch_attachment(&origin, &token, &url).await;
+            NetworkReply::AttachmentFetched {
+                origin,
+                attachment_id,
+                kind,
                 result,
             }
         });
