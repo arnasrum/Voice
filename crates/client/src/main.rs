@@ -1,8 +1,11 @@
+#![recursion_limit = "512"]
+
 mod api;
 mod audio;
 mod call;
 mod chat;
 mod creds;
+mod gpui_shell;
 mod profile;
 mod text;
 mod voice;
@@ -216,13 +219,22 @@ fn gutter(width: f32) -> i8 {
 }
 
 fn main() -> ExitCode {
-    let directory = match profile_directory() {
-        Ok(directory) => directory,
+    let (directory, use_gpui) = match profile_directory() {
+        Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::FAILURE;
         }
     };
+    if use_gpui {
+        return match gpui_shell::run(Profile::new(directory)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Could not open Voice: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 680.0])
@@ -249,17 +261,34 @@ fn main() -> ExitCode {
     }
 }
 
-fn profile_directory() -> Result<PathBuf, &'static str> {
-    let mut args = env::args_os().skip(1);
-    match args.next() {
+fn profile_directory() -> Result<(PathBuf, bool), &'static str> {
+    const USAGE: &str = "Usage: voice-client [--profile <directory>] [--ui gpui|egui]";
+    let mut args = env::args_os().skip(1).peekable();
+    let mut directory: Option<PathBuf> = None;
+    let mut use_gpui = false;
+    while let Some(flag) = args.next() {
+        if flag == "--profile" {
+            match args.next() {
+                Some(path) if !path.is_empty() && directory.is_none() => {
+                    directory = Some(path.into());
+                }
+                _ => return Err(USAGE),
+            }
+        } else if flag == "--ui" {
+            match args.next().as_deref() {
+                Some(value) if value == "gpui" => use_gpui = true,
+                Some(value) if value == "egui" => use_gpui = false,
+                _ => return Err(USAGE),
+            }
+        } else {
+            return Err(USAGE);
+        }
+    }
+    match directory {
+        Some(directory) => Ok((directory, use_gpui)),
         None => dirs::data_local_dir()
-            .map(|directory| directory.join("voice"))
+            .map(|directory| (directory.join("voice"), use_gpui))
             .ok_or("Could not find your application data directory. Use --profile <directory>."),
-        Some(flag) if flag == "--profile" => match args.next() {
-            Some(path) if !path.is_empty() && args.next().is_none() => Ok(path.into()),
-            _ => Err("Usage: voice-client [--profile <directory>]"),
-        },
-        _ => Err("Usage: voice-client [--profile <directory>]"),
     }
 }
 
