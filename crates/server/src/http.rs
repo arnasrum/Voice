@@ -13,22 +13,22 @@ use axum::{
     extract::{DefaultBodyLimit, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put},
 };
 use caseless::Caseless;
 use tokio::{net::TcpListener, sync::broadcast};
 use unicode_normalization::UnicodeNormalization;
 use voice_protocol::{
-    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, ErrorResponse, Home,
-    JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest,
+    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, ChangeDisplayNameRequest,
+    ErrorResponse, Home, JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest,
 };
 
 use crate::{
     name::{self, NameError},
     secret::{Digest, Secret, provided_digest},
     store::{
-        AdminOutcome, DatabaseError, HomeContents, MembershipAccess, ResetOutcome, SignupError,
-        Store, UpgradeOutcome,
+        AdminOutcome, ChangeNameOutcome, DatabaseError, HomeContents, MembershipAccess,
+        ResetOutcome, SignupError, Store, UpgradeOutcome,
     },
 };
 
@@ -107,6 +107,10 @@ pub(crate) async fn serve(
         .route(
             "/v1/account/upgrade",
             post(upgrade_account).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
+        .route(
+            "/v1/account/display-name",
+            patch(change_display_name).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route(
             "/v1/password-reset",
@@ -462,6 +466,65 @@ async fn upgrade_account(
     ))
 }
 
+async fn change_display_name(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    request: Result<Json<ChangeDisplayNameRequest>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(request) =
+        request.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Send a display name as JSON."))?;
+    let display_name = name::normalize(&request.display_name).map_err(|error| match error {
+        NameError::Length => ApiError(
+            StatusCode::BAD_REQUEST,
+            "Enter a display name between 1 and 64 characters.",
+        ),
+        NameError::Control => ApiError(
+            StatusCode::BAD_REQUEST,
+            "Display names cannot contain control characters.",
+        ),
+    })?;
+    let digest = bearer_digest(&headers).ok_or(ApiError::UNAUTHORIZED)?;
+    let (membership_id, _) = ApiError::require_membership(
+        state
+            .store
+            .authenticate(&digest)
+            .await
+            .map_err(|error| ApiError::database("load a membership", error))?,
+    )?;
+    let display_name_key: String = display_name.nfd().default_case_fold().nfc().collect();
+    match state
+        .store
+        .change_display_name(membership_id, display_name, &display_name_key)
+        .await
+        .map_err(|error| ApiError::database("change a display name", error))?
+    {
+        ChangeNameOutcome::Renamed => {}
+        ChangeNameOutcome::NameTaken => {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "That display name is already in use.",
+            ));
+        }
+        ChangeNameOutcome::Removed => {
+            return Err(ApiError(
+                StatusCode::GONE,
+                "The host removed this membership.",
+            ));
+        }
+    }
+    let contents = ApiError::require_membership(
+        state
+            .store
+            .home(&digest)
+            .await
+            .map_err(|error| ApiError::database("load home", error))?,
+    )?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.home(contents)),
+    ))
+}
+
 async fn reset_password(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -719,7 +782,7 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::{hash_password, valid_password, valid_username};
+    use super::{change_display_name, hash_password, valid_password, valid_username};
 
     #[test]
     fn usernames_follow_the_signup_rules() {
@@ -748,5 +811,198 @@ mod tests {
             .expect("password hashes");
         assert!(first.starts_with("$argon2id$"));
         assert_ne!(first, second);
+    }
+
+    fn test_code() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!(
+            "{:0>43}",
+            nanos
+                .wrapping_mul(1_000_003)
+                .wrapping_add(u128::from(sequence))
+        )
+    }
+
+    fn test_name(tag: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("{tag}{}", (nanos + u128::from(sequence)) % 1_000_000)
+    }
+
+    fn test_bearer(token: &str) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers
+    }
+
+    fn test_key(value: &str) -> String {
+        use caseless::Caseless;
+        use unicode_normalization::UnicodeNormalization;
+        value.nfd().default_case_fold().nfc().collect()
+    }
+
+    #[tokio::test]
+    async fn display_name_handler_validates_conflicts_and_auth() {
+        use std::sync::Arc;
+
+        use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+        use tokio::sync::broadcast;
+
+        use crate::{
+            http::{AppState, hash_password, text::TextState},
+            secret::provided_digest,
+            store::Store,
+        };
+        use voice_protocol::{ChangeDisplayNameRequest, Home};
+
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            return;
+        };
+        let Some(store) = Store::connect(&url).await.ok() else {
+            return;
+        };
+        let state = Arc::new(AppState {
+            store,
+            server_name: "test".to_owned(),
+            text: TextState::new(None, broadcast::channel(64).0),
+            voice: None,
+            hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            dummy_hash: hash_password("voice-dummy-password-for-timing")
+                .map(|_| String::new())
+                .unwrap_or_default(),
+        });
+
+        async fn signup_member(
+            state: &Arc<AppState>,
+            tag: &str,
+            display: String,
+        ) -> (uuid::Uuid, String) {
+            let invite = test_code();
+            let token = test_code();
+            let username = test_name(tag);
+            state
+                .store
+                .create_invite(&provided_digest(&invite).unwrap(), 24)
+                .await
+                .unwrap();
+            let home = state
+                .store
+                .signup(
+                    &provided_digest(&invite).unwrap(),
+                    &provided_digest(&token).unwrap(),
+                    display.clone(),
+                    &test_key(&display),
+                    username.clone(),
+                    &test_key(&username),
+                    "$argon2id$test-hash".to_owned(),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("signup {tag}"));
+            (home.membership.id.parse().unwrap(), token)
+        }
+
+        let alice_name = test_name("Alice");
+        let bob_name = test_name("Bob");
+        let (alice, alice_token) = signup_member(&state, "alice", alice_name.clone()).await;
+        let (bob, bob_token) = signup_member(&state, "bob", bob_name.clone()).await;
+
+        let call = |token: Option<String>, display: &str| {
+            let state = Arc::clone(&state);
+            let headers = token.as_deref().map(test_bearer).unwrap_or_default();
+            let request = ChangeDisplayNameRequest {
+                display_name: display.to_owned(),
+            };
+            async move { change_display_name(State(state), headers, Ok(Json(request))).await }
+        };
+
+        // Validation errors are field-level 400s.
+        assert_eq!(
+            call(Some(alice_token.clone()), "   ")
+                .await
+                .err()
+                .expect("rejected")
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(Some(alice_token.clone()), &"x".repeat(65))
+                .await
+                .err()
+                .expect("rejected")
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(Some(alice_token.clone()), "bad\u{7}name")
+                .await
+                .err()
+                .expect("rejected")
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        // Anonymous requests are rejected.
+        assert_eq!(
+            call(None, &test_name("Anon"))
+                .await
+                .err()
+                .expect("rejected")
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        // Another active member's name conflicts (case-insensitively).
+        assert_eq!(
+            call(Some(alice_token.clone()), &bob_name.to_uppercase())
+                .await
+                .err()
+                .expect("rejected")
+                .0,
+            StatusCode::CONFLICT
+        );
+        // The member's own normalized name is a successful no-op rename.
+        let unchanged = call(Some(alice_token.clone()), &format!("  {alice_name}  "))
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(unchanged.status(), StatusCode::OK);
+
+        // A fresh name succeeds and is returned in the home payload.
+        let renamed = test_name("Renamed");
+        let response = call(Some(alice_token.clone()), &renamed)
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let home: Home = serde_json::from_slice(&body).unwrap();
+        assert_eq!(home.membership.id, alice.to_string());
+        assert_eq!(home.membership.display_name, renamed);
+
+        // Removed members are rejected and cannot rename.
+        assert!(state.store.remove_member(bob).await.unwrap());
+        assert_eq!(
+            call(Some(bob_token), &test_name("Gone"))
+                .await
+                .err()
+                .expect("rejected")
+                .0,
+            StatusCode::GONE
+        );
+        let _ = (alice, bob);
     }
 }

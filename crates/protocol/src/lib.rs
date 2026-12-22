@@ -70,6 +70,11 @@ pub struct UpgradeRequest {
     pub password: String,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct ChangeDisplayNameRequest {
+    pub display_name: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: String,

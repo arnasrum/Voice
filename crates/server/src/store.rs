@@ -40,6 +40,12 @@ pub(crate) enum ResetOutcome {
     Invalid,
 }
 
+pub(crate) enum ChangeNameOutcome {
+    Renamed,
+    NameTaken,
+    Removed,
+}
+
 pub(crate) enum SignupError {
     InviteUnusable,
     NameTaken,
@@ -734,6 +740,49 @@ impl Store {
         )))
     }
 
+    pub(crate) async fn change_display_name(
+        &self,
+        membership_id: Uuid,
+        display_name: String,
+        display_name_key: &str,
+    ) -> Result<ChangeNameOutcome, DatabaseError> {
+        let mut transaction = self.0.begin().await?;
+        match sqlx::query(
+            "UPDATE memberships
+             SET display_name = $2, display_name_key = $3
+             WHERE id = $1 AND removed_at IS NULL",
+        )
+        .bind(membership_id)
+        .bind(&display_name)
+        .bind(display_name_key)
+        .execute(&mut *transaction)
+        .await
+        {
+            Ok(result) if result.rows_affected() == 0 => {
+                return Ok(ChangeNameOutcome::Removed);
+            }
+            Ok(_) => {}
+            Err(sqlx::Error::Database(error))
+                if error.constraint() == Some("memberships_active_display_name") =>
+            {
+                return Ok(ChangeNameOutcome::NameTaken);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        sqlx::query("UPDATE text_messages SET author_name = $2 WHERE author_id = $1")
+            .bind(membership_id)
+            .bind(&display_name)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE direct_messages SET author_name = $2 WHERE author_id = $1")
+            .bind(membership_id)
+            .bind(&display_name)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(ChangeNameOutcome::Renamed)
+    }
+
     pub(crate) async fn list_channels(
         &self,
         kind: ChannelKind,
@@ -1053,7 +1102,7 @@ mod tests {
     use caseless::Caseless;
     use unicode_normalization::UnicodeNormalization;
 
-    use super::{HomeContents, SignupError, Store, TextError};
+    use super::{ChangeNameOutcome, HomeContents, MembershipAccess, SignupError, Store, TextError};
     use crate::secret::{Digest, provided_digest};
 
     fn key(value: &str) -> String {
@@ -2166,5 +2215,135 @@ mod tests {
                 .len(),
             24
         );
+    }
+
+    #[tokio::test]
+    async fn display_name_change_updates_membership_and_authored_messages() {
+        use voice_protocol::ChannelKind;
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let a_token = unique_code();
+        let b_token = unique_code();
+        let a_username = unique_name("renuser");
+        let b_username = unique_name("otheruser");
+        let a_name = unique_name("Rename");
+        let b_name = unique_name("Other");
+        let invite = unique_code();
+        store.create_invite(&digest(&invite), 24).await.unwrap();
+        let a_home = signup(&store, &invite, &a_token, &a_username, &a_name)
+            .await
+            .ok()
+            .expect("signup a");
+        let a: uuid::Uuid = a_home.membership.id.parse().unwrap();
+        let invite = unique_code();
+        store.create_invite(&digest(&invite), 24).await.unwrap();
+        let b_home = signup(&store, &invite, &b_token, &b_username, &b_name)
+            .await
+            .ok()
+            .expect("signup b");
+        let b: uuid::Uuid = b_home.membership.id.parse().unwrap();
+
+        let channel = store
+            .list_channels(ChannelKind::Text)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|channel| !channel.archived)
+            .expect("text channel")
+            .id;
+        let send_id = uuid::Uuid::new_v4().to_string();
+        store
+            .send_text(a, &channel, &send_id, "before rename".into(), None)
+            .await
+            .unwrap()
+            .expect("text message sent");
+        let ab = store
+            .open_direct_conversation(a, &b.to_string(), None)
+            .await
+            .unwrap();
+        let send_id = uuid::Uuid::new_v4().to_string();
+        store
+            .send_direct(a, &ab.id, &send_id, "dm before rename".into(), None)
+            .await
+            .unwrap()
+            .expect("direct message sent");
+
+        let renamed = unique_name("Renamed");
+        assert!(matches!(
+            store
+                .change_display_name(a, renamed.clone(), &key(&renamed))
+                .await
+                .unwrap(),
+            ChangeNameOutcome::Renamed
+        ));
+        let home = match store.home(&digest(&a_token)).await.unwrap() {
+            MembershipAccess::Active(home) => home,
+            _ => panic!("active home"),
+        };
+        assert_eq!(home.membership.id, a.to_string());
+        assert_eq!(home.membership.display_name, renamed);
+        assert_eq!(
+            home.membership.username.as_deref(),
+            Some(a_username.as_str())
+        );
+        assert_eq!(
+            home.members
+                .iter()
+                .find(|member| member.id == a.to_string())
+                .map(|member| member.display_name.as_str()),
+            Some(renamed.as_str())
+        );
+        let text_author: String = sqlx::query_scalar(
+            "SELECT author_name FROM text_messages WHERE author_id = $1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(a)
+        .fetch_one(&store.0)
+        .await
+        .unwrap();
+        assert_eq!(text_author, renamed);
+        let dm_author: String = sqlx::query_scalar(
+            "SELECT author_name FROM direct_messages WHERE author_id = $1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(a)
+        .fetch_one(&store.0)
+        .await
+        .unwrap();
+        assert_eq!(dm_author, renamed);
+        let dm_list = store.direct_conversations(b, None).await.unwrap();
+        let other = dm_list
+            .iter()
+            .find(|conversation| conversation.id == ab.id)
+            .expect("conversation listed for b");
+        assert_eq!(other.member.display_name, renamed);
+
+        // Another active member's name (including case variants) is a conflict.
+        let upper = b_name.to_uppercase();
+        assert!(matches!(
+            store
+                .change_display_name(a, upper, &key(&b_name))
+                .await
+                .unwrap(),
+            ChangeNameOutcome::NameTaken
+        ));
+        // Renaming to the member's own normalized name still succeeds.
+        assert!(matches!(
+            store
+                .change_display_name(a, renamed.clone(), &key(&renamed))
+                .await
+                .unwrap(),
+            ChangeNameOutcome::Renamed
+        ));
+
+        // Removed members cannot rename.
+        assert!(store.remove_member(b).await.unwrap());
+        let gone = unique_name("Gone");
+        assert!(matches!(
+            store
+                .change_display_name(b, gone.clone(), &key(&gone))
+                .await
+                .unwrap(),
+            ChangeNameOutcome::Removed
+        ));
     }
 }
