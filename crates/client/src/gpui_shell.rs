@@ -12,7 +12,7 @@ use std::{
 use futures_util::StreamExt as _;
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    App, Bounds, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
     KeyDownEvent, MouseButton, MouseDownEvent, QuitMode, ScrollHandle, TitlebarOptions, Window,
     WindowBounds, WindowOptions, div, px, rgb, size,
 };
@@ -21,19 +21,46 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 use voice_protocol::{
-    Channel, ChannelKind, Membership, ServerTheme, TextEvent, TextMessage, TextRequest,
-    VoiceParticipant,
+    Channel, ChannelKind, Home, JoinRequest, Membership, ResetPasswordRequest, ServerTheme,
+    SignInRequest, TextEvent, TextMessage, TextRequest, UpgradeRequest, VoiceParticipant,
 };
 
 use crate::{
-    api::Origin,
+    api::{ApiError, ORIGIN_ERROR, Origin},
     audio::{self, AudioSettings, DeviceChoice, DeviceLists, LocalPlayback, MicTest, SampleState},
     call::VoiceBar,
     chat::VoiceChannel,
-    profile::Profile,
+    profile::{Profile, ProfileError},
     text, voice,
-    worker::{Command, ReadyServer, Reply, Worker},
+    worker::{
+        AdminAction, AdminData, Command, JoinFailure, ReadyServer, Reply, ResetPasswordFailure,
+        SignInFailure, Worker,
+    },
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinMode {
+    Join,
+    SignIn,
+    ResetPassword,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinField {
+    Origin,
+    Invite,
+    DisplayName,
+    Username,
+    ResetToken,
+    Password,
+    Submit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpgradeField {
+    Username,
+    Password,
+}
 
 type Rgb = (u8, u8, u8);
 
@@ -181,6 +208,7 @@ struct TextInput {
     cursor: usize,
     anchor: Option<usize>,
     placeholder: String,
+    masked: bool,
     surface: Rgb,
     text_rgb: Rgb,
     muted: Rgb,
@@ -200,6 +228,7 @@ impl TextInput {
             cursor: 0,
             anchor: None,
             placeholder: String::new(),
+            masked: false,
             surface: default.surface,
             text_rgb: default.text,
             muted: default.muted(),
@@ -218,6 +247,18 @@ impl TextInput {
         self.accent = palette.accent;
         self.selection = palette.selection_fill();
         self.outline = palette.outline();
+    }
+
+    fn value(&self) -> &str {
+        &self.content
+    }
+
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.undo_stack.clear();
+        self.content.clear();
+        self.cursor = 0;
+        self.anchor = None;
+        cx.notify();
     }
 
     fn set_content(&mut self, content: String, placeholder: String, cx: &mut Context<Self>) {
@@ -289,11 +330,7 @@ impl TextInput {
         let command = keystroke.modifiers.control || keystroke.modifiers.platform;
         let shift = keystroke.modifiers.shift;
         match key {
-            "enter" => {
-                if !self.content.trim().is_empty() {
-                    cx.emit(Submit);
-                }
-            }
+            "enter" => cx.emit(Submit),
             "backspace" => {
                 let (start, end) = self.selected_range();
                 if start == end {
@@ -431,9 +468,12 @@ impl Render for TextInput {
                 }
                 if a < b {
                     let selected = a >= sel_start && a < sel_end;
-                    let run = div()
-                        .text_color(col(self.text_rgb))
-                        .child(self.content[a..b].to_owned());
+                    let text = if self.masked {
+                        "\u{2022}".repeat(self.content[a..b].chars().count())
+                    } else {
+                        self.content[a..b].to_owned()
+                    };
+                    let run = div().text_color(col(self.text_rgb)).child(text);
                     segments.push(if selected {
                         run.bg(col(self.selection)).into_any_element()
                     } else {
@@ -467,6 +507,7 @@ impl Render for TextInput {
             .flex()
             .flex_row()
             .items_center()
+            .w_full()
             .rounded_md()
             .border_1()
             .border_color(col(self.outline))
@@ -611,10 +652,12 @@ struct ShellServer {
     theme: Option<ServerTheme>,
     channels: Vec<Channel>,
     members: Vec<Membership>,
+    membership: Option<Membership>,
     self_id: String,
     generation: u64,
     signed_out: bool,
-    failed: bool,
+    removed: Option<bool>,
+    unavailable: Option<String>,
     chat: ChatData,
 }
 
@@ -655,6 +698,26 @@ impl ShellServer {
 }
 
 impl ShellServer {
+    fn address(&self) -> &str {
+        self.origin.as_str().trim_end_matches('/')
+    }
+
+    fn status(&self) -> Option<&'static str> {
+        if self.removed.is_some() {
+            Some("Removed")
+        } else if self.signed_out {
+            Some("Signed out")
+        } else if self.unavailable.is_some() {
+            Some("Offline")
+        } else if self.membership.is_none() {
+            Some("Loading")
+        } else if matches!(self.chat.connection, Conn::Offline(_)) {
+            Some("Text offline")
+        } else {
+            None
+        }
+    }
+
     fn tile_label(&self) -> String {
         let source = self.name.as_deref().unwrap_or_else(|| self.origin.as_str());
         source
@@ -669,8 +732,33 @@ struct ShellState {
     servers: Vec<ShellServer>,
     selected: Option<usize>,
     loaded: bool,
-    profile_failed: bool,
+    profile_error: Option<ProfileError>,
     worker_stopped: bool,
+    show_join: bool,
+    joining: bool,
+    join_mode: JoinMode,
+    join_error: Option<String>,
+    focus_join: Option<JoinField>,
+    focus_upgrade: Option<UpgradeField>,
+    join_origin: Entity<TextInput>,
+    join_invite: Entity<TextInput>,
+    join_display_name: Entity<TextInput>,
+    join_username: Entity<TextInput>,
+    join_reset_token: Entity<TextInput>,
+    join_password: Entity<TextInput>,
+    remember_me: bool,
+    plaintext_credentials: Vec<Origin>,
+    account_checked_origin: Option<Origin>,
+    upgrade_origin: Option<Origin>,
+    upgrade_error: Option<String>,
+    upgrade_username: Entity<TextInput>,
+    upgrade_password: Entity<TextInput>,
+    admin_origin: Option<Origin>,
+    admin_members: Vec<Membership>,
+    admin_token: Option<String>,
+    admin_error: Option<String>,
+    admin_denied_origin: Option<Origin>,
+    form_palette: Palette,
     commands: UnboundedSender<Command>,
     composer: Entity<TextInput>,
     drafts: HashMap<String, String>,
@@ -700,6 +788,7 @@ impl ShellState {
         audio_load_failed: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let open_settings = std::env::var("VOICE_GPUI_OPEN_SETTINGS").ok();
         let composer = cx.new(|cx| TextInput::new(cx));
         cx.subscribe(&composer, |this, _input, _event: &Submit, cx| {
             this.submit_composer(cx);
@@ -709,12 +798,80 @@ impl ShellState {
             cx.notify();
         })
         .detach();
+        let input = |cx: &mut Context<Self>, masked: bool, placeholder: &str| {
+            cx.new(|cx| {
+                let mut input = TextInput::new(cx);
+                input.masked = masked;
+                input.placeholder = placeholder.to_owned();
+                input
+            })
+        };
+        let join_origin = input(cx, false, "https://voice.example.com");
+        let join_invite = input(cx, true, "");
+        let join_display_name = input(cx, false, "");
+        let join_username = input(cx, false, "");
+        let join_reset_token = input(cx, true, "");
+        let join_password = input(cx, true, "");
+        let upgrade_username = input(cx, false, "");
+        let upgrade_password = input(cx, true, "");
+        for entity in [
+            &join_origin,
+            &join_invite,
+            &join_display_name,
+            &join_username,
+            &join_reset_token,
+            &join_password,
+        ] {
+            cx.subscribe(entity, |this, _input, _event: &Submit, cx| {
+                this.submit_join(cx);
+            })
+            .detach();
+            cx.observe(entity, |_this, _input, cx| {
+                cx.notify();
+            })
+            .detach();
+        }
+        for entity in [&upgrade_username, &upgrade_password] {
+            cx.subscribe(entity, |this, _input, _event: &Submit, cx| {
+                this.submit_upgrade(cx);
+            })
+            .detach();
+            cx.observe(entity, |_this, _input, cx| {
+                cx.notify();
+            })
+            .detach();
+        }
         Self {
             servers: Vec::new(),
             selected: None,
             loaded: false,
-            profile_failed: false,
+            profile_error: None,
             worker_stopped: false,
+            show_join: false,
+            joining: false,
+            join_mode: JoinMode::Join,
+            join_error: None,
+            focus_join: None,
+            focus_upgrade: None,
+            join_origin,
+            join_invite,
+            join_display_name,
+            join_username,
+            join_reset_token,
+            join_password,
+            remember_me: true,
+            plaintext_credentials: Vec::new(),
+            account_checked_origin: None,
+            upgrade_origin: None,
+            upgrade_error: None,
+            upgrade_username,
+            upgrade_password,
+            admin_origin: None,
+            admin_members: Vec::new(),
+            admin_token: None,
+            admin_error: None,
+            admin_denied_origin: None,
+            form_palette: Palette::DEFAULT,
             commands,
             composer,
             drafts: HashMap::new(),
@@ -722,13 +879,13 @@ impl ShellState {
             voice: VoiceBar::default(),
             call_devices: None,
             // Smoke-test aid: VOICE_GPUI_OPEN_SETTINGS=1 opens Settings
-            // at launch (device lists are still refreshed on toggle).
-            show_settings: std::env::var_os("VOICE_GPUI_OPEN_SETTINGS").is_some(),
-            settings_audio_tab: true,
+            // (Audio tab); =account opens the Account tab.
+            show_settings: open_settings.is_some(),
+            settings_audio_tab: open_settings.as_deref() != Some("account"),
             audio_settings,
             audio_load_failed,
             audio_save_failed: false,
-            device_lists: if std::env::var_os("VOICE_GPUI_OPEN_SETTINGS").is_some() {
+            device_lists: if open_settings.is_some() {
                 Some(audio::list_devices())
             } else {
                 None
@@ -922,7 +1079,12 @@ impl ShellState {
     }
 
     fn switch_server(&mut self, index: usize, cx: &mut Context<Self>) {
+        let was_join = self.show_join;
+        self.show_join = false;
         if self.selected == Some(index) {
+            if was_join {
+                cx.notify();
+            }
             return;
         }
         let current = self.composer.read(cx).content.clone();
@@ -1262,24 +1424,41 @@ impl ShellState {
     }
 
     fn palette(&self) -> Palette {
+        if self.show_join {
+            return Palette::DEFAULT;
+        }
         self.selected
             .and_then(|index| self.servers.get(index))
             .map(|server| resolve_palette(server.theme.as_ref()))
             .unwrap_or(Palette::DEFAULT)
     }
 
-    fn upsert_home(&mut self, origin: Origin, ready: ReadyServer, cx: &mut Context<Self>) {
+    fn upsert_home(&mut self, origin: Origin, ready: ReadyServer, cx: &mut Context<Self>) -> usize {
+        if self.admin_denied_origin.as_ref() == Some(&origin) {
+            self.admin_denied_origin = None;
+        }
         let generation = ready.generation;
+        let Home {
+            server_name,
+            membership,
+            members,
+            channels,
+            theme,
+            ..
+        } = ready.home;
+        let self_id = membership.id.clone();
         let mut entry = ShellServer {
             origin: origin.clone(),
-            name: Some(ready.home.server_name),
-            theme: ready.home.theme,
-            channels: ready.home.channels,
-            members: ready.home.members,
-            self_id: ready.home.membership.id,
+            name: Some(server_name),
+            theme,
+            channels,
+            members,
+            membership: Some(membership),
+            self_id,
             generation,
             signed_out: false,
-            failed: false,
+            removed: None,
+            unavailable: None,
             chat: ChatData::default(),
         };
         let index = if let Some(index) = self.servers.iter().position(|s| s.origin == origin) {
@@ -1304,6 +1483,248 @@ impl ShellState {
                 .update(cx, |input, _cx| input.apply_palette(palette));
         }
         self.loaded = true;
+        index
+    }
+
+    fn signin_for(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.show_join = true;
+        if !self.joining {
+            self.reset_join_form(cx);
+            let origin = self.servers[index].origin.as_str().to_owned();
+            self.join_mode = JoinMode::SignIn;
+            self.join_origin.update(cx, |input, cx| {
+                input.set_content(origin, "https://voice.example.com".into(), cx)
+            });
+            self.focus_join = Some(JoinField::Username);
+        }
+        cx.notify();
+    }
+
+    fn invite_for(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.show_join = true;
+        if !self.joining {
+            self.reset_join_form(cx);
+            let origin = self.servers[index].origin.as_str().to_owned();
+            self.join_origin.update(cx, |input, cx| {
+                input.set_content(origin, "https://voice.example.com".into(), cx)
+            });
+            self.focus_join = Some(JoinField::Invite);
+        }
+        cx.notify();
+    }
+
+    fn open_join(&mut self, cx: &mut Context<Self>) {
+        self.show_join = true;
+        self.show_settings = false;
+        self.stop_device_tests();
+        if self.join_error.is_none() && !self.joining {
+            self.focus_join = Some(JoinField::Origin);
+        }
+        cx.notify();
+    }
+
+    fn reset_join_form(&mut self, cx: &mut Context<Self>) {
+        self.joining = false;
+        self.join_mode = JoinMode::Join;
+        self.join_error = None;
+        for entity in [
+            &self.join_origin,
+            &self.join_invite,
+            &self.join_display_name,
+            &self.join_username,
+            &self.join_reset_token,
+            &self.join_password,
+        ] {
+            entity.update(cx, |input, cx| input.clear(cx));
+        }
+    }
+
+    fn show_join_error(&mut self, message: impl Into<String>, field: JoinField) {
+        self.join_error = Some(message.into());
+        self.focus_join = Some(field);
+    }
+
+    fn submit_join(&mut self, cx: &mut Context<Self>) {
+        if self.joining {
+            return;
+        }
+        let mode = self.join_mode;
+        let command = build_join_command(
+            mode,
+            self.join_origin.read(cx).value(),
+            self.join_invite.read(cx).value(),
+            self.join_display_name.read(cx).value(),
+            self.join_username.read(cx).value(),
+            self.join_reset_token.read(cx).value(),
+            self.join_password.read(cx).value(),
+        );
+        match command {
+            Ok(command) => {
+                self.join_error = None;
+                self.joining = true;
+                let _ = self.commands.send(command);
+                self.join_password.update(cx, |input, cx| input.clear(cx));
+                match mode {
+                    JoinMode::Join => {
+                        self.join_invite.update(cx, |input, cx| input.clear(cx));
+                        self.join_display_name
+                            .update(cx, |input, cx| input.clear(cx));
+                    }
+                    JoinMode::ResetPassword => {
+                        self.join_reset_token
+                            .update(cx, |input, cx| input.clear(cx));
+                    }
+                    JoinMode::SignIn => {}
+                }
+                cx.notify();
+            }
+            Err((message, field)) => {
+                self.show_join_error(message, field);
+                cx.notify();
+            }
+        }
+    }
+
+    fn submit_upgrade(&mut self, cx: &mut Context<Self>) {
+        let Some(origin) = self.upgrade_origin.clone() else {
+            return;
+        };
+        let username = self.upgrade_username.read(cx).value().trim().to_owned();
+        let password = self.upgrade_password.read(cx).value().to_owned();
+        if username.is_empty() {
+            self.upgrade_error = Some("Enter a username.".into());
+            self.focus_upgrade = Some(UpgradeField::Username);
+            cx.notify();
+            return;
+        }
+        if !(8..=128).contains(&password.chars().count()) {
+            self.upgrade_error = Some("Use a password between 8 and 128 characters.".into());
+            self.focus_upgrade = Some(UpgradeField::Password);
+            cx.notify();
+            return;
+        }
+        self.upgrade_error = None;
+        let _ = self.commands.send(Command::UpgradeAccount(
+            origin,
+            UpgradeRequest { username, password },
+        ));
+        self.upgrade_password
+            .update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    }
+
+    fn reset_upgrade_form(&mut self, origin: Option<Origin>, cx: &mut Context<Self>) {
+        self.upgrade_origin = origin;
+        self.upgrade_error = None;
+        self.upgrade_username
+            .update(cx, |input, cx| input.clear(cx));
+        self.upgrade_password
+            .update(cx, |input, cx| input.clear(cx));
+    }
+
+    fn account_ensure(&mut self, cx: &mut Context<Self>) {
+        let selected = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .and_then(|server| {
+                server.membership.as_ref().map(|membership| {
+                    (
+                        server.origin.clone(),
+                        membership.username.clone(),
+                        membership.is_admin,
+                    )
+                })
+            });
+        let Some((origin, username, is_admin)) = selected else {
+            if self.admin_origin.is_some()
+                || !self.admin_members.is_empty()
+                || self.admin_token.is_some()
+                || self.admin_error.is_some()
+            {
+                self.admin_origin = None;
+                self.admin_members.clear();
+                self.admin_token = None;
+                self.admin_error = None;
+            }
+            return;
+        };
+        if self.account_checked_origin.as_ref() != Some(&origin) {
+            self.account_checked_origin = Some(origin.clone());
+            let _ = self.commands.send(Command::FetchHome(origin.clone()));
+        }
+        let admin_should = if self.admin_denied_origin.as_ref() == Some(&origin) {
+            None
+        } else {
+            is_admin.then(|| origin.clone())
+        };
+        if self.admin_origin != admin_should {
+            self.admin_origin = admin_should.clone();
+            self.admin_members.clear();
+            self.admin_token = None;
+            self.admin_error = None;
+            if admin_should.is_some() {
+                let _ = self
+                    .commands
+                    .send(Command::Admin(origin.clone(), AdminAction::Members));
+            }
+        }
+        match username {
+            Some(_) => {
+                if self.upgrade_origin.is_some() || self.upgrade_error.is_some() {
+                    self.reset_upgrade_form(None, cx);
+                }
+            }
+            None => {
+                if self.upgrade_origin.as_ref() != Some(&origin) {
+                    self.reset_upgrade_form(Some(origin), cx);
+                }
+            }
+        }
+    }
+
+    fn sync_form_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
+        if self.form_palette == palette {
+            return;
+        }
+        self.form_palette = palette;
+        for entity in [
+            &self.join_origin,
+            &self.join_invite,
+            &self.join_display_name,
+            &self.join_username,
+            &self.join_reset_token,
+            &self.join_password,
+            &self.upgrade_username,
+            &self.upgrade_password,
+        ] {
+            entity.update(cx, |input, _cx| input.apply_palette(palette));
+        }
+    }
+
+    fn remove_unrecognized(&mut self, origin: &Origin, cx: &mut Context<Self>) {
+        self.voice.membership_ended(origin);
+        let Some(index) = self.servers.iter().position(|s| &s.origin == origin) else {
+            return;
+        };
+        self.servers.remove(index);
+        match self.selected {
+            Some(selected) if selected == index => {
+                self.selected =
+                    (!self.servers.is_empty()).then(|| index.min(self.servers.len() - 1));
+                if !self.show_join && !self.joining {
+                    self.reset_join_form(cx);
+                    let raw = origin.as_str().to_owned();
+                    self.join_origin.update(cx, |input, cx| {
+                        input.set_content(raw, "https://voice.example.com".into(), cx)
+                    });
+                    self.join_error = Some(ApiError::MembershipUnknown.message().to_owned());
+                    self.focus_join = Some(JoinField::Invite);
+                }
+                self.show_join = true;
+            }
+            Some(selected) if selected > index => self.selected = Some(selected - 1),
+            _ => {}
+        }
     }
 
     fn resolve_call_devices(&self) -> (String, String) {
@@ -1387,6 +1808,8 @@ impl ShellState {
         } else {
             self.show_settings = true;
             self.settings_audio_tab = true;
+            self.show_join = false;
+            self.account_checked_origin = None;
             self.device_lists = Some(audio::list_devices());
         }
         cx.notify();
@@ -1454,6 +1877,545 @@ impl ShellState {
         changed
     }
 
+    fn render_join_pane(&mut self, cx: &mut Context<Self>) -> Div {
+        let palette = self.palette();
+        let mode = self.join_mode;
+        if self.joining {
+            // egui replaces the form with a loading view while joining.
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .bg(col(palette.surface))
+                .text_color(col(palette.text))
+                .child(div().p_6().child("Joining server…"));
+        }
+        let tab = |label: &'static str, target: JoinMode, cx: &mut Context<ShellState>| {
+            div()
+                .id(format!("join-tab-{label}"))
+                .cursor_pointer()
+                .border_1()
+                .border_color(col(palette.outline()))
+                .rounded_md()
+                .px_3()
+                .py_1()
+                .when(mode == target, |this| {
+                    this.bg(col(palette.selection_fill()))
+                })
+                .text_color(col(palette.text))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    if this.join_mode != target {
+                        this.join_mode = target;
+                        this.join_error = None;
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+        };
+        let field = |label: &'static str, input: &Entity<TextInput>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child(label),
+                )
+                .child(input.clone())
+        };
+        let mut content = div().flex().flex_col().gap_2().w_full().max_w(px(560.0));
+        content = content
+            .child(div().text_xl().child(match mode {
+                JoinMode::Join => "Join a server",
+                JoinMode::SignIn => "Sign in",
+                JoinMode::ResetPassword => "Reset password",
+            }))
+            .child(div().text_color(col(palette.muted())).child(match mode {
+                JoinMode::Join => "Use the server address and invite code from your host.",
+                JoinMode::SignIn => "Use your username and password for this server.",
+                JoinMode::ResetPassword => {
+                    "Use your username, reset token from your administrator, and a new password."
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(tab("Sign in", JoinMode::SignIn, cx))
+                    .child(tab("Join with an invite", JoinMode::Join, cx))
+                    .child(tab("Reset password", JoinMode::ResetPassword, cx)),
+            )
+            .child(field("Server address", &self.join_origin));
+        if mode == JoinMode::Join {
+            content = content
+                .child(field("Invite code", &self.join_invite))
+                .child(field("Display name", &self.join_display_name));
+        }
+        content = content.child(field("Username", &self.join_username));
+        if mode == JoinMode::ResetPassword {
+            content = content.child(field("Reset token", &self.join_reset_token));
+        }
+        content = content.child(field(
+            if mode == JoinMode::ResetPassword {
+                "New password"
+            } else {
+                "Password"
+            },
+            &self.join_password,
+        ));
+        if let Some(error) = &self.join_error {
+            content = content.child(
+                div()
+                    .text_sm()
+                    .text_color(col((219, 105, 105)))
+                    .child(error.clone()),
+            );
+        }
+        let submit_label = match mode {
+            JoinMode::Join => "Join server",
+            JoinMode::SignIn => "Sign in",
+            JoinMode::ResetPassword => "Reset password",
+        };
+        content = content.child(
+            div()
+                .id("join-submit")
+                .cursor_pointer()
+                .rounded_md()
+                .w(px(180.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(col(palette.selection_fill()))
+                .border_1()
+                .border_color(col(palette.outline()))
+                .text_color(col(palette.text))
+                .px_3()
+                .py_2()
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.submit_join(cx);
+                }))
+                .child(submit_label),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .bg(col(palette.surface))
+            .text_color(col(palette.text))
+            .child(
+                div()
+                    .id("join-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_row()
+                    .justify_center()
+                    .p_6()
+                    .child(content),
+            )
+    }
+
+    fn account_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.account_ensure(cx);
+        let mut panel = div().flex().flex_col().gap_2().w_full();
+        let remember = self.remember_me;
+        panel = panel.child(
+            div()
+                .id("remember-me")
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.remember_me = !this.remember_me;
+                    if !this.remember_me {
+                        this.plaintext_credentials.clear();
+                    }
+                    let remember = this.remember_me;
+                    let _ = this.commands.send(Command::SetRememberMe(remember));
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .size(px(18.0))
+                        .border_1()
+                        .border_color(col(palette.outline()))
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(col(palette.accent))
+                        .when(remember, |this| this.child("✓")),
+                )
+                .child(div().child("Remember me on this device")),
+        );
+        if self.remember_me {
+            for origin in &self.plaintext_credentials {
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(col((219, 105, 105)))
+                        .child(format!(
+                            "Secure storage is unavailable on this system; the credential for {} is stored in plain text in this profile.",
+                            origin.as_str()
+                        )),
+                );
+            }
+        }
+
+        let rows: Vec<(String, String, bool, Option<String>, Option<&'static str>)> = self
+            .servers
+            .iter()
+            .enumerate()
+            .map(|(index, server)| {
+                (
+                    server
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| server.address().to_owned()),
+                    server.address().to_owned(),
+                    self.selected == Some(index),
+                    server
+                        .membership
+                        .as_ref()
+                        .map(|membership| membership.display_name.clone()),
+                    server.status(),
+                )
+            })
+            .collect();
+        if rows.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_color(col(palette.muted()))
+                    .child("No servers joined yet. Use + to join a server."),
+            );
+            return panel.into_any_element();
+        }
+        for (name, address, current, display_name, status) in rows {
+            let mut entry = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().font_weight(gpui::FontWeight::BOLD).child(name))
+                        .when(current, |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child("(current)"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child(address),
+                );
+            if let Some(display_name) = display_name {
+                entry = entry.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child(format!("Display name: {display_name}")),
+                );
+            }
+            if let Some(status) = status {
+                entry = entry.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child(status),
+                );
+            }
+            panel = panel.child(entry);
+        }
+
+        let selected_info = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .and_then(|server| {
+                server.membership.as_ref().map(|membership| {
+                    (
+                        server.origin.clone(),
+                        membership.id.clone(),
+                        membership.username.clone(),
+                        membership.is_admin,
+                    )
+                })
+            });
+        if let Some((origin, member_id, username, is_admin)) = selected_info {
+            panel = panel.child(div().h(px(1.0)).w_full().bg(col(palette.outline())));
+            panel = panel.child(
+                div()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Membership"),
+            );
+            match username {
+                Some(username) => {
+                    panel = panel.child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child(format!("Username: @{username}")),
+                    );
+                }
+                None => {
+                    panel = panel
+                        .child(div().text_sm().text_color(col(palette.muted())).child(
+                            "Add a username and password so you can sign in on another device.",
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(col(palette.muted()))
+                                        .child("Username"),
+                                )
+                                .child(self.upgrade_username.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(col(palette.muted()))
+                                        .child("Password"),
+                                )
+                                .child(self.upgrade_password.clone()),
+                        );
+                    if let Some(error) = &self.upgrade_error {
+                        panel = panel.child(
+                            div()
+                                .text_sm()
+                                .text_color(col((219, 105, 105)))
+                                .child(error.clone()),
+                        );
+                    }
+                    panel = panel.child(
+                        div()
+                            .id("upgrade-submit")
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.submit_upgrade(cx);
+                            }))
+                            .child("Add username and password"),
+                    );
+                }
+            }
+            if is_admin {
+                panel = panel.child(div().h(px(1.0)).w_full().bg(col(palette.outline())));
+                panel = panel.child(
+                    div()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child("Administrator"),
+                );
+                if let Some(error) = &self.admin_error {
+                    panel = panel.child(
+                        div()
+                            .text_sm()
+                            .text_color(col((219, 105, 105)))
+                            .child(error.clone()),
+                    );
+                }
+                if let Some(token) = &self.admin_token {
+                    panel = panel
+                        .child(
+                            div()
+                                .text_sm()
+                                .child("Reset token — share it privately (valid 1 hour):"),
+                        )
+                        .child(div().font_family("Menlo").child(token.clone()))
+                        .child(
+                            div()
+                                .id("admin-token-done")
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .rounded_md()
+                                .px_3()
+                                .py_1()
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.admin_token = None;
+                                    cx.notify();
+                                }))
+                                .child("Done"),
+                        );
+                }
+                let own_id = member_id.clone();
+                let members: Vec<(String, String, Option<String>, bool)> = self
+                    .admin_members
+                    .iter()
+                    .map(|member| {
+                        (
+                            member.id.clone(),
+                            member.display_name.clone(),
+                            member.username.clone(),
+                            member.is_admin,
+                        )
+                    })
+                    .collect();
+                for (id, display_name, username, member_admin) in members {
+                    let own = id == own_id;
+                    let enabled = !own && username.is_some();
+                    let mut row = div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .child(display_name),
+                        )
+                        .child(div().text_sm().text_color(col(palette.muted())).child(
+                            match &username {
+                                Some(username) => format!("@{username}"),
+                                None => "no username".to_owned(),
+                            },
+                        ))
+                        .when(member_admin, |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child("(administrator)"),
+                            )
+                        });
+                    let reset_origin = origin.clone();
+                    let reset_id = id.clone();
+                    row = row.child(
+                        div()
+                            .id(format!("admin-reset-{reset_id}"))
+                            .when(!enabled, |this| this.opacity(0.4))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if enabled && this.admin_origin.as_ref() == Some(&reset_origin) {
+                                    let _ = this.commands.send(Command::Admin(
+                                        reset_origin.clone(),
+                                        AdminAction::ResetToken(reset_id.clone()),
+                                    ));
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Reset password"),
+                    );
+                    let toggle_origin = origin.clone();
+                    let toggle_id = id.clone();
+                    row = row.child(
+                        div()
+                            .id(format!("admin-toggle-{toggle_id}"))
+                            .when(!enabled, |this| this.opacity(0.4))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if enabled && this.admin_origin.as_ref() == Some(&toggle_origin) {
+                                    let _ = this.commands.send(Command::Admin(
+                                        toggle_origin.clone(),
+                                        AdminAction::SetAdmin(toggle_id.clone(), !member_admin),
+                                    ));
+                                    cx.notify();
+                                }
+                            }))
+                            .child(if member_admin {
+                                "Revoke admin"
+                            } else {
+                                "Make admin"
+                            }),
+                    );
+                    let remove_origin = origin.clone();
+                    let remove_id = id.clone();
+                    let removable = !own;
+                    row = row.child(
+                        div()
+                            .id(format!("admin-remove-{remove_id}"))
+                            .when(!removable, |this| this.opacity(0.4))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if removable && this.admin_origin.as_ref() == Some(&remove_origin) {
+                                    let _ = this.commands.send(Command::Admin(
+                                        remove_origin.clone(),
+                                        AdminAction::Remove(remove_id.clone()),
+                                    ));
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Remove"),
+                    );
+                    panel = panel.child(row);
+                }
+                if self.admin_members.is_empty() && self.admin_error.is_none() {
+                    panel = panel.child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("No members loaded."),
+                    );
+                }
+                panel = panel.child(
+                    div()
+                        .id("admin-refresh")
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(col(palette.outline()))
+                        .rounded_md()
+                        .px_3()
+                        .py_1()
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.admin_origin = None;
+                            cx.notify();
+                        }))
+                        .child("Refresh members"),
+                );
+            }
+        }
+        panel.into_any_element()
+    }
+
     fn apply(&mut self, reply: Reply, cx: &mut Context<Self>) {
         match reply {
             Reply::ProfileOpened {
@@ -1470,40 +2432,241 @@ impl ShellState {
                             theme: None,
                             channels: Vec::new(),
                             members: Vec::new(),
+                            membership: None,
                             self_id: String::new(),
                             generation: 0,
                             signed_out,
-                            failed: false,
+                            removed: None,
+                            unavailable: None,
                             chat: ChatData::default(),
                         }
                     })
                     .collect();
                 self.selected = (!self.servers.is_empty()).then_some(0);
+                self.show_join = self.selected.is_none();
+                self.focus_join = self.show_join.then_some(JoinField::Origin);
+                self.profile_error = None;
                 self.loaded = true;
             }
-            Reply::ProfileReadFailed(_) => {
-                self.profile_failed = true;
+            Reply::ProfileReadFailed(error) => {
+                self.profile_error = Some(error);
                 self.loaded = true;
             }
-            Reply::Joined { origin, server } => self.upsert_home(origin, server, cx),
-            Reply::AccountUpgraded { origin, server } => self.upsert_home(origin, server, cx),
+            Reply::CredentialStorage {
+                remember_me,
+                plaintext,
+            } => {
+                self.remember_me = remember_me;
+                self.plaintext_credentials = plaintext;
+            }
+            Reply::Joined { origin, server } => {
+                let index = self.upsert_home(origin, server, cx);
+                if self.show_join || self.selected.is_none() {
+                    self.selected = Some(index);
+                    self.show_join = false;
+                }
+                self.reset_join_form(cx);
+            }
+            Reply::JoinFailed { request, error } => {
+                self.joining = false;
+                self.join_mode = JoinMode::Join;
+                self.join_invite.update(cx, |input, cx| {
+                    input.set_content(request.invite, String::new(), cx)
+                });
+                self.join_display_name.update(cx, |input, cx| {
+                    input.set_content(request.display_name, String::new(), cx)
+                });
+                self.join_username.update(cx, |input, cx| {
+                    input.set_content(request.username, String::new(), cx)
+                });
+                self.join_password.update(cx, |input, cx| {
+                    input.set_content(request.password, String::new(), cx)
+                });
+                let focus = match error {
+                    JoinFailure::Api(ApiError::NameTaken) => JoinField::DisplayName,
+                    JoinFailure::Api(ApiError::UsernameTaken | ApiError::InvalidUsername) => {
+                        JoinField::Username
+                    }
+                    JoinFailure::Api(ApiError::InvalidPassword) => JoinField::Password,
+                    JoinFailure::Api(ApiError::InvalidInput | ApiError::InviteUnusable) => {
+                        JoinField::Invite
+                    }
+                    _ => JoinField::Submit,
+                };
+                self.show_join_error(error.message(), focus);
+            }
+            Reply::SignInFailed {
+                username,
+                password,
+                error,
+            } => {
+                self.joining = false;
+                self.join_mode = JoinMode::SignIn;
+                self.join_username.update(cx, |input, cx| {
+                    input.set_content(username, String::new(), cx)
+                });
+                self.join_password.update(cx, |input, cx| {
+                    input.set_content(password, String::new(), cx)
+                });
+                let focus = match error {
+                    SignInFailure::InvalidCredentials => JoinField::Password,
+                    _ => JoinField::Submit,
+                };
+                self.show_join_error(error.message(), focus);
+            }
+            Reply::ResetPasswordFailed {
+                username,
+                reset_token,
+                password,
+                error,
+            } => {
+                self.joining = false;
+                self.join_mode = JoinMode::ResetPassword;
+                self.join_username.update(cx, |input, cx| {
+                    input.set_content(username, String::new(), cx)
+                });
+                self.join_reset_token.update(cx, |input, cx| {
+                    input.set_content(reset_token, String::new(), cx)
+                });
+                self.join_password.update(cx, |input, cx| {
+                    input.set_content(password, String::new(), cx)
+                });
+                let focus = match error {
+                    ResetPasswordFailure::InvalidToken => JoinField::ResetToken,
+                    ResetPasswordFailure::Api(ApiError::InvalidPassword) => JoinField::Password,
+                    ResetPasswordFailure::Api(ApiError::InvalidUsername) => JoinField::Username,
+                    _ => JoinField::Submit,
+                };
+                self.show_join_error(error.message(), focus);
+            }
+            Reply::AdminUpdated { origin, data } => {
+                if self.admin_origin.as_ref() == Some(&origin) {
+                    match data {
+                        AdminData::Members(members) => self.admin_members = members,
+                        AdminData::ResetToken(token) => self.admin_token = Some(token),
+                        AdminData::Changed(id, is_admin) => {
+                            for member in &mut self.admin_members {
+                                if member.id == id {
+                                    member.is_admin = is_admin;
+                                }
+                            }
+                        }
+                        AdminData::Removed(id) => {
+                            self.admin_members.retain(|member| member.id != id);
+                        }
+                    }
+                    self.admin_error = None;
+                }
+            }
+            Reply::AdminFailed { origin, error } => {
+                if self.admin_origin.as_ref() == Some(&origin) {
+                    self.admin_error = Some(error.message().to_owned());
+                    if error == ApiError::AdminRequired {
+                        self.admin_origin = None;
+                        self.admin_token = None;
+                        self.admin_members.clear();
+                        self.admin_denied_origin = Some(origin.clone());
+                        let _ = self.commands.send(Command::FetchHome(origin));
+                    }
+                }
+            }
+            Reply::AccountUpgraded { origin, server } => {
+                let matched = self.upgrade_origin.as_ref() == Some(&origin);
+                self.upsert_home(origin, server, cx);
+                if matched {
+                    self.reset_upgrade_form(None, cx);
+                }
+            }
+            Reply::AccountUpgradeFailed {
+                origin,
+                username,
+                password,
+                error,
+            } => {
+                if error == ApiError::AccountAlreadyUpgraded {
+                    let _ = self.commands.send(Command::FetchHome(origin.clone()));
+                }
+                if self.upgrade_origin.as_ref() == Some(&origin) {
+                    self.upgrade_username.update(cx, |input, cx| {
+                        input.set_content(username, String::new(), cx)
+                    });
+                    self.upgrade_password.update(cx, |input, cx| {
+                        input.set_content(password, String::new(), cx)
+                    });
+                    self.upgrade_error = Some(error.message().to_owned());
+                    self.focus_upgrade = match error {
+                        ApiError::UsernameTaken | ApiError::InvalidUsername => {
+                            Some(UpgradeField::Username)
+                        }
+                        ApiError::InvalidPassword => Some(UpgradeField::Password),
+                        _ => None,
+                    };
+                }
+            }
             Reply::HomeLoaded {
                 origin,
                 result: Ok(server),
-            } => self.upsert_home(origin, server, cx),
+            } => {
+                let index = self.upsert_home(origin, server, cx);
+                if self.selected.is_none() {
+                    self.selected = Some(index);
+                    if !self.joining && self.join_origin.read(cx).value().is_empty() {
+                        self.show_join = false;
+                    }
+                }
+            }
+            Reply::HomeLoaded {
+                origin,
+                result: Err(error),
+            } => {
+                if error == ApiError::MembershipUnknown {
+                    self.remove_unrecognized(&origin, cx);
+                } else {
+                    let index =
+                        if let Some(index) = self.servers.iter().position(|s| s.origin == origin) {
+                            let server = &mut self.servers[index];
+                            server.unavailable = Some(error.message().to_owned());
+                            server.removed = None;
+                            server.signed_out = false;
+                            server.membership = None;
+                            server.members.clear();
+                            server.name = None;
+                            server.theme = None;
+                            server.channels.clear();
+                            server.self_id.clear();
+                            server.generation = 0;
+                            server.chat = ChatData::default();
+                            index
+                        } else {
+                            self.servers.push(ShellServer {
+                                origin: origin.clone(),
+                                name: None,
+                                theme: None,
+                                channels: Vec::new(),
+                                members: Vec::new(),
+                                membership: None,
+                                self_id: String::new(),
+                                generation: 0,
+                                signed_out: false,
+                                removed: None,
+                                unavailable: Some(error.message().to_owned()),
+                                chat: ChatData::default(),
+                            });
+                            self.servers.len() - 1
+                        };
+                    if self.selected.is_none() {
+                        self.selected = Some(index);
+                        if !self.joining && self.join_origin.read(cx).value().is_empty() {
+                            self.show_join = false;
+                        }
+                    }
+                    self.loaded = true;
+                }
+            }
             Reply::Text { origin, update } => {
                 if let Some(index) = self.servers.iter().position(|s| s.origin == origin) {
                     self.apply_text_update(index, update, cx);
                 }
-            }
-            Reply::HomeLoaded {
-                origin,
-                result: Err(_),
-            } => {
-                if let Some(server) = self.servers.iter_mut().find(|s| s.origin == origin) {
-                    server.failed = true;
-                }
-                self.loaded = true;
             }
             Reply::Voice { id, update } => {
                 self.voice.update(id, update);
@@ -1513,32 +2676,103 @@ impl ShellState {
             }
             Reply::MembershipLost { origin, cleared } => {
                 self.voice.membership_ended(&origin);
-                if cleared {
-                    let removed = self.servers.iter().position(|s| s.origin == origin);
-                    if let Some(index) = removed {
-                        self.servers.remove(index);
-                        match self.selected {
-                            Some(selected) if selected > index => {
-                                self.selected = Some(selected - 1);
-                            }
-                            Some(selected) if selected == index => {
-                                self.selected = if self.servers.is_empty() {
-                                    None
-                                } else {
-                                    Some(selected.min(self.servers.len() - 1))
-                                };
-                            }
-                            _ => {}
-                        }
-                    }
-                } else if let Some(server) = self.servers.iter_mut().find(|s| s.origin == origin) {
-                    server.signed_out = true;
+                if let Some(server) = self.servers.iter_mut().find(|s| s.origin == origin) {
+                    server.removed = Some(cleared);
+                    server.membership = None;
+                    server.members.clear();
+                    server.name = None;
+                    server.theme = None;
+                    server.channels.clear();
+                    server.self_id.clear();
+                    server.generation = 0;
+                    server.chat = ChatData::default();
                 }
             }
-            _ => {}
         }
         if self.voice.target().is_none() {
             self.call_devices = None;
+        }
+    }
+}
+
+fn build_join_command(
+    mode: JoinMode,
+    origin_raw: &str,
+    invite: &str,
+    display_name: &str,
+    username: &str,
+    reset_token: &str,
+    password: &str,
+) -> Result<Command, (String, JoinField)> {
+    let Some(origin) = Origin::parse(origin_raw) else {
+        return Err((ORIGIN_ERROR.to_owned(), JoinField::Origin));
+    };
+    let username = username.trim();
+    let password_length = "Use a password between 8 and 128 characters.";
+    match mode {
+        JoinMode::ResetPassword => {
+            let reset_token = reset_token.trim();
+            if username.is_empty() {
+                return Err(("Enter a username.".to_owned(), JoinField::Username));
+            }
+            if reset_token.is_empty() {
+                return Err((
+                    "Enter the reset token from your administrator.".to_owned(),
+                    JoinField::ResetToken,
+                ));
+            }
+            if !(8..=128).contains(&password.chars().count()) {
+                return Err((password_length.to_owned(), JoinField::Password));
+            }
+            Ok(Command::ResetPassword(
+                origin,
+                ResetPasswordRequest {
+                    username: username.to_owned(),
+                    reset_token: reset_token.to_owned(),
+                    password: password.to_owned(),
+                },
+            ))
+        }
+        JoinMode::SignIn => {
+            if username.is_empty() {
+                return Err(("Enter a username.".to_owned(), JoinField::Username));
+            }
+            if password.is_empty() {
+                return Err(("Enter your password.".to_owned(), JoinField::Password));
+            }
+            Ok(Command::SignIn(
+                origin,
+                SignInRequest {
+                    username: username.to_owned(),
+                    password: password.to_owned(),
+                },
+            ))
+        }
+        JoinMode::Join => {
+            if invite.trim().is_empty() {
+                return Err((
+                    "Enter an invite code from your host.".to_owned(),
+                    JoinField::Invite,
+                ));
+            }
+            if display_name.trim().is_empty() {
+                return Err(("Enter a display name.".to_owned(), JoinField::DisplayName));
+            }
+            if username.is_empty() {
+                return Err(("Enter a username.".to_owned(), JoinField::Username));
+            }
+            if !(8..=128).contains(&password.chars().count()) {
+                return Err((password_length.to_owned(), JoinField::Password));
+            }
+            Ok(Command::Join(
+                origin,
+                JoinRequest {
+                    invite: invite.to_owned(),
+                    display_name: display_name.to_owned(),
+                    username: username.to_owned(),
+                    password: password.to_owned(),
+                },
+            ))
         }
     }
 }
@@ -1666,7 +2900,30 @@ impl Render for ShellState {
                 window.focus(&self.composer.read(cx).focus_handle(cx), cx);
             }
         }
+        if let Some(field) = self.focus_join.take() {
+            let entity = match field {
+                JoinField::Origin => &self.join_origin,
+                JoinField::Invite => &self.join_invite,
+                JoinField::DisplayName => &self.join_display_name,
+                JoinField::Username => &self.join_username,
+                JoinField::ResetToken => &self.join_reset_token,
+                JoinField::Password => &self.join_password,
+                JoinField::Submit => {
+                    window.focus(&self.join_password.read(cx).focus_handle(cx), cx);
+                    &self.join_password
+                }
+            };
+            window.focus(&entity.read(cx).focus_handle(cx), cx);
+        }
+        if let Some(field) = self.focus_upgrade.take() {
+            let entity = match field {
+                UpgradeField::Username => &self.upgrade_username,
+                UpgradeField::Password => &self.upgrade_password,
+            };
+            window.focus(&entity.read(cx).focus_handle(cx), cx);
+        }
         let palette = self.palette();
+        self.sync_form_palette(palette, cx);
         let default = Palette::DEFAULT;
         let wide = window.bounds().size.width >= px(760.0);
 
@@ -1705,16 +2962,173 @@ impl Render for ShellState {
                 .min_h_0()
                 .bg(col(palette.surface))
                 .text_color(col(palette.text));
-            if self.profile_failed {
-                column = column.child(div().p_6().child("Your profile could not be read."));
-            } else if self.worker_stopped {
-                column = column.child(div().p_6().child("The background worker stopped."));
+            if self.worker_stopped {
+                column = column.child(
+                    div()
+                        .p_6()
+                        .child(div().text_lg().child("Voice stopped working"))
+                        .child("Close and reopen the app."),
+                );
+            } else if let Some(error) = self.profile_error.as_ref() {
+                column = column.child(
+                    div()
+                        .p_6()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_lg().child("Could not open this profile"))
+                        .child(
+                            div()
+                                .text_color(col((219, 105, 105)))
+                                .child(error.message()),
+                        )
+                        .child(
+                            div()
+                                .id("profile-retry")
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .rounded_md()
+                                .px_3()
+                                .py_1()
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.profile_error = None;
+                                    this.loaded = false;
+                                    let _ = this.commands.send(Command::OpenProfile);
+                                    cx.notify();
+                                }))
+                                .child("Retry"),
+                        ),
+                );
+            } else if !self.loaded {
+                column = column.child(div().p_6().child("Loading memberships…"));
             } else if let Some(index) = self.selected {
                 let server = &self.servers[index];
-                if server.signed_out {
-                    column = column.child(div().p_6().child("Signed out on this server."));
-                } else if server.failed {
-                    column = column.child(div().p_6().child("Couldn't load this server."));
+                let origin = server.origin.clone();
+                let address = origin.as_str().trim_end_matches('/').to_owned();
+                if let Some(cleared) = server.removed {
+                    let join_idx = index;
+                    let mut block = div()
+                        .p_6()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child(address),
+                        )
+                        .child(div().text_lg().child("Membership removed"))
+                        .child(
+                            div()
+                                .text_color(col((219, 105, 105)))
+                                .child(ApiError::MembershipLost.message()),
+                        );
+                    if !cleared {
+                        block = block.child(
+                            div()
+                                .text_color(col((219, 105, 105)))
+                                .child("Could not remove the old membership from this profile. Check its permissions."),
+                        );
+                    }
+                    column = column.child(
+                        block.child(
+                            div()
+                                .id("join-with-invite")
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .rounded_md()
+                                .px_3()
+                                .py_1()
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.invite_for(join_idx, cx);
+                                }))
+                                .child("Join with an invite"),
+                        ),
+                    );
+                } else if server.signed_out {
+                    let signin_idx = index;
+                    column = column.child(
+                        div()
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_sm().text_color(col(palette.muted())).child(address))
+                            .child(div().text_lg().child("Signed out"))
+                            .child("No credential is stored for this server on this device. Sign in again to reconnect.")
+                            .child(
+                                div()
+                                    .id("sign-in-again")
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(col(palette.outline()))
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.signin_for(signin_idx, cx);
+                                    }))
+                                    .child("Sign in"),
+                            ),
+                    );
+                } else if let Some(message) = &server.unavailable {
+                    let retry_origin = origin.clone();
+                    column = column.child(
+                        div()
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child(address),
+                            )
+                            .child(div().text_lg().child("Server unavailable"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child("Reconnecting automatically"),
+                            )
+                            .child(message.clone())
+                            .child(
+                                div()
+                                    .id("retry-home")
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(col(palette.outline()))
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        let _ = this
+                                            .commands
+                                            .send(Command::FetchHome(retry_origin.clone()));
+                                        cx.notify();
+                                    }))
+                                    .child("Retry now"),
+                            ),
+                    );
+                } else if server.membership.is_none() {
+                    column = column.child(
+                        div()
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child(address),
+                            )
+                            .child("Loading membership…"),
+                    );
                 } else if let Some(conversation) = &server.chat.conversation {
                     let channel_id = conversation.channel_id.clone();
                     let channel_name = server
@@ -2106,21 +3520,20 @@ impl Render for ShellState {
                 {
                     column = column.child(div().p_6().child("No active text channels."));
                 } else {
-                    column = column.child(div().p_6().child("Loading…"));
+                    column = column.child(div().p_6().child("No text channel selected."));
                 }
             } else if self.loaded {
-                column = column.child(
-                    div()
-                        .p_6()
-                        .child("No servers yet. Join one from the egui client for now."),
-                );
+                column = column.child(div().p_6().child("No servers joined yet."));
             } else {
-                column = column.child(div().p_6().child("Loading…"));
+                column = column.child(div().p_6().child("Loading memberships…"));
             }
             column
         };
 
-        let pane = if self.show_settings {
+        let normal = !self.worker_stopped && self.profile_error.is_none();
+        let pane = if normal && self.show_join {
+            self.render_join_pane(cx)
+        } else if normal && self.show_settings {
             let in_call = self.voice.target().is_some();
             let mut content = div()
                 .flex()
@@ -2492,16 +3905,13 @@ impl Render for ShellState {
                     }
                 }
             } else {
-                content = content.child(
-                    div()
-                        .text_color(col(palette.muted()))
-                        .child("Account settings arrive in migration ticket 04."),
-                );
+                content = content.child(self.account_panel(palette, cx));
             }
             content = content.child(
                 div()
                     .id("settings-close")
                     .cursor_pointer()
+                    .w(px(120.0))
                     .border_1()
                     .border_color(col(palette.outline()))
                     .rounded_md()
@@ -2573,401 +3983,205 @@ impl Render for ShellState {
             });
 
         let body = if wide {
-            let mut rail_children = vec![
-                div()
-                    .text_xl()
-                    .text_color(col(default.accent))
-                    .child("V")
-                    .into_any_element(),
-            ];
-            for index in 0..self.servers.len() {
-                rail_children.push(tile(self, index, cx).into_any_element());
-            }
-            rail_children.push(div().flex_1().into_any_element());
-            rail_children.push(
-                div()
-                    .id("settings-open-rail")
-                    .size(px(44.0))
-                    .rounded(px(12.0))
-                    .when(self.show_settings, |this| {
-                        this.bg(col(default.selection_fill()))
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_color(col(default.muted()))
-                    .text_lg()
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.toggle_settings(cx);
-                    }))
-                    .child("\u{2699}")
-                    .into_any_element(),
-            );
-            let rail = div()
-                .w(px(64.0))
-                .h_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_3()
-                .pt_4()
-                .bg(col(default.window_fill()))
-                .border_r_1()
-                .border_color(col(default.outline()))
-                .children(rail_children);
-
-            let (text_rows, archived_rows, voice_rows): (
-                Vec<(String, String)>,
-                Vec<(String, String)>,
-                Vec<(String, String)>,
-            ) = match self.selected.and_then(|index| self.servers.get(index)) {
-                Some(server) => (
-                    server
-                        .text_channels()
-                        .map(|c| (c.id.clone(), c.name.clone()))
-                        .collect(),
-                    server
-                        .archived_channels()
-                        .map(|c| (c.id.clone(), c.name.clone()))
-                        .collect(),
-                    server
-                        .voice_channels()
-                        .map(|c| (c.id.clone(), c.name.clone()))
-                        .collect(),
-                ),
-                None => (Vec::new(), Vec::new(), Vec::new()),
-            };
-            let selected_id_now = self
-                .selected
-                .and_then(|index| self.servers.get(index))
-                .and_then(|server| server.chat.conversation.as_ref())
-                .map(|c| c.channel_id.clone());
-
-            let mut sidebar = div()
-                .w(px(230.0))
-                .h_full()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .bg(col(palette.window_fill()))
-                .border_r_1()
-                .border_color(col(palette.outline()))
-                .child(
+            if self.servers.is_empty() {
+                div().flex().flex_col().flex_1().min_h_0().child(pane)
+            } else {
+                let mut rail_children = vec![
                     div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child("TEXT CHANNELS"),
-                );
-            for (id, name) in &text_rows {
-                let row_id = id.clone();
-                let is_selected = selected_id_now.as_deref() == Some(id.as_str());
-                sidebar = sidebar.child(
+                        .text_xl()
+                        .text_color(col(default.accent))
+                        .child("V")
+                        .into_any_element(),
+                ];
+                for index in 0..self.servers.len() {
+                    rail_children.push(tile(self, index, cx).into_any_element());
+                }
+                rail_children.push(
                     div()
-                        .id(format!("channel-{row_id}"))
-                        .w_full()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
+                        .id("add-server-rail")
+                        .size(px(44.0))
+                        .rounded(px(12.0))
+                        .when(self.show_join, |this| {
+                            this.bg(col(default.surface)).opacity(0.5)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
-                        .when(is_selected, |this| this.bg(col(palette.selection_fill())))
-                        .text_color(col(palette.text))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.select_channel(row_id.clone(), cx);
+                        .text_color(col(default.muted()))
+                        .text_lg()
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            if !this.show_join {
+                                this.open_join(cx);
+                            }
                         }))
-                        .child(format!("# {name}")),
+                        .child("+")
+                        .into_any_element(),
                 );
-            }
-            if !archived_rows.is_empty() {
-                sidebar = sidebar.child(
+                rail_children.push(div().flex_1().into_any_element());
+                rail_children.push(
                     div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child("ARCHIVED CHANNELS"),
+                        .id("settings-open-rail")
+                        .size(px(44.0))
+                        .rounded(px(12.0))
+                        .when(self.show_settings, |this| {
+                            this.bg(col(default.selection_fill()))
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(col(default.muted()))
+                        .text_lg()
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.toggle_settings(cx);
+                        }))
+                        .child("\u{2699}")
+                        .into_any_element(),
                 );
-                for (id, name) in &archived_rows {
+                let rail = div()
+                    .w(px(64.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .pt_4()
+                    .bg(col(default.window_fill()))
+                    .border_r_1()
+                    .border_color(col(default.outline()))
+                    .children(rail_children);
+
+                let (text_rows, archived_rows, voice_rows): (
+                    Vec<(String, String)>,
+                    Vec<(String, String)>,
+                    Vec<(String, String)>,
+                ) = match self.selected.and_then(|index| self.servers.get(index)) {
+                    Some(server) => (
+                        server
+                            .text_channels()
+                            .map(|c| (c.id.clone(), c.name.clone()))
+                            .collect(),
+                        server
+                            .archived_channels()
+                            .map(|c| (c.id.clone(), c.name.clone()))
+                            .collect(),
+                        server
+                            .voice_channels()
+                            .map(|c| (c.id.clone(), c.name.clone()))
+                            .collect(),
+                    ),
+                    None => (Vec::new(), Vec::new(), Vec::new()),
+                };
+                let selected_id_now = self
+                    .selected
+                    .and_then(|index| self.servers.get(index))
+                    .and_then(|server| server.chat.conversation.as_ref())
+                    .map(|c| c.channel_id.clone());
+
+                let mut sidebar = div()
+                    .w(px(230.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .bg(col(palette.window_fill()))
+                    .border_r_1()
+                    .border_color(col(palette.outline()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("TEXT CHANNELS"),
+                    );
+                for (id, name) in &text_rows {
                     let row_id = id.clone();
                     let is_selected = selected_id_now.as_deref() == Some(id.as_str());
                     sidebar = sidebar.child(
                         div()
-                            .id(format!("archived-channel-{row_id}"))
+                            .id(format!("channel-{row_id}"))
                             .w_full()
                             .px_3()
                             .py_1()
                             .rounded_md()
                             .cursor_pointer()
                             .when(is_selected, |this| this.bg(col(palette.selection_fill())))
-                            .text_color(col(palette.muted()))
+                            .text_color(col(palette.text))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.select_channel(row_id.clone(), cx);
                             }))
                             .child(format!("# {name}")),
                     );
                 }
-            }
-            sidebar = sidebar.child(
-                div()
-                    .text_sm()
-                    .text_color(col(palette.muted()))
-                    .child("VOICE CHANNELS"),
-            );
-            if voice_rows.is_empty() {
-                sidebar = sidebar.child(
-                    div()
-                        .px_3()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child("None"),
-                );
-            }
-            if !presence_known && self.selected.is_some() {
-                sidebar = sidebar.child(
-                    div()
-                        .px_3()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child("Presence unavailable"),
-                );
-            }
-            let selected_index = self.selected.unwrap_or(0);
-            for (id, name) in &voice_rows {
-                let row_id = id.clone();
-                let row_name = name.clone();
-                let in_call = active_voice_in_selected.as_deref() == Some(id.as_str());
-                sidebar = sidebar.child(
-                    div()
-                        .id(format!("voice-channel-{row_id}"))
-                        .w_full()
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .text_color(col(palette.text))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.join_voice(
-                                selected_index,
-                                VoiceChannel {
-                                    id: row_id.clone(),
-                                    name: row_name.clone(),
-                                },
-                                cx,
-                            );
-                        }))
-                        .child(div().child(name.clone()))
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(col(palette.muted()))
-                                .child(if in_call { "In call" } else { "Join" }),
-                        ),
-                );
-                if let Some((_, Some(parts))) = presence_rows.iter().find(|(pid, _)| pid == id) {
-                    if parts.is_empty() {
+                if !archived_rows.is_empty() {
+                    sidebar = sidebar.child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("ARCHIVED CHANNELS"),
+                    );
+                    for (id, name) in &archived_rows {
+                        let row_id = id.clone();
+                        let is_selected = selected_id_now.as_deref() == Some(id.as_str());
                         sidebar = sidebar.child(
                             div()
+                                .id(format!("archived-channel-{row_id}"))
+                                .w_full()
                                 .px_3()
                                 .py_1()
-                                .text_sm()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(is_selected, |this| this.bg(col(palette.selection_fill())))
                                 .text_color(col(palette.muted()))
-                                .child("Empty"),
-                        );
-                    }
-                    for (member_id, display_name, speaking, muted) in parts {
-                        let initial = display_name
-                            .chars()
-                            .next()
-                            .unwrap_or('#')
-                            .to_uppercase()
-                            .collect::<String>();
-                        sidebar = sidebar.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_1()
-                                .when(*speaking, |this| {
-                                    this.child(
-                                        div().text_sm().text_color(col((34, 150, 84))).child("●"),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .size(px(20.0))
-                                        .rounded_full()
-                                        .bg(col(avatar_color(member_id)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(col((255, 255, 255)))
-                                        .text_sm()
-                                        .child(initial),
-                                )
-                                .child(
-                                    div()
-                                        .when(*speaking, |this| {
-                                            this.font_weight(gpui::FontWeight::BOLD)
-                                        })
-                                        .text_color(col(palette.text))
-                                        .child(display_name.clone()),
-                                )
-                                .when(*muted, |this| {
-                                    this.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(col(palette.muted()))
-                                            .child("muted"),
-                                    )
-                                }),
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.select_channel(row_id.clone(), cx);
+                                }))
+                                .child(format!("# {name}")),
                         );
                     }
                 }
-            }
-
-            div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_h_0()
-                .child(rail)
-                .child(sidebar)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .h_full()
-                        .min_h_0()
-                        .child(pane),
-                )
-        } else {
-            let mut top = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .bg(col(default.window_fill()))
-                .border_b_1()
-                .border_color(col(default.outline()))
-                .child(div().text_lg().text_color(col(default.accent)).child("V"));
-            for index in 0..self.servers.len() {
-                top = top.child(tile(self, index, cx));
-            }
-            top = top.child(div().flex_1()).child(
-                div()
-                    .id("settings-open-narrow")
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(col(default.outline()))
-                    .rounded_md()
-                    .px_3()
-                    .py_1()
-                    .when(self.show_settings, |this| {
-                        this.bg(col(default.selection_fill()))
-                    })
-                    .text_color(col(default.text))
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.toggle_settings(cx);
-                    }))
-                    .child("Settings"),
-            );
-            let chip_rows: Vec<(String, String)> =
-                match self.selected.and_then(|index| self.servers.get(index)) {
-                    Some(server) => server
-                        .text_channels()
-                        .chain(server.archived_channels())
-                        .map(|c| (c.id.clone(), c.name.clone()))
-                        .collect(),
-                    None => Vec::new(),
-                };
-            let selected_id_now = self
-                .selected
-                .and_then(|index| self.servers.get(index))
-                .and_then(|server| server.chat.conversation.as_ref())
-                .map(|c| c.channel_id.clone());
-            let mut chips = div()
-                .flex()
-                .flex_row()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .bg(col(palette.window_fill()))
-                .border_b_1()
-                .border_color(col(palette.outline()));
-            for (id, name) in &chip_rows {
-                let row_id = id.clone();
-                let is_selected = selected_id_now.as_deref() == Some(id.as_str());
-                chips = chips.child(
-                    div()
-                        .id(format!("chip-{row_id}"))
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .when(is_selected, |this| this.bg(col(palette.selection_fill())))
-                        .text_color(col(palette.text))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.select_channel(row_id.clone(), cx);
-                        }))
-                        .child(format!("# {name}")),
-                );
-            }
-            let mut voice_section = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_3()
-                .py_2()
-                .bg(col(palette.window_fill()))
-                .border_b_1()
-                .border_color(col(palette.outline()))
-                .child(
+                sidebar = sidebar.child(
                     div()
                         .text_sm()
                         .text_color(col(palette.muted()))
                         .child("VOICE CHANNELS"),
                 );
-            let narrow_voice_rows: Vec<(String, String)> =
-                match self.selected.and_then(|index| self.servers.get(index)) {
-                    Some(server) => server
-                        .voice_channels()
-                        .map(|c| (c.id.clone(), c.name.clone()))
-                        .collect(),
-                    None => Vec::new(),
-                };
-            if narrow_voice_rows.is_empty() {
-                voice_section = voice_section.child(
-                    div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child("None"),
-                );
-            } else {
-                let mut voice_chips = div().flex().flex_row().flex_wrap().gap_2();
+                if voice_rows.is_empty() {
+                    sidebar = sidebar.child(
+                        div()
+                            .px_3()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("None"),
+                    );
+                }
+                if !presence_known && self.selected.is_some() {
+                    sidebar = sidebar.child(
+                        div()
+                            .px_3()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("Presence unavailable"),
+                    );
+                }
                 let selected_index = self.selected.unwrap_or(0);
-                for (id, name) in &narrow_voice_rows {
+                for (id, name) in &voice_rows {
                     let row_id = id.clone();
                     let row_name = name.clone();
                     let in_call = active_voice_in_selected.as_deref() == Some(id.as_str());
-                    voice_chips = voice_chips.child(
+                    sidebar = sidebar.child(
                         div()
-                            .id(format!("voice-chip-{row_id}"))
+                            .id(format!("voice-channel-{row_id}"))
+                            .w_full()
                             .px_3()
                             .py_1()
                             .rounded_md()
                             .cursor_pointer()
-                            .when(in_call, |this| this.bg(col(palette.selection_fill())))
-                            .border_1()
-                            .border_color(col(palette.outline()))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
                             .text_color(col(palette.text))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.join_voice(
@@ -2979,45 +4193,295 @@ impl Render for ShellState {
                                     cx,
                                 );
                             }))
-                            .child(if in_call {
-                                format!("{name} · In call")
-                            } else {
-                                name.clone()
-                            }),
+                            .child(div().child(name.clone()))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(col(palette.muted()))
+                                    .child(if in_call { "In call" } else { "Join" }),
+                            ),
                     );
-                }
-                voice_section = voice_section.child(voice_chips);
-            }
-            if !presence_known && self.selected.is_some() {
-                voice_section = voice_section.child(
-                    div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child("Presence unavailable"),
-                );
-            }
-            for (_pid, entry) in &presence_rows {
-                if let Some(parts) = entry {
-                    for (member_id, display_name, speaking, muted) in parts {
-                        voice_section = voice_section.child(participant_row(
-                            palette,
-                            member_id,
-                            display_name,
-                            *speaking,
-                            *muted,
-                        ));
+                    if let Some((_, Some(parts))) = presence_rows.iter().find(|(pid, _)| pid == id)
+                    {
+                        if parts.is_empty() {
+                            sidebar = sidebar.child(
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child("Empty"),
+                            );
+                        }
+                        for (member_id, display_name, speaking, muted) in parts {
+                            let initial = display_name
+                                .chars()
+                                .next()
+                                .unwrap_or('#')
+                                .to_uppercase()
+                                .collect::<String>();
+                            sidebar = sidebar.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_1()
+                                    .when(*speaking, |this| {
+                                        this.child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(col((34, 150, 84)))
+                                                .child("●"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .size(px(20.0))
+                                            .rounded_full()
+                                            .bg(col(avatar_color(member_id)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(col((255, 255, 255)))
+                                            .text_sm()
+                                            .child(initial),
+                                    )
+                                    .child(
+                                        div()
+                                            .when(*speaking, |this| {
+                                                this.font_weight(gpui::FontWeight::BOLD)
+                                            })
+                                            .text_color(col(palette.text))
+                                            .child(display_name.clone()),
+                                    )
+                                    .when(*muted, |this| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(col(palette.muted()))
+                                                .child("muted"),
+                                        )
+                                    }),
+                            );
+                        }
                     }
                 }
+
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(rail)
+                    .when(!self.show_join, |this| this.child(sidebar))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .h_full()
+                            .min_h_0()
+                            .child(pane),
+                    )
             }
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .child(top)
-                .child(chips)
-                .child(voice_section)
-                .child(div().flex().flex_col().flex_1().min_h_0().child(pane))
+        } else {
+            if self.servers.is_empty() {
+                div().flex().flex_col().flex_1().min_h_0().child(pane)
+            } else {
+                let mut top = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .bg(col(default.window_fill()))
+                    .border_b_1()
+                    .border_color(col(default.outline()))
+                    .child(div().text_lg().text_color(col(default.accent)).child("V"));
+                for index in 0..self.servers.len() {
+                    top = top.child(tile(self, index, cx));
+                }
+                top = top
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("add-server-narrow")
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(col(default.outline()))
+                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .when(self.show_join, |this| this.opacity(0.5))
+                            .text_color(col(default.text))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                if !this.show_join {
+                                    this.open_join(cx);
+                                }
+                            }))
+                            .child("Add server"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-open-narrow")
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(col(default.outline()))
+                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .when(self.show_settings, |this| {
+                                this.bg(col(default.selection_fill()))
+                            })
+                            .text_color(col(default.text))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.toggle_settings(cx);
+                            }))
+                            .child("Settings"),
+                    );
+                let chip_rows: Vec<(String, String)> =
+                    match self.selected.and_then(|index| self.servers.get(index)) {
+                        Some(server) => server
+                            .text_channels()
+                            .chain(server.archived_channels())
+                            .map(|c| (c.id.clone(), c.name.clone()))
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                let selected_id_now = self
+                    .selected
+                    .and_then(|index| self.servers.get(index))
+                    .and_then(|server| server.chat.conversation.as_ref())
+                    .map(|c| c.channel_id.clone());
+                let mut chips = div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .bg(col(palette.window_fill()))
+                    .border_b_1()
+                    .border_color(col(palette.outline()));
+                for (id, name) in &chip_rows {
+                    let row_id = id.clone();
+                    let is_selected = selected_id_now.as_deref() == Some(id.as_str());
+                    chips = chips.child(
+                        div()
+                            .id(format!("chip-{row_id}"))
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(is_selected, |this| this.bg(col(palette.selection_fill())))
+                            .text_color(col(palette.text))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.select_channel(row_id.clone(), cx);
+                            }))
+                            .child(format!("# {name}")),
+                    );
+                }
+                let mut voice_section = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .bg(col(palette.window_fill()))
+                    .border_b_1()
+                    .border_color(col(palette.outline()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("VOICE CHANNELS"),
+                    );
+                let narrow_voice_rows: Vec<(String, String)> =
+                    match self.selected.and_then(|index| self.servers.get(index)) {
+                        Some(server) => server
+                            .voice_channels()
+                            .map(|c| (c.id.clone(), c.name.clone()))
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                if narrow_voice_rows.is_empty() {
+                    voice_section = voice_section.child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("None"),
+                    );
+                } else {
+                    let mut voice_chips = div().flex().flex_row().flex_wrap().gap_2();
+                    let selected_index = self.selected.unwrap_or(0);
+                    for (id, name) in &narrow_voice_rows {
+                        let row_id = id.clone();
+                        let row_name = name.clone();
+                        let in_call = active_voice_in_selected.as_deref() == Some(id.as_str());
+                        voice_chips = voice_chips.child(
+                            div()
+                                .id(format!("voice-chip-{row_id}"))
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(in_call, |this| this.bg(col(palette.selection_fill())))
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .text_color(col(palette.text))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.join_voice(
+                                        selected_index,
+                                        VoiceChannel {
+                                            id: row_id.clone(),
+                                            name: row_name.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                                .child(if in_call {
+                                    format!("{name} · In call")
+                                } else {
+                                    name.clone()
+                                }),
+                        );
+                    }
+                    voice_section = voice_section.child(voice_chips);
+                }
+                if !presence_known && self.selected.is_some() {
+                    voice_section = voice_section.child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("Presence unavailable"),
+                    );
+                }
+                for (_pid, entry) in &presence_rows {
+                    if let Some(parts) = entry {
+                        for (member_id, display_name, speaking, muted) in parts {
+                            voice_section = voice_section.child(participant_row(
+                                palette,
+                                member_id,
+                                display_name,
+                                *speaking,
+                                *muted,
+                            ));
+                        }
+                    }
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(top)
+                    .when(!self.show_join, |this| this.child(chips))
+                    .when(!self.show_join, |this| this.child(voice_section))
+                    .child(div().flex().flex_col().flex_1().min_h_0().child(pane))
+            }
         };
 
         let voice_bar = {
@@ -3417,6 +4881,152 @@ mod tests {
             input.handle_key(&key_event("z", None, true, false), cx);
             assert_eq!(input.content, "hell");
         });
+    }
+
+    #[test]
+    fn join_form_validation() {
+        // Bad origin rejected first for every mode.
+        assert!(matches!(
+            build_join_command(JoinMode::SignIn, "http://x", "", "", "u", "", "password1"),
+            Err((_, JoinField::Origin))
+        ));
+        // Join mode: each required field maps to its focus target.
+        assert!(matches!(
+            build_join_command(
+                JoinMode::Join,
+                "https://v.example",
+                " ",
+                "D",
+                "u",
+                "",
+                "password1"
+            ),
+            Err((_, JoinField::Invite))
+        ));
+        assert!(matches!(
+            build_join_command(
+                JoinMode::Join,
+                "https://v.example",
+                "inv",
+                "",
+                "u",
+                "",
+                "password1"
+            ),
+            Err((_, JoinField::DisplayName))
+        ));
+        assert!(matches!(
+            build_join_command(
+                JoinMode::Join,
+                "https://v.example",
+                "inv",
+                "D",
+                " ",
+                "",
+                "password1"
+            ),
+            Err((_, JoinField::Username))
+        ));
+        for bad in ["1234567", &"x".repeat(129)] {
+            assert!(matches!(
+                build_join_command(
+                    JoinMode::Join,
+                    "https://v.example",
+                    "inv",
+                    "D",
+                    "u",
+                    "",
+                    bad
+                ),
+                Err((_, JoinField::Password))
+            ));
+        }
+        for good in ["12345678", &"x".repeat(128)] {
+            assert!(matches!(
+                build_join_command(JoinMode::Join, "https://v.example", "inv", "D", " u ", "", good),
+                Ok(Command::Join(_, JoinRequest { username, .. })) if username == "u"
+            ));
+        }
+        // Sign-in mode: empty password reported on Password.
+        assert!(matches!(
+            build_join_command(
+                JoinMode::SignIn,
+                "https://v.example",
+                "",
+                "",
+                "user",
+                "",
+                ""
+            ),
+            Err((_, JoinField::Password))
+        ));
+        // Reset mode: token required; password is length-checked (8+).
+        assert!(matches!(
+            build_join_command(
+                JoinMode::ResetPassword,
+                "https://v.example",
+                "",
+                "",
+                "user",
+                "  ",
+                "longpassword"
+            ),
+            Err((_, JoinField::ResetToken))
+        ));
+        assert!(matches!(
+            build_join_command(
+                JoinMode::ResetPassword,
+                "https://v.example",
+                "",
+                "",
+                "user",
+                "tok",
+                "short"
+            ),
+            Err((_, JoinField::Password))
+        ));
+        assert!(matches!(
+            build_join_command(JoinMode::ResetPassword, "https://v.example", "", "", "user", " tok ", "longpassword"),
+            Ok(Command::ResetPassword(_, ResetPasswordRequest { reset_token, .. })) if reset_token == "tok"
+        ));
+    }
+
+    #[test]
+    fn server_status_text_matches_egui() {
+        let origin = Origin::parse("https://v.example").unwrap();
+        let mut server = ShellServer {
+            origin,
+            name: None,
+            theme: None,
+            channels: Vec::new(),
+            members: Vec::new(),
+            membership: None,
+            self_id: String::new(),
+            generation: 0,
+            signed_out: false,
+            removed: None,
+            unavailable: None,
+            chat: ChatData::default(),
+        };
+        assert_eq!(server.status(), Some("Loading"));
+        server.signed_out = true;
+        assert_eq!(server.status(), Some("Signed out"));
+        server.signed_out = false;
+        server.removed = Some(true);
+        assert_eq!(server.status(), Some("Removed"));
+        server.removed = None;
+        server.unavailable = Some("down".into());
+        assert_eq!(server.status(), Some("Offline"));
+        server.unavailable = None;
+        server.membership = Some(Membership {
+            id: "m".into(),
+            display_name: "D".into(),
+            username: None,
+            is_admin: false,
+            avatar: None,
+        });
+        server.chat.connection = Conn::Offline("bye".into());
+        assert_eq!(server.status(), Some("Text offline"));
     }
 
     #[test]
