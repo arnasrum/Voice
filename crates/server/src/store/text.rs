@@ -1,6 +1,8 @@
+use std::collections::{HashMap, HashSet};
+
 use sqlx::{PgConnection, postgres::PgListener};
 use uuid::Uuid;
-use voice_protocol::{Channel, TextMessage};
+use voice_protocol::{Channel, ChannelSummary, ReplyPreview, TextMessage};
 
 use super::{ChannelRow, DatabaseError, Store};
 
@@ -62,6 +64,54 @@ impl Store {
         Ok(is_active(&mut connection, member_id).await?)
     }
 
+    pub(crate) async fn channel_summaries(
+        &self,
+        member_id: Uuid,
+        retention_days: Option<i32>,
+    ) -> Result<Option<Vec<ChannelSummary>>, DatabaseError> {
+        let mut connection = self.0.acquire().await?;
+        if !is_active(&mut connection, member_id).await? {
+            return Ok(None);
+        }
+        let rows = sqlx::query_as::<_, ChannelSummaryRow>(
+            "SELECT c.id AS channel_id,
+                    lm.id AS latest_message_id,
+                    mm.id AS latest_mention_id
+             FROM channels c
+             LEFT JOIN LATERAL (
+                 SELECT t.id
+                 FROM text_messages t
+                 WHERE t.channel_id = c.id
+                   AND t.author_id <> $1
+                   AND t.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
+                 ORDER BY t.id DESC
+                 LIMIT 1
+             ) lm ON true
+             LEFT JOIN LATERAL (
+                 SELECT t.id
+                 FROM text_message_mentions tm
+                 JOIN text_messages t ON t.id = tm.message_id
+                 WHERE tm.membership_id = $1
+                   AND t.channel_id = c.id
+                   AND t.author_id <> $1
+                   AND t.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
+                 ORDER BY t.id DESC
+                 LIMIT 1
+             ) mm ON true
+             WHERE c.kind = 'text'
+             ORDER BY c.name, c.id",
+        )
+        .bind(member_id)
+        .bind(retention_days)
+        .fetch_all(&mut *connection)
+        .await?;
+        Ok(Some(
+            rows.into_iter()
+                .map(ChannelSummaryRow::into_summary)
+                .collect(),
+        ))
+    }
+
     pub(crate) async fn text_history(
         &self,
         member_id: Uuid,
@@ -86,14 +136,21 @@ impl Store {
         }
 
         let mut rows = sqlx::query_as::<_, MessageRow>(
-            "SELECT id, channel_id, author_id, author_name, body,
-                    floor(extract(epoch FROM created_at) * 1000)::bigint AS sent_at_unix_ms,
-                    (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms
-             FROM text_messages
-             WHERE channel_id = $1 AND ($2::bigint IS NULL OR id < $2)
-               AND created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
+            "SELECT m.id, m.channel_id, m.author_id, m.author_name, m.body,
+                    floor(extract(epoch FROM m.created_at) * 1000)::bigint AS sent_at_unix_ms,
+                    (extract(epoch FROM (m.created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms,
+                    r.id AS reply_id,
+                    r.author_id AS reply_author_id,
+                    r.author_name AS reply_author_name,
+                    r.body AS reply_body,
+                    floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
+             FROM text_messages m
+             LEFT JOIN text_messages r ON r.id = m.reply_to_id
+               AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)
+             WHERE m.channel_id = $1 AND ($2::bigint IS NULL OR m.id < $2)
+               AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
                                          '-infinity'::timestamptz)
-             ORDER BY id DESC LIMIT $4",
+             ORDER BY m.id DESC LIMIT $4",
         )
         .bind(channel_id)
         .bind(before)
@@ -101,15 +158,25 @@ impl Store {
         .bind((PAGE_SIZE + 1) as i64)
         .fetch_all(&mut *transaction)
         .await?;
-        transaction.commit().await?;
 
         let has_more = rows.len() > PAGE_SIZE;
         if has_more {
             rows.pop();
         }
+        let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+        let mut mentions = text_mentions(&mut transaction, &ids).await?;
+        let messages = rows
+            .into_iter()
+            .rev()
+            .map(|row| {
+                let id = row.id;
+                row.into_message(mentions.remove(&id).unwrap_or_default())
+            })
+            .collect();
+        transaction.commit().await?;
         Ok(HistoryPage {
             channel_id,
-            messages: rows.into_iter().rev().map(TextMessage::from).collect(),
+            messages,
             has_more,
         })
     }
@@ -120,6 +187,8 @@ impl Store {
         channel_id: &str,
         send_id: &str,
         body: String,
+        reply_to: Option<i64>,
+        mentions: &[String],
         retention_days: Option<i32>,
     ) -> Result<Option<TextMessage>, TextError> {
         let mut transaction = self.0.begin().await?;
@@ -161,20 +230,52 @@ impl Store {
         if archived {
             return Err(TextError::Rejected("This text channel is archived."));
         }
+        if let Some(target) = reply_to {
+            if target <= 0 {
+                return Err(TextError::Rejected("The reply target is invalid."));
+            }
+            let target_exists = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM text_messages
+                 WHERE id = $1 AND channel_id = $2
+                   AND created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
+                                             '-infinity'::timestamptz)
+                 FOR KEY SHARE",
+            )
+            .bind(target)
+            .bind(channel_id)
+            .bind(retention_days)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if target_exists.is_none() {
+                return Err(TextError::Rejected(
+                    "The reply target is no longer available in this channel.",
+                ));
+            }
+        }
+        let valid_mentions = filter_mentions(&mut transaction, member_id, mentions).await?;
 
-        let (id, sent_at_unix_ms, expires_in_ms) = sqlx::query_as::<_, (i64, i64, Option<i64>)>(
-            "INSERT INTO text_messages (channel_id, author_id, author_name, body)
-             VALUES ($1, $2, $3, $4)
-             RETURNING id, floor(extract(epoch FROM created_at) * 1000)::bigint,
-                       (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $5)))) * 1000)::bigint",
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO text_messages (channel_id, author_id, author_name, body, reply_to_id)
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING id",
         )
         .bind(channel_id)
         .bind(member_id)
         .bind(&author_name)
         .bind(&body)
-        .bind(retention_days)
+        .bind(reply_to)
         .fetch_one(&mut *transaction)
         .await?;
+        if !valid_mentions.is_empty() {
+            sqlx::query(
+                "INSERT INTO text_message_mentions (message_id, membership_id)
+                 SELECT $1, unnest($2::uuid[])",
+            )
+            .bind(id)
+            .bind(&valid_mentions)
+            .execute(&mut *transaction)
+            .await?;
+        }
         // PostgreSQL publishes only at commit, even if our commit reply is lost.
         sqlx::query(
             "WITH receipt AS (
@@ -190,16 +291,9 @@ impl Store {
         .bind(TEXT_EVENTS)
         .execute(&mut *transaction)
         .await?;
+        let message = retained_message(&mut *transaction, member_id, id, retention_days).await?;
         transaction.commit().await?;
-        Ok(Some(TextMessage {
-            id,
-            channel_id: channel_id.to_string(),
-            author_id: member_id.to_string(),
-            author_name,
-            body,
-            sent_at_unix_ms: Some(sent_at_unix_ms),
-            expires_in_ms,
-        }))
+        Ok(message)
     }
 
     pub(crate) async fn reconcile_text(
@@ -252,6 +346,42 @@ impl Store {
             return Err(TextError::MembershipRemoved);
         }
         Ok(message)
+    }
+
+    pub(crate) async fn live_text_activity(
+        &self,
+        member_id: Uuid,
+        message_id: i64,
+        retention_days: Option<i32>,
+    ) -> Result<Option<bool>, TextError> {
+        let mut connection = self.0.acquire().await?;
+        let (active, retained, authored_by_caller, mentions_caller) =
+            sqlx::query_as::<_, (bool, bool, bool, bool)>(
+                "SELECT
+                     EXISTS (SELECT 1 FROM memberships WHERE id = $1 AND removed_at IS NULL),
+                     EXISTS (SELECT 1 FROM text_messages m
+                             WHERE m.id = $2
+                               AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)),
+                     EXISTS (SELECT 1 FROM text_messages m
+                             WHERE m.id = $2 AND m.author_id = $1),
+                     EXISTS (SELECT 1 FROM text_message_mentions tm
+                             JOIN text_messages m ON m.id = tm.message_id
+                             WHERE tm.message_id = $2 AND tm.membership_id = $1
+                               AND m.author_id <> $1
+                               AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz))",
+            )
+            .bind(member_id)
+            .bind(message_id)
+            .bind(retention_days)
+            .fetch_one(&mut *connection)
+            .await?;
+        if !active {
+            return Err(TextError::MembershipRemoved);
+        }
+        if !retained || authored_by_caller {
+            return Ok(None);
+        }
+        Ok(Some(mentions_caller))
     }
 
     pub(crate) async fn prune_text(&self, retention_days: i32) -> Result<(), DatabaseError> {
@@ -333,21 +463,114 @@ async fn retained_message(
     id: i64,
     retention_days: Option<i32>,
 ) -> Result<Option<TextMessage>, sqlx::Error> {
-    Ok(sqlx::query_as::<_, MessageRow>(
-        "SELECT id, channel_id, author_id, author_name, body,
-                floor(extract(epoch FROM created_at) * 1000)::bigint AS sent_at_unix_ms,
-                (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms
-         FROM text_messages
-         WHERE id = $1 AND EXISTS (SELECT 1 FROM memberships WHERE id = $2 AND removed_at IS NULL)
-           AND created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
+    let row = sqlx::query_as::<_, MessageRow>(
+        "SELECT m.id, m.channel_id, m.author_id, m.author_name, m.body,
+                floor(extract(epoch FROM m.created_at) * 1000)::bigint AS sent_at_unix_ms,
+                (extract(epoch FROM (m.created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms,
+                r.id AS reply_id,
+                r.author_id AS reply_author_id,
+                r.author_name AS reply_author_name,
+                r.body AS reply_body,
+                floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
+         FROM text_messages m
+         LEFT JOIN text_messages r ON r.id = m.reply_to_id
+           AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)
+         WHERE m.id = $1 AND EXISTS (SELECT 1 FROM memberships WHERE id = $2 AND removed_at IS NULL)
+           AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
                                      '-infinity'::timestamptz)",
     )
     .bind(id)
     .bind(member_id)
     .bind(retention_days)
-    .fetch_optional(connection)
-    .await?
-    .map(TextMessage::from))
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id = row.id;
+    let mut mentions = text_mentions(&mut *connection, &[id]).await?;
+    Ok(Some(
+        row.into_message(mentions.remove(&id).unwrap_or_default()),
+    ))
+}
+
+async fn filter_mentions(
+    connection: &mut PgConnection,
+    author_id: Uuid,
+    mentions: &[String],
+) -> Result<Vec<Uuid>, TextError> {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for mention in mentions {
+        let Ok(id) = Uuid::parse_str(mention) else {
+            continue;
+        };
+        if id == author_id || !seen.insert(id) {
+            continue;
+        }
+        candidates.push(id);
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut active: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM memberships
+         WHERE id = ANY($1::uuid[]) AND removed_at IS NULL
+         ORDER BY id",
+    )
+    .bind(&candidates)
+    .fetch_all(&mut *connection)
+    .await?;
+    active.truncate(16);
+    Ok(active)
+}
+
+async fn text_mentions(
+    connection: &mut PgConnection,
+    message_ids: &[i64],
+) -> Result<HashMap<i64, Vec<String>>, sqlx::Error> {
+    let mut mentions = HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(mentions);
+    }
+    let rows: Vec<(i64, Uuid)> = sqlx::query_as(
+        "SELECT message_id, membership_id
+         FROM text_message_mentions
+         WHERE message_id = ANY($1::bigint[])
+         ORDER BY message_id, membership_id",
+    )
+    .bind(message_ids.to_vec())
+    .fetch_all(connection)
+    .await?;
+    for (message_id, membership_id) in rows {
+        mentions
+            .entry(message_id)
+            .or_insert_with(Vec::new)
+            .push(membership_id.to_string());
+    }
+    Ok(mentions)
+}
+
+pub(super) fn reply_preview(
+    id: Option<i64>,
+    author_id: Option<Uuid>,
+    author_name: Option<String>,
+    body: Option<String>,
+    sent_at_unix_ms: Option<i64>,
+) -> Option<ReplyPreview> {
+    Some(ReplyPreview {
+        id: id?,
+        author_id: author_id?.to_string(),
+        author_name: author_name?,
+        excerpt: body?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(160)
+            .collect(),
+        sent_at_unix_ms,
+    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -359,18 +582,49 @@ struct MessageRow {
     body: String,
     sent_at_unix_ms: i64,
     expires_in_ms: Option<i64>,
+    reply_id: Option<i64>,
+    reply_author_id: Option<Uuid>,
+    reply_author_name: Option<String>,
+    reply_body: Option<String>,
+    reply_sent_at_unix_ms: Option<i64>,
 }
 
-impl From<MessageRow> for TextMessage {
-    fn from(row: MessageRow) -> Self {
-        Self {
-            id: row.id,
-            channel_id: row.channel_id.to_string(),
-            author_id: row.author_id.to_string(),
-            author_name: row.author_name,
-            body: row.body,
-            sent_at_unix_ms: Some(row.sent_at_unix_ms),
-            expires_in_ms: row.expires_in_ms,
+impl MessageRow {
+    fn into_message(self, mentions: Vec<String>) -> TextMessage {
+        let reply_to = reply_preview(
+            self.reply_id,
+            self.reply_author_id,
+            self.reply_author_name,
+            self.reply_body,
+            self.reply_sent_at_unix_ms,
+        );
+        TextMessage {
+            id: self.id,
+            channel_id: self.channel_id.to_string(),
+            author_id: self.author_id.to_string(),
+            author_name: self.author_name,
+            body: self.body,
+            sent_at_unix_ms: Some(self.sent_at_unix_ms),
+            expires_in_ms: self.expires_in_ms,
+            reply_to,
+            mentions,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ChannelSummaryRow {
+    channel_id: Uuid,
+    latest_message_id: Option<i64>,
+    latest_mention_id: Option<i64>,
+}
+
+impl ChannelSummaryRow {
+    fn into_summary(self) -> ChannelSummary {
+        ChannelSummary {
+            channel_id: self.channel_id.to_string(),
+            latest_message_id: self.latest_message_id,
+            latest_mention_id: self.latest_mention_id,
         }
     }
 }

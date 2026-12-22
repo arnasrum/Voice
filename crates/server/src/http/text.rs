@@ -194,17 +194,44 @@ async fn session_events(
                     // Reconnect and reload history rather than silently skipping lost live messages.
                     return Ok(());
                 };
-                if selection.as_ref().is_some_and(|selected| {
-                    channel_id == selected.channel_id && id > selected.history_through
-                }) {
-                    let event = match state.store
-                        .live_text_message(member_id, id, state.text.retention_days).await
+                let reading = selection
+                    .as_ref()
+                    .is_some_and(|selected| selected.channel_id == channel_id);
+                if reading {
+                    if selection
+                        .as_ref()
+                        .is_some_and(|selected| id > selected.history_through)
                     {
-                        Ok(Some(message)) => TextEvent::Message { message },
+                        let event = match state.store
+                            .live_text_message(member_id, id, state.text.retention_days).await
+                        {
+                            Ok(Some(message)) => TextEvent::Message { message },
+                            Ok(None) => continue,
+                            Err(error) => text_error(error, None)?,
+                        };
+                        write_event(socket, &event).await?;
+                    }
+                } else {
+                    match state.store
+                        .live_text_activity(member_id, id, state.text.retention_days).await
+                    {
+                        Ok(Some(mentions_caller)) => {
+                            write_event(socket, &TextEvent::ChannelActivity {
+                                channel_id: channel_id.to_string(),
+                                message_id: id,
+                                mentions_caller,
+                            })
+                            .await?;
+                        }
                         Ok(None) => continue,
-                        Err(error) => text_error(error, None)?,
-                    };
-                    write_event(socket, &event).await?;
+                        Err(TextError::MembershipRemoved) => {
+                            return Err(SessionEnd::MembershipRemoved);
+                        }
+                        Err(TextError::Database(error)) => {
+                            return Err(SessionEnd::Database(error));
+                        }
+                        Err(TextError::Rejected(_)) => continue,
+                    }
                 }
             }
             changed = presence.recv() => {
@@ -239,7 +266,20 @@ async fn refresh_channels(
         return Ok(());
     }
     let event = published.insert(TextEvent::Channels { channels: current });
-    write_event(socket, event).await
+    write_event(socket, event).await?;
+    let summaries = state
+        .store
+        .channel_summaries(member_id, state.text.retention_days)
+        .await
+        .map_err(SessionEnd::Database)?
+        .ok_or(SessionEnd::MembershipRemoved)?;
+    write_event(
+        socket,
+        &TextEvent::ChannelSummaries {
+            channels: summaries,
+        },
+    )
+    .await
 }
 
 async fn invalid_request(state: &AppState, member_id: Uuid) -> Result<TextEvent, SessionEnd> {
@@ -296,10 +336,20 @@ async fn handle_request(
             channel_id,
             send_id,
             body,
+            reply_to_id,
+            mentions,
         } => {
             let message = match state
                 .store
-                .send_text(member_id, &channel_id, &send_id, body, retention)
+                .send_text(
+                    member_id,
+                    &channel_id,
+                    &send_id,
+                    body,
+                    reply_to_id,
+                    &mentions,
+                    retention,
+                )
                 .await
             {
                 Ok(message) => message,
@@ -351,9 +401,17 @@ async fn handle_request(
             conversation_id,
             send_id,
             body,
+            reply_to_id,
         } => match state
             .store
-            .send_direct(member_id, &conversation_id, &send_id, body, retention)
+            .send_direct(
+                member_id,
+                &conversation_id,
+                &send_id,
+                body,
+                reply_to_id,
+                retention,
+            )
             .await
         {
             Ok(message) => Ok(TextEvent::DirectAccepted { send_id, message }),
@@ -385,6 +443,63 @@ async fn write_event(socket: &mut WebSocket, event: &TextEvent) -> Result<(), Se
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream, connect_async,
+        tungstenite::{Message as WsMessage, client::IntoClientRequest, http::header},
+    };
+
+    type TestSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+    async fn ws_connect(addr: std::net::SocketAddr, token: &str) -> TestSocket {
+        let url = format!("ws://{addr}/v1/text");
+        let mut request = url.as_str().into_client_request().expect("ws request");
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("auth header"),
+        );
+        connect_async(request).await.expect("ws connect").0
+    }
+
+    async fn send_ws(socket: &mut TestSocket, request: &TextRequest) {
+        socket
+            .send(WsMessage::Text(
+                serde_json::to_string(request).unwrap().into(),
+            ))
+            .await
+            .expect("send ws");
+    }
+
+    async fn next_ws_event(socket: &mut TestSocket) -> TextEvent {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .expect("socket timeout")
+                .expect("socket closed")
+                .expect("socket error");
+            match frame {
+                WsMessage::Text(text) => {
+                    return serde_json::from_str(text.as_str()).expect("event json");
+                }
+                WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+                other => panic!("unexpected ws frame: {other:?}"),
+            }
+        }
+    }
+
+    async fn wait_ws_event(
+        socket: &mut TestSocket,
+        mut matches: impl FnMut(&TextEvent) -> bool,
+    ) -> TextEvent {
+        loop {
+            let event = next_ws_event(socket).await;
+            if matches(&event) {
+                return event;
+            }
+        }
+    }
 
     fn code() -> String {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -416,7 +531,7 @@ mod tests {
         )
     }
 
-    async fn member(state: &AppState, name: &str) -> Uuid {
+    async fn member_with_token(state: &AppState, name: &str) -> (Uuid, String) {
         use crate::secret::provided_digest;
         let invite = code();
         let token = code();
@@ -443,7 +558,11 @@ mod tests {
             .await
             .ok()
             .expect("signup");
-        home.membership.id.parse().unwrap()
+        (home.membership.id.parse().unwrap(), token)
+    }
+
+    async fn member(state: &AppState, name: &str) -> Uuid {
+        member_with_token(state, name).await.0
     }
 
     fn rejected(event: TextEvent) -> (Option<String>, String) {
@@ -540,6 +659,7 @@ mod tests {
                 conversation_id: conversation.id.clone(),
                 send_id: Uuid::new_v4().to_string(),
                 body: "hello".into(),
+                reply_to_id: None,
             },
         )
         .await
@@ -621,6 +741,7 @@ mod tests {
                     conversation_id: bc.id.clone(),
                     send_id: Uuid::new_v4().to_string(),
                     body: "peek".into(),
+                    reply_to_id: None,
                 },
             )
             .await
@@ -636,6 +757,7 @@ mod tests {
                     conversation_id: bc.id,
                     send_id: Uuid::new_v4().to_string(),
                     body: "peek".into(),
+                    reply_to_id: None,
                 },
             )
             .await
@@ -665,6 +787,7 @@ mod tests {
                     conversation_id: conversation.id.clone(),
                     send_id: Uuid::new_v4().to_string(),
                     body: "blocked".into(),
+                    reply_to_id: None,
                 },
             )
             .await
@@ -674,5 +797,241 @@ mod tests {
         assert!(blocked.1.contains("no longer available"));
         let removed = handle_request(&state, b, &mut selection, TextRequest::DirectList).await;
         assert!(matches!(removed, Err(SessionEnd::MembershipRemoved)));
+    }
+
+    #[tokio::test]
+    async fn live_text_delivery_sends_selected_message_and_unselected_activity() {
+        use voice_protocol::ChannelKind;
+
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let Ok(store) = crate::store::Store::connect(&url).await else {
+            return;
+        };
+        let state = Arc::new(AppState {
+            store,
+            server_name: "test".to_owned(),
+            text: TextState::new(None, broadcast::channel(64).0),
+            voice: None,
+            hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            dummy_hash: crate::http::hash_password("voice-dummy-password-for-timing")
+                .map(|_| String::new())
+                .unwrap_or_default(),
+        });
+        let updates = state.store.listen_text().await.expect("listen");
+        let forwarding = tokio::spawn(forward_live(Arc::clone(&state), updates));
+        let app = axum::Router::new()
+            .route("/v1/text", axum::routing::get(upgrade))
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (_, a_token) = member_with_token(&state, "liva").await;
+        let (b, b_token) = member_with_token(&state, "livb").await;
+        let channel = state
+            .store
+            .create_channel(&tag("livea"), ChannelKind::Text)
+            .await
+            .unwrap();
+        let other = state
+            .store
+            .create_channel(&tag("liveb"), ChannelKind::Text)
+            .await
+            .unwrap();
+        let mut a_socket = ws_connect(addr, &a_token).await;
+        let mut b_socket = ws_connect(addr, &b_token).await;
+
+        let snapshot = wait_ws_event(&mut a_socket, |event| {
+            matches!(event, TextEvent::ChannelSummaries { .. })
+        })
+        .await;
+        match snapshot {
+            TextEvent::ChannelSummaries { channels } => {
+                let summary = channels
+                    .iter()
+                    .find(|summary| summary.channel_id == channel.id)
+                    .expect("channel summary");
+                assert!(summary.latest_message_id.is_none());
+                assert!(summary.latest_mention_id.is_none());
+            }
+            _ => unreachable!(),
+        }
+        wait_ws_event(&mut b_socket, |event| {
+            matches!(event, TextEvent::ChannelSummaries { .. })
+        })
+        .await;
+
+        let refreshed = state
+            .store
+            .create_channel(&tag("livec"), ChannelKind::Text)
+            .await
+            .unwrap();
+        wait_ws_event(&mut a_socket, |event| {
+            matches!(event, TextEvent::ChannelSummaries { channels }
+                if channels.iter().any(|summary| summary.channel_id == refreshed.id))
+        })
+        .await;
+        wait_ws_event(&mut b_socket, |event| {
+            matches!(event, TextEvent::ChannelSummaries { channels }
+                if channels.iter().any(|summary| summary.channel_id == refreshed.id))
+        })
+        .await;
+
+        send_ws(
+            &mut a_socket,
+            &TextRequest::Read {
+                channel_id: channel.id.clone(),
+                before: None,
+            },
+        )
+        .await;
+        wait_ws_event(&mut a_socket, |event| {
+            matches!(event, TextEvent::History { channel_id, .. } if channel_id == &channel.id)
+        })
+        .await;
+        send_ws(
+            &mut b_socket,
+            &TextRequest::Read {
+                channel_id: other.id.clone(),
+                before: None,
+            },
+        )
+        .await;
+        wait_ws_event(&mut b_socket, |event| {
+            matches!(event, TextEvent::History { channel_id, .. } if channel_id == &other.id)
+        })
+        .await;
+
+        let send_id = Uuid::new_v4().to_string();
+        send_ws(
+            &mut a_socket,
+            &TextRequest::Send {
+                channel_id: channel.id.clone(),
+                send_id: send_id.clone(),
+                body: "hello".into(),
+                reply_to_id: None,
+                mentions: vec![b.to_string()],
+            },
+        )
+        .await;
+        let accepted = wait_ws_event(
+            &mut a_socket,
+            |event| matches!(event, TextEvent::Accepted { send_id: id, .. } if id == &send_id),
+        )
+        .await;
+        let original = match accepted {
+            TextEvent::Accepted {
+                message: Some(message),
+                ..
+            } => message,
+            _ => panic!("expected accepted message"),
+        };
+        assert_eq!(original.mentions, vec![b.to_string()]);
+
+        let live = next_ws_event(&mut a_socket).await;
+        match live {
+            TextEvent::Message { message } => {
+                assert_eq!(message.id, original.id);
+                assert_eq!(message.mentions, vec![b.to_string()]);
+            }
+            other => panic!("selected channel expected full message, got {other:?}"),
+        }
+        let activity = next_ws_event(&mut b_socket).await;
+        let activity_json = serde_json::to_string(&activity).unwrap();
+        assert!(!activity_json.contains("\"body\""));
+        match activity {
+            TextEvent::ChannelActivity {
+                channel_id,
+                message_id,
+                mentions_caller,
+            } => {
+                assert_eq!(channel_id, channel.id);
+                assert_eq!(message_id, original.id);
+                assert!(mentions_caller);
+            }
+            other => panic!("unselected channel expected activity, got {other:?}"),
+        }
+
+        let reply_send_id = Uuid::new_v4().to_string();
+        send_ws(
+            &mut b_socket,
+            &TextRequest::Send {
+                channel_id: channel.id.clone(),
+                send_id: reply_send_id.clone(),
+                body: "reply".into(),
+                reply_to_id: Some(original.id),
+                mentions: Vec::new(),
+            },
+        )
+        .await;
+        let accepted = wait_ws_event(&mut b_socket, |event| {
+            matches!(event, TextEvent::Accepted { send_id: id, .. } if id == &reply_send_id)
+        })
+        .await;
+        let reply_message = match accepted {
+            TextEvent::Accepted {
+                message: Some(message),
+                ..
+            } => message,
+            _ => panic!("expected accepted reply"),
+        };
+        assert_eq!(
+            reply_message.reply_to.as_ref().map(|preview| preview.id),
+            Some(original.id)
+        );
+
+        let live = next_ws_event(&mut a_socket).await;
+        match live {
+            TextEvent::Message { message } => {
+                assert_eq!(message.id, reply_message.id);
+                let preview = message.reply_to.expect("reply preview");
+                assert_eq!(preview.id, original.id);
+                assert_eq!(preview.excerpt, "hello");
+            }
+            other => panic!("selected channel expected reply message, got {other:?}"),
+        }
+
+        let follow_send_id = Uuid::new_v4().to_string();
+        send_ws(
+            &mut a_socket,
+            &TextRequest::Send {
+                channel_id: channel.id.clone(),
+                send_id: follow_send_id.clone(),
+                body: "followup".into(),
+                reply_to_id: None,
+                mentions: Vec::new(),
+            },
+        )
+        .await;
+        let _ = wait_ws_event(&mut a_socket, |event| {
+            matches!(event, TextEvent::Accepted { send_id: id, .. } if id == &follow_send_id)
+        })
+        .await;
+        // B's own reply must not produce activity; the next activity is A's
+        // follow-up (not mentioning B).
+        let activity = next_ws_event(&mut b_socket).await;
+        match activity {
+            TextEvent::ChannelActivity {
+                channel_id,
+                message_id,
+                mentions_caller,
+            } => {
+                assert_eq!(channel_id, channel.id);
+                assert_ne!(message_id, reply_message.id);
+                assert!(!mentions_caller);
+            }
+            other => panic!("expected follow-up activity, got {other:?}"),
+        }
+
+        drop(a_socket);
+        drop(b_socket);
+        server.abort();
+        forwarding.abort();
     }
 }

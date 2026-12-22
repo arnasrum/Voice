@@ -1946,14 +1946,14 @@ mod tests {
             .unwrap();
         let send_id = uuid::Uuid::new_v4().to_string();
         let first = store
-            .send_direct(a, &ab.id, &send_id, "hello".into(), None)
+            .send_direct(a, &ab.id, &send_id, "hello".into(), None, None)
             .await
             .unwrap()
             .expect("sent");
         assert_eq!(first.body, "hello");
         // Retrying the same send id is idempotent.
         let retried = store
-            .send_direct(a, &ab.id, &send_id, "hello".into(), None)
+            .send_direct(a, &ab.id, &send_id, "hello".into(), None, None)
             .await
             .unwrap()
             .expect("retained");
@@ -1965,6 +1965,7 @@ mod tests {
                 &ab.id,
                 &uuid::Uuid::new_v4().to_string(),
                 "reply".into(),
+                None,
                 None,
             )
             .await
@@ -2025,6 +2026,7 @@ mod tests {
                     &uuid::Uuid::new_v4().to_string(),
                     "peek".into(),
                     None,
+                    None,
                 )
                 .await,
         );
@@ -2035,6 +2037,7 @@ mod tests {
                     &bc.id,
                     &uuid::Uuid::new_v4().to_string(),
                     "peek".into(),
+                    None,
                     None,
                 )
                 .await,
@@ -2054,6 +2057,7 @@ mod tests {
                 &bc.id,
                 &uuid::Uuid::new_v4().to_string(),
                 "private".into(),
+                None,
                 None,
             )
             .await
@@ -2077,6 +2081,7 @@ mod tests {
                     &ab.id,
                     &uuid::Uuid::new_v4().to_string(),
                     format!("page {index}"),
+                    None,
                     None,
                 )
                 .await
@@ -2120,6 +2125,7 @@ mod tests {
                 &uuid::Uuid::new_v4().to_string(),
                 "kept".into(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2147,6 +2153,7 @@ mod tests {
                     &uuid::Uuid::new_v4().to_string(),
                     "blocked".into(),
                     None,
+                    None,
                 )
                 .await,
         );
@@ -2173,6 +2180,7 @@ mod tests {
                     &ab.id,
                     &uuid::Uuid::new_v4().to_string(),
                     "gone".into(),
+                    None,
                     None
                 )
                 .await,
@@ -2201,8 +2209,8 @@ mod tests {
             let send_a = uuid::Uuid::new_v4().to_string();
             let send_b = uuid::Uuid::new_v4().to_string();
             let (from_a, from_b) = tokio::join!(
-                store.send_direct(a, &ab.id, &send_a, format!("a{index}"), None),
-                store.send_direct(b, &ab.id, &send_b, format!("b{index}"), None)
+                store.send_direct(a, &ab.id, &send_a, format!("a{index}"), None, None),
+                store.send_direct(b, &ab.id, &send_b, format!("b{index}"), None, None)
             );
             assert!(from_a.is_ok() && from_b.is_ok());
         }
@@ -2254,7 +2262,15 @@ mod tests {
             .id;
         let send_id = uuid::Uuid::new_v4().to_string();
         store
-            .send_text(a, &channel, &send_id, "before rename".into(), None)
+            .send_text(
+                a,
+                &channel,
+                &send_id,
+                "before rename".into(),
+                None,
+                &[],
+                None,
+            )
             .await
             .unwrap()
             .expect("text message sent");
@@ -2264,7 +2280,7 @@ mod tests {
             .unwrap();
         let send_id = uuid::Uuid::new_v4().to_string();
         store
-            .send_direct(a, &ab.id, &send_id, "dm before rename".into(), None)
+            .send_direct(a, &ab.id, &send_id, "dm before rename".into(), None, None)
             .await
             .unwrap()
             .expect("direct message sent");
@@ -2345,5 +2361,585 @@ mod tests {
                 .unwrap(),
             ChangeNameOutcome::Removed
         ));
+    }
+
+    #[tokio::test]
+    async fn text_replies_mentions_summaries_and_activity() {
+        use uuid::Uuid;
+        use voice_protocol::ChannelKind;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let author = direct_member(&store, "ctxa").await;
+        let mentioned = direct_member(&store, "ctxm").await;
+        let other = direct_member(&store, "ctxo").await;
+        let removed = direct_member(&store, "ctxr").await;
+        assert!(store.remove_member(removed).await.unwrap());
+        let channel = store
+            .create_channel(&unique_name("context"), ChannelKind::Text)
+            .await
+            .unwrap();
+
+        let long_body = format!("  {}\n\tbody   text  ", "word ".repeat(40));
+        let collapsed = long_body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let expected_excerpt: String = collapsed.chars().take(160).collect();
+        assert_eq!(expected_excerpt.chars().count(), 160);
+        let original = store
+            .send_text(
+                author,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                long_body,
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("original");
+        assert_eq!(original.mentions, Vec::<String>::new());
+        assert!(original.reply_to.is_none());
+
+        let reply = store
+            .send_text(
+                author,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                "reply".into(),
+                Some(original.id),
+                &[
+                    author.to_string(),
+                    mentioned.to_string(),
+                    mentioned.to_string(),
+                    removed.to_string(),
+                    "not-a-uuid".into(),
+                    Uuid::new_v4().to_string(),
+                ],
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("reply");
+        assert_eq!(reply.mentions, vec![mentioned.to_string()]);
+        let preview = reply.reply_to.as_ref().expect("reply preview");
+        assert_eq!(preview.id, original.id);
+        assert_eq!(preview.author_id, author.to_string());
+        assert_eq!(preview.excerpt, expected_excerpt);
+        assert!(preview.sent_at_unix_ms.is_some());
+
+        let page = store
+            .text_history(mentioned, &channel.id, None, None)
+            .await
+            .unwrap();
+        let stored_reply = page
+            .messages
+            .iter()
+            .find(|message| message.id == reply.id)
+            .expect("reply in history");
+        assert_eq!(
+            stored_reply.reply_to.as_ref().map(|preview| preview.id),
+            Some(original.id)
+        );
+        assert_eq!(stored_reply.mentions, vec![mentioned.to_string()]);
+
+        let other_channel = store
+            .create_channel(&unique_name("context"), ChannelKind::Text)
+            .await
+            .unwrap();
+        let cross = rejected_message(
+            store
+                .send_text(
+                    author,
+                    &other_channel.id,
+                    &Uuid::new_v4().to_string(),
+                    "bad reply".into(),
+                    Some(original.id),
+                    &[],
+                    None,
+                )
+                .await,
+        );
+        assert!(cross.contains("reply target"));
+        let missing = rejected_message(
+            store
+                .send_text(
+                    author,
+                    &channel.id,
+                    &Uuid::new_v4().to_string(),
+                    "missing target".into(),
+                    Some(original.id + 1_000_000_000),
+                    &[],
+                    None,
+                )
+                .await,
+        );
+        assert!(missing.contains("reply target"));
+
+        let latest = store
+            .send_text(
+                other,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                "latest".into(),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("latest");
+        let summaries = store
+            .channel_summaries(mentioned, None)
+            .await
+            .unwrap()
+            .expect("active member");
+        let mention_summary = summaries
+            .iter()
+            .find(|summary| summary.channel_id == channel.id)
+            .expect("channel summary");
+        assert_eq!(mention_summary.latest_message_id, Some(latest.id));
+        assert_eq!(mention_summary.latest_mention_id, Some(reply.id));
+        let author_summary = store
+            .channel_summaries(author, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.channel_id == channel.id)
+            .unwrap();
+        assert_eq!(author_summary.latest_message_id, Some(latest.id));
+        assert_eq!(author_summary.latest_mention_id, None);
+        let other_summary = store
+            .channel_summaries(other, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.channel_id == channel.id)
+            .unwrap();
+        assert_eq!(other_summary.latest_mention_id, None);
+
+        let own_latest = store
+            .send_text(
+                author,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                "own latest".into(),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("own latest");
+        let author_after_own = store
+            .channel_summaries(author, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.channel_id == channel.id)
+            .unwrap();
+        assert_eq!(author_after_own.latest_message_id, Some(latest.id));
+        assert_ne!(author_after_own.latest_message_id, Some(own_latest.id));
+
+        assert_eq!(
+            store
+                .live_text_activity(mentioned, reply.id, None)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            store
+                .live_text_activity(author, reply.id, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .live_text_activity(author, own_latest.id, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .live_text_activity(mentioned, reply.id + 1_000_000_000, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            store.live_text_activity(removed, reply.id, None).await,
+            Err(TextError::MembershipRemoved)
+        ));
+        assert!(
+            store
+                .channel_summaries(removed, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // An expired target no longer produces reply context, even before pruning.
+        sqlx::query(
+            "UPDATE text_messages SET created_at = statement_timestamp() - interval '10 days'
+             WHERE id = $1",
+        )
+        .bind(original.id)
+        .execute(&store.0)
+        .await
+        .unwrap();
+        let cutoff = store
+            .text_history(mentioned, &channel.id, None, Some(7))
+            .await
+            .unwrap();
+        assert!(
+            cutoff
+                .messages
+                .iter()
+                .all(|message| message.id != original.id)
+        );
+        let reply_cutoff = cutoff
+            .messages
+            .iter()
+            .find(|message| message.id == reply.id)
+            .expect("reply remains");
+        assert!(reply_cutoff.reply_to.is_none());
+        let expired = rejected_message(
+            store
+                .send_text(
+                    author,
+                    &channel.id,
+                    &Uuid::new_v4().to_string(),
+                    "expired target".into(),
+                    Some(original.id),
+                    &[],
+                    Some(7),
+                )
+                .await,
+        );
+        assert!(expired.contains("reply target"));
+
+        // Pruning the target clears the FK relation while the reply remains.
+        store.prune_text(7).await.unwrap();
+        let after_delete = store
+            .text_history(mentioned, &channel.id, None, None)
+            .await
+            .unwrap();
+        assert!(
+            after_delete
+                .messages
+                .iter()
+                .all(|message| message.id != original.id)
+        );
+        let reply_after = after_delete
+            .messages
+            .iter()
+            .find(|message| message.id == reply.id)
+            .expect("reply remains after target prune");
+        assert!(reply_after.reply_to.is_none());
+
+        // Archived channels stay in summaries and reject new sends.
+        let channel_uuid = Uuid::parse_str(&channel.id).unwrap();
+        assert!(
+            store
+                .set_channel_archived(channel_uuid, true)
+                .await
+                .unwrap()
+        );
+        let archived = rejected_message(
+            store
+                .send_text(
+                    author,
+                    &channel.id,
+                    &Uuid::new_v4().to_string(),
+                    "archived send".into(),
+                    None,
+                    &[],
+                    None,
+                )
+                .await,
+        );
+        assert!(archived.contains("archived"));
+        let archived_summary = store
+            .channel_summaries(mentioned, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.channel_id == channel.id)
+            .expect("archived summary remains");
+        assert_eq!(archived_summary.latest_message_id, Some(own_latest.id));
+        assert_eq!(archived_summary.latest_mention_id, Some(reply.id));
+        let archived_history = store
+            .text_history(mentioned, &channel.id, None, None)
+            .await
+            .unwrap();
+        assert!(
+            archived_history
+                .messages
+                .iter()
+                .any(|message| message.id == own_latest.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn mention_list_is_capped_at_sixteen_active_members() {
+        use uuid::Uuid;
+        use voice_protocol::ChannelKind;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let author = direct_member(&store, "capa").await;
+        let mut mentions = Vec::new();
+        let mut expected = std::collections::HashSet::new();
+        for index in 0..17 {
+            let member = direct_member(&store, &format!("cap{index}")).await;
+            expected.insert(member.to_string());
+            mentions.push(member.to_string());
+        }
+        let channel = store
+            .create_channel(&unique_name("cap"), ChannelKind::Text)
+            .await
+            .unwrap();
+        let message = store
+            .send_text(
+                author,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                "everyone".into(),
+                None,
+                &mentions,
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("message");
+        assert_eq!(message.mentions.len(), 16);
+        assert!(message.mentions.iter().all(|id| expected.contains(id)));
+        assert!(message.mentions.iter().all(|id| id != &author.to_string()));
+    }
+
+    #[tokio::test]
+    async fn direct_replies_are_scoped_to_conversation_and_retained_target() {
+        use uuid::Uuid;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let a = direct_member(&store, "dra").await;
+        let b = direct_member(&store, "drb").await;
+        let c = direct_member(&store, "drc").await;
+        let ab = store
+            .open_direct_conversation(a, &b.to_string(), None)
+            .await
+            .unwrap();
+        let ac = store
+            .open_direct_conversation(a, &c.to_string(), None)
+            .await
+            .unwrap();
+
+        let original = store
+            .send_direct(
+                a,
+                &ab.id,
+                &Uuid::new_v4().to_string(),
+                "  first\n dm   message ".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("original");
+        let reply = store
+            .send_direct(
+                b,
+                &ab.id,
+                &Uuid::new_v4().to_string(),
+                "response".into(),
+                Some(original.id),
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("reply");
+        let preview = reply.reply_to.as_ref().expect("reply preview");
+        assert_eq!(preview.id, original.id);
+        assert_eq!(preview.author_id, a.to_string());
+        assert_eq!(preview.excerpt, "first dm message");
+
+        let history = store.direct_history(a, &ab.id, None, None).await.unwrap();
+        let stored = history
+            .messages
+            .iter()
+            .find(|message| message.id == reply.id)
+            .expect("reply in history");
+        assert_eq!(
+            stored.reply_to.as_ref().map(|preview| preview.id),
+            Some(original.id)
+        );
+        let list = store.direct_conversations(a, None).await.unwrap();
+        let conversation = list
+            .iter()
+            .find(|conversation| conversation.id == ab.id)
+            .expect("conversation");
+        assert_eq!(
+            conversation
+                .last_message
+                .as_ref()
+                .and_then(|message| message.reply_to.as_ref())
+                .map(|preview| preview.id),
+            Some(original.id)
+        );
+
+        let cross = rejected_message(
+            store
+                .send_direct(
+                    a,
+                    &ac.id,
+                    &Uuid::new_v4().to_string(),
+                    "bad".into(),
+                    Some(original.id),
+                    None,
+                )
+                .await,
+        );
+        assert!(cross.contains("reply target"));
+        let missing = rejected_message(
+            store
+                .send_direct(
+                    a,
+                    &ab.id,
+                    &Uuid::new_v4().to_string(),
+                    "bad".into(),
+                    Some(original.id + 1_000_000_000),
+                    None,
+                )
+                .await,
+        );
+        assert!(missing.contains("reply target"));
+
+        sqlx::query(
+            "UPDATE direct_messages SET created_at = statement_timestamp() - interval '10 days'
+             WHERE id = $1",
+        )
+        .bind(original.id)
+        .execute(&store.0)
+        .await
+        .unwrap();
+        let cutoff = store
+            .direct_history(a, &ab.id, None, Some(7))
+            .await
+            .unwrap();
+        let reply_cutoff = cutoff
+            .messages
+            .iter()
+            .find(|message| message.id == reply.id)
+            .expect("reply remains");
+        assert!(reply_cutoff.reply_to.is_none());
+        let cutoff_list = store.direct_conversations(a, Some(7)).await.unwrap();
+        let conversation_cutoff = cutoff_list
+            .iter()
+            .find(|conversation| conversation.id == ab.id)
+            .expect("conversation remains");
+        assert!(
+            conversation_cutoff
+                .last_message
+                .as_ref()
+                .is_some_and(|message| message.reply_to.is_none())
+        );
+        let expired = rejected_message(
+            store
+                .send_direct(
+                    a,
+                    &ab.id,
+                    &Uuid::new_v4().to_string(),
+                    "expired target".into(),
+                    Some(original.id),
+                    Some(7),
+                )
+                .await,
+        );
+        assert!(expired.contains("reply target"));
+
+        store.prune_text(7).await.unwrap();
+        let after_delete = store.direct_history(a, &ab.id, None, None).await.unwrap();
+        assert!(
+            after_delete
+                .messages
+                .iter()
+                .all(|message| message.id != original.id)
+        );
+        let reply_after = after_delete
+            .messages
+            .iter()
+            .find(|message| message.id == reply.id)
+            .expect("reply remains after target prune");
+        assert!(reply_after.reply_to.is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_messages_read_without_reply_or_mentions() {
+        use uuid::Uuid;
+        use voice_protocol::ChannelKind;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let author = direct_member(&store, "lega").await;
+        let other = direct_member(&store, "legb").await;
+        let channel = store
+            .create_channel(&unique_name("legacy"), ChannelKind::Text)
+            .await
+            .unwrap();
+        let legacy_text_id: i64 = sqlx::query_scalar(
+            "INSERT INTO text_messages (channel_id, author_id, author_name, body)
+             VALUES ($1, $2, 'Legacy', 'legacy text') RETURNING id",
+        )
+        .bind(Uuid::parse_str(&channel.id).unwrap())
+        .bind(author)
+        .fetch_one(&store.0)
+        .await
+        .unwrap();
+        let page = store
+            .text_history(author, &channel.id, None, None)
+            .await
+            .unwrap();
+        let legacy_text = page
+            .messages
+            .iter()
+            .find(|message| message.id == legacy_text_id)
+            .expect("legacy text message");
+        assert!(legacy_text.reply_to.is_none());
+        assert!(legacy_text.mentions.is_empty());
+
+        let conversation = store
+            .open_direct_conversation(author, &other.to_string(), None)
+            .await
+            .unwrap();
+        let legacy_direct_id: i64 = sqlx::query_scalar(
+            "INSERT INTO direct_messages (conversation_id, author_id, author_name, body)
+             VALUES ($1, $2, 'Legacy', 'legacy direct') RETURNING id",
+        )
+        .bind(Uuid::parse_str(&conversation.id).unwrap())
+        .bind(author)
+        .fetch_one(&store.0)
+        .await
+        .unwrap();
+        let history = store
+            .direct_history(author, &conversation.id, None, None)
+            .await
+            .unwrap();
+        let legacy_direct = history
+            .messages
+            .iter()
+            .find(|message| message.id == legacy_direct_id)
+            .expect("legacy direct message");
+        assert!(legacy_direct.reply_to.is_none());
     }
 }

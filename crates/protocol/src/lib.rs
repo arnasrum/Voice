@@ -95,6 +95,23 @@ pub struct ErrorResponse {
     pub message: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReplyPreview {
+    pub id: i64,
+    pub author_id: String,
+    pub author_name: String,
+    pub excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_unix_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChannelSummary {
+    pub channel_id: String,
+    pub latest_message_id: Option<i64>,
+    pub latest_mention_id: Option<i64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextMessage {
     pub id: i64,
@@ -105,6 +122,10 @@ pub struct TextMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at_unix_ms: Option<i64>,
     pub expires_in_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ReplyPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,6 +138,8 @@ pub struct DirectMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at_unix_ms: Option<i64>,
     pub expires_in_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ReplyPreview>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,6 +164,10 @@ pub enum TextRequest {
         channel_id: String,
         send_id: String,
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
     },
     Reconcile {
         send_ids: Vec<String>,
@@ -157,6 +184,8 @@ pub enum TextRequest {
         conversation_id: String,
         send_id: String,
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_id: Option<i64>,
     },
 }
 
@@ -186,6 +215,14 @@ pub enum TextEvent {
     },
     Channels {
         channels: Vec<Channel>,
+    },
+    ChannelSummaries {
+        channels: Vec<ChannelSummary>,
+    },
+    ChannelActivity {
+        channel_id: String,
+        message_id: i64,
+        mentions_caller: bool,
     },
     VoicePresence {
         rooms: Vec<VoiceRoomPresence>,

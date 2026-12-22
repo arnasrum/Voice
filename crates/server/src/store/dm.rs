@@ -2,7 +2,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 use voice_protocol::{DirectConversation, DirectMessage};
 
-use super::text::{PAGE_SIZE, is_active, lock_active_member, parse_send_id, validate_body};
+use super::text::{
+    PAGE_SIZE, is_active, lock_active_member, parse_send_id, reply_preview, validate_body,
+};
 use super::{Store, TextError, avatar_url, membership};
 
 pub(crate) struct DirectHistoryPage {
@@ -91,15 +93,27 @@ impl Store {
                     lm.author_name,
                     lm.body,
                     lm.sent_at_unix_ms,
-                    lm.expires_in_ms
+                    lm.expires_in_ms,
+                    lm.reply_id,
+                    lm.reply_author_id,
+                    lm.reply_author_name,
+                    lm.reply_body,
+                    lm.reply_sent_at_unix_ms
              FROM direct_conversations c
              JOIN memberships m
                ON m.id = CASE WHEN c.member_low = $1 THEN c.member_high ELSE c.member_low END
              LEFT JOIN LATERAL (
                  SELECT dm.id, dm.author_id, dm.author_name, dm.body,
                         floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
-                        (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms
+                        (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms,
+                        r.id AS reply_id,
+                        r.author_id AS reply_author_id,
+                        r.author_name AS reply_author_name,
+                        r.body AS reply_body,
+                        floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
                  FROM direct_messages dm
+                 LEFT JOIN direct_messages r ON r.id = dm.reply_to_id
+                   AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
                  WHERE dm.conversation_id = c.id
                    AND dm.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
                  ORDER BY dm.id DESC
@@ -140,14 +154,21 @@ impl Store {
             return Err(parse());
         }
         let mut rows = sqlx::query_as::<_, DirectMessageRow>(
-            "SELECT id, conversation_id, author_id, author_name, body,
-                    floor(extract(epoch FROM created_at) * 1000)::bigint AS sent_at_unix_ms,
-                    (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms
-             FROM direct_messages
-             WHERE conversation_id = $1 AND ($2::bigint IS NULL OR id < $2)
-               AND created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
+            "SELECT dm.id, dm.conversation_id, dm.author_id, dm.author_name, dm.body,
+                    floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
+                    (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms,
+                    r.id AS reply_id,
+                    r.author_id AS reply_author_id,
+                    r.author_name AS reply_author_name,
+                    r.body AS reply_body,
+                    floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
+             FROM direct_messages dm
+             LEFT JOIN direct_messages r ON r.id = dm.reply_to_id
+               AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)
+             WHERE dm.conversation_id = $1 AND ($2::bigint IS NULL OR dm.id < $2)
+               AND dm.created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
                                          '-infinity'::timestamptz)
-             ORDER BY id DESC LIMIT $4",
+             ORDER BY dm.id DESC LIMIT $4",
         )
         .bind(conversation_id)
         .bind(before)
@@ -173,6 +194,7 @@ impl Store {
         conversation_id: &str,
         send_id: &str,
         body: String,
+        reply_to: Option<i64>,
         retention_days: Option<i32>,
     ) -> Result<Option<DirectMessage>, TextError> {
         let mut transaction = self.0.begin().await?;
@@ -236,22 +258,41 @@ impl Store {
                 "This member is no longer available, so you can't send direct messages.",
             ));
         }
-
-        let (id, sent_at_unix_ms, expires_in_ms) =
-            sqlx::query_as::<_, (i64, i64, Option<i64>)>(
-                "INSERT INTO direct_messages (conversation_id, author_id, author_name, body)
-                 VALUES ($1, $2, $3, $4)
-                 RETURNING id,
-                           floor(extract(epoch FROM created_at) * 1000)::bigint,
-                           (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $5)))) * 1000)::bigint",
+        if let Some(target) = reply_to {
+            if target <= 0 {
+                return Err(TextError::Rejected("The reply target is invalid."));
+            }
+            let target_exists = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM direct_messages
+                 WHERE id = $1 AND conversation_id = $2
+                   AND created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
+                                             '-infinity'::timestamptz)
+                 FOR KEY SHARE",
             )
+            .bind(target)
             .bind(conversation_id)
-            .bind(member_id)
-            .bind(&author_name)
-            .bind(&body)
             .bind(retention_days)
-            .fetch_one(&mut *transaction)
+            .fetch_optional(&mut *transaction)
             .await?;
+            if target_exists.is_none() {
+                return Err(TextError::Rejected(
+                    "The reply target is no longer available in this conversation.",
+                ));
+            }
+        }
+
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO direct_messages (conversation_id, author_id, author_name, body, reply_to_id)
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING id",
+        )
+        .bind(conversation_id)
+        .bind(member_id)
+        .bind(&author_name)
+        .bind(&body)
+        .bind(reply_to)
+        .fetch_one(&mut *transaction)
+        .await?;
         sqlx::query(
             "INSERT INTO direct_send_receipts (membership_id, send_id, message_id)
              VALUES ($1, $2, $3)",
@@ -261,16 +302,9 @@ impl Store {
         .bind(id)
         .execute(&mut *transaction)
         .await?;
+        let message = retained_direct_message(&mut *transaction, id, retention_days).await?;
         transaction.commit().await?;
-        Ok(Some(DirectMessage {
-            id,
-            conversation_id: conversation_id.to_string(),
-            author_id: member_id.to_string(),
-            author_name,
-            body,
-            sent_at_unix_ms: Some(sent_at_unix_ms),
-            expires_in_ms,
-        }))
+        Ok(message)
     }
 }
 
@@ -280,14 +314,21 @@ async fn last_direct_message(
     retention_days: Option<i32>,
 ) -> Result<Option<DirectMessage>, sqlx::Error> {
     Ok(sqlx::query_as::<_, DirectMessageRow>(
-        "SELECT id, conversation_id, author_id, author_name, body,
-                floor(extract(epoch FROM created_at) * 1000)::bigint AS sent_at_unix_ms,
-                (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms
-         FROM direct_messages
-         WHERE conversation_id = $1
-           AND created_at > COALESCE(statement_timestamp() - make_interval(days => $2),
+        "SELECT dm.id, dm.conversation_id, dm.author_id, dm.author_name, dm.body,
+                floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
+                (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms,
+                r.id AS reply_id,
+                r.author_id AS reply_author_id,
+                r.author_name AS reply_author_name,
+                r.body AS reply_body,
+                floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
+         FROM direct_messages dm
+         LEFT JOIN direct_messages r ON r.id = dm.reply_to_id
+           AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
+         WHERE dm.conversation_id = $1
+           AND dm.created_at > COALESCE(statement_timestamp() - make_interval(days => $2),
                                      '-infinity'::timestamptz)
-         ORDER BY id DESC LIMIT 1",
+         ORDER BY dm.id DESC LIMIT 1",
     )
     .bind(conversation_id)
     .bind(retention_days)
@@ -302,12 +343,19 @@ async fn retained_direct_message(
     retention_days: Option<i32>,
 ) -> Result<Option<DirectMessage>, sqlx::Error> {
     Ok(sqlx::query_as::<_, DirectMessageRow>(
-        "SELECT id, conversation_id, author_id, author_name, body,
-                floor(extract(epoch FROM created_at) * 1000)::bigint AS sent_at_unix_ms,
-                (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms
-         FROM direct_messages
-         WHERE id = $1
-           AND created_at > COALESCE(statement_timestamp() - make_interval(days => $2),
+        "SELECT dm.id, dm.conversation_id, dm.author_id, dm.author_name, dm.body,
+                floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
+                (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms,
+                r.id AS reply_id,
+                r.author_id AS reply_author_id,
+                r.author_name AS reply_author_name,
+                r.body AS reply_body,
+                floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
+         FROM direct_messages dm
+         LEFT JOIN direct_messages r ON r.id = dm.reply_to_id
+           AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
+         WHERE dm.id = $1
+           AND dm.created_at > COALESCE(statement_timestamp() - make_interval(days => $2),
                                      '-infinity'::timestamptz)",
     )
     .bind(id)
@@ -347,10 +395,22 @@ struct DirectMessageRow {
     body: String,
     sent_at_unix_ms: i64,
     expires_in_ms: Option<i64>,
+    reply_id: Option<i64>,
+    reply_author_id: Option<Uuid>,
+    reply_author_name: Option<String>,
+    reply_body: Option<String>,
+    reply_sent_at_unix_ms: Option<i64>,
 }
 
 impl From<DirectMessageRow> for DirectMessage {
     fn from(row: DirectMessageRow) -> Self {
+        let reply_to = reply_preview(
+            row.reply_id,
+            row.reply_author_id,
+            row.reply_author_name,
+            row.reply_body,
+            row.reply_sent_at_unix_ms,
+        );
         Self {
             id: row.id,
             conversation_id: row.conversation_id.to_string(),
@@ -359,6 +419,7 @@ impl From<DirectMessageRow> for DirectMessage {
             body: row.body,
             sent_at_unix_ms: Some(row.sent_at_unix_ms),
             expires_in_ms: row.expires_in_ms,
+            reply_to,
         }
     }
 }
@@ -378,6 +439,11 @@ struct ConversationRow {
     body: Option<String>,
     sent_at_unix_ms: Option<i64>,
     expires_in_ms: Option<i64>,
+    reply_id: Option<i64>,
+    reply_author_id: Option<Uuid>,
+    reply_author_name: Option<String>,
+    reply_body: Option<String>,
+    reply_sent_at_unix_ms: Option<i64>,
 }
 
 impl ConversationRow {
@@ -394,6 +460,13 @@ impl ConversationRow {
             body: self.body.unwrap_or_default(),
             sent_at_unix_ms: self.sent_at_unix_ms,
             expires_in_ms: self.expires_in_ms,
+            reply_to: reply_preview(
+                self.reply_id,
+                self.reply_author_id,
+                self.reply_author_name,
+                self.reply_body,
+                self.reply_sent_at_unix_ms,
+            ),
         });
         DirectConversation {
             id: self.conversation_id.to_string(),

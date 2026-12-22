@@ -1469,6 +1469,7 @@ impl ShellState {
                     conversation_id,
                     send_id: send_id.to_owned(),
                     body,
+                    reply_to_id: None,
                 },
             },
         ));
@@ -1801,6 +1802,7 @@ impl ShellState {
                         conversation_id,
                         send_id: item.id.clone(),
                         body,
+                        reply_to_id: None,
                     },
                 },
             ));
@@ -1845,6 +1847,8 @@ impl ShellState {
                     channel_id: item.channel_id.clone(),
                     send_id: item.id.clone(),
                     body: item.body.clone(),
+                    reply_to_id: None,
+                    mentions: Vec::new(),
                 },
             },
         ));
@@ -1887,6 +1891,8 @@ impl ShellState {
                     channel_id,
                     send_id: send_id.to_owned(),
                     body,
+                    reply_to_id: None,
+                    mentions: Vec::new(),
                 },
             },
         ));
@@ -2164,6 +2170,7 @@ impl ShellState {
                     self.read_page(index, None);
                 }
             }
+            TextEvent::ChannelSummaries { .. } | TextEvent::ChannelActivity { .. } => {}
             TextEvent::VoicePresence { rooms } => {
                 self.servers[index].chat.voice_presence = Some(
                     rooms
@@ -8380,6 +8387,7 @@ mod dm_tests {
             body: body.to_owned(),
             sent_at_unix_ms: Some(sent),
             expires_in_ms: Some(60_000),
+            reply_to: None,
         }
     }
 
@@ -8560,6 +8568,7 @@ mod dm_tests {
                             conversation_id,
                             send_id,
                             body,
+                            ..
                         },
                     ..
                 },
@@ -9153,6 +9162,8 @@ mod dm_tests {
                 body: "hi".into(),
                 sent_at_unix_ms: Some(1_700_000_000_000),
                 expires_in_ms: None,
+                reply_to: None,
+                mentions: Vec::new(),
             })
         };
         shell.chat.conversation = Some(Conversation {
@@ -9417,6 +9428,8 @@ mod dm_tests {
                         body: "target server".into(),
                         sent_at_unix_ms: Some(1_700_000_000_000),
                         expires_in_ms: None,
+                        reply_to: None,
+                        mentions: Vec::new(),
                     }),
                 )]),
                 oldest: Some(1),
@@ -9440,6 +9453,8 @@ mod dm_tests {
                         body: "other server".into(),
                         sent_at_unix_ms: Some(1_700_000_000_000),
                         expires_in_ms: None,
+                        reply_to: None,
+                        mentions: Vec::new(),
                     }),
                 )]),
                 oldest: Some(1),

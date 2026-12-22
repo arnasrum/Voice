@@ -37,9 +37,10 @@ Tickets: [01](issues/01-server-conversation-context.md), [02](issues/02-client-c
 - **Unread and mention markers:** read position is profile-local, keyed by
   server origin and text channel, like direct-message read state. It is not a
   server read receipt. The server provides each member's latest retained
-  message id and latest retained message id that mentions that member, and
-  pushes lightweight activity for all text channels. Full message bodies are
-  still only sent for the selected channel. Selecting a channel and loading its
+  message id by another member and latest retained message id by another member
+  that mentions that member, and pushes lightweight activity for messages by
+  other members in all text channels. Full message bodies are still only sent
+  for the selected channel. Selecting a channel and loading its
   latest history, or receiving live messages while it is selected, advances the
   read position. Unselected channels show an unread marker; if an unread
   message mentions the current member, a distinct mention marker takes

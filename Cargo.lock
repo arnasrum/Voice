@@ -7726,6 +7726,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "unicode-normalization",
  "uuid",
