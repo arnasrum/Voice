@@ -14,20 +14,42 @@ use crate::{api::Origin, audio::AudioSettings};
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SavedMembership {
     pub origin: Origin,
-    pub token: String,
+    /// Plain-text token when the membership file itself carries it (legacy
+    /// profiles and the no-secure-store fallback); `None` when the token
+    /// lives in the OS credential store or is not remembered. In memory this
+    /// is the resolved runtime token.
+    #[serde(default)]
+    pub token: Option<String>,
     pub joined: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum StoredProfile {
-    Current { memberships: Vec<SavedMembership> },
-    Legacy { origin: Origin, token: String },
+    Current {
+        memberships: Vec<SavedMembership>,
+        #[serde(default = "default_true")]
+        remember_me: bool,
+    },
+    Legacy {
+        origin: Origin,
+        token: String,
+    },
 }
 
 #[derive(Serialize)]
 struct ProfileContents<'a> {
     memberships: &'a [SavedMembership],
+    remember_me: bool,
+}
+
+pub struct LoadedProfile {
+    pub memberships: Vec<SavedMembership>,
+    pub remember_me: bool,
 }
 
 fn has_duplicate_origins(memberships: &[SavedMembership]) -> bool {
@@ -70,7 +92,11 @@ impl Profile {
         }
     }
 
-    pub fn load(&mut self) -> Result<Vec<SavedMembership>, ProfileError> {
+    pub fn directory(&self) -> &std::path::Path {
+        &self.directory
+    }
+
+    pub fn load(&mut self) -> Result<LoadedProfile, ProfileError> {
         self.loaded = false;
         if self.lock.is_none() {
             DirBuilder::new()
@@ -91,7 +117,7 @@ impl Profile {
             })?;
             self.lock = Some(lock);
         }
-        let memberships = match File::open(self.directory.join("membership.json")) {
+        let loaded = match File::open(self.directory.join("membership.json")) {
             Ok(file) => {
                 let stored = serde_json::from_reader(BufReader::new(file)).map_err(|error| {
                     if error.is_io() {
@@ -101,25 +127,37 @@ impl Profile {
                     }
                 })?;
                 match stored {
-                    StoredProfile::Current { memberships } => memberships,
-                    StoredProfile::Legacy { origin, token } => vec![SavedMembership {
-                        origin,
-                        token,
-                        joined: true,
-                    }],
+                    StoredProfile::Current {
+                        memberships,
+                        remember_me,
+                    } => LoadedProfile {
+                        memberships,
+                        remember_me,
+                    },
+                    StoredProfile::Legacy { origin, token } => LoadedProfile {
+                        memberships: vec![SavedMembership {
+                            origin,
+                            token: Some(token),
+                            joined: true,
+                        }],
+                        remember_me: true,
+                    },
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => LoadedProfile {
+                memberships: Vec::new(),
+                remember_me: true,
+            },
             Err(_) => return Err(ProfileError::Read),
         };
-        if has_duplicate_origins(&memberships) {
+        if has_duplicate_origins(&loaded.memberships) {
             return Err(ProfileError::Invalid);
         }
         self.loaded = true;
-        Ok(memberships)
+        Ok(loaded)
     }
 
-    pub fn save(&self, memberships: &[SavedMembership]) -> io::Result<()> {
+    pub fn save(&self, memberships: &[SavedMembership], remember_me: bool) -> io::Result<()> {
         if !self.loaded {
             return Err(io::Error::other("Profile must be loaded before saving"));
         }
@@ -133,7 +171,13 @@ impl Profile {
         let mut file = NamedTempFile::new_in(&self.directory)?;
         file.as_file()
             .set_permissions(Permissions::from_mode(0o600))?;
-        serde_json::to_writer(file.as_file_mut(), &ProfileContents { memberships })?;
+        serde_json::to_writer(
+            file.as_file_mut(),
+            &ProfileContents {
+                memberships,
+                remember_me,
+            },
+        )?;
         file.as_file().sync_all()?;
         file.persist(self.directory.join("membership.json"))?;
         Ok(())
@@ -180,15 +224,33 @@ mod tests {
         .unwrap();
 
         let mut profile = Profile::new(directory.path().to_owned());
-        let memberships = profile
+        let loaded = profile
             .load()
             .unwrap_or_else(|error| panic!("{}", error.message()));
-        let [membership] = memberships.as_slice() else {
+        assert!(loaded.remember_me);
+        let [membership] = loaded.memberships.as_slice() else {
             panic!("expected one legacy membership");
         };
         assert_eq!(membership.origin.as_str(), "https://legacy.example/");
-        assert_eq!(membership.token, "legacy-token");
+        assert_eq!(membership.token.as_deref(), Some("legacy-token"));
         assert!(membership.joined);
+    }
+
+    #[test]
+    fn remembers_remember_me_and_tolerates_missing_token() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("membership.json"),
+            r#"{"memberships":[{"origin":"https://voice.example","joined":true}],"remember_me":false}"#,
+        )
+        .unwrap();
+
+        let mut profile = Profile::new(directory.path().to_owned());
+        let loaded = profile
+            .load()
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        assert!(!loaded.remember_me);
+        assert_eq!(loaded.memberships[0].token, None);
     }
 
     #[test]
@@ -197,32 +259,35 @@ mod tests {
         let mut profile = Profile::new(directory.path().to_owned());
         let mut memberships = profile
             .load()
-            .unwrap_or_else(|error| panic!("{}", error.message()));
+            .unwrap_or_else(|error| panic!("{}", error.message()))
+            .memberships;
         memberships.extend([
             SavedMembership {
                 origin: Origin::parse("https://second.example").unwrap(),
-                token: "second-token".to_owned(),
+                token: Some("second-token".to_owned()),
                 joined: true,
             },
             SavedMembership {
                 origin: Origin::parse("https://first.example").unwrap(),
-                token: "first-token".to_owned(),
+                token: Some("first-token".to_owned()),
                 joined: false,
             },
         ]);
-        profile.save(&memberships).unwrap();
+        profile.save(&memberships, true).unwrap();
         drop(profile);
 
         let mut reopened = Profile::new(directory.path().to_owned());
-        let memberships = reopened
+        let loaded = reopened
             .load()
             .unwrap_or_else(|error| panic!("{}", error.message()));
-        let records: Vec<_> = memberships
+        assert!(loaded.remember_me);
+        let records: Vec<_> = loaded
+            .memberships
             .iter()
             .map(|membership| {
                 (
                     membership.origin.as_str(),
-                    membership.token.as_str(),
+                    membership.token.as_deref(),
                     membership.joined,
                 )
             })
@@ -230,8 +295,8 @@ mod tests {
         assert_eq!(
             records,
             [
-                ("https://second.example/", "second-token", true),
-                ("https://first.example/", "first-token", false),
+                ("https://second.example/", Some("second-token"), true),
+                ("https://first.example/", Some("first-token"), false),
             ],
         );
     }
@@ -248,7 +313,7 @@ mod tests {
 
         let mut profile = Profile::new(directory.path().to_owned());
         assert!(matches!(profile.load(), Err(ProfileError::Invalid)));
-        assert!(profile.save(&[]).is_err());
+        assert!(profile.save(&[], true).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), contents);
     }
 

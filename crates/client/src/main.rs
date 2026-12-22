@@ -2,6 +2,7 @@ mod api;
 mod audio;
 mod call;
 mod chat;
+mod creds;
 mod profile;
 mod text;
 mod voice;
@@ -106,6 +107,8 @@ struct Desktop {
     test_playback: Option<audio::LocalPlayback>,
     playback_error: Option<String>,
     settings_tab: SettingsTab,
+    remember_me: bool,
+    plaintext_credentials: Vec<Origin>,
     upgrade_form: Option<UpgradeForm>,
     admin_origin: Option<Origin>,
     admin_members: Vec<Membership>,
@@ -240,6 +243,7 @@ enum ServerState {
     Home { chat: Chat, generation: u64 },
     Unavailable(ApiError),
     MembershipLost { cleared: bool },
+    SignedOut,
 }
 
 impl Server {
@@ -255,6 +259,7 @@ impl Server {
             ServerState::Home { chat, .. } if chat.is_text_offline() => Some("Text offline"),
             ServerState::Unavailable(_) => Some("Offline"),
             ServerState::MembershipLost { .. } => Some("Removed"),
+            ServerState::SignedOut => Some("Signed out"),
             ServerState::Loading => Some("Loading"),
             _ => None,
         }
@@ -404,6 +409,8 @@ impl Desktop {
             test_playback: None,
             playback_error: None,
             settings_tab: SettingsTab::default(),
+            remember_me: true,
+            plaintext_credentials: Vec::new(),
             upgrade_form: None,
             admin_origin: None,
             admin_members: Vec::new(),
@@ -511,12 +518,19 @@ impl Desktop {
 
     fn apply_reply(&mut self, reply: Reply, ctx: &Context) {
         match reply {
-            Reply::ProfileOpened(origins) => {
+            Reply::ProfileOpened {
+                origins,
+                signed_out,
+            } => {
                 self.servers = origins
                     .into_iter()
-                    .map(|origin| Server {
-                        origin,
-                        state: ServerState::Loading,
+                    .map(|origin| {
+                        let state = if signed_out.contains(&origin) {
+                            ServerState::SignedOut
+                        } else {
+                            ServerState::Loading
+                        };
+                        Server { origin, state }
                     })
                     .collect();
                 self.selected = (!self.servers.is_empty()).then_some(0);
@@ -526,6 +540,13 @@ impl Desktop {
             }
             Reply::ProfileReadFailed(error) => self.screen = Screen::ProfileProblem(error),
             Reply::AudioSettingsSaveFailed => self.audio_save_failed = true,
+            Reply::CredentialStorage {
+                remember_me,
+                plaintext,
+            } => {
+                self.remember_me = remember_me;
+                self.plaintext_credentials = plaintext;
+            }
             Reply::Joined { origin, server } => {
                 let index = self.open_home(origin, server);
                 if self.show_join || self.selected.is_none() {
@@ -1133,6 +1154,29 @@ impl Desktop {
 
     fn account_ui(&mut self, ui: &mut Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut remember_me = self.remember_me;
+            if ui
+                .checkbox(&mut remember_me, "Remember me on this device")
+                .changed()
+            {
+                self.remember_me = remember_me;
+                self.send(Command::SetRememberMe(remember_me), ui.ctx());
+                if !remember_me {
+                    self.plaintext_credentials.clear();
+                }
+            }
+            if self.remember_me {
+                for origin in &self.plaintext_credentials {
+                    warning(
+                        ui,
+                        &format!(
+                            "Secure storage is unavailable on this system; the credential for {} is stored in plain text in this profile.",
+                            origin.as_str()
+                        ),
+                    );
+                }
+            }
+            ui.add_space(6.0);
             if self.servers.is_empty() {
                 ui.label("No servers joined yet. Use + to join a server.");
                 return;
@@ -1580,8 +1624,30 @@ impl Desktop {
                     self.invite_for(index);
                 }
             }
+            ServerState::SignedOut => {
+                ui.label(address);
+                ui.heading("Signed out");
+                ui.label(
+                    "No credential is stored for this server on this device. Sign in again to reconnect.",
+                );
+                if ui.button("Sign in").clicked() {
+                    self.signin_for(index);
+                }
+            }
         }
         None
+    }
+
+    fn signin_for(&mut self, index: usize) {
+        self.show_join = true;
+        if !self.joining {
+            self.form = JoinForm {
+                mode: JoinMode::SignIn,
+                origin: self.servers[index].origin.as_str().to_owned(),
+                focus: Some(Field::Username),
+                ..Default::default()
+            };
+        }
     }
 
     fn invite_for(&mut self, index: usize) {

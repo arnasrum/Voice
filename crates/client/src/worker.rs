@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::pending,
     io,
     sync::{
@@ -30,6 +30,7 @@ use voice_protocol::{
 use crate::{
     api::{Api, ApiError, Origin},
     audio::AudioSettings,
+    creds::{CredentialStore, KeyringStore},
     profile::{Profile, ProfileError, SavedMembership},
     text, voice,
 };
@@ -56,13 +57,19 @@ pub enum Command {
     Admin(Origin, AdminAction),
     UpgradeAccount(Origin, UpgradeRequest),
     FetchHome(Origin),
+    SetRememberMe(bool),
     SetAudioDevices(AudioSettings),
     Text(Origin, u64, text::Command),
     Voice(Origin, u64, voice::Command),
 }
 
 pub enum Reply {
-    ProfileOpened(Vec<Origin>),
+    ProfileOpened {
+        origins: Vec<Origin>,
+        /// Joined origins with no stored credential (remember-me off or the
+        /// credential-store entry is gone); shown signed out.
+        signed_out: Vec<Origin>,
+    },
     ProfileReadFailed(ProfileError),
     Joined {
         origin: Origin,
@@ -116,6 +123,10 @@ pub enum Reply {
     MembershipLost {
         origin: Origin,
         cleared: bool,
+    },
+    CredentialStorage {
+        remember_me: bool,
+        plaintext: Vec<Origin>,
     },
     AudioSettingsSaveFailed,
 }
@@ -246,8 +257,14 @@ impl Worker {
             .spawn(move || {
                 runtime.block_on(async move {
                     let (text_events, mut text_updates) = unbounded_channel();
+                    let store: Box<dyn CredentialStore> = Box::new(KeyringStore::new());
                     let mut state = State {
                         profile,
+                        store,
+                        remember_me: true,
+                        plaintext_credentials: Vec::new(),
+                        stored_credentials: HashSet::new(),
+                        minted_credentials: HashSet::new(),
                         noise_suppression: Arc::new(AtomicBool::new(audio.noise_suppression)),
                         audio,
                         api: None,
@@ -383,6 +400,14 @@ enum MembershipFailure {
 
 struct State {
     profile: Profile,
+    store: Box<dyn CredentialStore>,
+    remember_me: bool,
+    plaintext_credentials: Vec<Origin>,
+    /// Origins whose current in-memory token is already in the credential store.
+    stored_credentials: HashSet<Origin>,
+    /// Origins whose token was minted this run for a previously token-less
+    /// membership; cleared if the attempt fails so no unverified token persists.
+    minted_credentials: HashSet<Origin>,
     audio: AudioSettings,
     noise_suppression: Arc<AtomicBool>,
     api: Option<Arc<Api>>,
@@ -398,6 +423,12 @@ struct State {
     ctx: Context,
 }
 
+fn generate_token() -> Result<String, JoinFailure> {
+    let mut token = [0; 32];
+    getrandom::fill(&mut token).map_err(|_| JoinFailure::Generate)?;
+    Ok(URL_SAFE_NO_PAD.encode(token))
+}
+
 impl State {
     fn handle(&mut self, command: Command) {
         match command {
@@ -408,6 +439,7 @@ impl State {
             Command::Admin(origin, action) => self.admin(origin, action),
             Command::UpgradeAccount(origin, request) => self.upgrade_account(origin, request),
             Command::FetchHome(origin) => self.fetch_home(origin),
+            Command::SetRememberMe(remember) => self.set_remember_me(remember),
             Command::SetAudioDevices(settings) => {
                 self.noise_suppression
                     .store(settings.noise_suppression, Ordering::Relaxed);
@@ -439,18 +471,114 @@ impl State {
 
     fn open_profile(&mut self) {
         match self.profile.load() {
-            Ok(memberships) => self.memberships = memberships,
+            Ok(loaded) => {
+                self.remember_me = loaded.remember_me;
+                self.memberships = crate::creds::resolve(
+                    &loaded.memberships,
+                    loaded.remember_me,
+                    self.store.as_ref(),
+                    self.profile.directory(),
+                );
+                // Tokens resolved from the store (file row carried none) are
+                // already stored; tokens from the file are plain until a
+                // successful migration below.
+                self.stored_credentials = loaded
+                    .memberships
+                    .iter()
+                    .zip(self.memberships.iter())
+                    .filter(|(file, resolved)| file.token.is_none() && resolved.token.is_some())
+                    .map(|(_, resolved)| resolved.origin.clone())
+                    .collect();
+            }
             Err(error) => return self.reply(Reply::ProfileReadFailed(error)),
         }
+        // Re-persisting migrates plain-text tokens into the credential store
+        // when one is available and scrubs them from the membership file.
+        let _ = self.persist();
         let origins = self
             .memberships
             .iter()
             .filter(|saved| saved.joined)
             .map(|saved| saved.origin.clone())
+            .collect::<Vec<_>>();
+        let signed_out = self
+            .memberships
+            .iter()
+            .filter(|saved| saved.joined && saved.token.is_none())
+            .map(|saved| saved.origin.clone())
             .collect();
-        self.reply(Reply::ProfileOpened(origins));
-        for index in 0..self.memberships.len() {
-            self.fetch_home(self.memberships[index].origin.clone());
+        self.reply(Reply::ProfileOpened {
+            origins,
+            signed_out,
+        });
+        // Probe pending (joined=false) credentials too: a join whose response
+        // was lost after the server committed recovers here via home_result.
+        let to_fetch: Vec<Origin> = self
+            .memberships
+            .iter()
+            .filter(|saved| saved.token.is_some())
+            .map(|saved| saved.origin.clone())
+            .collect();
+        for origin in to_fetch {
+            self.fetch_home(origin);
+        }
+    }
+
+    fn persist(&mut self) -> io::Result<()> {
+        let (rows, plaintext) = crate::creds::to_file(
+            &self.memberships,
+            self.remember_me,
+            &self.stored_credentials,
+            self.store.as_ref(),
+            self.profile.directory(),
+        );
+        self.plaintext_credentials = plaintext.clone();
+        if self.remember_me {
+            self.stored_credentials = self
+                .memberships
+                .iter()
+                .filter(|saved| {
+                    saved.token.is_some() && !self.plaintext_credentials.contains(&saved.origin)
+                })
+                .map(|saved| saved.origin.clone())
+                .collect();
+        } else {
+            self.stored_credentials.clear();
+        }
+        let result = self.profile.save(&rows, self.remember_me);
+        self.reply(Reply::CredentialStorage {
+            remember_me: self.remember_me,
+            plaintext: self.plaintext_credentials.clone(),
+        });
+        result
+    }
+
+    fn set_remember_me(&mut self, remember_me: bool) {
+        let previous = self.remember_me;
+        self.remember_me = remember_me;
+        if !remember_me {
+            self.stored_credentials.clear();
+        }
+        if self.persist().is_err() {
+            // Stored credentials on disk are unchanged; stay on the old setting.
+            self.remember_me = previous;
+            let _ = self.persist();
+            return;
+        }
+        if !remember_me {
+            for membership in &self.memberships {
+                let account = crate::creds::account(self.profile.directory(), &membership.origin);
+                self.store.delete(&account);
+            }
+        }
+    }
+
+    fn clear_minted(&mut self, origin: &Origin) {
+        if self.minted_credentials.remove(origin)
+            && let Some(saved) = self.memberships.iter_mut().find(|s| &s.origin == origin)
+        {
+            saved.token = None;
+            let _ = self.persist();
         }
     }
 
@@ -481,6 +609,9 @@ impl State {
         let Some(saved) = self.membership(&origin).cloned() else {
             return;
         };
+        let Some(token) = saved.token.clone() else {
+            return;
+        };
         let api = self.api();
         let (wake, waiting) = if delay.is_zero() {
             (None, None)
@@ -496,7 +627,7 @@ impl State {
                 }
             }
             let result = match api {
-                Ok(api) => api.home(&saved.origin, &saved.token).await,
+                Ok(api) => api.home(&saved.origin, &token).await,
                 Err(error) => Err(error),
             };
             NetworkReply::Home {
@@ -513,7 +644,10 @@ impl State {
             self.join.is_none(),
             "the client submits one invite at a time"
         );
-        if self.membership(&origin).is_some() {
+        if self
+            .membership(&origin)
+            .is_some_and(|saved| saved.token.is_some())
+        {
             self.join = Some(JoinAttempt::Checking {
                 origin: origin.clone(),
                 request,
@@ -544,18 +678,38 @@ impl State {
     ) -> Result<(Arc<Api>, SavedMembership), JoinFailure> {
         let api = self.api()?;
         if let Some(saved) = self.membership(origin) {
-            return Ok((api, saved.clone()));
+            if saved.token.is_some() {
+                return Ok((api, saved.clone()));
+            }
+            // A remembered credential is gone (opted out or store entry
+            // deleted): mint a fresh one for this attempt.
+            let token = generate_token()?;
+            let saved = self
+                .memberships
+                .iter_mut()
+                .find(|saved| &saved.origin == origin)
+                .expect("membership exists above");
+            saved.token = Some(token);
+            let prepared = saved.clone();
+            self.stored_credentials.remove(origin);
+            self.minted_credentials.insert(origin.clone());
+            if self.persist().is_err() {
+                self.minted_credentials.remove(origin);
+                if let Some(saved) = self.memberships.iter_mut().find(|s| &s.origin == origin) {
+                    saved.token = None;
+                }
+                return Err(JoinFailure::Save);
+            }
+            return Ok((api, prepared));
         }
-        let mut token = [0; 32];
-        getrandom::fill(&mut token).map_err(|_| JoinFailure::Generate)?;
         let saved = SavedMembership {
             origin: origin.clone(),
-            token: URL_SAFE_NO_PAD.encode(token),
+            token: Some(generate_token()?),
             joined: false,
         };
         // Keep the credential even if this request is rejected or its response is lost.
         self.memberships.push(saved.clone());
-        if self.profile.save(&self.memberships).is_err() {
+        if self.persist().is_err() {
             self.memberships.pop();
             return Err(JoinFailure::Save);
         }
@@ -568,8 +722,9 @@ impl State {
             Err(error) => return self.reply(Reply::JoinFailed { request, error }),
         };
         self.join = Some(JoinAttempt::Posting(origin));
+        let token = saved.token.clone().expect("prepared credential");
         self.network.spawn(async move {
-            let result = api.signup(&saved.origin, &saved.token, &request).await;
+            let result = api.signup(&saved.origin, &token, &request).await;
             NetworkReply::Join {
                 origin: saved.origin,
                 request,
@@ -642,8 +797,9 @@ impl State {
             }
         };
         self.join = Some(JoinAttempt::Posting(origin));
+        let token = saved.token.clone().expect("prepared credential");
         self.network.spawn(async move {
-            let result = api.signin(&saved.origin, &saved.token, &request).await;
+            let result = api.signin(&saved.origin, &token, &request).await;
             NetworkReply::SignIn {
                 origin: saved.origin,
                 username: request.username,
@@ -673,10 +829,16 @@ impl State {
                 });
             }
         };
+        let Some(token) = saved.token.clone() else {
+            return self.reply(Reply::AccountUpgradeFailed {
+                origin,
+                username: request.username,
+                password: request.password,
+                error: ApiError::MembershipUnknown,
+            });
+        };
         self.network.spawn(async move {
-            let result = api
-                .upgrade_account(&saved.origin, &saved.token, &request)
-                .await;
+            let result = api.upgrade_account(&saved.origin, &token, &request).await;
             NetworkReply::Upgrade {
                 origin: saved.origin,
                 username: request.username,
@@ -719,16 +881,22 @@ impl State {
             Ok(api) => api,
             Err(error) => return self.reply(Reply::AdminFailed { origin, error }),
         };
+        let Some(token) = saved.token.clone() else {
+            return self.reply(Reply::AdminFailed {
+                origin,
+                error: ApiError::MembershipUnknown,
+            });
+        };
         self.network.spawn(async move {
             let result = match &action {
                 AdminAction::Members => api
-                    .admin_members(&saved.origin, &saved.token)
+                    .admin_members(&saved.origin, &token)
                     .await
                     .map(AdminData::Members),
                 AdminAction::ResetToken(membership_id) => api
                     .admin_reset_token(
                         &saved.origin,
-                        &saved.token,
+                        &token,
                         &AdminResetTokenRequest {
                             membership_id: membership_id.clone(),
                         },
@@ -738,7 +906,7 @@ impl State {
                 AdminAction::SetAdmin(membership_id, is_admin) => api
                     .admin_set(
                         &saved.origin,
-                        &saved.token,
+                        &token,
                         membership_id,
                         &AdminGrantRequest {
                             is_admin: *is_admin,
@@ -747,7 +915,7 @@ impl State {
                     .await
                     .map(|_| AdminData::Changed(membership_id.clone(), *is_admin)),
                 AdminAction::Remove(membership_id) => api
-                    .admin_remove(&saved.origin, &saved.token, membership_id)
+                    .admin_remove(&saved.origin, &token, membership_id)
                     .await
                     .map(|_| AdminData::Removed(membership_id.clone())),
             };
@@ -796,10 +964,9 @@ impl State {
             }
         };
         self.join = Some(JoinAttempt::Posting(origin));
+        let token = saved.token.clone().expect("prepared credential");
         self.network.spawn(async move {
-            let result = api
-                .reset_password(&saved.origin, &saved.token, &request)
-                .await;
+            let result = api.reset_password(&saved.origin, &token, &request).await;
             NetworkReply::PasswordReset {
                 origin: saved.origin,
                 username: request.username,
@@ -823,12 +990,15 @@ impl State {
                 let server = self.admitted(&origin, home);
                 self.reply(Reply::Joined { origin, server });
             }
-            Err(error) => self.reply(Reply::ResetPasswordFailed {
-                username,
-                reset_token,
-                password,
-                error: error.into(),
-            }),
+            Err(error) => {
+                self.clear_minted(&origin);
+                self.reply(Reply::ResetPasswordFailed {
+                    username,
+                    reset_token,
+                    password,
+                    error: error.into(),
+                });
+            }
         }
     }
 
@@ -844,11 +1014,14 @@ impl State {
                 let server = self.admitted(&origin, home);
                 self.reply(Reply::Joined { origin, server });
             }
-            Err(error) => self.reply(Reply::SignInFailed {
-                username,
-                password,
-                error: error.into(),
-            }),
+            Err(error) => {
+                self.clear_minted(&origin);
+                self.reply(Reply::SignInFailed {
+                    username,
+                    password,
+                    error: error.into(),
+                });
+            }
         }
     }
 
@@ -863,14 +1036,18 @@ impl State {
                 let server = self.admitted(&origin, home);
                 self.reply(Reply::Joined { origin, server });
             }
-            Err(error) => self.reply(Reply::JoinFailed {
-                request,
-                error: error.into(),
-            }),
+            Err(error) => {
+                self.clear_minted(&origin);
+                self.reply(Reply::JoinFailed {
+                    request,
+                    error: error.into(),
+                });
+            }
         }
     }
 
     fn admitted(&mut self, origin: &Origin, home: Home) -> ReadyServer {
+        self.minted_credentials.remove(origin);
         let saved = self
             .memberships
             .iter_mut()
@@ -883,9 +1060,13 @@ impl State {
         } else {
             self.text_generation += 1;
             let origin = Arc::new(origin.clone());
+            let token = saved
+                .token
+                .as_deref()
+                .expect("admitted credential is present");
             let session = text::Session::start(
                 Arc::clone(&origin),
-                &saved.token,
+                token,
                 self.text_generation,
                 self.text_events.clone(),
             );
@@ -895,7 +1076,7 @@ impl State {
         if newly_joined {
             // If promotion cannot be written, the durable pending credential still
             // recovers this admission on the next startup.
-            let _ = self.profile.save(&self.memberships);
+            let _ = self.persist();
         }
         ReadyServer { home, generation }
     }
@@ -952,7 +1133,7 @@ impl State {
                     .find(|saved| &saved.origin == origin)
                     && std::mem::replace(&mut saved.joined, false)
                 {
-                    let _ = self.profile.save(&self.memberships);
+                    let _ = self.persist();
                 }
                 self.reply(Reply::HomeLoaded {
                     origin: origin.clone(),
@@ -966,7 +1147,13 @@ impl State {
                     .position(|saved| &saved.origin == origin)
                     .expect("rejected credential is saved");
                 let saved = self.memberships.remove(index);
-                let cleared = self.profile.save(&self.memberships).is_ok();
+                self.stored_credentials.remove(&saved.origin);
+                self.minted_credentials.remove(&saved.origin);
+                self.store.delete(&crate::creds::account(
+                    self.profile.directory(),
+                    &saved.origin,
+                ));
+                let cleared = self.persist().is_ok();
                 self.reply(Reply::MembershipLost {
                     origin: saved.origin,
                     cleared,

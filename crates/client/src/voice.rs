@@ -117,12 +117,17 @@ impl Session {
             previous.stop();
         }
         let endpoint = membership.origin.voice_endpoint();
-        let authorization = HeaderValue::try_from(format!("Bearer {}", membership.token))
-            .ok()
-            .map(|mut header| {
-                header.set_sensitive(true);
-                header
-            });
+        let token = membership
+            .token
+            .as_deref()
+            .expect("voice join requires a credential");
+        let authorization =
+            HeaderValue::try_from(format!("Bearer {token}"))
+                .ok()
+                .map(|mut header| {
+                    header.set_sensitive(true);
+                    header
+                });
         let (muted, mute_changes) = watch::channel(true);
         let (speaking, speaking_changes) = watch::channel(false);
         let (stop, stopping) = oneshot::channel();
