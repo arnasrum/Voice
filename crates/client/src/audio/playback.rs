@@ -299,4 +299,192 @@ mod tests {
             1.0
         );
     }
+
+    fn encode_tone(frequency: f32, frames: usize) -> Vec<Vec<u8>> {
+        use opus::{Application, Encoder};
+        let mut encoder =
+            Encoder::new(OPUS_RATE, Channels::Mono, Application::Voip).expect("encoder");
+        let mut packets = Vec::new();
+        for frame in 0..frames {
+            let mut pcm = [0.0f32; FRAME_SAMPLES];
+            for (i, sample) in pcm.iter_mut().enumerate() {
+                let t = (frame * FRAME_SAMPLES + i) as f32 / OPUS_RATE as f32;
+                *sample = (2.0 * std::f32::consts::PI * frequency * t).sin() * 0.4;
+            }
+            let mut packet = [0u8; 1500];
+            let len = encoder.encode_float(&pcm, &mut packet).expect("encode");
+            packets.push(packet[..len].to_vec());
+        }
+        packets
+    }
+
+    fn render_tracks(
+        tracks: &[(&str, &[Vec<u8>])],
+        gains: &GainTable,
+        scope: &str,
+    ) -> Vec<[f32; FRAME_SAMPLES]> {
+        let mut inbox = Inbox::default();
+        let mut mixer = Mixer::default();
+        for (offset, (member, packets)) in tracks.iter().enumerate() {
+            for (index, packet) in packets.iter().enumerate() {
+                inbox.push(
+                    (offset + 1) as u32,
+                    member,
+                    (index + 1) as u16,
+                    packet.clone(),
+                );
+            }
+        }
+        mixer.receive(&mut inbox);
+        let mut frames = Vec::new();
+        for _ in 0..tracks.iter().map(|(_, p)| p.len()).max().unwrap_or(0) {
+            let mut output = [0.0; FRAME_SAMPLES];
+            if !mixer.mix(&mut output, gains, scope).expect("mix") {
+                break;
+            }
+            frames.push(output);
+        }
+        frames
+    }
+
+    fn max_difference(a: &[[f32; FRAME_SAMPLES]], b: &[[f32; FRAME_SAMPLES]]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .flat_map(|(x, y)| x.iter().zip(y).map(|(s, t)| (s - t).abs()))
+            .fold(0.0, f32::max)
+    }
+
+    fn rms(frames: &[[f32; FRAME_SAMPLES]]) -> f32 {
+        let sum: f32 = frames
+            .iter()
+            .flat_map(|frame| frame.iter())
+            .map(|sample| sample * sample)
+            .sum();
+        (sum / (frames.len() * FRAME_SAMPLES) as f32).sqrt()
+    }
+
+    fn table(entries: &[(&str, f32)]) -> GainTable {
+        Arc::new(Mutex::new(
+            entries
+                .iter()
+                .map(|(key, gain)| ((*key).to_owned(), *gain))
+                .collect::<HashMap<_, _>>(),
+        ))
+    }
+
+    #[test]
+    fn two_member_streams_follow_per_member_gain_zero_two_and_reset() {
+        let ann_packets = encode_tone(440.0, 4);
+        let bob_packets = encode_tone(880.0, 4);
+        let scope = "https://a.example";
+        let ann_key = gain_key(scope, "ann");
+        let bob_key = gain_key(scope, "bob");
+        let both = [
+            ("ann", ann_packets.as_slice()),
+            ("bob", bob_packets.as_slice()),
+        ];
+        let ann_only = [("ann", ann_packets.as_slice())];
+        let bob_only = [("bob", bob_packets.as_slice())];
+
+        let default = table(&[]);
+        let ann = render_tracks(&ann_only, &default, scope);
+        let bob = render_tracks(&bob_only, &default, scope);
+        let baseline = render_tracks(&both, &default, scope);
+        assert_eq!(baseline.len(), 4);
+        assert!(rms(&ann) > 0.05 && rms(&bob) > 0.05);
+        let expected_sum: Vec<[f32; FRAME_SAMPLES]> = ann
+            .iter()
+            .zip(&bob)
+            .map(|(a, b)| std::array::from_fn(|i| a[i] + b[i]))
+            .collect();
+        assert!(max_difference(&baseline, &expected_sum) < 1e-5);
+
+        // Lower Ann to 0: only Bob remains audible.
+        let ann_zero = table(&[(&ann_key, 0.0)]);
+        let silenced = render_tracks(&both, &ann_zero, scope);
+        assert!(max_difference(&silenced, &bob) < 1e-6);
+        assert!(rms(&silenced) > 0.05);
+
+        // Raise Ann to 2.0: Ann doubled, Bob unchanged, output louder overall.
+        let ann_two = table(&[(&ann_key, 2.0)]);
+        let boosted = render_tracks(&both, &ann_two, scope);
+        let expected_boosted: Vec<[f32; FRAME_SAMPLES]> = ann
+            .iter()
+            .zip(&bob)
+            .map(|(a, b)| std::array::from_fn(|i| a[i] * 2.0 + b[i]))
+            .collect();
+        assert!(max_difference(&boosted, &expected_boosted) < 1e-5);
+        assert!(rms(&boosted) > rms(&baseline));
+
+        // Reset Ann to 1.0 restores the baseline mix.
+        let reset = table(&[(&ann_key, 1.0)]);
+        assert!(max_difference(&render_tracks(&both, &reset, scope), &baseline) < 1e-6);
+
+        // A different member's gain and another server's entry do not leak.
+        let scoped = table(&[(&bob_key, 2.0), ("https://b.example|ann", 0.0)]);
+        let scoped_mix = render_tracks(&both, &scoped, scope);
+        let expected_scoped: Vec<[f32; FRAME_SAMPLES]> = ann
+            .iter()
+            .zip(&bob)
+            .map(|(a, b)| std::array::from_fn(|i| a[i] + b[i] * 2.0))
+            .collect();
+        assert!(max_difference(&scoped_mix, &expected_scoped) < 1e-5);
+    }
+
+    #[test]
+    fn persisted_gains_apply_after_restart_and_other_server_defaults() {
+        use crate::profile::Profile;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(dir.path().to_owned());
+        profile.load().ok().expect("profile load");
+        let scope = "https://a.example";
+        let ann_key = gain_key(scope, "ann");
+        let bob_key = gain_key(scope, "bob");
+        profile
+            .save_member_gains(&HashMap::from([
+                (ann_key.clone(), 0.0),
+                (bob_key.clone(), 2.0),
+            ]))
+            .unwrap();
+        drop(profile);
+
+        // Reopen the profile as on restart/rejoin and load into a fresh table.
+        let reopened = Profile::new(dir.path().to_owned());
+        let loaded = reopened
+            .load_member_gains()
+            .ok()
+            .expect("load persisted gains");
+        let gains: GainTable = Arc::new(Mutex::new(loaded));
+
+        let ann_packets = encode_tone(440.0, 4);
+        let bob_packets = encode_tone(880.0, 4);
+        let both = [
+            ("ann", ann_packets.as_slice()),
+            ("bob", bob_packets.as_slice()),
+        ];
+        let bob_only = [("bob", bob_packets.as_slice())];
+        let default = table(&[]);
+        let bob = render_tracks(&bob_only, &default, scope);
+        let expected_bob_twice: Vec<[f32; FRAME_SAMPLES]> = bob
+            .iter()
+            .map(|frame| std::array::from_fn(|i| frame[i] * 2.0))
+            .collect();
+        let mix = render_tracks(&both, &gains, scope);
+        assert!(max_difference(&mix, &expected_bob_twice) < 1e-5);
+
+        // Same member ids on another server use defaults until given their own gains.
+        let other = "https://b.example";
+        let ann_other = render_tracks(&both, &gains, other);
+        let expected_other: Vec<[f32; FRAME_SAMPLES]> = render_tracks(
+            &[
+                ("ann", ann_packets.as_slice()),
+                ("bob", bob_packets.as_slice()),
+            ],
+            &default,
+            other,
+        );
+        assert!(max_difference(&ann_other, &expected_other) < 1e-5);
+    }
 }
