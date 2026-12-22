@@ -4,6 +4,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -21,8 +22,9 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 use voice_protocol::{
-    Channel, ChannelKind, Home, JoinRequest, Membership, ResetPasswordRequest, ServerTheme,
-    SignInRequest, TextEvent, TextMessage, TextRequest, UpgradeRequest, VoiceParticipant,
+    Channel, ChannelKind, DirectConversation, DirectMessage, Home, JoinRequest, Membership,
+    ResetPasswordRequest, ServerTheme, SignInRequest, TextEvent, TextMessage, TextRequest,
+    UpgradeRequest, VoiceParticipant,
 };
 
 use crate::{
@@ -521,6 +523,12 @@ enum Conn {
 enum Expected {
     History(u64),
     Reconcile,
+    DirectOpen,
+    DirectList,
+    DirectHistory {
+        conversation_id: String,
+        read_id: u64,
+    },
 }
 
 enum SendStatus {
@@ -534,6 +542,93 @@ struct PendingSend {
     channel_id: String,
     body: String,
     status: SendStatus,
+}
+
+struct DirectPending {
+    id: String,
+    conversation_id: String,
+    body: String,
+    status: SendStatus,
+}
+
+struct DirectVisible {
+    message: DirectMessage,
+    short_timestamp: Option<String>,
+    expires_at: Option<Instant>,
+}
+
+impl From<DirectMessage> for DirectVisible {
+    fn from(message: DirectMessage) -> Self {
+        let expires_at = message
+            .expires_in_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64));
+        let short_timestamp = message
+            .sent_at_unix_ms
+            .and_then(format_timestamp)
+            .map(|t| t[11..16].to_owned());
+        Self {
+            message,
+            short_timestamp,
+            expires_at,
+        }
+    }
+}
+
+/// One open direct-message conversation's loaded history.
+struct DirectChat {
+    conversation_id: String,
+    messages: BTreeMap<i64, DirectVisible>,
+    oldest: Option<i64>,
+    has_more: bool,
+    awaiting: Option<u64>,
+    loaded: bool,
+    timeline: u64,
+    scroll: ScrollHandle,
+}
+
+impl DirectChat {
+    fn new(conversation_id: String) -> Self {
+        Self {
+            conversation_id,
+            messages: BTreeMap::new(),
+            oldest: None,
+            has_more: false,
+            awaiting: None,
+            loaded: false,
+            timeline: 1,
+            scroll: ScrollHandle::new(),
+        }
+    }
+}
+
+struct DirectData {
+    conversations: Vec<DirectConversation>,
+    list_loaded: bool,
+    list_awaiting: bool,
+    list_error: Option<String>,
+    picker_open: bool,
+    opening: Option<String>,
+    open: Option<DirectChat>,
+    pending: Vec<DirectPending>,
+    warning: Option<String>,
+    next_read: u64,
+}
+
+impl Default for DirectData {
+    fn default() -> Self {
+        Self {
+            conversations: Vec::new(),
+            list_loaded: false,
+            list_awaiting: false,
+            list_error: None,
+            picker_open: false,
+            opening: None,
+            open: None,
+            pending: Vec::new(),
+            warning: None,
+            next_read: 0,
+        }
+    }
 }
 
 struct VisibleMessage {
@@ -590,6 +685,7 @@ struct ChatData {
     notice: Option<String>,
     conversation: Option<Conversation>,
     voice_presence: Option<HashMap<String, Vec<VoiceParticipant>>>,
+    direct: DirectData,
 }
 
 impl Default for Conn {
@@ -610,6 +706,7 @@ impl Default for ChatData {
             notice: None,
             conversation: None,
             voice_presence: None,
+            direct: DirectData::default(),
         }
     }
 }
@@ -708,6 +805,14 @@ impl ShellServer {
             .iter()
             .find(|c| c.id == id)
             .map(|c| c.name.as_str())
+    }
+
+    fn direct_conversation(&self, id: &str) -> Option<&DirectConversation> {
+        self.chat
+            .direct
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == id)
     }
 
     fn selected_channel_archived(&self) -> bool {
@@ -816,6 +921,8 @@ struct ShellState {
     theme_background: Entity<TextInput>,
     theme_surface: Entity<TextInput>,
     theme_text: Entity<TextInput>,
+    profile_dir: PathBuf,
+    dm_reads: HashMap<String, i64>,
 }
 
 impl ShellState {
@@ -823,6 +930,8 @@ impl ShellState {
         commands: UnboundedSender<Command>,
         audio_settings: AudioSettings,
         audio_load_failed: bool,
+        profile_dir: PathBuf,
+        dm_reads: HashMap<String, i64>,
         cx: &mut Context<Self>,
     ) -> Self {
         let open_settings = std::env::var("VOICE_GPUI_OPEN_SETTINGS").ok();
@@ -951,6 +1060,8 @@ impl ShellState {
             theme_background,
             theme_surface,
             theme_text,
+            profile_dir,
+            dm_reads,
         };
         state.sync_theme_form(cx);
         state
@@ -958,6 +1069,259 @@ impl ShellState {
 
     fn draft_key(origin: &Origin, channel_id: &str) -> String {
         format!("{}|{}", origin.as_str(), channel_id)
+    }
+
+    fn dm_draft_key(origin: &Origin, conversation_id: &str) -> String {
+        format!("{}|dm|{}", origin.as_str(), conversation_id)
+    }
+
+    fn dm_read_key(origin: &Origin, conversation_id: &str) -> String {
+        format!("{}|dm|{}", origin.as_str(), conversation_id)
+    }
+
+    fn save_dm_reads(&self) {
+        if self.profile_dir.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(&self.dm_reads) {
+            let _ = std::fs::write(self.profile_dir.join("dm-reads.json"), bytes);
+        }
+    }
+
+    fn mark_dm_read(&mut self, origin: &Origin, conversation_id: &str, sent_at_ms: Option<i64>) {
+        let Some(sent_at) = sent_at_ms else {
+            return;
+        };
+        let key = Self::dm_read_key(origin, conversation_id);
+        let entry = self.dm_reads.entry(key).or_insert(i64::MIN);
+        if sent_at > *entry {
+            *entry = sent_at;
+            self.save_dm_reads();
+        }
+    }
+
+    fn request_direct_list(&mut self, index: usize) {
+        let server = &mut self.servers[index];
+        if !matches!(server.chat.connection, Conn::Online(_)) || server.chat.direct.list_awaiting {
+            return;
+        }
+        let Conn::Online(epoch) = server.chat.connection else {
+            return;
+        };
+        server.chat.direct.list_awaiting = true;
+        server.chat.expected.push_back(Expected::DirectList);
+        let origin = server.origin.clone();
+        let generation = server.generation;
+        let _ = self.commands.send(Command::Text(
+            origin,
+            generation,
+            text::Command::Request {
+                epoch,
+                request: TextRequest::DirectList,
+            },
+        ));
+    }
+
+    fn read_direct(&mut self, index: usize, older_than: Option<i64>) {
+        let server = &mut self.servers[index];
+        let Conn::Online(epoch) = server.chat.connection else {
+            return;
+        };
+        let Some(open) = server.chat.direct.open.as_mut() else {
+            return;
+        };
+        if open.awaiting.is_some() {
+            return;
+        }
+        if older_than.is_some() && !open.loaded {
+            return;
+        }
+        server.chat.direct.next_read += 1;
+        let read_id = server.chat.direct.next_read;
+        let conversation_id = open.conversation_id.clone();
+        open.awaiting = Some(read_id);
+        server.chat.expected.push_back(Expected::DirectHistory {
+            conversation_id: conversation_id.clone(),
+            read_id,
+        });
+        let origin = server.origin.clone();
+        let generation = server.generation;
+        let _ = self.commands.send(Command::Text(
+            origin,
+            generation,
+            text::Command::Request {
+                epoch,
+                request: TextRequest::DirectRead {
+                    conversation_id,
+                    before: older_than,
+                },
+            },
+        ));
+    }
+
+    fn sort_direct_conversations(conversations: &mut [DirectConversation]) {
+        conversations.sort_by(|a, b| {
+            let a_last = a.last_message.as_ref().map_or(0, |message| message.id);
+            let b_last = b.last_message.as_ref().map_or(0, |message| message.id);
+            b_last
+                .cmp(&a_last)
+                .then_with(|| a.member.display_name.cmp(&b.member.display_name))
+        });
+    }
+
+    fn upsert_direct_conversation(&mut self, index: usize, conversation: DirectConversation) {
+        let list = &mut self.servers[index].chat.direct.conversations;
+        if let Some(existing) = list.iter_mut().find(|item| item.id == conversation.id) {
+            *existing = conversation;
+        } else {
+            list.push(conversation);
+        }
+        Self::sort_direct_conversations(list);
+    }
+
+    fn start_direct(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        if let Some(existing) = server
+            .chat
+            .direct
+            .conversations
+            .iter()
+            .find(|conversation| conversation.member.id == member_id)
+        {
+            let conversation_id = existing.id.clone();
+            self.select_dm(index, conversation_id, cx);
+            return;
+        }
+        if server.chat.direct.opening.is_some() {
+            return;
+        }
+        let Conn::Online(epoch) = server.chat.connection else {
+            return;
+        };
+        let origin = server.origin.clone();
+        let generation = server.generation;
+        self.servers[index].chat.direct.opening = Some(member_id.clone());
+        self.servers[index].chat.direct.list_error = None;
+        self.servers[index]
+            .chat
+            .expected
+            .push_back(Expected::DirectOpen);
+        let _ = self.commands.send(Command::Text(
+            origin,
+            generation,
+            text::Command::Request {
+                epoch,
+                request: TextRequest::DirectOpen { member_id },
+            },
+        ));
+        cx.notify();
+    }
+
+    fn select_dm(&mut self, index: usize, conversation_id: String, cx: &mut Context<Self>) {
+        self.servers[index].chat.direct.opening = None;
+        if self.servers[index]
+            .chat
+            .direct
+            .open
+            .as_ref()
+            .is_some_and(|open| open.conversation_id == conversation_id)
+        {
+            self.servers[index].chat.direct.picker_open = false;
+            cx.notify();
+            return;
+        }
+        let Some(conversation) = self.servers[index]
+            .direct_conversation(&conversation_id)
+            .cloned()
+        else {
+            return;
+        };
+        let origin = self.servers[index].origin.clone();
+        let self_id = self.servers[index].self_id.clone();
+        let current = self.composer.read(cx).content.clone();
+        if let Some(old) = self.servers[index].chat.direct.open.as_ref() {
+            let key = Self::dm_draft_key(&origin, &old.conversation_id);
+            if current.is_empty() {
+                self.drafts.remove(&key);
+            } else {
+                self.drafts.insert(key, current);
+            }
+        } else if let Some(conversation) = &self.servers[index].chat.conversation {
+            let key = Self::draft_key(&origin, &conversation.channel_id);
+            if current.is_empty() {
+                self.drafts.remove(&key);
+            } else {
+                self.drafts.insert(key, current);
+            }
+        }
+        let draft = self
+            .drafts
+            .remove(&Self::dm_draft_key(&origin, &conversation_id))
+            .unwrap_or_default();
+        let name = conversation.member.display_name.clone();
+        self.servers[index].chat.direct.open = Some(DirectChat::new(conversation_id.clone()));
+        self.servers[index].chat.direct.picker_open = false;
+        self.servers[index].chat.direct.warning = None;
+        if self.selected == Some(index)
+            && let Some(last) = conversation.last_message.as_ref()
+            && last.author_id != self_id
+        {
+            self.mark_dm_read(&origin, &conversation_id, last.sent_at_unix_ms);
+        }
+        self.composer.update(cx, |input, cx| {
+            input.set_content(draft, format!("Message to {name}"), cx)
+        });
+        self.focus_composer = true;
+        let palette = self.palette();
+        self.composer
+            .update(cx, |input, _cx| input.apply_palette(palette));
+        self.read_direct(index, None);
+        cx.notify();
+    }
+
+    fn direct_available(&self, index: usize) -> bool {
+        self.servers[index]
+            .chat
+            .direct
+            .open
+            .as_ref()
+            .and_then(|open| self.servers[index].direct_conversation(&open.conversation_id))
+            .is_some_and(|conversation| conversation.available)
+    }
+
+    fn retry_direct_pending(&mut self, index: usize, send_id: &str) {
+        let Conn::Online(epoch) = self.servers[index].chat.connection else {
+            return;
+        };
+        let origin = self.servers[index].origin.clone();
+        let generation = self.servers[index].generation;
+        let (conversation_id, body) = {
+            let Some(item) = self.servers[index]
+                .chat
+                .direct
+                .pending
+                .iter_mut()
+                .find(|item| item.id == send_id)
+            else {
+                return;
+            };
+            item.status = SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT);
+            (item.conversation_id.clone(), item.body.clone())
+        };
+        let _ = self.commands.send(Command::Text(
+            origin,
+            generation,
+            text::Command::Request {
+                epoch,
+                request: TextRequest::DirectSend {
+                    conversation_id,
+                    send_id: send_id.to_owned(),
+                    body,
+                },
+            },
+        ));
     }
 
     fn read_page(&mut self, index: usize, older_than: Option<i64>) {
@@ -1019,6 +1383,15 @@ impl ShellState {
             .iter()
             .filter(|item| !matches!(item.status, SendStatus::Pending(_)))
             .map(|item| item.id.clone())
+            .chain(
+                server
+                    .chat
+                    .direct
+                    .pending
+                    .iter()
+                    .filter(|item| !matches!(item.status, SendStatus::Pending(_)))
+                    .map(|item| item.id.clone()),
+            )
             .collect();
         let origin = server.origin.clone();
         let generation = server.generation;
@@ -1085,7 +1458,7 @@ impl ShellState {
             channel_id,
             ..Conversation::default()
         });
-        if self.selected == Some(index) {
+        if self.selected == Some(index) && self.servers[index].chat.direct.open.is_none() {
             self.composer.update(cx, |input, cx| {
                 input.set_content(draft, format!("Message #{name}"), cx)
             });
@@ -1099,7 +1472,27 @@ impl ShellState {
         };
         let origin = self.servers[index].origin.clone();
         let current = self.composer.read(cx).content.clone();
-        if let Some(conversation) = &self.servers[index].chat.conversation {
+        self.servers[index].chat.direct.opening = None;
+        let was_direct = self.servers[index]
+            .chat
+            .direct
+            .open
+            .as_ref()
+            .map(|open| open.conversation_id.clone());
+        if let Some(dm_id) = &was_direct {
+            let key = Self::dm_draft_key(&origin, dm_id);
+            if current.is_empty() {
+                self.drafts.remove(&key);
+            } else {
+                self.drafts.insert(key, current.clone());
+            }
+            self.servers[index].chat.direct.open = None;
+            self.servers[index].chat.direct.warning = None;
+        }
+        self.servers[index].chat.direct.picker_open = false;
+        if was_direct.is_none()
+            && let Some(conversation) = &self.servers[index].chat.conversation
+        {
             if conversation.channel_id == channel_id {
                 return;
             }
@@ -1144,16 +1537,24 @@ impl ShellState {
         }
         let current = self.composer.read(cx).content.clone();
         if let Some(old_idx) = self.selected {
-            let saved = self.servers[old_idx]
-                .chat
-                .conversation
-                .as_ref()
-                .map(|conv| {
-                    (
-                        Self::draft_key(&self.servers[old_idx].origin, &conv.channel_id),
-                        current.clone(),
-                    )
-                });
+            self.servers[old_idx].chat.direct.opening = None;
+            let saved = if let Some(open) = self.servers[old_idx].chat.direct.open.as_ref() {
+                Some((
+                    Self::dm_draft_key(&self.servers[old_idx].origin, &open.conversation_id),
+                    current.clone(),
+                ))
+            } else {
+                self.servers[old_idx]
+                    .chat
+                    .conversation
+                    .as_ref()
+                    .map(|conv| {
+                        (
+                            Self::draft_key(&self.servers[old_idx].origin, &conv.channel_id),
+                            current.clone(),
+                        )
+                    })
+            };
             if let Some((key, draft)) = saved {
                 if draft.is_empty() {
                     self.drafts.remove(&key);
@@ -1163,23 +1564,44 @@ impl ShellState {
             }
         }
         self.selected = Some(index);
-        let (draft, placeholder) = match &self.servers[index].chat.conversation {
-            Some(conv) => {
-                let channel_id = conv.channel_id.clone();
-                let draft = self
-                    .drafts
-                    .remove(&Self::draft_key(&self.servers[index].origin, &channel_id))
-                    .unwrap_or_default();
-                let name = self.servers[index]
-                    .channel_name(&channel_id)
-                    .unwrap_or_default()
-                    .to_owned();
-                (draft, format!("Message #{name}"))
+        let (draft, placeholder) = if let Some(open) = self.servers[index].chat.direct.open.as_ref()
+        {
+            let conversation_id = open.conversation_id.clone();
+            let draft = self
+                .drafts
+                .remove(&Self::dm_draft_key(
+                    &self.servers[index].origin,
+                    &conversation_id,
+                ))
+                .unwrap_or_default();
+            let name = self.servers[index]
+                .direct_conversation(&conversation_id)
+                .map(|conv| conv.member.display_name.clone())
+                .unwrap_or_default();
+            (draft, format!("Message to {name}"))
+        } else {
+            match &self.servers[index].chat.conversation {
+                Some(conv) => {
+                    let channel_id = conv.channel_id.clone();
+                    let draft = self
+                        .drafts
+                        .remove(&Self::draft_key(&self.servers[index].origin, &channel_id))
+                        .unwrap_or_default();
+                    let name = self.servers[index]
+                        .channel_name(&channel_id)
+                        .unwrap_or_default()
+                        .to_owned();
+                    (draft, format!("Message #{name}"))
+                }
+                None => (String::new(), String::new()),
             }
-            None => (String::new(), String::new()),
         };
         self.composer
             .update(cx, |input, cx| input.set_content(draft, placeholder, cx));
+        self.request_direct_list(index);
+        if self.servers[index].chat.direct.open.is_some() {
+            self.read_direct(index, None);
+        }
         let palette = self.palette();
         self.composer
             .update(cx, |input, _cx| input.apply_palette(palette));
@@ -1195,7 +1617,58 @@ impl ShellState {
             return;
         };
         let body = self.composer.read(cx).content.clone();
-        if body.trim().is_empty() || self.servers[index].selected_channel_archived() {
+        if body.trim().is_empty() {
+            return;
+        }
+        if self.servers[index].chat.direct.open.is_some() {
+            if !self.direct_available(index) {
+                return;
+            }
+            let Conn::Online(epoch) = self.servers[index].chat.connection else {
+                return;
+            };
+            let conversation_id = self.servers[index]
+                .chat
+                .direct
+                .open
+                .as_ref()
+                .map(|open| open.conversation_id.clone())
+                .unwrap_or_default();
+            let origin = self.servers[index].origin.clone();
+            let generation = self.servers[index].generation;
+            let item = DirectPending {
+                id: Uuid::new_v4().to_string(),
+                conversation_id: conversation_id.clone(),
+                body: body.clone(),
+                status: SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT),
+            };
+            let _ = self.commands.send(Command::Text(
+                origin,
+                generation,
+                text::Command::Request {
+                    epoch,
+                    request: TextRequest::DirectSend {
+                        conversation_id,
+                        send_id: item.id.clone(),
+                        body,
+                    },
+                },
+            ));
+            if let Some(open) = self.servers[index].chat.direct.open.as_mut() {
+                open.scroll.scroll_to_bottom();
+            }
+            self.servers[index].chat.direct.pending.push(item);
+            self.servers[index].chat.direct.warning = None;
+            let composer = self.composer.clone();
+            composer.update(cx, |input, cx| {
+                let placeholder = input.placeholder.clone();
+                input.set_content(String::new(), placeholder, cx);
+            });
+            self.focus_composer = true;
+            cx.notify();
+            return;
+        }
+        if self.servers[index].selected_channel_archived() {
             return;
         }
         let server = &self.servers[index];
@@ -1292,6 +1765,22 @@ impl ShellState {
                     expired = true;
                 }
             }
+            for item in &mut server.chat.direct.pending {
+                if let SendStatus::Pending(deadline) = item.status
+                    && now >= deadline
+                {
+                    item.status = SendStatus::Unconfirmed;
+                    expired = true;
+                }
+            }
+            if let Some(open) = &mut server.chat.direct.open {
+                let before = open.messages.len();
+                open.messages
+                    .retain(|_, visible| visible.expires_at.is_none_or(|e| e > now));
+                if open.messages.len() != before {
+                    expired = true;
+                }
+            }
             if expired {
                 changed = true;
                 self.reconcile_server(index);
@@ -1337,9 +1826,21 @@ impl ShellState {
                         ..Conversation::default()
                     };
                 }
+                server.chat.direct.list_awaiting = false;
+                server.chat.direct.opening = None;
+                server.chat.direct.warning = None;
+                if let Some(open) = &mut server.chat.direct.open {
+                    open.awaiting = None;
+                }
                 self.set_channels(index, channels, cx);
                 self.read_page(index, None);
                 self.reconcile_server(index);
+                if self.selected == Some(index) {
+                    self.request_direct_list(index);
+                    if self.servers[index].chat.direct.open.is_some() {
+                        self.read_direct(index, None);
+                    }
+                }
             }
             text::Update::Disconnected(message) => {
                 let server = &mut self.servers[index];
@@ -1350,6 +1851,16 @@ impl ShellState {
                     conversation.awaiting = None;
                 }
                 for item in &mut server.chat.pending {
+                    if matches!(item.status, SendStatus::Pending(_)) {
+                        item.status = SendStatus::Unconfirmed;
+                    }
+                }
+                server.chat.direct.list_awaiting = false;
+                server.chat.direct.opening = None;
+                if let Some(open) = &mut server.chat.direct.open {
+                    open.awaiting = None;
+                }
+                for item in &mut server.chat.direct.pending {
                     if matches!(item.status, SendStatus::Pending(_)) {
                         item.status = SendStatus::Unconfirmed;
                     }
@@ -1429,6 +1940,11 @@ impl ShellState {
                     .chat
                     .pending
                     .retain(|item| !confirmed.contains(item.id.as_str()));
+                self.servers[index]
+                    .chat
+                    .direct
+                    .pending
+                    .retain(|item| !confirmed.contains(item.id.as_str()));
             }
             TextEvent::Rejected {
                 send_id: Some(id),
@@ -1436,6 +1952,14 @@ impl ShellState {
             } => {
                 if let Some(item) = self.servers[index]
                     .chat
+                    .pending
+                    .iter_mut()
+                    .find(|item| item.id == id)
+                {
+                    item.status = SendStatus::Failed(message);
+                } else if let Some(item) = self.servers[index]
+                    .chat
+                    .direct
                     .pending
                     .iter_mut()
                     .find(|item| item.id == id)
@@ -1462,6 +1986,29 @@ impl ShellState {
                 Some(Expected::Reconcile) => {
                     self.servers[index].chat.warning = Some(message);
                 }
+                Some(Expected::DirectOpen) => {
+                    self.servers[index].chat.direct.opening = None;
+                    self.servers[index].chat.direct.list_error = Some(message);
+                }
+                Some(Expected::DirectList) => {
+                    self.servers[index].chat.direct.list_awaiting = false;
+                    self.servers[index].chat.direct.list_error = Some(message);
+                }
+                Some(Expected::DirectHistory {
+                    conversation_id,
+                    read_id,
+                }) => {
+                    let server = &mut self.servers[index];
+                    let matched = server.chat.direct.open.as_ref().is_some_and(|open| {
+                        open.conversation_id == conversation_id && open.awaiting == Some(read_id)
+                    });
+                    if matched {
+                        if let Some(open) = server.chat.direct.open.as_mut() {
+                            open.awaiting = None;
+                        }
+                        server.chat.direct.warning = Some(message);
+                    }
+                }
                 None => {}
             },
             TextEvent::Channels { channels } => {
@@ -1477,10 +2024,226 @@ impl ShellState {
                         .collect(),
                 );
             }
-            TextEvent::DirectConversation { .. }
-            | TextEvent::DirectConversations { .. }
-            | TextEvent::DirectHistory { .. }
-            | TextEvent::DirectAccepted { .. } => {}
+            TextEvent::DirectConversation { conversation } => {
+                if matches!(
+                    self.servers[index].chat.expected.front(),
+                    Some(Expected::DirectOpen)
+                ) {
+                    self.servers[index].chat.expected.pop_front();
+                }
+                let target = self.servers[index].chat.direct.opening.take();
+                let conversation_id = conversation.id.clone();
+                let member_id = conversation.member.id.clone();
+                self.upsert_direct_conversation(index, conversation);
+                if self.selected == Some(index) && target.as_deref() == Some(member_id.as_str()) {
+                    self.select_dm(index, conversation_id, cx);
+                }
+            }
+            TextEvent::DirectConversations { conversations } => {
+                if matches!(
+                    self.servers[index].chat.expected.front(),
+                    Some(Expected::DirectList)
+                ) {
+                    self.servers[index].chat.expected.pop_front();
+                }
+                let origin = self.servers[index].origin.clone();
+                let self_id = self.servers[index].self_id.clone();
+                let read_target = {
+                    let server = &mut self.servers[index];
+                    server.chat.direct.list_awaiting = false;
+                    server.chat.direct.list_loaded = true;
+                    server.chat.direct.list_error = None;
+                    server.chat.direct.conversations = conversations;
+                    Self::sort_direct_conversations(&mut server.chat.direct.conversations);
+                    server
+                        .chat
+                        .direct
+                        .open
+                        .as_ref()
+                        .and_then(|open| {
+                            server
+                                .chat
+                                .direct
+                                .conversations
+                                .iter()
+                                .find(|conversation| conversation.id == open.conversation_id)
+                        })
+                        .and_then(|conversation| {
+                            conversation
+                                .last_message
+                                .as_ref()
+                                .filter(|message| message.author_id != self_id)
+                                .map(|message| (conversation.id.clone(), message.sent_at_unix_ms))
+                        })
+                };
+                if self.selected == Some(index)
+                    && let Some((conversation_id, sent_at)) = read_target
+                {
+                    self.mark_dm_read(&origin, &conversation_id, sent_at);
+                }
+            }
+            TextEvent::DirectHistory {
+                conversation_id,
+                before,
+                messages,
+                has_more,
+            } => {
+                let valid = matches!(
+                    self.servers[index].chat.expected.front(),
+                    Some(Expected::DirectHistory { conversation_id: expected, .. })
+                        if expected == &conversation_id
+                );
+                if !valid {
+                    return;
+                }
+                let read_id = match self.servers[index].chat.expected.pop_front() {
+                    Some(Expected::DirectHistory { read_id, .. }) => read_id,
+                    _ => return,
+                };
+                let origin = self.servers[index].origin.clone();
+                let self_id = self.servers[index].self_id.clone();
+                let mut latest_sent_at = None;
+                let matched = {
+                    let server = &mut self.servers[index];
+                    let Some(open) = server.chat.direct.open.as_mut() else {
+                        return;
+                    };
+                    if open.conversation_id != conversation_id || open.awaiting != Some(read_id) {
+                        return;
+                    }
+                    let was_bottom =
+                        open.scroll.offset().y >= -open.scroll.max_offset().y - px(2.0);
+                    let latest = before.is_none();
+                    let before_max = open.messages.keys().next_back().copied().unwrap_or(0);
+                    let newest = messages.last().map(|message| {
+                        (
+                            message.id,
+                            message.author_id.clone(),
+                            message.sent_at_unix_ms,
+                        )
+                    });
+                    if latest {
+                        let first = messages.first().map(|message| message.id);
+                        let overlaps = messages.is_empty()
+                            || messages.iter().any(|message| {
+                                open.messages.contains_key(&message.id) || message.id <= before_max
+                            });
+                        if !open.loaded {
+                            open.messages.clear();
+                            open.loaded = true;
+                            open.has_more = has_more;
+                            open.oldest = first;
+                        } else if !messages.is_empty() && !overlaps {
+                            // No overlap with held messages (a gap larger than a
+                            // page): start over from this latest page and walk
+                            // back with Load older.
+                            open.messages.clear();
+                            open.oldest = first;
+                            open.has_more = has_more;
+                        } else {
+                            if let Some(first) = first {
+                                open.oldest = Some(open.oldest.map_or(first, |old| old.min(first)));
+                            }
+                            if open.messages.is_empty() {
+                                open.has_more = has_more;
+                            }
+                        }
+                    } else {
+                        open.oldest = match (open.oldest, messages.first().map(|m| m.id)) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (None, b) => b,
+                            (a, None) => a,
+                        };
+                        open.has_more = has_more;
+                    }
+                    for message in messages {
+                        open.messages
+                            .insert(message.id, DirectVisible::from(message));
+                    }
+                    open.awaiting = None;
+                    if latest {
+                        if let Some((id, author_id, sent_at)) = newest {
+                            if id > before_max && (author_id == self_id || was_bottom) {
+                                open.scroll.scroll_to_bottom();
+                            }
+                            latest_sent_at = sent_at;
+                        }
+                    }
+                    true
+                };
+                if matched {
+                    self.servers[index].chat.direct.warning = None;
+                    if self.selected == Some(index) && before.is_none() {
+                        self.mark_dm_read(&origin, &conversation_id, latest_sent_at);
+                    }
+                }
+            }
+            TextEvent::DirectAccepted { send_id, message } => {
+                let removed = self.servers[index]
+                    .chat
+                    .direct
+                    .pending
+                    .iter()
+                    .position(|item| item.id == send_id)
+                    .map(|pos| self.servers[index].chat.direct.pending.remove(pos));
+                let open_id = self.servers[index]
+                    .chat
+                    .direct
+                    .open
+                    .as_ref()
+                    .map(|open| open.conversation_id.clone());
+                if let Some(item) = &removed
+                    && message.is_none()
+                    && open_id.as_deref() == Some(item.conversation_id.as_str())
+                {
+                    self.servers[index].chat.direct.warning =
+                        Some("Send confirmed. The server no longer retains this message.".into());
+                }
+                if let Some(message) = message {
+                    let conversation_id = message.conversation_id.clone();
+                    let message_id = message.id;
+                    if let Some(conversation) = self.servers[index]
+                        .chat
+                        .direct
+                        .conversations
+                        .iter_mut()
+                        .find(|conversation| conversation.id == conversation_id)
+                        && conversation
+                            .last_message
+                            .as_ref()
+                            .is_none_or(|last| message_id > last.id)
+                    {
+                        conversation.last_message = Some(message.clone());
+                    }
+                    Self::sort_direct_conversations(
+                        &mut self.servers[index].chat.direct.conversations,
+                    );
+                    let origin = self.servers[index].origin.clone();
+                    let self_id = self.servers[index].self_id.clone();
+                    let sent_at = message.sent_at_unix_ms;
+                    let mut inserted = false;
+                    if let Some(open) = self.servers[index]
+                        .chat
+                        .direct
+                        .open
+                        .as_mut()
+                        .filter(|open| open.conversation_id == conversation_id && open.loaded)
+                    {
+                        let was_bottom =
+                            open.scroll.offset().y >= -open.scroll.max_offset().y - px(2.0);
+                        let own = message.author_id == self_id;
+                        open.messages
+                            .insert(message.id, DirectVisible::from(message));
+                        if own || was_bottom {
+                            open.scroll.scroll_to_bottom();
+                        }
+                        inserted = true;
+                    }
+                    if inserted && self.selected == Some(index) {
+                        self.mark_dm_read(&origin, &conversation_id, sent_at);
+                    }
+                }
+            }
             TextEvent::MembershipRemoved => {}
         }
     }
@@ -1961,6 +2724,15 @@ impl ShellState {
             self.test_playback = None;
             self.playback_error = result.err();
             changed = true;
+        }
+        if self.tick_count % 20 == 0
+            && let Some(index) = self.selected
+            && matches!(self.servers[index].chat.connection, Conn::Online(_))
+        {
+            if self.servers[index].chat.direct.open.is_some() {
+                self.read_direct(index, None);
+            }
+            self.request_direct_list(index);
         }
         changed
     }
@@ -2938,6 +3710,28 @@ impl ShellState {
             {
                 wanted.push((server.origin.clone(), avatar.clone()));
             }
+            for member in &server.members {
+                if let Some(avatar) = &member.avatar {
+                    wanted.push((server.origin.clone(), avatar.clone()));
+                }
+            }
+            for conversation in &server.chat.direct.conversations {
+                if let Some(avatar) = &conversation.member.avatar {
+                    wanted.push((server.origin.clone(), avatar.clone()));
+                }
+            }
+            if let Some(open) = &server.chat.direct.open {
+                for visible in open.messages.values() {
+                    if let Some(avatar) = server
+                        .members
+                        .iter()
+                        .find(|member| member.id == visible.message.author_id)
+                        .and_then(|member| member.avatar.as_deref())
+                    {
+                        wanted.push((server.origin.clone(), avatar.to_owned()));
+                    }
+                }
+            }
         }
         let mut seen = HashSet::new();
         for (origin, url) in wanted {
@@ -2975,6 +3769,11 @@ impl ShellState {
             }
             for member in &server.members {
                 if let Some(url) = &member.avatar {
+                    live.insert(url.clone());
+                }
+            }
+            for conversation in &server.chat.direct.conversations {
+                if let Some(url) = &conversation.member.avatar {
                     live.insert(url.clone());
                 }
             }
@@ -3478,6 +4277,24 @@ fn device_rows(
     rows
 }
 
+#[derive(Clone)]
+struct DirectListRow {
+    id: String,
+    member_id: String,
+    display_name: String,
+    preview: String,
+    unread: bool,
+    available: bool,
+    avatar: Option<Arc<Image>>,
+}
+
+#[derive(Clone)]
+struct MemberListRow {
+    id: String,
+    display_name: String,
+    avatar: Option<Arc<Image>>,
+}
+
 fn member_avatar_image(
     server: Option<&ShellServer>,
     images: &HashMap<String, Arc<Image>>,
@@ -3570,7 +4387,9 @@ impl Render for ShellState {
             let archived = self
                 .selected
                 .and_then(|index| self.servers.get(index))
-                .map(|server| server.selected_channel_archived())
+                .map(|server| {
+                    server.chat.direct.open.is_none() && server.selected_channel_archived()
+                })
                 .unwrap_or(true);
             if !archived {
                 window.focus(&self.composer.read(cx).focus_handle(cx), cx);
@@ -3819,6 +4638,404 @@ impl Render for ShellState {
                             )
                             .child("Loading membership…"),
                     );
+                } else if let Some(open) = server.chat.direct.open.as_ref() {
+                    let origin = server.origin.clone();
+                    let conversation_id = open.conversation_id.clone();
+                    let conversation = server.direct_conversation(&conversation_id).cloned();
+                    let other_name = conversation
+                        .as_ref()
+                        .map(|conversation| conversation.member.display_name.clone())
+                        .unwrap_or_else(|| "Direct message".to_owned());
+                    let other_id = conversation
+                        .as_ref()
+                        .map(|conversation| conversation.member.id.clone())
+                        .unwrap_or_default();
+                    let available = conversation
+                        .as_ref()
+                        .is_some_and(|conversation| conversation.available);
+                    let other_avatar = conversation
+                        .as_ref()
+                        .and_then(|conversation| conversation.member.avatar.as_deref())
+                        .and_then(|url| self.thumbnails.get(url))
+                        .cloned();
+                    column = column.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_4()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(col(palette.outline()))
+                            .child(avatar_element(
+                                other_avatar.as_ref(),
+                                &other_id,
+                                &other_name,
+                                24.0,
+                                true,
+                            ))
+                            .child(div().text_lg().child(other_name.clone()))
+                            .child(div().flex_1())
+                            .child(div().text_sm().text_color(col(palette.muted())).child(
+                                if available {
+                                    "Direct message"
+                                } else {
+                                    "Member unavailable"
+                                },
+                            )),
+                    );
+                    match &server.chat.connection {
+                        Conn::Connecting => {
+                            column = column.child(
+                                div()
+                                    .px_4()
+                                    .py_1()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child("Connecting to text…"),
+                            );
+                        }
+                        Conn::Offline(reason) => {
+                            let reconnect_origin = origin.clone();
+                            let generation = server.generation;
+                            column = column.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_4()
+                                    .py_1()
+                                    .child(
+                                        div().text_sm().text_color(col((219, 105, 105))).child(
+                                            "Text disconnected — reconnecting automatically",
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("dm-reconnect-btn")
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(col(palette.outline()))
+                                            .rounded_md()
+                                            .px_2()
+                                            .py_1()
+                                            .text_sm()
+                                            .on_click(cx.listener(move |this, _ev, _w, _cx| {
+                                                let _ = this.commands.send(Command::Text(
+                                                    reconnect_origin.clone(),
+                                                    generation,
+                                                    text::Command::Reconnect,
+                                                ));
+                                            }))
+                                            .child("Reconnect now"),
+                                    ),
+                            );
+                            if !reason.is_empty() {
+                                column = column.child(
+                                    div()
+                                        .px_4()
+                                        .pb_1()
+                                        .text_sm()
+                                        .text_color(col(palette.muted()))
+                                        .child(reason.clone()),
+                                );
+                            }
+                        }
+                        Conn::Online(_) => {}
+                    }
+                    if !available {
+                        column = column.child(
+                            div()
+                                .px_4()
+                                .py_1()
+                                .text_sm()
+                                .text_color(col((219, 105, 105)))
+                                .child(format!(
+                                    "{other_name} was removed from this server. History stays readable, but you can no longer send messages."
+                                )),
+                        );
+                    } else if matches!(server.chat.connection, Conn::Offline(_))
+                        && (open.loaded || !open.messages.is_empty())
+                    {
+                        column = column.child(
+                            div()
+                                .px_4()
+                                .py_1()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child("Cached history — read-only while disconnected."),
+                        );
+                    }
+                    if let Some(warning) = &server.chat.direct.warning {
+                        column = column.child(
+                            div()
+                                .px_4()
+                                .py_1()
+                                .text_sm()
+                                .text_color(col((219, 105, 105)))
+                                .child(warning.clone()),
+                        );
+                    }
+                    let visible: Vec<(
+                        String,
+                        String,
+                        String,
+                        Option<String>,
+                        bool,
+                        Option<Arc<Image>>,
+                    )> = open
+                        .messages
+                        .values()
+                        .map(|visible| {
+                            let author_id = visible.message.author_id.clone();
+                            let avatar =
+                                member_avatar_image(Some(server), &self.thumbnails, &author_id)
+                                    .or_else(|| {
+                                        (author_id == other_id)
+                                            .then(|| other_avatar.clone())
+                                            .flatten()
+                                    });
+                            (
+                                author_id,
+                                visible.message.author_name.clone(),
+                                visible.message.body.clone(),
+                                visible.short_timestamp.clone(),
+                                visible.message.author_id == server.self_id,
+                                avatar,
+                            )
+                        })
+                        .collect();
+                    let pending_rows: Vec<(String, String, String, bool)> = server
+                        .chat
+                        .direct
+                        .pending
+                        .iter()
+                        .filter(|item| item.conversation_id == conversation_id)
+                        .map(|item| {
+                            let (text, retryable) = match &item.status {
+                                SendStatus::Pending(_) => {
+                                    ("Pending — waiting for confirmation".to_owned(), false)
+                                }
+                                SendStatus::Unconfirmed => {
+                                    ("Unconfirmed — not yet confirmed".to_owned(), true)
+                                }
+                                SendStatus::Failed(message) => {
+                                    (format!("Failed — {message}"), true)
+                                }
+                            };
+                            (
+                                item.id.clone(),
+                                item.body.clone(),
+                                text,
+                                retryable && available,
+                            )
+                        })
+                        .collect();
+                    let online = matches!(server.chat.connection, Conn::Online(_));
+                    let mut messages_column = div().flex().flex_col().gap_2().px_4().py_3();
+                    if open.awaiting.is_some() && !open.loaded {
+                        messages_column = messages_column.child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child("Loading history…"),
+                        );
+                    } else if open.has_more {
+                        if let Some(oldest) = open.oldest {
+                            let load_id = conversation_id.clone();
+                            messages_column = messages_column.child(
+                                div()
+                                    .id(format!("dm-load-older-{load_id}"))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(col(palette.outline()))
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_1()
+                                    .when(!online, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        if let Some(index) = this.selected {
+                                            this.read_direct(index, Some(oldest));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Load older messages"),
+                            );
+                        }
+                    } else if !open.loaded && server.chat.direct.warning.is_some() {
+                        let reload_id = conversation_id.clone();
+                        messages_column = messages_column.child(
+                            div()
+                                .id(format!("dm-reload-{reload_id}"))
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .rounded_md()
+                                .px_3()
+                                .py_1()
+                                .when(!online, |this| this.opacity(0.5))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    if let Some(index) = this.selected {
+                                        this.read_direct(index, None);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("Reload history"),
+                        );
+                    }
+                    if open.loaded && open.messages.is_empty() {
+                        messages_column = messages_column.child(
+                            div()
+                                .text_color(col(palette.muted()))
+                                .child("No messages yet."),
+                        );
+                    }
+                    for (author_id, author_name, body, short_ts, is_you, avatar) in visible {
+                        messages_column = messages_column.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_3()
+                                .py_1()
+                                .child(avatar_element(
+                                    avatar.as_ref(),
+                                    &author_id,
+                                    &author_name,
+                                    28.0,
+                                    false,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(div().child(author_name.clone()))
+                                                .when(is_you, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(col(palette.muted()))
+                                                            .child("(You)"),
+                                                    )
+                                                })
+                                                .when(short_ts.is_some(), |this| {
+                                                    this.child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(col(palette.muted()))
+                                                            .child(short_ts.clone().unwrap()),
+                                                    )
+                                                }),
+                                        )
+                                        .child(div().child(body)),
+                                ),
+                        );
+                    }
+                    for (send_id, body, status_text, retryable) in pending_rows {
+                        let mut row = div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .py_1()
+                            .child(
+                                div().child(
+                                    server
+                                        .members
+                                        .iter()
+                                        .find(|member| member.id == server.self_id)
+                                        .map(|member| member.display_name.clone())
+                                        .unwrap_or_default(),
+                                ),
+                            )
+                            .child(div().child(body))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child(status_text),
+                            );
+                        if retryable {
+                            let retry_id = send_id.clone();
+                            row = row.child(
+                                div()
+                                    .id(format!("dm-retry-{retry_id}"))
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(col(palette.outline()))
+                                    .rounded_md()
+                                    .px_2()
+                                    .py_1()
+                                    .when(!online, |this| this.opacity(0.5))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        if let Some(index) = this.selected {
+                                            this.retry_direct_pending(index, &retry_id);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Retry message"),
+                            );
+                        }
+                        messages_column = messages_column.child(row);
+                    }
+                    column = column.child(
+                        div()
+                            .id(format!(
+                                "dm-chat-{}-{}",
+                                open.conversation_id, open.timeline
+                            ))
+                            .track_scroll(&open.scroll)
+                            .overflow_y_scroll()
+                            .flex_1()
+                            .child(messages_column),
+                    );
+                    if available {
+                        let sendable = online && !self.composer.read(cx).content.trim().is_empty();
+                        column = column.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .px_4()
+                                .py_3()
+                                .border_t_1()
+                                .border_color(col(palette.outline()))
+                                .child(div().flex_1().child(self.composer.clone()))
+                                .child(
+                                    div()
+                                        .id("dm-send-btn")
+                                        .cursor_pointer()
+                                        .rounded_md()
+                                        .px_3()
+                                        .py_2()
+                                        .bg(col(if sendable {
+                                            palette.selection_fill()
+                                        } else {
+                                            palette.surface
+                                        }))
+                                        .border_1()
+                                        .border_color(col(palette.outline()))
+                                        .text_color(col(if sendable {
+                                            palette.text
+                                        } else {
+                                            palette.muted()
+                                        }))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.submit_composer(cx);
+                                        }))
+                                        .child("Send"),
+                                ),
+                        );
+                    }
                 } else if let Some(conversation) = &server.chat.conversation {
                     let channel_id = conversation.channel_id.clone();
                     let channel_name = server
@@ -4678,6 +5895,81 @@ impl Render for ShellState {
                     .map(|call| call.channel.id.clone())
             });
 
+        let (
+            direct_rows,
+            member_rows,
+            direct_picker_open,
+            direct_list_error,
+            direct_open_id,
+            direct_list_loaded,
+        ) = match self.selected.and_then(|index| self.servers.get(index)) {
+            Some(server) => {
+                let direct_rows = server
+                    .chat
+                    .direct
+                    .conversations
+                    .iter()
+                    .map(|conversation| {
+                        let key = Self::dm_read_key(&server.origin, &conversation.id);
+                        let last = conversation.last_message.as_ref();
+                        let unread = last.is_some_and(|message| {
+                            message.author_id != server.self_id
+                                && message.sent_at_unix_ms.unwrap_or(0)
+                                    > self.dm_reads.get(&key).copied().unwrap_or(i64::MIN)
+                        });
+                        DirectListRow {
+                            id: conversation.id.clone(),
+                            member_id: conversation.member.id.clone(),
+                            display_name: conversation.member.display_name.clone(),
+                            preview: last
+                                .map(|message| message.body.clone())
+                                .unwrap_or_else(|| "No messages yet".to_owned()),
+                            unread,
+                            available: conversation.available,
+                            avatar: conversation
+                                .member
+                                .avatar
+                                .as_deref()
+                                .and_then(|url| self.thumbnails.get(url))
+                                .cloned(),
+                        }
+                    })
+                    .collect();
+                let mut members: Vec<&Membership> = server
+                    .members
+                    .iter()
+                    .filter(|member| member.id != server.self_id)
+                    .collect();
+                members.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+                let member_rows = members
+                    .into_iter()
+                    .map(|member| MemberListRow {
+                        id: member.id.clone(),
+                        display_name: member.display_name.clone(),
+                        avatar: member
+                            .avatar
+                            .as_deref()
+                            .and_then(|url| self.thumbnails.get(url))
+                            .cloned(),
+                    })
+                    .collect();
+                (
+                    direct_rows,
+                    member_rows,
+                    server.chat.direct.picker_open,
+                    server.chat.direct.list_error.clone(),
+                    server
+                        .chat
+                        .direct
+                        .open
+                        .as_ref()
+                        .map(|open| open.conversation_id.clone()),
+                    server.chat.direct.list_loaded,
+                )
+            }
+            None => (Vec::new(), Vec::new(), false, None, None, false),
+        };
+
         let body = if wide {
             if self.servers.is_empty() {
                 div().flex().flex_col().flex_1().min_h_0().child(pane)
@@ -4772,6 +6064,7 @@ impl Render for ShellState {
                 let selected_id_now = self
                     .selected
                     .and_then(|index| self.servers.get(index))
+                    .filter(|server| server.chat.direct.open.is_none())
                     .and_then(|server| server.chat.conversation.as_ref())
                     .map(|c| c.channel_id.clone());
 
@@ -4795,12 +6088,15 @@ impl Render for ShellState {
                     .map(|c| c.to_uppercase().to_string())
                     .unwrap_or_else(|| "?".to_owned());
                 let mut sidebar = div()
+                    .id("sidebar-scroll")
                     .w(px(230.0))
                     .h_full()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .p_3()
+                    .overflow_y_scroll()
                     .bg(col(palette.window_fill()))
                     .border_r_1()
                     .border_color(col(palette.outline()))
@@ -5013,6 +6309,235 @@ impl Render for ShellState {
                     }
                 }
 
+                sidebar = sidebar.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_1()
+                        .pt_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child("DIRECT MESSAGES"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("dm-picker-toggle")
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(col(palette.text))
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    if let Some(index) = this.selected {
+                                        this.servers[index].chat.direct.picker_open =
+                                            !this.servers[index].chat.direct.picker_open;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(if direct_picker_open { "Cancel" } else { "New" }),
+                        ),
+                );
+                if let Some(error) = &direct_list_error {
+                    sidebar = sidebar.child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .text_color(col((219, 105, 105)))
+                            .child(error.clone()),
+                    );
+                }
+                if direct_picker_open {
+                    if member_rows.is_empty() {
+                        sidebar = sidebar.child(
+                            div()
+                                .px_3()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child("No other members."),
+                        );
+                    }
+                    for member in &member_rows {
+                        let member_id = member.id.clone();
+                        sidebar = sidebar.child(
+                            div()
+                                .id(format!("dm-pick-{member_id}"))
+                                .w_full()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .text_color(col(palette.text))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.start_direct(selected_index, member_id.clone(), cx);
+                                }))
+                                .child(avatar_element(
+                                    member.avatar.as_ref(),
+                                    &member.id,
+                                    &member.display_name,
+                                    20.0,
+                                    true,
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .child(member.display_name.clone()),
+                                ),
+                        );
+                    }
+                }
+                if direct_rows.is_empty() && !direct_picker_open {
+                    sidebar = sidebar.child(
+                        div()
+                            .px_3()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child(if direct_list_loaded {
+                                "No direct messages yet."
+                            } else {
+                                "Loading direct messages…"
+                            }),
+                    );
+                }
+                for row in &direct_rows {
+                    let row_id = row.id.clone();
+                    let selected = direct_open_id.as_deref() == Some(row.id.as_str());
+                    sidebar = sidebar.child(
+                        div()
+                            .id(format!("dm-{row_id}"))
+                            .w_full()
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .when(selected, |this| this.bg(col(palette.selection_fill())))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.select_dm(selected_index, row_id.clone(), cx);
+                            }))
+                            .child(avatar_element(
+                                row.avatar.as_ref(),
+                                &row.member_id,
+                                &row.display_name,
+                                20.0,
+                                true,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_color(col(palette.text))
+                                                    .child(row.display_name.clone()),
+                                            )
+                                            .when(row.unread, |this| {
+                                                this.child(
+                                                    div()
+                                                        .size(px(8.0))
+                                                        .rounded_full()
+                                                        .bg(col(palette.accent)),
+                                                )
+                                            })
+                                            .when(!row.available, |this| {
+                                                this.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(col(palette.muted()))
+                                                        .child("unavailable"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(col(palette.muted()))
+                                            .child(row.preview.clone()),
+                                    ),
+                            ),
+                    );
+                }
+                sidebar = sidebar.child(
+                    div()
+                        .px_1()
+                        .pt_2()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("MEMBERS"),
+                );
+                if member_rows.is_empty() {
+                    sidebar = sidebar.child(
+                        div()
+                            .px_3()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("No other members."),
+                    );
+                }
+                for member in &member_rows {
+                    let member_id = member.id.clone();
+                    sidebar = sidebar.child(
+                        div()
+                            .id(format!("member-{member_id}"))
+                            .w_full()
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .text_color(col(palette.text))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.start_direct(selected_index, member_id.clone(), cx);
+                            }))
+                            .child(avatar_element(
+                                member.avatar.as_ref(),
+                                &member.id,
+                                &member.display_name,
+                                20.0,
+                                true,
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .child(member.display_name.clone()),
+                            ),
+                    );
+                }
+
                 div()
                     .flex()
                     .flex_row()
@@ -5098,6 +6623,7 @@ impl Render for ShellState {
                 let selected_id_now = self
                     .selected
                     .and_then(|index| self.servers.get(index))
+                    .filter(|server| server.chat.direct.open.is_none())
                     .and_then(|server| server.chat.conversation.as_ref())
                     .map(|c| c.channel_id.clone());
                 let mut chips = div()
@@ -5126,6 +6652,137 @@ impl Render for ShellState {
                             }))
                             .child(format!("# {name}")),
                     );
+                }
+                let selected_index = self.selected.unwrap_or(0);
+                let mut dm_section = div()
+                    .id("dm-narrow-scroll")
+                    .max_h(px(200.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .bg(col(palette.window_fill()))
+                    .border_b_1()
+                    .border_color(col(palette.outline()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child("DIRECT MESSAGES"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("dm-picker-toggle-narrow")
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(col(palette.outline()))
+                                    .rounded_md()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(col(palette.text))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        if let Some(index) = this.selected {
+                                            this.servers[index].chat.direct.picker_open =
+                                                !this.servers[index].chat.direct.picker_open;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(if direct_picker_open { "Cancel" } else { "New" }),
+                            ),
+                    );
+                if let Some(error) = &direct_list_error {
+                    dm_section = dm_section.child(
+                        div()
+                            .text_xs()
+                            .text_color(col((219, 105, 105)))
+                            .child(error.clone()),
+                    );
+                }
+                if direct_picker_open {
+                    if member_rows.is_empty() {
+                        dm_section = dm_section.child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child("No other members."),
+                        );
+                    } else {
+                        let mut picker_chips = div().flex().flex_row().flex_wrap().gap_2();
+                        for member in &member_rows {
+                            let member_id = member.id.clone();
+                            picker_chips = picker_chips.child(
+                                div()
+                                    .id(format!("dm-pick-narrow-{member_id}"))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(col(palette.outline()))
+                                    .text_color(col(palette.text))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.start_direct(selected_index, member_id.clone(), cx);
+                                    }))
+                                    .child(member.display_name.clone()),
+                            );
+                        }
+                        dm_section = dm_section.child(picker_chips);
+                    }
+                } else if direct_rows.is_empty() {
+                    dm_section =
+                        dm_section.child(div().text_sm().text_color(col(palette.muted())).child(
+                            if direct_list_loaded {
+                                "None"
+                            } else {
+                                "Loading…"
+                            },
+                        ));
+                } else {
+                    let mut dm_chips = div().flex().flex_row().flex_wrap().gap_2();
+                    for row in &direct_rows {
+                        let row_id = row.id.clone();
+                        let selected = direct_open_id.as_deref() == Some(row.id.as_str());
+                        dm_chips = dm_chips.child(
+                            div()
+                                .id(format!("dm-chip-{row_id}"))
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .border_1()
+                                .border_color(col(if selected {
+                                    palette.accent
+                                } else {
+                                    palette.outline()
+                                }))
+                                .when(selected, |this| this.bg(col(palette.selection_fill())))
+                                .text_color(col(palette.text))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.select_dm(selected_index, row_id.clone(), cx);
+                                }))
+                                .child(row.display_name.clone())
+                                .when(row.unread, |this| {
+                                    this.child(
+                                        div().size(px(8.0)).rounded_full().bg(col(palette.accent)),
+                                    )
+                                }),
+                        );
+                    }
+                    dm_section = dm_section.child(dm_chips);
                 }
                 let mut voice_section = div()
                     .flex()
@@ -5226,6 +6883,7 @@ impl Render for ShellState {
                     .min_h_0()
                     .child(top)
                     .when(!self.show_join, |this| this.child(chips))
+                    .when(!self.show_join, |this| this.child(dm_section))
                     .when(!self.show_join, |this| this.child(voice_section))
                     .child(div().flex().flex_col().flex_1().min_h_0().child(pane))
             }
@@ -5392,10 +7050,22 @@ impl Render for ShellState {
     }
 }
 
+fn load_dm_reads(directory: &std::path::Path) -> HashMap<String, i64> {
+    if directory.as_os_str().is_empty() {
+        return HashMap::new();
+    }
+    std::fs::read(directory.join("dm-reads.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 pub fn run(profile: Profile) -> Result<(), String> {
     // Tungstenite traces the serialized upgrade request, including
     // sensitive headers; keep trace logging off if a logger is connected.
     log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
+    let profile_dir = profile.directory().to_path_buf();
+    let dm_reads = load_dm_reads(&profile_dir);
     let (audio_settings, audio_load_failed) = match profile.load_audio_settings() {
         Ok(settings) => (settings, false),
         Err(_) => (AudioSettings::default(), true),
@@ -5424,6 +7094,8 @@ pub fn run(profile: Profile) -> Result<(), String> {
                         commands.clone(),
                         audio_settings.clone(),
                         audio_load_failed,
+                        profile_dir.clone(),
+                        dm_reads.clone(),
                         cx,
                     );
                     // Event-driven bridge: a std thread forwards the
@@ -5807,7 +7479,16 @@ mod appearance_tests {
     #[gpui::test]
     fn appearance_commands_and_replies_update_state(cx: &mut gpui::TestAppContext) {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let state = cx.new(|cx| ShellState::new(sender, AudioSettings::default(), false, cx));
+        let state = cx.new(|cx| {
+            ShellState::new(
+                sender,
+                AudioSettings::default(),
+                false,
+                PathBuf::new(),
+                HashMap::new(),
+                cx,
+            )
+        });
         let origin = Origin::parse("https://voice.example.com").unwrap();
         state.update(cx, |state, cx| {
             assert_eq!(state.theme_accent.read(cx).value(), "#96a0ff");
@@ -5877,7 +7558,16 @@ mod appearance_tests {
     #[gpui::test]
     fn applied_theme_updates_server_and_form_immediately(cx: &mut gpui::TestAppContext) {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        let state = cx.new(|cx| ShellState::new(sender, AudioSettings::default(), false, cx));
+        let state = cx.new(|cx| {
+            ShellState::new(
+                sender,
+                AudioSettings::default(),
+                false,
+                PathBuf::new(),
+                HashMap::new(),
+                cx,
+            )
+        });
         let origin = Origin::parse("https://voice.example.com").unwrap();
         let theme = ServerTheme {
             accent: "#ff8800".into(),
@@ -5956,5 +7646,651 @@ mod appearance_tests {
                 .unwrap_err()
                 .contains("2 MiB limit")
         );
+    }
+}
+
+#[cfg(test)]
+mod dm_tests {
+    use super::*;
+
+    fn member(id: &str, name: &str) -> Membership {
+        Membership {
+            id: id.to_owned(),
+            display_name: name.to_owned(),
+            username: None,
+            is_admin: false,
+            avatar: None,
+        }
+    }
+
+    fn message(
+        id: i64,
+        conversation_id: &str,
+        author_id: &str,
+        author_name: &str,
+        body: &str,
+        sent: i64,
+    ) -> DirectMessage {
+        DirectMessage {
+            id,
+            conversation_id: conversation_id.to_owned(),
+            author_id: author_id.to_owned(),
+            author_name: author_name.to_owned(),
+            body: body.to_owned(),
+            sent_at_unix_ms: Some(sent),
+            expires_in_ms: Some(60_000),
+        }
+    }
+
+    fn conversation(
+        id: &str,
+        other: Membership,
+        available: bool,
+        last: Option<DirectMessage>,
+    ) -> DirectConversation {
+        DirectConversation {
+            id: id.to_owned(),
+            member: other,
+            available,
+            last_message: last,
+        }
+    }
+
+    fn server(origin: &Options) -> ShellServer {
+        ShellServer {
+            origin: origin.origin.clone(),
+            name: Some("Server".into()),
+            theme: None,
+            server_icon: None,
+            channels: Vec::new(),
+            members: vec![
+                member("me", "Me"),
+                member("bob", "Bob"),
+                member("carol", "Carol"),
+                member("dave", "Dave"),
+            ],
+            membership: Some(member("me", "Me")),
+            self_id: "me".into(),
+            generation: 3,
+            signed_out: false,
+            removed: None,
+            unavailable: None,
+            chat: ChatData::default(),
+        }
+    }
+
+    struct Options {
+        origin: Origin,
+    }
+
+    fn state_with_server(
+        cx: &mut gpui::TestAppContext,
+        dir: &std::path::Path,
+        reads: HashMap<String, i64>,
+    ) -> (
+        Entity<ShellState>,
+        tokio::sync::mpsc::UnboundedReceiver<Command>,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let state = cx.new(|cx| {
+            ShellState::new(
+                sender,
+                AudioSettings::default(),
+                false,
+                dir.to_path_buf(),
+                reads,
+                cx,
+            )
+        });
+        let origin = Origin::parse("https://dm.example").unwrap();
+        state.update(cx, |state, _cx| {
+            let mut shell = server(&Options {
+                origin: origin.clone(),
+            });
+            shell.chat.connection = Conn::Online(7);
+            state.servers.push(shell);
+            state.selected = Some(0);
+            state.loaded = true;
+        });
+        (state, receiver)
+    }
+
+    #[gpui::test]
+    fn direct_list_open_history_and_persistence(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let last_bob = message(9, "c-bob", "bob", "Bob", "hey", 1_700_000_009_000);
+        let conversations = vec![
+            conversation("c-bob", member("bob", "Bob"), true, Some(last_bob)),
+            conversation(
+                "c-carol",
+                member("carol", "Carol"),
+                true,
+                Some(message(7, "c-carol", "me", "Me", "yo", 1_700_000_007_000)),
+            ),
+        ];
+        state.update(cx, |state, cx| {
+            state.apply_text_event(0, TextEvent::DirectConversations { conversations }, cx);
+            assert_eq!(state.servers[0].chat.direct.conversations.len(), 2);
+            assert_eq!(state.servers[0].chat.direct.conversations[0].id, "c-bob");
+            assert!(state.servers[0].chat.direct.list_loaded);
+            state.select_dm(0, "c-bob".into(), cx);
+            assert!(state.servers[0].chat.direct.open.is_some());
+            assert_eq!(
+                state.dm_reads.get("https://dm.example/|dm|c-bob"),
+                Some(&1_700_000_009_000)
+            );
+            assert_eq!(state.composer.read(cx).placeholder, "Message to Bob");
+        });
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Text(_, 3, text::Command::Request { request: TextRequest::DirectRead { conversation_id, before: None }, .. })) if conversation_id == "c-bob"
+        ));
+        // Persisted read marker is on disk and reloads into a fresh state.
+        let reloaded = load_dm_reads(dir.path());
+        assert_eq!(
+            reloaded.get("https://dm.example/|dm|c-bob"),
+            Some(&1_700_000_009_000)
+        );
+
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-bob".into(),
+                    before: None,
+                    messages: vec![
+                        message(8, "c-bob", "bob", "Bob", "first", 1_700_000_008_000),
+                        message(9, "c-bob", "bob", "Bob", "hey", 1_700_000_009_000),
+                    ],
+                    has_more: true,
+                },
+                cx,
+            );
+            let open = state.servers[0].chat.direct.open.as_ref().unwrap();
+            assert!(open.loaded);
+            assert_eq!(open.messages.len(), 2);
+            assert_eq!(open.oldest, Some(8));
+            assert!(open.has_more);
+            assert!(open.awaiting.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn direct_send_pending_accept_reject_retry(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversations {
+                    conversations: vec![conversation("c-bob", member("bob", "Bob"), true, None)],
+                },
+                cx,
+            );
+            state.select_dm(0, "c-bob".into(), cx);
+        });
+        let _ = receiver.try_recv(); // DirectRead
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-bob".into(),
+                    before: None,
+                    messages: Vec::new(),
+                    has_more: false,
+                },
+                cx,
+            );
+            state.composer.update(cx, |input, cx| {
+                input.set_content("hello bob".into(), String::new(), cx)
+            });
+            state.submit_composer(cx);
+            assert_eq!(state.servers[0].chat.direct.pending.len(), 1);
+            assert_eq!(state.composer.read(cx).content, "");
+        });
+        let (send_id, sent_body) = match receiver.try_recv() {
+            Ok(Command::Text(
+                _,
+                3,
+                text::Command::Request {
+                    request:
+                        TextRequest::DirectSend {
+                            conversation_id,
+                            send_id,
+                            body,
+                        },
+                    ..
+                },
+            )) => {
+                assert_eq!(conversation_id, "c-bob");
+                assert_eq!(body, "hello bob");
+                (send_id, body)
+            }
+            other => panic!("expected direct send command, got {}", other.is_ok()),
+        };
+        assert!(!sent_body.is_empty());
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectAccepted {
+                    send_id: send_id.clone(),
+                    message: Some(message(
+                        10,
+                        "c-bob",
+                        "me",
+                        "Me",
+                        "hello bob",
+                        1_700_000_010_000,
+                    )),
+                },
+                cx,
+            );
+            assert!(state.servers[0].chat.direct.pending.is_empty());
+            let open = state.servers[0].chat.direct.open.as_ref().unwrap();
+            assert!(open.messages.contains_key(&10));
+            assert_eq!(
+                state.servers[0].chat.direct.conversations[0]
+                    .last_message
+                    .as_ref()
+                    .unwrap()
+                    .id,
+                10
+            );
+        });
+        // Rejected pending sends are marked failed and can be retried.
+        state.update(cx, |state, cx| {
+            state.composer.update(cx, |input, cx| {
+                input.set_content("retry me".into(), String::new(), cx)
+            });
+            state.submit_composer(cx);
+        });
+        let retry_id = match receiver.try_recv() {
+            Ok(Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request: TextRequest::DirectSend { send_id, .. },
+                    ..
+                },
+            )) => send_id,
+            _ => panic!("expected second direct send"),
+        };
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::Rejected {
+                    send_id: Some(retry_id.clone()),
+                    message: "nope".into(),
+                },
+                cx,
+            );
+            let pending = &state.servers[0].chat.direct.pending;
+            assert!(matches!(&pending[0].status, SendStatus::Failed(message) if message == "nope"));
+            state.retry_direct_pending(0, &retry_id);
+        });
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Text(_, _, text::Command::Request { request: TextRequest::DirectSend { send_id, .. }, .. })) if send_id == retry_id
+        ));
+    }
+
+    #[gpui::test]
+    fn removed_member_keeps_history_but_blocks_send(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversations {
+                    conversations: vec![conversation("c-bob", member("bob", "Bob"), true, None)],
+                },
+                cx,
+            );
+            state.select_dm(0, "c-bob".into(), cx);
+        });
+        let _ = receiver.try_recv();
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-bob".into(),
+                    before: None,
+                    messages: vec![message(1, "c-bob", "bob", "Bob", "old", 1_700_000_001_000)],
+                    has_more: false,
+                },
+                cx,
+            );
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversations {
+                    conversations: vec![conversation(
+                        "c-bob",
+                        member("bob", "Bob"),
+                        false,
+                        Some(message(1, "c-bob", "bob", "Bob", "old", 1_700_000_001_000)),
+                    )],
+                },
+                cx,
+            );
+            assert!(!state.direct_available(0));
+            assert_eq!(
+                state.servers[0]
+                    .chat
+                    .direct
+                    .open
+                    .as_ref()
+                    .unwrap()
+                    .messages
+                    .len(),
+                1
+            );
+            state.composer.update(cx, |input, cx| {
+                input.set_content("should not send".into(), String::new(), cx)
+            });
+            state.submit_composer(cx);
+            assert!(state.servers[0].chat.direct.pending.is_empty());
+            assert_eq!(state.composer.read(cx).content, "should not send");
+        });
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn direct_open_reuses_pairs_and_drafts_swap(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversations {
+                    conversations: vec![
+                        conversation("c-bob", member("bob", "Bob"), true, None),
+                        conversation("c-carol", member("carol", "Carol"), true, None),
+                    ],
+                },
+                cx,
+            );
+            // Existing pair: start_direct opens locally without DirectOpen.
+            state.start_direct(0, "bob".into(), cx);
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(Command::Text(
+                    _,
+                    _,
+                    text::Command::Request {
+                        request: TextRequest::DirectRead { .. },
+                        ..
+                    }
+                ))
+            ));
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-bob".into(),
+                    before: None,
+                    messages: Vec::new(),
+                    has_more: false,
+                },
+                cx,
+            );
+            state.composer.update(cx, |input, cx| {
+                input.set_content("bob draft".into(), String::new(), cx)
+            });
+            state.select_dm(0, "c-carol".into(), cx);
+            assert_eq!(state.composer.read(cx).content, "");
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-carol".into(),
+                    before: None,
+                    messages: Vec::new(),
+                    has_more: false,
+                },
+                cx,
+            );
+            state.composer.update(cx, |input, cx| {
+                input.set_content("carol draft".into(), String::new(), cx)
+            });
+            state.select_dm(0, "c-bob".into(), cx);
+            assert_eq!(state.composer.read(cx).content, "bob draft");
+            // New pair: sends DirectOpen, then upserts once on response.
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-bob".into(),
+                    before: None,
+                    messages: Vec::new(),
+                    has_more: false,
+                },
+                cx,
+            );
+            while receiver.try_recv().is_ok() {}
+            state.start_direct(0, "dave".into(), cx);
+        });
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Text(_, _, text::Command::Request { request: TextRequest::DirectOpen { member_id }, .. })) if member_id == "dave"
+        ));
+        state.update(cx, |state, cx| {
+            let dave_conv = conversation("c-dave", member("dave", "Dave"), true, None);
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversation {
+                    conversation: dave_conv.clone(),
+                },
+                cx,
+            );
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversation {
+                    conversation: dave_conv,
+                },
+                cx,
+            );
+            assert_eq!(state.servers[0].chat.direct.conversations.len(), 3);
+            assert_eq!(
+                state.servers[0]
+                    .chat
+                    .direct
+                    .open
+                    .as_ref()
+                    .unwrap()
+                    .conversation_id,
+                "c-dave"
+            );
+            assert!(state.servers[0].chat.direct.opening.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn latest_history_gap_replaces_page(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversations {
+                    conversations: vec![conversation("c-bob", member("bob", "Bob"), true, None)],
+                },
+                cx,
+            );
+            state.select_dm(0, "c-bob".into(), cx);
+        });
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-bob".into(),
+                    before: None,
+                    messages: (1..=5)
+                        .map(|id| {
+                            message(
+                                id,
+                                "c-bob",
+                                "bob",
+                                "Bob",
+                                "old",
+                                1_700_000_000_000 + id * 1000,
+                            )
+                        })
+                        .collect(),
+                    has_more: false,
+                },
+                cx,
+            );
+            state.read_direct(0, None);
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-bob".into(),
+                    before: None,
+                    messages: (100..=149)
+                        .map(|id| {
+                            message(
+                                id,
+                                "c-bob",
+                                "bob",
+                                "Bob",
+                                "new",
+                                1_700_000_000_000 + id * 1000,
+                            )
+                        })
+                        .collect(),
+                    has_more: true,
+                },
+                cx,
+            );
+            let open = state.servers[0].chat.direct.open.as_ref().unwrap();
+            assert_eq!(open.oldest, Some(100));
+            assert_eq!(open.messages.len(), 50);
+            assert!(open.has_more);
+            assert!(!open.messages.contains_key(&1));
+            state.read_direct(0, None);
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-bob".into(),
+                    before: None,
+                    messages: vec![
+                        message(145, "c-bob", "bob", "Bob", "new", 1_700_000_145_000),
+                        message(150, "c-bob", "bob", "Bob", "newest", 1_700_000_150_000),
+                    ],
+                    has_more: false,
+                },
+                cx,
+            );
+            let open = state.servers[0].chat.direct.open.as_ref().unwrap();
+            assert_eq!(open.oldest, Some(100));
+            assert_eq!(open.messages.len(), 51);
+            assert!(open.has_more);
+            assert!(open.messages.contains_key(&150));
+        });
+    }
+
+    #[gpui::test]
+    fn unread_markers_only_advance_while_selected(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = Origin::parse("https://other.example").unwrap();
+        state.update(cx, |state, cx| {
+            let mut second = server(&Options { origin });
+            second.name = Some("Other".into());
+            state.servers.push(second);
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversations {
+                    conversations: vec![conversation("c-bob", member("bob", "Bob"), true, None)],
+                },
+                cx,
+            );
+            state.select_dm(0, "c-bob".into(), cx);
+            state.selected = Some(1);
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-bob".into(),
+                    before: None,
+                    messages: vec![message(
+                        3,
+                        "c-bob",
+                        "bob",
+                        "Bob",
+                        "hidden",
+                        1_700_000_003_000,
+                    )],
+                    has_more: false,
+                },
+                cx,
+            );
+            assert!(
+                state.dm_reads.get("https://dm.example/|dm|c-bob").is_none(),
+                "background conversation must not clear unread"
+            );
+            state.selected = Some(0);
+            state.read_direct(0, None);
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-bob".into(),
+                    before: None,
+                    messages: vec![message(
+                        3,
+                        "c-bob",
+                        "bob",
+                        "Bob",
+                        "visible",
+                        1_700_000_003_000,
+                    )],
+                    has_more: false,
+                },
+                cx,
+            );
+            assert_eq!(
+                state.dm_reads.get("https://dm.example/|dm|c-bob"),
+                Some(&1_700_000_003_000)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn channel_selection_cancels_pending_direct_open(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels.push(Channel {
+                id: "chan".into(),
+                name: "General".into(),
+                kind: ChannelKind::Text,
+                archived: false,
+            });
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversations {
+                    conversations: vec![conversation("c-bob", member("bob", "Bob"), true, None)],
+                },
+                cx,
+            );
+            state.select_dm(0, "c-bob".into(), cx);
+            state.select_channel("chan".into(), cx);
+            assert!(state.servers[0].chat.direct.open.is_none());
+            state.start_direct(0, "dave".into(), cx);
+            assert_eq!(
+                state.servers[0].chat.direct.opening.as_deref(),
+                Some("dave")
+            );
+            state.select_channel("chan".into(), cx);
+            assert!(state.servers[0].chat.direct.opening.is_none());
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversation {
+                    conversation: conversation("c-dave", member("dave", "Dave"), true, None),
+                },
+                cx,
+            );
+            assert!(
+                state.servers[0].chat.direct.open.is_none(),
+                "late open must not steal channel"
+            );
+        });
     }
 }
