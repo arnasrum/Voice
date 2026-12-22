@@ -179,7 +179,7 @@ fn call_info(
             })
             .strong()
             .size(11.0)
-            .color(egui::Color32::from_rgb(143, 223, 186)),
+            .color(egui::Color32::from_rgb(34, 150, 84)),
         );
         ui.strong(format!("{server_name} / {channel_name}"));
     });
@@ -202,8 +202,12 @@ fn call_controls(ui: &mut Ui, connected: bool, muted: bool, leave_first: bool) -
         "Mute microphone"
     };
     let leave = |ui: &mut Ui| {
-        ui.add(egui::Button::new("Leave voice").fill(egui::Color32::from_rgb(75, 42, 55)))
-            .clicked()
+        ui.add(egui::Button::new("Leave voice").fill(crate::mix(
+            ui.visuals().error_fg_color,
+            egui::Color32::BLACK,
+            0.5,
+        )))
+        .clicked()
     };
     let mute = |ui: &mut Ui| {
         ui.add_enabled(connected, egui::Button::new(control))

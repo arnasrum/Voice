@@ -223,7 +223,7 @@ fn mute_icon(ui: &mut Ui, size: f32) -> egui::Response {
             texture.id(),
             rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::from_rgb(148, 163, 184),
+            ui.visuals().weak_text_color(),
         );
     }
     let response = response.on_hover_text("Muted");
@@ -279,7 +279,7 @@ fn row_button(
     let color = if enabled {
         interact.text_color()
     } else {
-        egui::Color32::from_rgb(120, 130, 150)
+        ui.visuals().weak_text_color()
     };
     painter.text(
         rect.left_top() + egui::vec2(10.0, rect.height() * 0.5),
@@ -294,7 +294,7 @@ fn row_button(
             egui::Align2::RIGHT_CENTER,
             status,
             egui::FontId::proportional(12.0),
-            egui::Color32::from_rgb(148, 163, 184),
+            ui.visuals().weak_text_color(),
         );
     }
     response
@@ -462,6 +462,14 @@ impl Chat {
         self.home.membership.username.as_deref()
     }
 
+    pub fn theme(&self) -> Option<&voice_protocol::ServerTheme> {
+        self.home.theme.as_ref()
+    }
+
+    pub fn apply_theme(&mut self, theme: Option<voice_protocol::ServerTheme>) {
+        self.home.theme = theme;
+    }
+
     pub fn is_admin(&self) -> bool {
         self.home.membership.is_admin
     }
@@ -528,7 +536,7 @@ impl Chat {
             } else {
                 "TEXT CHANNELS"
             })
-            .color(egui::Color32::from_rgb(148, 163, 184)),
+            .color(ui.visuals().weak_text_color()),
         );
         let selected_id = self.selected_id();
         let mut activated = None;
@@ -660,9 +668,7 @@ impl Chat {
 
     fn voice_channels_ui(&self, ui: &mut Ui, active: Option<&str>) -> Option<VoiceChannel> {
         ui.add_space(6.0);
-        ui.small(
-            egui::RichText::new("VOICE CHANNELS").color(egui::Color32::from_rgb(148, 163, 184)),
-        );
+        ui.small(egui::RichText::new("VOICE CHANNELS").color(ui.visuals().weak_text_color()));
         let mut channels = self
             .home
             .channels

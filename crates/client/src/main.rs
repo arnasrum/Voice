@@ -27,10 +27,185 @@ use crate::{
 const RAIL_WIDTH: f32 = 64.0;
 const CHANNEL_WIDTH: f32 = 230.0;
 const MIN_CONVERSATION_WIDTH: f32 = 430.0;
-const NAV_FILL: Color32 = Color32::from_rgb(21, 27, 42);
-const CALL_FILL: Color32 = Color32::from_rgb(22, 41, 38);
-const ACCENT: Color32 = Color32::from_rgb(174, 174, 255);
-const OUTLINE: Color32 = Color32::from_rgb(58, 67, 88);
+
+/// A four-color server theme plus the shades the chrome derives from it.
+/// The selected server's palette drives the main window; the unselected
+/// server rail always uses [`Palette::DEFAULT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Palette {
+    pub(crate) accent: Color32,
+    pub(crate) background: Color32,
+    pub(crate) surface: Color32,
+    pub(crate) text: Color32,
+}
+
+impl Palette {
+    /// Redesigned default: near-black blue-grey surfaces, bright text,
+    /// periwinkle accent. Text on background/surface contrasts well above
+    /// 7:1.
+    pub(crate) const DEFAULT: Self = Self {
+        accent: Color32::from_rgb(150, 160, 255),
+        background: Color32::from_rgb(16, 18, 22),
+        surface: Color32::from_rgb(27, 31, 39),
+        text: Color32::from_rgb(232, 234, 240),
+    };
+
+    fn window_fill(&self) -> Color32 {
+        mix(self.background, self.surface, 0.5)
+    }
+
+    fn extreme_bg(&self) -> Color32 {
+        mix(self.background, Color32::BLACK, 0.35)
+    }
+
+    fn outline(&self) -> Color32 {
+        mix(self.text, self.background, 0.7)
+    }
+
+    fn inactive_fill(&self) -> Color32 {
+        mix(self.surface, Color32::WHITE, 0.07)
+    }
+
+    fn hover_fill(&self) -> Color32 {
+        mix(self.surface, Color32::WHITE, 0.15)
+    }
+
+    fn selection_fill(&self) -> Color32 {
+        let fill = mix(self.accent, self.surface, 0.55);
+        // Accent is not contrast-checked at resolve time; guarantee the
+        // selected-label background stays readable for `text` by falling
+        // back to `surface` (which `resolve_palette` did check).
+        if contrast_ratio(self.text, fill) < 3.0 {
+            self.surface
+        } else {
+            fill
+        }
+    }
+
+    fn call_fill(&self) -> Color32 {
+        mix(self.surface, self.accent, 0.12)
+    }
+
+    fn visuals(&self) -> egui::Visuals {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = self.surface;
+        visuals.window_fill = self.window_fill();
+        visuals.extreme_bg_color = self.extreme_bg();
+        visuals.override_text_color = Some(self.text);
+        visuals.hyperlink_color = if contrast_ratio(self.accent, self.surface) >= 3.0 {
+            self.accent
+        } else {
+            self.text
+        };
+        visuals.selection.bg_fill = self.selection_fill();
+        visuals.selection.stroke = egui::Stroke::new(1.5_f32, self.accent);
+        let outline = egui::Stroke::new(1.0_f32, self.outline());
+        let corner = egui::CornerRadius::same(8);
+        for widgets in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widgets.corner_radius = corner;
+            widgets.bg_stroke = outline;
+        }
+        visuals.widgets.inactive.weak_bg_fill = self.inactive_fill();
+        visuals.widgets.inactive.bg_fill = self.inactive_fill();
+        visuals.widgets.inactive.fg_stroke.color = self.text;
+        visuals.widgets.hovered.weak_bg_fill = self.hover_fill();
+        visuals.widgets.hovered.bg_fill = self.hover_fill();
+        visuals.widgets.hovered.fg_stroke.color = self.text;
+        visuals.widgets.active.weak_bg_fill = self.selection_fill();
+        visuals.widgets.active.bg_fill = self.selection_fill();
+        visuals.widgets.active.fg_stroke.color = self.text;
+        visuals.widgets.open.weak_bg_fill = self.hover_fill();
+        visuals.widgets.open.bg_fill = self.hover_fill();
+        visuals.widgets.open.fg_stroke.color = self.text;
+        visuals.widgets.noninteractive.fg_stroke.color = mix(self.text, self.background, 0.45);
+        visuals.widgets.noninteractive.bg_stroke = outline;
+        visuals
+    }
+}
+
+pub(crate) fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let channel =
+        |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * amount).round() as u8;
+    Color32::from_rgb(
+        channel(a.r(), b.r()),
+        channel(a.g(), b.g()),
+        channel(a.b(), b.b()),
+    )
+}
+
+fn parse_hex_color(value: &str) -> Option<Color32> {
+    let hex = value.strip_prefix('#')?.as_bytes();
+    if hex.len() != 6 {
+        return None;
+    }
+    let nibble = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    let byte = |pair: &[u8]| Some((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    Some(Color32::from_rgb(
+        byte(&hex[0..2])?,
+        byte(&hex[2..4])?,
+        byte(&hex[4..6])?,
+    ))
+}
+
+fn relative_luminance(color: Color32) -> f32 {
+    let linear = |channel: u8| {
+        let srgb = f32::from(channel) / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (light, dark) = {
+        let (x, y) = (relative_luminance(a), relative_luminance(b));
+        if x >= y { (x, y) } else { (y, x) }
+    };
+    (light + 0.05) / (dark + 0.05)
+}
+
+/// Resolve a server theme to a palette, discarding the whole theme for the
+/// default palette when any color is unparsable or `text` contrasts below
+/// 3:1 against `background` or `surface`.
+fn resolve_palette(theme: Option<&voice_protocol::ServerTheme>) -> Palette {
+    let Some(theme) = theme else {
+        return Palette::DEFAULT;
+    };
+    let parsed = (
+        parse_hex_color(&theme.accent),
+        parse_hex_color(&theme.background),
+        parse_hex_color(&theme.surface),
+        parse_hex_color(&theme.text),
+    );
+    let (Some(accent), Some(background), Some(surface), Some(text)) = parsed else {
+        return Palette::DEFAULT;
+    };
+    if contrast_ratio(text, background) < 3.0 || contrast_ratio(text, surface) < 3.0 {
+        return Palette::DEFAULT;
+    }
+    Palette {
+        accent,
+        background,
+        surface,
+        text,
+    }
+}
 
 fn is_wide(width: f32) -> bool {
     width - 2.0 * f32::from(gutter(width)) >= RAIL_WIDTH + CHANNEL_WIDTH + MIN_CONVERSATION_WIDTH
@@ -107,6 +282,7 @@ struct Desktop {
     test_playback: Option<audio::LocalPlayback>,
     playback_error: Option<String>,
     settings_tab: SettingsTab,
+    palette: Palette,
     remember_me: bool,
     plaintext_credentials: Vec<Origin>,
     upgrade_form: Option<UpgradeForm>,
@@ -185,26 +361,9 @@ impl NavigationState {
 }
 
 fn layout_style(ctx: &Context) {
+    // Visuals are applied per frame from the active palette (see
+    // `Desktop::apply_palette`); only spacing and text styles live here.
     let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = Color32::from_rgb(25, 31, 46);
-    style.visuals.window_fill = NAV_FILL;
-    style.visuals.extreme_bg_color = Color32::from_rgb(16, 21, 33);
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 44, 65);
-    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(52, 64, 94);
-    let outline = egui::Stroke::new(1.0_f32, OUTLINE);
-    for widgets in [
-        &mut style.visuals.widgets.inactive,
-        &mut style.visuals.widgets.hovered,
-        &mut style.visuals.widgets.active,
-        &mut style.visuals.widgets.open,
-    ] {
-        widgets.corner_radius = egui::CornerRadius::same(8);
-        widgets.bg_stroke = outline;
-    }
-    style.visuals.selection.bg_fill = Color32::from_rgb(46, 57, 94);
-    style.visuals.selection.stroke = egui::Stroke::new(1.5_f32, ACCENT);
-    style.visuals.widgets.active.fg_stroke.color = ACCENT;
     style.spacing.item_spacing = egui::vec2(8.0, 7.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
     style
@@ -307,7 +466,7 @@ fn centered_tile(
             rect.expand(1.0),
             egui::CornerRadius::same(8),
             egui::Color32::TRANSPARENT,
-            egui::Stroke::new(1.5_f32, ACCENT),
+            egui::Stroke::new(1.5_f32, Palette::DEFAULT.accent),
             egui::StrokeKind::Outside,
         );
     }
@@ -409,6 +568,7 @@ impl Desktop {
             test_playback: None,
             playback_error: None,
             settings_tab: SettingsTab::default(),
+            palette: Palette::DEFAULT,
             remember_me: true,
             plaintext_credentials: Vec::new(),
             upgrade_form: None,
@@ -470,6 +630,7 @@ impl Desktop {
                     chat,
                     generation: current,
                 } if *current == generation => {
+                    chat.apply_theme(home.theme);
                     chat.apply_membership(home.membership);
                 }
                 _ => {
@@ -734,7 +895,12 @@ impl Desktop {
             .take_focus(NavFocus::Selection(Chooser::Servers));
         if rail {
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("V").strong().color(ACCENT).size(18.0));
+                ui.label(
+                    RichText::new("V")
+                        .strong()
+                        .color(Palette::DEFAULT.accent)
+                        .size(18.0),
+                );
             });
             ui.add_space(4.0);
         }
@@ -820,7 +986,7 @@ impl Desktop {
                                 0.0,
                                 egui::TextFormat {
                                     font_id: egui::FontId::proportional(9.0),
-                                    color: Color32::from_rgb(148, 163, 184),
+                                    color: ui.visuals().weak_text_color(),
                                     ..Default::default()
                                 },
                             );
@@ -982,7 +1148,7 @@ impl Desktop {
             .constrain_to(bounds)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
-                    .fill(NAV_FILL)
+                    .fill(self.palette.window_fill())
                     .show(ui, |ui| {
                         ui.set_width((bounds.width() - 24.0).clamp(0.0, 370.0));
                         ui.set_height((bounds.height() - 22.0).max(0.0));
@@ -1662,9 +1828,34 @@ impl Desktop {
     }
 }
 
+impl Desktop {
+    fn server_palette(&self, origin: &Origin) -> Palette {
+        self.servers
+            .iter()
+            .find(|server| &server.origin == origin)
+            .map(|server| match &server.state {
+                ServerState::Home { chat, .. } => resolve_palette(chat.theme()),
+                _ => Palette::DEFAULT,
+            })
+            .unwrap_or(Palette::DEFAULT)
+    }
+
+    fn apply_palette(&mut self, ctx: &Context) {
+        self.palette = self
+            .selected
+            .filter(|_| !self.show_join)
+            .and_then(|index| self.servers.get(index))
+            .map(|server| server.origin.clone())
+            .map(|origin| self.server_palette(&origin))
+            .unwrap_or(Palette::DEFAULT);
+        ctx.set_visuals(self.palette.visuals());
+    }
+}
+
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        self.apply_palette(ctx);
         if self.voice.target().is_none() {
             self.call_devices = None;
         }
@@ -1707,10 +1898,12 @@ impl eframe::App for Desktop {
             self.navigation.close(false);
         }
         if matches!(self.screen, Screen::Ready) {
-            let fill = if self.voice.target().is_some() {
-                CALL_FILL
-            } else {
-                NAV_FILL
+            let (fill_palette, fill) = match self.voice.target() {
+                Some((origin, _)) => {
+                    let palette = self.server_palette(origin);
+                    (palette, palette.call_fill())
+                }
+                None => (self.palette, self.palette.window_fill()),
             };
             egui::TopBottomPanel::bottom("voice-status")
                 .frame(
@@ -1719,6 +1912,7 @@ impl eframe::App for Desktop {
                         .inner_margin(egui::Margin::symmetric(gutter, 9)),
                 )
                 .show(ctx, |ui| {
+                    ui.style_mut().visuals.override_text_color = Some(fill_palette.text);
                     let name = self.voice.target().and_then(|(origin, channel)| {
                         let server = self
                             .servers
@@ -1739,22 +1933,27 @@ impl eframe::App for Desktop {
                 });
             if !self.servers.is_empty() {
                 if wide {
-                    let panel = egui::Frame::new()
-                        .fill(NAV_FILL)
-                        .stroke(egui::Stroke::new(1.0_f32, OUTLINE))
+                    let rail_panel = egui::Frame::new()
+                        .fill(Palette::DEFAULT.window_fill())
+                        .stroke(egui::Stroke::new(1.0_f32, Palette::DEFAULT.outline()))
                         .inner_margin(egui::Margin::symmetric(10, 12));
                     egui::SidePanel::left("server-rail")
                         .resizable(false)
                         .exact_width(RAIL_WIDTH)
-                        .frame(panel)
+                        .frame(rail_panel)
                         .show(ctx, |ui| {
+                            ui.style_mut().visuals = Palette::DEFAULT.visuals();
                             self.servers_ui(ui, true);
                         });
                     if self.can_browse_channels() {
+                        let channel_panel = egui::Frame::new()
+                            .fill(self.palette.window_fill())
+                            .stroke(egui::Stroke::new(1.0_f32, self.palette.outline()))
+                            .inner_margin(egui::Margin::symmetric(10, 12));
                         egui::SidePanel::left("channel-list")
                             .resizable(false)
                             .exact_width(CHANNEL_WIDTH)
-                            .frame(panel)
+                            .frame(channel_panel)
                             .show(ctx, |ui| {
                                 self.channels_ui(ui);
                             });
@@ -1763,7 +1962,7 @@ impl eframe::App for Desktop {
                     egui::TopBottomPanel::top("navigation")
                         .frame(
                             egui::Frame::new()
-                                .fill(NAV_FILL)
+                                .fill(self.palette.window_fill())
                                 .inner_margin(egui::Margin::symmetric(gutter, 7)),
                         )
                         .show(ctx, |ui| {
@@ -2068,4 +2267,151 @@ fn loading(ui: &mut Ui, message: &str) {
         ui.spinner();
         ui.label(message);
     });
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    fn theme(
+        accent: &str,
+        background: &str,
+        surface: &str,
+        text: &str,
+    ) -> voice_protocol::ServerTheme {
+        voice_protocol::ServerTheme {
+            accent: accent.to_owned(),
+            background: background.to_owned(),
+            surface: surface.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn hex_parsing() {
+        assert_eq!(
+            parse_hex_color("#FF8800"),
+            Some(Color32::from_rgb(255, 136, 0))
+        );
+        assert_eq!(
+            parse_hex_color("#ff8800"),
+            Some(Color32::from_rgb(255, 136, 0))
+        );
+        assert_eq!(parse_hex_color("ff8800"), None);
+        assert_eq!(parse_hex_color("#ff880"), None);
+        assert_eq!(parse_hex_color("#gggggg"), None);
+        assert_eq!(parse_hex_color(""), None);
+        // Non-ASCII 6-byte payloads must not panic on slicing.
+        assert_eq!(parse_hex_color("#ééé"), None);
+        assert_eq!(parse_hex_color("#aééa"), None);
+    }
+
+    #[test]
+    fn selection_fill_guards_text_contrast() {
+        // Accent identical to text with a light surface: the naive mix
+        // lands within 3:1 of the text color, so the guard falls back
+        // to the surface color itself.
+        let palette = Palette {
+            accent: Color32::from_rgb(238, 238, 238),
+            background: Color32::from_rgb(16, 16, 16),
+            surface: Color32::from_rgb(180, 180, 180),
+            text: Color32::from_rgb(238, 238, 238),
+        };
+        assert_eq!(palette.selection_fill(), palette.surface);
+        // Default palette: text on selection and accent on surface are strong.
+        let default = Palette::DEFAULT;
+        assert!(contrast_ratio(default.text, default.selection_fill()) >= 4.5);
+        assert!(contrast_ratio(default.accent, default.surface) >= 3.0);
+    }
+
+    #[test]
+    fn contrast_known_values() {
+        let black = Color32::from_rgb(0, 0, 0);
+        let white = Color32::from_rgb(255, 255, 255);
+        assert!((contrast_ratio(black, white) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(white, black) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(white, white) - 1.0).abs() < 0.01);
+        // WCAG reference: #767676 on white is 4.54:1.
+        let grey = Color32::from_rgb(0x76, 0x76, 0x76);
+        assert!((contrast_ratio(grey, white) - 4.54).abs() < 0.02);
+    }
+
+    #[test]
+    fn valid_theme_maps_to_palette() {
+        let palette = resolve_palette(Some(&theme("#FF8800", "#101010", "#202020", "#EEEEEE")));
+        assert_eq!(palette.accent, Color32::from_rgb(255, 136, 0));
+        assert_eq!(palette.background, Color32::from_rgb(16, 16, 16));
+        assert_eq!(palette.surface, Color32::from_rgb(32, 32, 32));
+        assert_eq!(palette.text, Color32::from_rgb(238, 238, 238));
+        assert_eq!(resolve_palette(None), Palette::DEFAULT);
+    }
+
+    #[test]
+    fn low_contrast_theme_is_discarded_wholesale() {
+        // Text too close to background.
+        assert_eq!(
+            resolve_palette(Some(&theme("#FF8800", "#888888", "#202020", "#777777"))),
+            Palette::DEFAULT
+        );
+        // Text fine on background but too close to surface.
+        assert_eq!(
+            resolve_palette(Some(&theme("#FF8800", "#101010", "#DDDDDD", "#EEEEEE"))),
+            Palette::DEFAULT
+        );
+        // Unparsable color discards everything.
+        assert_eq!(
+            resolve_palette(Some(&theme("orange", "#101010", "#202020", "#EEEEEE"))),
+            Palette::DEFAULT
+        );
+    }
+
+    #[test]
+    fn contrast_boundary_at_three_to_one() {
+        // On white: #949494 is just above 3:1, #969696 just below.
+        let above = resolve_palette(Some(&theme("#0000FF", "#FFFFFF", "#FFFFFF", "#949494")));
+        assert_eq!(above.text, Color32::from_rgb(0x94, 0x94, 0x94));
+        let below = resolve_palette(Some(&theme("#0000FF", "#FFFFFF", "#FFFFFF", "#969696")));
+        assert_eq!(below, Palette::DEFAULT);
+    }
+
+    #[test]
+    fn derived_shades_stay_between_endpoints() {
+        let palette = Palette::DEFAULT;
+        assert_eq!(mix(Color32::BLACK, Color32::WHITE, 0.0), Color32::BLACK);
+        assert_eq!(mix(Color32::BLACK, Color32::WHITE, 1.0), Color32::WHITE);
+        assert_eq!(
+            mix(
+                Color32::from_rgb(0, 0, 0),
+                Color32::from_rgb(100, 200, 50),
+                0.5
+            ),
+            Color32::from_rgb(50, 100, 25)
+        );
+        // Default derivations are ordered dark-to-light for the dark theme.
+        let luminance = |c: Color32| relative_luminance(c);
+        assert!(luminance(palette.extreme_bg()) < luminance(palette.background));
+        assert!(luminance(palette.background) < luminance(palette.window_fill()));
+        assert!(luminance(palette.window_fill()) < luminance(palette.surface));
+        assert!(luminance(palette.surface) < luminance(palette.hover_fill()));
+        assert!(
+            (contrast_ratio(palette.text, palette.background)
+                - contrast_ratio(palette.background, palette.text))
+            .abs()
+                < 0.001
+        );
+        assert!(contrast_ratio(palette.text, palette.background) > 7.0);
+    }
+
+    #[test]
+    fn visuals_use_palette_colors() {
+        let palette = resolve_palette(Some(&theme("#FF8800", "#101010", "#202020", "#EEEEEE")));
+        let visuals = palette.visuals();
+        assert_eq!(visuals.panel_fill, palette.surface);
+        assert_eq!(visuals.window_fill, palette.window_fill());
+        assert_eq!(visuals.extreme_bg_color, palette.extreme_bg());
+        assert_eq!(visuals.override_text_color, Some(palette.text));
+        assert_eq!(visuals.selection.bg_fill, palette.selection_fill());
+        assert_eq!(visuals.selection.stroke.color, palette.accent);
+        assert_eq!(visuals.hyperlink_color, palette.accent);
+    }
 }
