@@ -2,6 +2,8 @@
 
 Install Docker Compose and Rust. For the desktop audio build, install `opus` and `pkg-config` on macOS (for example, with Homebrew), or `libopus-dev`, `libasound2-dev`, and `pkg-config` on Debian or Ubuntu. macOS may ask for microphone permission the first time you unmute.
 
+The GPUI client (migration in progress) compiles Metal shaders on macOS and additionally requires the Metal Toolchain component: `xcodebuild -downloadComponent MetalToolchain` (about 840 MB, one time). If `xcode-select -p` points at Command Line Tools, builds need `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`; `scripts/dev-client` sets this automatically when `metal` is missing from the selected developer dir. Plain `cargo build`/`cargo run` outside the script needs the variable exported manually in that case.
+
 From the repository root:
 
 ```sh

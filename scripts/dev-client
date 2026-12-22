@@ -14,4 +14,12 @@ fi
 if [ "$#" -eq 0 ]; then
     set -- --profile .dev/client
 fi
+
+# GPUI's Apple platform compiles Metal shaders at build time. The
+# Command Line Tools selection has no `metal` compiler; prefer a full
+# Xcode installation when the active developer dir cannot find it.
+if ! xcrun metal --version >/dev/null 2>&1 && [ -d /Applications/Xcode.app/Contents/Developer ]; then
+    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
+
 SSL_CERT_FILE="$ca" cargo run --locked -p voice-client -- "$@"
