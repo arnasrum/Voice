@@ -1,0 +1,411 @@
+use sqlx::PgConnection;
+use uuid::Uuid;
+use voice_protocol::{DirectConversation, DirectMessage};
+
+use super::text::{PAGE_SIZE, is_active, lock_active_member, parse_send_id, validate_body};
+use super::{Store, TextError, avatar_url, membership};
+
+pub(crate) struct DirectHistoryPage {
+    pub(crate) conversation_id: Uuid,
+    pub(crate) messages: Vec<DirectMessage>,
+    pub(crate) has_more: bool,
+}
+
+impl Store {
+    pub(crate) async fn open_direct_conversation(
+        &self,
+        member_id: Uuid,
+        other_id: &str,
+        retention_days: Option<i32>,
+    ) -> Result<DirectConversation, TextError> {
+        let mut transaction = self.0.begin().await?;
+        lock_active_member(&mut transaction, member_id).await?;
+        let unavailable = || TextError::Rejected("No active member has that ID.");
+        let other_id = Uuid::parse_str(other_id).map_err(|_| unavailable())?;
+        if other_id == member_id {
+            return Err(TextError::Rejected(
+                "You cannot start a direct-message conversation with yourself.",
+            ));
+        }
+        let Some((display_name, username, is_admin, thumbnail_hash, active)) =
+            sqlx::query_as::<_, (String, Option<String>, bool, Option<String>, bool)>(
+                "SELECT display_name, username, is_admin, thumbnail_hash, removed_at IS NULL
+                 FROM memberships WHERE id = $1 FOR SHARE",
+            )
+            .bind(other_id)
+            .fetch_optional(&mut *transaction)
+            .await?
+        else {
+            return Err(unavailable());
+        };
+        if !active {
+            return Err(unavailable());
+        }
+        let (low, high) = if member_id < other_id {
+            (member_id, other_id)
+        } else {
+            (other_id, member_id)
+        };
+        let conversation_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO direct_conversations (member_low, member_high)
+             VALUES ($1, $2)
+             ON CONFLICT (member_low, member_high)
+             DO UPDATE SET member_low = direct_conversations.member_low
+             RETURNING id",
+        )
+        .bind(low)
+        .bind(high)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let last_message =
+            last_direct_message(&mut transaction, conversation_id, retention_days).await?;
+        transaction.commit().await?;
+        let avatar = thumbnail_hash
+            .as_deref()
+            .map(|hash| avatar_url(other_id, hash));
+        Ok(DirectConversation {
+            id: conversation_id.to_string(),
+            member: membership(other_id, display_name, username, is_admin, avatar),
+            available: true,
+            last_message,
+        })
+    }
+
+    pub(crate) async fn direct_conversations(
+        &self,
+        member_id: Uuid,
+        retention_days: Option<i32>,
+    ) -> Result<Vec<DirectConversation>, TextError> {
+        let mut transaction = self.0.begin().await?;
+        lock_active_member(&mut transaction, member_id).await?;
+        let rows = sqlx::query_as::<_, ConversationRow>(
+            "SELECT c.id AS conversation_id,
+                    m.id AS other_id,
+                    m.display_name AS other_display_name,
+                    m.username AS other_username,
+                    m.is_admin AS other_is_admin,
+                    m.thumbnail_hash AS other_thumbnail_hash,
+                    m.removed_at IS NULL AS other_active,
+                    lm.id AS message_id,
+                    lm.author_id,
+                    lm.author_name,
+                    lm.body,
+                    lm.sent_at_unix_ms,
+                    lm.expires_in_ms
+             FROM direct_conversations c
+             JOIN memberships m
+               ON m.id = CASE WHEN c.member_low = $1 THEN c.member_high ELSE c.member_low END
+             LEFT JOIN LATERAL (
+                 SELECT dm.id, dm.author_id, dm.author_name, dm.body,
+                        floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
+                        (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms
+                 FROM direct_messages dm
+                 WHERE dm.conversation_id = c.id
+                   AND dm.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
+                 ORDER BY dm.id DESC
+                 LIMIT 1
+             ) lm ON true
+             WHERE c.member_low = $1 OR c.member_high = $1
+             ORDER BY COALESCE(lm.id, 0) DESC, m.display_name_key, c.id",
+        )
+        .bind(member_id)
+        .bind(retention_days)
+        .fetch_all(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(rows
+            .into_iter()
+            .map(ConversationRow::into_conversation)
+            .collect())
+    }
+
+    pub(crate) async fn direct_history(
+        &self,
+        member_id: Uuid,
+        conversation_id: &str,
+        before: Option<i64>,
+        retention_days: Option<i32>,
+    ) -> Result<DirectHistoryPage, TextError> {
+        let mut transaction = self.0.begin().await?;
+        lock_active_member(&mut transaction, member_id).await?;
+        let parse = || TextError::Rejected("This direct-message conversation is unavailable.");
+        let conversation_id = Uuid::parse_str(conversation_id).map_err(|_| parse())?;
+        if before.is_some_and(|id| id <= 0) {
+            return Err(TextError::Rejected("The history cursor is invalid."));
+        }
+        if participant_other(&mut transaction, conversation_id, member_id)
+            .await?
+            .is_none()
+        {
+            return Err(parse());
+        }
+        let mut rows = sqlx::query_as::<_, DirectMessageRow>(
+            "SELECT id, conversation_id, author_id, author_name, body,
+                    floor(extract(epoch FROM created_at) * 1000)::bigint AS sent_at_unix_ms,
+                    (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms
+             FROM direct_messages
+             WHERE conversation_id = $1 AND ($2::bigint IS NULL OR id < $2)
+               AND created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
+                                         '-infinity'::timestamptz)
+             ORDER BY id DESC LIMIT $4",
+        )
+        .bind(conversation_id)
+        .bind(before)
+        .bind(retention_days)
+        .bind((PAGE_SIZE + 1) as i64)
+        .fetch_all(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        let has_more = rows.len() > PAGE_SIZE;
+        if has_more {
+            rows.pop();
+        }
+        Ok(DirectHistoryPage {
+            conversation_id,
+            messages: rows.into_iter().rev().map(DirectMessage::from).collect(),
+            has_more,
+        })
+    }
+
+    pub(crate) async fn send_direct(
+        &self,
+        member_id: Uuid,
+        conversation_id: &str,
+        send_id: &str,
+        body: String,
+        retention_days: Option<i32>,
+    ) -> Result<Option<DirectMessage>, TextError> {
+        let mut transaction = self.0.begin().await?;
+        if !is_active(&mut transaction, member_id).await? {
+            return Err(TextError::MembershipRemoved);
+        }
+        let send_id = parse_send_id(send_id)?;
+        if let Some(id) = sqlx::query_scalar::<_, i64>(
+            "SELECT message_id FROM direct_send_receipts
+             WHERE membership_id = $1 AND send_id = $2",
+        )
+        .bind(member_id)
+        .bind(send_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        {
+            let message = retained_direct_message(&mut transaction, id, retention_days).await?;
+            transaction.commit().await?;
+            return Ok(message);
+        }
+
+        validate_body(&body)?;
+        let parse = || TextError::Rejected("This direct-message conversation is unavailable.");
+        let conversation_id = Uuid::parse_str(conversation_id).map_err(|_| parse())?;
+        let Some(other_id) =
+            participant_other(&mut transaction, conversation_id, member_id).await?
+        else {
+            return Err(parse());
+        };
+        // Lock both memberships in UUID order so reciprocal sends cannot deadlock,
+        // and hold them until the send commits so removal cannot interleave.
+        let (first, second) = if member_id < other_id {
+            (member_id, other_id)
+        } else {
+            (other_id, member_id)
+        };
+        let mut author_name = None;
+        let mut other_active = false;
+        for id in [first, second] {
+            let row = sqlx::query_as::<_, (String, bool)>(
+                "SELECT display_name, removed_at IS NULL FROM memberships
+                 WHERE id = $1 FOR NO KEY UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if id == member_id {
+                let Some((display_name, true)) = row else {
+                    return Err(TextError::MembershipRemoved);
+                };
+                author_name = Some(display_name);
+            } else {
+                other_active = row.is_some_and(|(_, active)| active);
+            }
+        }
+        let Some(author_name) = author_name else {
+            return Err(TextError::MembershipRemoved);
+        };
+        if !other_active {
+            return Err(TextError::Rejected(
+                "This member is no longer available, so you can't send direct messages.",
+            ));
+        }
+
+        let (id, sent_at_unix_ms, expires_in_ms) =
+            sqlx::query_as::<_, (i64, i64, Option<i64>)>(
+                "INSERT INTO direct_messages (conversation_id, author_id, author_name, body)
+                 VALUES ($1, $2, $3, $4)
+                 RETURNING id,
+                           floor(extract(epoch FROM created_at) * 1000)::bigint,
+                           (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $5)))) * 1000)::bigint",
+            )
+            .bind(conversation_id)
+            .bind(member_id)
+            .bind(&author_name)
+            .bind(&body)
+            .bind(retention_days)
+            .fetch_one(&mut *transaction)
+            .await?;
+        sqlx::query(
+            "INSERT INTO direct_send_receipts (membership_id, send_id, message_id)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(member_id)
+        .bind(send_id)
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(Some(DirectMessage {
+            id,
+            conversation_id: conversation_id.to_string(),
+            author_id: member_id.to_string(),
+            author_name,
+            body,
+            sent_at_unix_ms: Some(sent_at_unix_ms),
+            expires_in_ms,
+        }))
+    }
+}
+
+async fn last_direct_message(
+    connection: &mut PgConnection,
+    conversation_id: Uuid,
+    retention_days: Option<i32>,
+) -> Result<Option<DirectMessage>, sqlx::Error> {
+    Ok(sqlx::query_as::<_, DirectMessageRow>(
+        "SELECT id, conversation_id, author_id, author_name, body,
+                floor(extract(epoch FROM created_at) * 1000)::bigint AS sent_at_unix_ms,
+                (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms
+         FROM direct_messages
+         WHERE conversation_id = $1
+           AND created_at > COALESCE(statement_timestamp() - make_interval(days => $2),
+                                     '-infinity'::timestamptz)
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(retention_days)
+    .fetch_optional(connection)
+    .await?
+    .map(DirectMessage::from))
+}
+
+async fn retained_direct_message(
+    connection: &mut PgConnection,
+    id: i64,
+    retention_days: Option<i32>,
+) -> Result<Option<DirectMessage>, sqlx::Error> {
+    Ok(sqlx::query_as::<_, DirectMessageRow>(
+        "SELECT id, conversation_id, author_id, author_name, body,
+                floor(extract(epoch FROM created_at) * 1000)::bigint AS sent_at_unix_ms,
+                (extract(epoch FROM (created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms
+         FROM direct_messages
+         WHERE id = $1
+           AND created_at > COALESCE(statement_timestamp() - make_interval(days => $2),
+                                     '-infinity'::timestamptz)",
+    )
+    .bind(id)
+    .bind(retention_days)
+    .fetch_optional(connection)
+    .await?
+    .map(DirectMessage::from))
+}
+
+/// The other participant's id, but only when `member_id` is a participant.
+/// `None` covers missing, invalid, and non-participant conversations with one
+/// indistinguishable outcome.
+async fn participant_other(
+    connection: &mut PgConnection,
+    conversation_id: Uuid,
+    member_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT m.id
+         FROM direct_conversations c
+         JOIN memberships m
+           ON m.id = CASE WHEN c.member_low = $2 THEN c.member_high ELSE c.member_low END
+         WHERE c.id = $1 AND (c.member_low = $2 OR c.member_high = $2)",
+    )
+    .bind(conversation_id)
+    .bind(member_id)
+    .fetch_optional(connection)
+    .await
+}
+
+#[derive(sqlx::FromRow)]
+struct DirectMessageRow {
+    id: i64,
+    conversation_id: Uuid,
+    author_id: Uuid,
+    author_name: String,
+    body: String,
+    sent_at_unix_ms: i64,
+    expires_in_ms: Option<i64>,
+}
+
+impl From<DirectMessageRow> for DirectMessage {
+    fn from(row: DirectMessageRow) -> Self {
+        Self {
+            id: row.id,
+            conversation_id: row.conversation_id.to_string(),
+            author_id: row.author_id.to_string(),
+            author_name: row.author_name,
+            body: row.body,
+            sent_at_unix_ms: Some(row.sent_at_unix_ms),
+            expires_in_ms: row.expires_in_ms,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ConversationRow {
+    conversation_id: Uuid,
+    other_id: Uuid,
+    other_display_name: String,
+    other_username: Option<String>,
+    other_is_admin: bool,
+    other_thumbnail_hash: Option<String>,
+    other_active: bool,
+    message_id: Option<i64>,
+    author_id: Option<Uuid>,
+    author_name: Option<String>,
+    body: Option<String>,
+    sent_at_unix_ms: Option<i64>,
+    expires_in_ms: Option<i64>,
+}
+
+impl ConversationRow {
+    fn into_conversation(self) -> DirectConversation {
+        let avatar = self
+            .other_thumbnail_hash
+            .as_deref()
+            .map(|hash| avatar_url(self.other_id, hash));
+        let last_message = self.message_id.map(|id| DirectMessage {
+            id,
+            conversation_id: self.conversation_id.to_string(),
+            author_id: self.author_id.map(|id| id.to_string()).unwrap_or_default(),
+            author_name: self.author_name.unwrap_or_default(),
+            body: self.body.unwrap_or_default(),
+            sent_at_unix_ms: self.sent_at_unix_ms,
+            expires_in_ms: self.expires_in_ms,
+        });
+        DirectConversation {
+            id: self.conversation_id.to_string(),
+            member: membership(
+                self.other_id,
+                self.other_display_name,
+                self.other_username,
+                self.other_is_admin,
+                avatar,
+            ),
+            available: self.other_active,
+            last_message,
+        }
+    }
+}

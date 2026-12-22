@@ -4,7 +4,7 @@ use voice_protocol::{Channel, TextMessage};
 
 use super::{ChannelRow, DatabaseError, Store};
 
-const PAGE_SIZE: usize = 50;
+pub(super) const PAGE_SIZE: usize = 50;
 const MAX_BODY_BYTES: usize = 4096;
 const MAX_RECONCILE_IDS: usize = 256;
 const TEXT_EVENTS: &str = "voice_text_events";
@@ -15,6 +15,7 @@ pub(crate) struct HistoryPage {
     pub(crate) has_more: bool,
 }
 
+#[derive(Debug)]
 pub(crate) enum TextError {
     MembershipRemoved,
     Rejected(&'static str),
@@ -147,22 +148,7 @@ impl Store {
         }
 
         let channel_id = parse_channel_id(channel_id)?;
-        if body.len() > MAX_BODY_BYTES {
-            return Err(TextError::Rejected(
-                "Messages must be at most 4096 UTF-8 bytes.",
-            ));
-        }
-        if body.trim().is_empty() {
-            return Err(TextError::Rejected("Enter a message."));
-        }
-        if body
-            .chars()
-            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-        {
-            return Err(TextError::Rejected(
-                "Messages cannot contain control characters other than line breaks and tabs.",
-            ));
-        }
+        validate_body(&body)?;
 
         // Serialize against archiving and assign IDs in commit order within each channel.
         let archived = sqlx::query_scalar::<_, bool>(
@@ -233,9 +219,13 @@ impl Store {
             .map(|id| parse_send_id(id))
             .collect::<Result<Vec<_>, _>>()?;
         let confirmed = sqlx::query_scalar::<_, i64>(
-            "SELECT requested.position
+            "SELECT DISTINCT requested.position
              FROM unnest($2::uuid[]) WITH ORDINALITY AS requested(send_id, position)
-             JOIN text_send_receipts AS receipt
+             JOIN (
+                 SELECT membership_id, send_id FROM text_send_receipts
+                 UNION ALL
+                 SELECT membership_id, send_id FROM direct_send_receipts
+             ) AS receipt
                ON receipt.membership_id = $1 AND receipt.send_id = requested.send_id
              ORDER BY requested.position",
         )
@@ -272,6 +262,13 @@ impl Store {
         .bind(retention_days)
         .execute(&self.0)
         .await?;
+        sqlx::query(
+            "DELETE FROM direct_messages
+             WHERE created_at <= statement_timestamp() - make_interval(days => $1)",
+        )
+        .bind(retention_days)
+        .execute(&self.0)
+        .await?;
         Ok(())
     }
 }
@@ -280,11 +277,34 @@ fn parse_channel_id(id: &str) -> Result<Uuid, TextError> {
     Uuid::parse_str(id).map_err(|_| TextError::Rejected("The text channel ID is invalid."))
 }
 
-fn parse_send_id(id: &str) -> Result<Uuid, TextError> {
+pub(super) fn parse_send_id(id: &str) -> Result<Uuid, TextError> {
     Uuid::parse_str(id).map_err(|_| TextError::Rejected("The send ID must be a UUID."))
 }
 
-async fn is_active(connection: &mut PgConnection, member_id: Uuid) -> Result<bool, sqlx::Error> {
+pub(super) fn validate_body(body: &str) -> Result<(), TextError> {
+    if body.len() > MAX_BODY_BYTES {
+        return Err(TextError::Rejected(
+            "Messages must be at most 4096 UTF-8 bytes.",
+        ));
+    }
+    if body.trim().is_empty() {
+        return Err(TextError::Rejected("Enter a message."));
+    }
+    if body
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(TextError::Rejected(
+            "Messages cannot contain control characters other than line breaks and tabs.",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn is_active(
+    connection: &mut PgConnection,
+    member_id: Uuid,
+) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM memberships WHERE id = $1 AND removed_at IS NULL)",
     )
@@ -293,7 +313,7 @@ async fn is_active(connection: &mut PgConnection, member_id: Uuid) -> Result<boo
     .await
 }
 
-async fn lock_active_member(
+pub(super) async fn lock_active_member(
     connection: &mut PgConnection,
     member_id: Uuid,
 ) -> Result<(), TextError> {

@@ -31,7 +31,7 @@ pub struct Home {
     pub theme: Option<ServerTheme>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Membership {
     pub id: String,
     pub display_name: String,
@@ -102,6 +102,28 @@ pub struct TextMessage {
     pub expires_in_ms: Option<i64>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DirectMessage {
+    pub id: i64,
+    pub conversation_id: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_unix_ms: Option<i64>,
+    pub expires_in_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DirectConversation {
+    pub id: String,
+    /// The other participant's display identity.
+    pub member: Membership,
+    /// False once the other participant has been removed.
+    pub available: bool,
+    pub last_message: Option<DirectMessage>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TextRequest {
@@ -117,6 +139,19 @@ pub enum TextRequest {
     },
     Reconcile {
         send_ids: Vec<String>,
+    },
+    DirectOpen {
+        member_id: String,
+    },
+    DirectList,
+    DirectRead {
+        conversation_id: String,
+        before: Option<i64>,
+    },
+    DirectSend {
+        conversation_id: String,
+        send_id: String,
+        body: String,
     },
 }
 
@@ -149,6 +184,22 @@ pub enum TextEvent {
     },
     VoicePresence {
         rooms: Vec<VoiceRoomPresence>,
+    },
+    DirectConversation {
+        conversation: DirectConversation,
+    },
+    DirectConversations {
+        conversations: Vec<DirectConversation>,
+    },
+    DirectHistory {
+        conversation_id: String,
+        before: Option<i64>,
+        messages: Vec<DirectMessage>,
+        has_more: bool,
+    },
+    DirectAccepted {
+        send_id: String,
+        message: Option<DirectMessage>,
     },
     MembershipRemoved,
 }

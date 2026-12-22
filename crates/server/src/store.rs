@@ -1,3 +1,4 @@
+mod dm;
 mod text;
 
 use std::fmt;
@@ -1052,7 +1053,7 @@ mod tests {
     use caseless::Caseless;
     use unicode_normalization::UnicodeNormalization;
 
-    use super::{HomeContents, SignupError, Store};
+    use super::{HomeContents, SignupError, Store, TextError};
     use crate::secret::{Digest, provided_digest};
 
     fn key(value: &str) -> String {
@@ -1813,5 +1814,357 @@ mod tests {
                 .await
                 .unwrap();
         assert!(stored.is_none());
+    }
+
+    async fn direct_member(store: &Store, tag: &str) -> uuid::Uuid {
+        let invite = unique_code();
+        store.create_invite(&digest(&invite), 24).await.unwrap();
+        let home = signup(
+            store,
+            &invite,
+            &unique_code(),
+            &unique_name(tag),
+            &unique_name(tag),
+        )
+        .await
+        .ok()
+        .expect("signup");
+        home.membership.id.parse().unwrap()
+    }
+
+    fn rejected_message<T>(result: Result<T, TextError>) -> &'static str {
+        match result {
+            Err(TextError::Rejected(message)) => message,
+            _ => panic!("expected rejection"),
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_conversations_are_unique_per_pair_and_reject_self() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let a = direct_member(&store, "dma").await;
+        let b = direct_member(&store, "dmb").await;
+        let c = direct_member(&store, "dmc").await;
+        let ab = store
+            .open_direct_conversation(a, &b.to_string(), None)
+            .await
+            .unwrap();
+        let ba = store
+            .open_direct_conversation(b, &a.to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(ab.id, ba.id, "opening either direction reuses the pair");
+        assert_eq!(ab.member.id, b.to_string());
+        assert_eq!(ba.member.id, a.to_string());
+        assert!(ab.available && ab.last_message.is_none());
+
+        let ac = store
+            .open_direct_conversation(a, &c.to_string(), None)
+            .await
+            .unwrap();
+        assert_ne!(ab.id, ac.id);
+        assert!(matches!(
+            store
+                .open_direct_conversation(a, &a.to_string(), None)
+                .await,
+            Err(TextError::Rejected(_))
+        ));
+        assert!(matches!(
+            store.open_direct_conversation(a, "not-a-uuid", None).await,
+            Err(TextError::Rejected(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn direct_messages_are_participant_only_and_scoped_in_lists() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let a = direct_member(&store, "dma").await;
+        let b = direct_member(&store, "dmb").await;
+        let c = direct_member(&store, "dmc").await;
+        let d = direct_member(&store, "dmd").await;
+        assert!(matches!(
+            store.set_admin_by_id(a, true).await.unwrap(),
+            super::AdminOutcome::Done
+        ));
+
+        let ab = store
+            .open_direct_conversation(a, &b.to_string(), None)
+            .await
+            .unwrap();
+        let send_id = uuid::Uuid::new_v4().to_string();
+        let first = store
+            .send_direct(a, &ab.id, &send_id, "hello".into(), None)
+            .await
+            .unwrap()
+            .expect("sent");
+        assert_eq!(first.body, "hello");
+        // Retrying the same send id is idempotent.
+        let retried = store
+            .send_direct(a, &ab.id, &send_id, "hello".into(), None)
+            .await
+            .unwrap()
+            .expect("retained");
+        assert_eq!(retried.id, first.id);
+
+        let reply = store
+            .send_direct(
+                b,
+                &ab.id,
+                &uuid::Uuid::new_v4().to_string(),
+                "reply".into(),
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("sent");
+        let page = store.direct_history(b, &ab.id, None, None).await.unwrap();
+        let bodies: Vec<_> = page.messages.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(bodies, ["hello", "reply"]);
+
+        let list_a = store.direct_conversations(a, None).await.unwrap();
+        assert_eq!(list_a.len(), 1);
+        assert_eq!(list_a[0].id, ab.id);
+        assert_eq!(list_a[0].member.id, b.to_string());
+        let preview = list_a[0].last_message.as_ref().expect("preview");
+        assert_eq!(preview.body, "reply");
+        assert!(preview.sent_at_unix_ms.is_some());
+        let list_b = store.direct_conversations(b, None).await.unwrap();
+        assert_eq!(list_b[0].member.id, a.to_string());
+        assert_eq!(
+            list_b[0].last_message.as_ref().map(|m| m.body.as_str()),
+            Some("reply")
+        );
+        assert!(
+            store
+                .direct_conversations(c, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .direct_conversations(d, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // B-C conversation: admin A is a third party and gets the same
+        // rejection as outsider D (and as a missing conversation id).
+        let bc = store
+            .open_direct_conversation(b, &c.to_string(), None)
+            .await
+            .unwrap();
+        let from_admin = rejected_message(store.direct_history(a, &bc.id, None, None).await);
+        let from_outsider = rejected_message(store.direct_history(d, &bc.id, None, None).await);
+        let from_missing = rejected_message(
+            store
+                .direct_history(d, &uuid::Uuid::new_v4().to_string(), None, None)
+                .await,
+        );
+        assert_eq!(from_admin, from_outsider);
+        assert_eq!(from_admin, from_missing);
+        let send_admin = rejected_message(
+            store
+                .send_direct(
+                    a,
+                    &bc.id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    "peek".into(),
+                    None,
+                )
+                .await,
+        );
+        let send_outsider = rejected_message(
+            store
+                .send_direct(
+                    d,
+                    &bc.id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    "peek".into(),
+                    None,
+                )
+                .await,
+        );
+        assert_eq!(send_admin, send_outsider);
+        assert!(
+            store
+                .direct_conversations(a, None)
+                .await
+                .unwrap()
+                .iter()
+                .all(|conversation| conversation.id != bc.id)
+        );
+        store
+            .send_direct(
+                c,
+                &bc.id,
+                &uuid::Uuid::new_v4().to_string(),
+                "private".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .direct_history(b, &bc.id, None, None)
+                .await
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+        assert_eq!(reply.author_id, b.to_string());
+
+        // Latest-page history is ordered oldest-to-newest with cursor paging.
+        for index in 0..52 {
+            store
+                .send_direct(
+                    a,
+                    &ab.id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    format!("page {index}"),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let latest = store.direct_history(b, &ab.id, None, None).await.unwrap();
+        assert_eq!(latest.messages.len(), 50);
+        assert!(latest.has_more);
+        assert_eq!(latest.messages.first().unwrap().body, "page 2");
+        assert_eq!(latest.messages.last().unwrap().body, "page 51");
+        let older = store
+            .direct_history(b, &ab.id, Some(latest.messages[0].id), None)
+            .await
+            .unwrap();
+        assert!(!older.has_more);
+        assert_eq!(
+            older
+                .messages
+                .iter()
+                .map(|m| m.body.as_str())
+                .collect::<Vec<_>>(),
+            ["hello", "reply", "page 0", "page 1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_members_lose_access_but_remaining_history_stays_readable() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let a = direct_member(&store, "dma").await;
+        let b = direct_member(&store, "dmb").await;
+        let ab = store
+            .open_direct_conversation(a, &b.to_string(), None)
+            .await
+            .unwrap();
+        store
+            .send_direct(
+                a,
+                &ab.id,
+                &uuid::Uuid::new_v4().to_string(),
+                "kept".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(store.remove_member(b).await.unwrap());
+
+        let list = store.direct_conversations(a, None).await.unwrap();
+        let conversation = list
+            .iter()
+            .find(|conversation| conversation.id == ab.id)
+            .expect("conversation remains listed");
+        assert!(!conversation.available);
+        assert_eq!(conversation.member.id, b.to_string());
+        assert_eq!(
+            conversation.last_message.as_ref().map(|m| m.body.as_str()),
+            Some("kept")
+        );
+        let history = store.direct_history(a, &ab.id, None, None).await.unwrap();
+        assert_eq!(history.messages.len(), 1);
+        assert_eq!(history.messages[0].body, "kept");
+        let message = rejected_message(
+            store
+                .send_direct(
+                    a,
+                    &ab.id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    "blocked".into(),
+                    None,
+                )
+                .await,
+        );
+        assert!(message.contains("no longer available"));
+        assert!(matches!(
+            store
+                .open_direct_conversation(a, &b.to_string(), None)
+                .await,
+            Err(TextError::Rejected(_))
+        ));
+
+        assert!(matches!(
+            store.direct_conversations(b, None).await,
+            Err(TextError::MembershipRemoved)
+        ));
+        assert!(matches!(
+            store.direct_history(b, &ab.id, None, None).await,
+            Err(TextError::MembershipRemoved)
+        ));
+        assert!(matches!(
+            store
+                .send_direct(
+                    b,
+                    &ab.id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    "gone".into(),
+                    None
+                )
+                .await,
+            Err(TextError::MembershipRemoved)
+        ));
+        assert!(matches!(
+            store
+                .open_direct_conversation(b, &a.to_string(), None)
+                .await,
+            Err(TextError::MembershipRemoved)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reciprocal_direct_sends_run_concurrently() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let a = direct_member(&store, "dma").await;
+        let b = direct_member(&store, "dmb").await;
+        let ab = store
+            .open_direct_conversation(a, &b.to_string(), None)
+            .await
+            .unwrap();
+        for index in 0..12 {
+            let send_a = uuid::Uuid::new_v4().to_string();
+            let send_b = uuid::Uuid::new_v4().to_string();
+            let (from_a, from_b) = tokio::join!(
+                store.send_direct(a, &ab.id, &send_a, format!("a{index}"), None),
+                store.send_direct(b, &ab.id, &send_b, format!("b{index}"), None)
+            );
+            assert!(from_a.is_ok() && from_b.is_ok());
+        }
+        assert_eq!(
+            store
+                .direct_history(a, &ab.id, None, None)
+                .await
+                .unwrap()
+                .messages
+                .len(),
+            24
+        );
     }
 }

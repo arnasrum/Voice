@@ -1477,6 +1477,10 @@ impl ShellState {
                         .collect(),
                 );
             }
+            TextEvent::DirectConversation { .. }
+            | TextEvent::DirectConversations { .. }
+            | TextEvent::DirectHistory { .. }
+            | TextEvent::DirectAccepted { .. } => {}
             TextEvent::MembershipRemoved => {}
         }
     }
