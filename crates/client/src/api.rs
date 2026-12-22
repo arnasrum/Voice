@@ -4,8 +4,9 @@ use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
 use voice_protocol::{
-    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, ErrorResponse, Home,
-    JoinRequest, Membership, ResetPasswordRequest, ServerTheme, SignInRequest, UpgradeRequest,
+    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, ChangeDisplayNameRequest,
+    ErrorResponse, Home, JoinRequest, Membership, ResetPasswordRequest, ServerTheme, SignInRequest,
+    UpgradeRequest,
 };
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
@@ -131,6 +132,7 @@ pub enum ApiError {
     ConnectionFailed,
     TimedOut,
     InvalidInput,
+    InvalidDisplayName,
     InvalidUsername,
     InvalidPassword,
     InviteUnusable,
@@ -159,6 +161,9 @@ impl ApiError {
             }
             Self::InviteUnusable => {
                 "This invite is invalid, expired, revoked, or already used. Ask the host for a new invite."
+            }
+            Self::InvalidDisplayName => {
+                "Enter a display name between 1 and 64 characters with no control characters."
             }
             Self::InvalidUsername => {
                 "Use a username of 3 to 32 characters: letters, numbers, dots, hyphens, or underscores."
@@ -343,6 +348,22 @@ impl Api {
         let response = self
             .0
             .post(origin.endpoint("/v1/account/upgrade"))
+            .bearer_auth(token)
+            .json(request)
+            .send()
+            .await;
+        Self::read(response, StatusCode::OK).await
+    }
+
+    pub async fn change_display_name(
+        &self,
+        origin: &Origin,
+        token: &str,
+        request: &ChangeDisplayNameRequest,
+    ) -> Result<Home, ApiError> {
+        let response = self
+            .0
+            .patch(origin.endpoint("/v1/account/display-name"))
             .bearer_auth(token)
             .json(request)
             .send()
@@ -557,12 +578,22 @@ impl Api {
             (StatusCode::OK, StatusCode::BAD_REQUEST) if message.contains("password") => {
                 ApiError::InvalidPassword
             }
+            (StatusCode::OK, StatusCode::BAD_REQUEST)
+                if message.contains("display name") || message.contains("Display name") =>
+            {
+                ApiError::InvalidDisplayName
+            }
             (StatusCode::OK, StatusCode::BAD_REQUEST) => ApiError::InvalidInput,
             (StatusCode::OK, StatusCode::CONFLICT) if message.contains("already has") => {
                 ApiError::AccountAlreadyUpgraded
             }
             (StatusCode::OK, StatusCode::CONFLICT) if message.contains("username") => {
                 ApiError::UsernameTaken
+            }
+            (StatusCode::OK, StatusCode::CONFLICT)
+                if message.contains("display name") || message.contains("Display name") =>
+            {
+                ApiError::NameTaken
             }
             (StatusCode::OK, StatusCode::FORBIDDEN) if message.contains("Administrator") => {
                 ApiError::AdminRequired

@@ -883,6 +883,10 @@ struct ShellState {
     upgrade_error: Option<String>,
     upgrade_username: Entity<TextInput>,
     upgrade_password: Entity<TextInput>,
+    display_name_input: Entity<TextInput>,
+    display_name_origin: Option<Origin>,
+    display_name_error: Option<String>,
+    focus_display_name: bool,
     admin_origin: Option<Origin>,
     admin_members: Vec<Membership>,
     admin_token: Option<String>,
@@ -961,6 +965,7 @@ impl ShellState {
         let join_password = input(cx, true, "");
         let upgrade_username = input(cx, false, "");
         let upgrade_password = input(cx, true, "");
+        let display_name_input = input(cx, false, "Display name");
         let theme_accent = input(cx, false, "#rrggbb");
         let theme_background = input(cx, false, "#rrggbb");
         let theme_surface = input(cx, false, "#rrggbb");
@@ -992,6 +997,14 @@ impl ShellState {
             })
             .detach();
         }
+        cx.subscribe(&display_name_input, |this, _input, _event: &Submit, cx| {
+            this.submit_display_name(cx);
+        })
+        .detach();
+        cx.observe(&display_name_input, |_this, _input, cx| {
+            cx.notify();
+        })
+        .detach();
         let mut state = Self {
             servers: Vec::new(),
             selected: None,
@@ -1017,6 +1030,10 @@ impl ShellState {
             upgrade_error: None,
             upgrade_username,
             upgrade_password,
+            display_name_input,
+            display_name_origin: None,
+            display_name_error: None,
+            focus_display_name: false,
             admin_origin: None,
             admin_members: Vec::new(),
             admin_token: None,
@@ -2474,6 +2491,22 @@ impl ShellState {
             .update(cx, |input, cx| input.clear(cx));
     }
 
+    fn submit_display_name(&mut self, cx: &mut Context<Self>) {
+        let Some(origin) = self.display_name_origin.clone() else {
+            return;
+        };
+        let raw = self.display_name_input.read(cx).value().to_owned();
+        if let Err(message) = validate_display_name(&raw) {
+            self.display_name_error = Some(message.to_owned());
+            self.focus_display_name = true;
+            cx.notify();
+            return;
+        }
+        self.display_name_error = None;
+        let _ = self.commands.send(Command::ChangeDisplayName(origin, raw));
+        cx.notify();
+    }
+
     fn account_ensure(&mut self, cx: &mut Context<Self>) {
         let selected = self
             .selected
@@ -2482,12 +2515,13 @@ impl ShellState {
                 server.membership.as_ref().map(|membership| {
                     (
                         server.origin.clone(),
+                        membership.display_name.clone(),
                         membership.username.clone(),
                         membership.is_admin,
                     )
                 })
             });
-        let Some((origin, username, is_admin)) = selected else {
+        let Some((origin, display_name, username, is_admin)) = selected else {
             if self.admin_origin.is_some()
                 || !self.admin_members.is_empty()
                 || self.admin_token.is_some()
@@ -2498,8 +2532,17 @@ impl ShellState {
                 self.admin_token = None;
                 self.admin_error = None;
             }
+            self.display_name_origin = None;
+            self.display_name_error = None;
             return;
         };
+        if self.display_name_origin.as_ref() != Some(&origin) {
+            self.display_name_origin = Some(origin.clone());
+            self.display_name_error = None;
+            self.display_name_input.update(cx, |input, cx| {
+                input.set_content(display_name, "Display name".into(), cx)
+            });
+        }
         if self.account_checked_origin.as_ref() != Some(&origin) {
             self.account_checked_origin = Some(origin.clone());
             let _ = self.commands.send(Command::FetchHome(origin.clone()));
@@ -2548,6 +2591,7 @@ impl ShellState {
             &self.join_password,
             &self.upgrade_username,
             &self.upgrade_password,
+            &self.display_name_input,
             &self.theme_accent,
             &self.theme_background,
             &self.theme_surface,
@@ -3136,6 +3180,54 @@ impl ShellState {
                     ))
                     .child(avatar_buttons),
             );
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("Display name"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.display_name_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("display-name-save")
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(col(palette.outline()))
+                                    .rounded_md()
+                                    .px_3()
+                                    .py_2()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.submit_display_name(cx);
+                                    }))
+                                    .child("Save"),
+                            ),
+                    ),
+            );
+            if let Some(error) = &self.display_name_error {
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(col((219, 105, 105)))
+                        .child(error.clone()),
+                );
+            }
             match username {
                 Some(username) => {
                     panel = panel.child(
@@ -3987,6 +4079,30 @@ impl ShellState {
                     };
                 }
             }
+            Reply::DisplayNameChanged { origin, server } => {
+                let new_name = server.home.membership.display_name.clone();
+                let member_id = server.home.membership.id.clone();
+                let index = self.upsert_home(origin.clone(), server, cx);
+                rename_member_in_server(&mut self.servers[index], &member_id, &new_name);
+                if self.display_name_origin.as_ref() == Some(&origin) {
+                    self.display_name_input.update(cx, |input, cx| {
+                        input.set_content(new_name, "Display name".into(), cx)
+                    });
+                    self.display_name_error = None;
+                }
+            }
+            Reply::DisplayNameChangeFailed { origin, error } => {
+                if matches!(
+                    error,
+                    ApiError::MembershipUnknown | ApiError::MembershipLost
+                ) {
+                    let _ = self.commands.send(Command::FetchHome(origin.clone()));
+                }
+                if self.display_name_origin.as_ref() == Some(&origin) {
+                    self.display_name_error = Some(error.message().to_owned());
+                    self.focus_display_name = true;
+                }
+            }
             Reply::HomeLoaded {
                 origin,
                 result: Ok(server),
@@ -4450,6 +4566,52 @@ fn participant_row(
         .into_any_element()
 }
 
+fn validate_display_name(value: &str) -> Result<(), &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 {
+        return Err("Enter a display name between 1 and 64 characters.");
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Display names cannot contain control characters.");
+    }
+    Ok(())
+}
+
+/// Update this server's cached message/roster data after a member's
+/// display name changes (home refresh replaces membership and members).
+fn rename_member_in_server(server: &mut ShellServer, member_id: &str, new_name: &str) {
+    if let Some(conversation) = &mut server.chat.conversation {
+        for visible in conversation.messages.values_mut() {
+            if visible.message.author_id == member_id {
+                visible.message.author_name = new_name.to_owned();
+            }
+        }
+    }
+    if let Some(chat) = &mut server.chat.direct.open {
+        for visible in chat.messages.values_mut() {
+            if visible.message.author_id == member_id {
+                visible.message.author_name = new_name.to_owned();
+            }
+        }
+    }
+    for conversation in &mut server.chat.direct.conversations {
+        if let Some(message) = &mut conversation.last_message
+            && message.author_id == member_id
+        {
+            message.author_name = new_name.to_owned();
+        }
+    }
+    if let Some(rooms) = &mut server.chat.voice_presence {
+        for participants in rooms.values_mut() {
+            for participant in participants {
+                if participant.member_id == member_id {
+                    participant.display_name = new_name.to_owned();
+                }
+            }
+        }
+    }
+}
+
 impl Render for ShellState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.focus_composer {
@@ -4486,6 +4648,10 @@ impl Render for ShellState {
                 UpgradeField::Password => &self.upgrade_password,
             };
             window.focus(&entity.read(cx).focus_handle(cx), cx);
+        }
+        if self.focus_display_name {
+            self.focus_display_name = false;
+            window.focus(&self.display_name_input.read(cx).focus_handle(cx), cx);
         }
         self.ensure_thumbnails();
         let palette = self.palette();
@@ -8575,5 +8741,217 @@ mod dm_tests {
             requests.len() >= 2,
             "expected DirectList for both servers, got {requests:?}"
         );
+    }
+
+    #[test]
+    fn display_name_rules_match_server_messages() {
+        assert!(validate_display_name("Aria").is_ok());
+        assert!(validate_display_name("  Aria  ").is_ok());
+        assert!(validate_display_name(&"x".repeat(64)).is_ok());
+        assert_eq!(
+            validate_display_name("   ").unwrap_err(),
+            "Enter a display name between 1 and 64 characters."
+        );
+        assert_eq!(
+            validate_display_name(&"x".repeat(65)).unwrap_err(),
+            "Enter a display name between 1 and 64 characters."
+        );
+        assert_eq!(
+            validate_display_name("bad\u{7}name").unwrap_err(),
+            "Display names cannot contain control characters."
+        );
+    }
+
+    #[test]
+    fn renaming_rewrites_cached_authors_only_for_that_member() {
+        let origin = Origin::parse("https://voice.example").unwrap();
+        let mut shell = server(&Options {
+            origin: origin.clone(),
+        });
+        let text = |id: i64, author: &str, name: &str| {
+            VisibleMessage::from(TextMessage {
+                id,
+                channel_id: "general".into(),
+                author_id: author.into(),
+                author_name: name.into(),
+                body: "hi".into(),
+                sent_at_unix_ms: Some(1_700_000_000_000),
+                expires_in_ms: None,
+            })
+        };
+        shell.chat.conversation = Some(Conversation {
+            channel_id: "general".into(),
+            messages: BTreeMap::from([(1, text(1, "me", "Me")), (2, text(2, "bob", "Bob"))]),
+            oldest: Some(1),
+            has_more: false,
+            awaiting: None,
+            loaded: true,
+            timeline: 1,
+        });
+        let mut direct_chat = DirectChat::new("c-bob".into());
+        direct_chat.messages.insert(
+            1,
+            DirectVisible::from(message(1, "c-bob", "me", "Me", "dm", 1_700_000_000_000)),
+        );
+        direct_chat.messages.insert(
+            2,
+            DirectVisible::from(message(
+                2,
+                "c-bob",
+                "bob",
+                "Bob",
+                "reply",
+                1_700_000_001_000,
+            )),
+        );
+        shell.chat.direct.open = Some(direct_chat);
+        shell.chat.direct.conversations = vec![conversation(
+            "c-bob",
+            member("bob", "Bob"),
+            true,
+            Some(message(2, "c-bob", "me", "Me", "last", 1_700_000_002_000)),
+        )];
+        shell.chat.voice_presence = Some(HashMap::from([(
+            "voice".to_owned(),
+            vec![
+                VoiceParticipant {
+                    member_id: "me".into(),
+                    display_name: "Me".into(),
+                    muted: false,
+                    speaking: false,
+                },
+                VoiceParticipant {
+                    member_id: "bob".into(),
+                    display_name: "Bob".into(),
+                    muted: false,
+                    speaking: false,
+                },
+            ],
+        )]));
+
+        rename_member_in_server(&mut shell, "me", "New Me");
+
+        let conversation = shell.chat.conversation.as_ref().unwrap();
+        assert_eq!(conversation.messages[&1].message.author_name, "New Me");
+        assert_eq!(conversation.messages[&2].message.author_name, "Bob");
+        let open = shell.chat.direct.open.as_ref().unwrap();
+        assert_eq!(open.messages[&1].message.author_name, "New Me");
+        assert_eq!(open.messages[&2].message.author_name, "Bob");
+        let last = shell.chat.direct.conversations[0]
+            .last_message
+            .as_ref()
+            .unwrap();
+        assert_eq!(last.author_name, "New Me");
+        let participants = shell
+            .chat
+            .voice_presence
+            .as_ref()
+            .unwrap()
+            .get("voice")
+            .unwrap();
+        assert_eq!(participants[0].display_name, "New Me");
+        assert_eq!(participants[1].display_name, "Bob");
+    }
+
+    #[gpui::test]
+    fn display_name_reply_updates_state_and_errors_keep_input(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
+        state.update(cx, |state, cx| {
+            state.display_name_origin = Some(origin.clone());
+            state.display_name_input.update(cx, |input, cx| {
+                input.set_content("My New Name".into(), "Display name".into(), cx)
+            });
+            state.submit_display_name(cx);
+            assert_eq!(state.display_name_error, None);
+        });
+        match receiver.try_recv() {
+            Ok(Command::ChangeDisplayName(command_origin, name)) => {
+                assert!(command_origin == origin);
+                assert_eq!(name, "My New Name");
+            }
+            _ => panic!("expected change display name command"),
+        }
+
+        // A conflict arrives: error is inline and the entered text stays.
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::DisplayNameChangeFailed {
+                    origin: origin.clone(),
+                    error: ApiError::NameTaken,
+                },
+                cx,
+            );
+            assert_eq!(
+                state.display_name_error.as_deref(),
+                Some(ApiError::NameTaken.message())
+            );
+            assert_eq!(state.display_name_input.read(cx).value(), "My New Name");
+        });
+
+        // Invalid local input never sends a command.
+        state.update(cx, |state, cx| {
+            state.display_name_input.update(cx, |input, cx| {
+                input.set_content("  ".into(), "Display name".into(), cx)
+            });
+            state.submit_display_name(cx);
+            assert_eq!(
+                state.display_name_error.as_deref(),
+                Some("Enter a display name between 1 and 64 characters.")
+            );
+        });
+        assert!(receiver.try_recv().is_err());
+
+        // Success updates membership, roster, cached authors, and the field.
+        let updated = member("me", "My New Name");
+        state.update(cx, |state, cx| {
+            state.display_name_input.update(cx, |input, cx| {
+                input.set_content("My New Name".into(), "Display name".into(), cx)
+            });
+            let shell = &mut state.servers[0];
+            shell.chat.voice_presence = Some(HashMap::from([(
+                "voice".to_owned(),
+                vec![VoiceParticipant {
+                    member_id: "me".into(),
+                    display_name: "Me".into(),
+                    muted: false,
+                    speaking: false,
+                }],
+            )]));
+            let home = Home {
+                server_name: "Server".into(),
+                membership: updated.clone(),
+                members: vec![updated.clone(), member("bob", "Bob")],
+                channels: Vec::new(),
+                server_icon: None,
+                theme: None,
+            };
+            state.apply(
+                Reply::DisplayNameChanged {
+                    origin: origin.clone(),
+                    server: ReadyServer {
+                        home,
+                        generation: 7,
+                    },
+                },
+                cx,
+            );
+            assert_eq!(state.display_name_error, None);
+            assert_eq!(state.display_name_input.read(cx).value(), "My New Name");
+            assert_eq!(
+                state.servers[0].membership.as_ref().unwrap().display_name,
+                "My New Name"
+            );
+            assert_eq!(state.servers[0].members[0].display_name, "My New Name");
+            let participant = &state.servers[0]
+                .chat
+                .voice_presence
+                .as_ref()
+                .unwrap()
+                .get("voice")
+                .unwrap()[0];
+            assert_eq!(participant.display_name, "My New Name");
+        });
     }
 }

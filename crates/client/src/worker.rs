@@ -22,8 +22,8 @@ use tokio::{
 };
 use uuid::Uuid;
 use voice_protocol::{
-    AdminGrantRequest, AdminResetTokenRequest, Home, JoinRequest, Membership, ResetPasswordRequest,
-    ServerTheme, SignInRequest, UpgradeRequest,
+    AdminGrantRequest, AdminResetTokenRequest, ChangeDisplayNameRequest, Home, JoinRequest,
+    Membership, ResetPasswordRequest, ServerTheme, SignInRequest, UpgradeRequest,
 };
 
 use crate::{
@@ -87,6 +87,7 @@ pub enum Command {
     ResetPassword(Origin, ResetPasswordRequest),
     Admin(Origin, AdminAction),
     UpgradeAccount(Origin, UpgradeRequest),
+    ChangeDisplayName(Origin, String),
     FetchHome(Origin),
     Appearance(Origin, AppearanceAction),
     SetRememberMe(bool),
@@ -139,6 +140,14 @@ pub enum Reply {
         origin: Origin,
         username: String,
         password: String,
+        error: ApiError,
+    },
+    DisplayNameChanged {
+        origin: Origin,
+        server: ReadyServer,
+    },
+    DisplayNameChangeFailed {
+        origin: Origin,
         error: ApiError,
     },
     HomeLoaded {
@@ -347,6 +356,9 @@ impl Worker {
                                     NetworkReply::Upgrade { origin, username, password, result } => {
                                         state.upgrade_result(origin, username, password, result);
                                     }
+                                    NetworkReply::ChangeDisplayName { origin, result } => {
+                                        state.display_name_result(origin, result);
+                                    }
                                     NetworkReply::PasswordReset { origin, username, reset_token, password, result } => {
                                         state.join = None;
                                         state.reset_result(origin, username, reset_token, password, result);
@@ -436,6 +448,10 @@ enum NetworkReply {
         password: String,
         result: Result<Home, ApiError>,
     },
+    ChangeDisplayName {
+        origin: Origin,
+        result: Result<Home, ApiError>,
+    },
     PasswordReset {
         origin: Origin,
         username: String,
@@ -504,6 +520,9 @@ impl State {
             Command::ResetPassword(origin, request) => self.reset_password(origin, request),
             Command::Admin(origin, action) => self.admin(origin, action),
             Command::UpgradeAccount(origin, request) => self.upgrade_account(origin, request),
+            Command::ChangeDisplayName(origin, display_name) => {
+                self.change_display_name(origin, display_name)
+            }
             Command::FetchHome(origin) => self.fetch_home(origin),
             Command::Appearance(origin, action) => self.appearance(origin, action),
             Command::SetRememberMe(remember) => self.set_remember_me(remember),
@@ -1041,6 +1060,50 @@ impl State {
                 password,
                 error,
             }),
+        }
+    }
+
+    fn change_display_name(&mut self, origin: Origin, display_name: String) {
+        let Some(saved) = self.membership(&origin).cloned() else {
+            return self.reply(Reply::DisplayNameChangeFailed {
+                origin,
+                error: ApiError::MembershipUnknown,
+            });
+        };
+        let api = match self.api() {
+            Ok(api) => api,
+            Err(error) => {
+                return self.reply(Reply::DisplayNameChangeFailed { origin, error });
+            }
+        };
+        let Some(token) = saved.token.clone() else {
+            return self.reply(Reply::DisplayNameChangeFailed {
+                origin,
+                error: ApiError::MembershipUnknown,
+            });
+        };
+        self.network.spawn(async move {
+            let result = api
+                .change_display_name(
+                    &saved.origin,
+                    &token,
+                    &ChangeDisplayNameRequest { display_name },
+                )
+                .await;
+            NetworkReply::ChangeDisplayName {
+                origin: saved.origin,
+                result,
+            }
+        });
+    }
+
+    fn display_name_result(&mut self, origin: Origin, result: Result<Home, ApiError>) {
+        match result {
+            Ok(home) => {
+                let server = self.admitted(&origin, home);
+                self.reply(Reply::DisplayNameChanged { origin, server });
+            }
+            Err(error) => self.reply(Reply::DisplayNameChangeFailed { origin, error }),
         }
     }
 
