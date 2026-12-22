@@ -5,7 +5,7 @@ use std::fmt;
 use anyhow::Context;
 use sqlx::{PgConnection, PgPool, migrate::MigrateError};
 use uuid::Uuid;
-use voice_protocol::{Channel, ChannelKind, Membership};
+use voice_protocol::{Channel, ChannelKind, Membership, ServerTheme};
 
 use crate::secret::Digest;
 
@@ -15,7 +15,10 @@ pub(crate) struct Store(PgPool);
 
 pub(crate) struct HomeContents {
     pub(crate) membership: Membership,
+    pub(crate) members: Vec<Membership>,
     pub(crate) channels: Vec<Channel>,
+    pub(crate) server_icon: Option<String>,
+    pub(crate) theme: Option<ServerTheme>,
 }
 
 pub(crate) enum MembershipAccess<T> {
@@ -268,10 +271,18 @@ impl Store {
             return Ok(ResetOutcome::Invalid);
         }
         let channels = channels(&mut transaction).await?;
+        let (members, server_icon, theme) = appearance(&mut transaction).await?;
         transaction.commit().await?;
+        let avatar = members
+            .iter()
+            .find(|member| member.id == membership_id.to_string())
+            .and_then(|member| member.avatar.clone());
         Ok(ResetOutcome::Reset(HomeContents {
-            membership: membership(membership_id, display_name, username, is_admin),
+            membership: membership(membership_id, display_name, username, is_admin, avatar),
+            members,
             channels,
+            server_icon,
+            theme,
         }))
     }
 
@@ -361,22 +372,121 @@ impl Store {
     }
 
     pub(crate) async fn list_members(&self) -> Result<Vec<Membership>, DatabaseError> {
-        Ok(sqlx::query_as::<_, (Uuid, String, Option<String>, bool)>(
-            "SELECT id, display_name, username, is_admin FROM memberships
+        Ok(
+            sqlx::query_as::<_, (Uuid, String, Option<String>, bool, Option<String>)>(
+                "SELECT id, display_name, username, is_admin, thumbnail_hash FROM memberships
              WHERE removed_at IS NULL ORDER BY display_name_key",
+            )
+            .fetch_all(&self.0)
+            .await?
+            .into_iter()
+            .map(|(id, display_name, username, is_admin, hash)| {
+                let avatar = hash.as_deref().map(|hash| avatar_url(id, hash));
+                membership(id, display_name, username, is_admin, avatar)
+            })
+            .collect(),
         )
-        .fetch_all(&self.0)
-        .await?
-        .into_iter()
-        .map(|(id, display_name, username, is_admin)| {
-            membership(id, display_name, username, is_admin)
-        })
-        .collect())
+    }
+
+    pub(crate) async fn set_avatar(
+        &self,
+        membership_id: Uuid,
+        png: &[u8],
+        hash: &str,
+    ) -> Result<bool, DatabaseError> {
+        let result = sqlx::query(
+            "UPDATE memberships SET thumbnail = $2, thumbnail_hash = $3
+             WHERE id = $1 AND removed_at IS NULL",
+        )
+        .bind(membership_id)
+        .bind(png)
+        .bind(hash)
+        .execute(&self.0)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    pub(crate) async fn clear_avatar(&self, membership_id: Uuid) -> Result<bool, DatabaseError> {
+        let result = sqlx::query(
+            "UPDATE memberships SET thumbnail = NULL, thumbnail_hash = NULL
+             WHERE id = $1 AND removed_at IS NULL",
+        )
+        .bind(membership_id)
+        .execute(&self.0)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    pub(crate) async fn member_avatar(
+        &self,
+        membership_id: Uuid,
+    ) -> Result<Option<(Vec<u8>, String)>, DatabaseError> {
+        Ok(sqlx::query_as::<_, (Vec<u8>, String)>(
+            "SELECT thumbnail, thumbnail_hash FROM memberships
+             WHERE id = $1 AND removed_at IS NULL AND thumbnail IS NOT NULL",
+        )
+        .bind(membership_id)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    pub(crate) async fn set_server_icon(
+        &self,
+        png: &[u8],
+        hash: &str,
+    ) -> Result<(), DatabaseError> {
+        sqlx::query("UPDATE server_appearance SET icon = $1, icon_hash = $2 WHERE id = true")
+            .bind(png)
+            .bind(hash)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_server_icon(&self) -> Result<(), DatabaseError> {
+        sqlx::query("UPDATE server_appearance SET icon = NULL, icon_hash = NULL WHERE id = true")
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn server_icon(&self) -> Result<Option<(Vec<u8>, String)>, DatabaseError> {
+        Ok(sqlx::query_as::<_, (Vec<u8>, String)>(
+            "SELECT icon, icon_hash FROM server_appearance
+             WHERE id = true AND icon IS NOT NULL",
+        )
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    pub(crate) async fn set_theme(&self, theme: &ServerTheme) -> Result<(), DatabaseError> {
+        sqlx::query(
+            "UPDATE server_appearance SET theme_accent = $1, theme_background = $2,
+             theme_surface = $3, theme_text = $4 WHERE id = true",
+        )
+        .bind(&theme.accent)
+        .bind(&theme.background)
+        .bind(&theme.surface)
+        .bind(&theme.text)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_theme(&self) -> Result<(), DatabaseError> {
+        sqlx::query(
+            "UPDATE server_appearance SET theme_accent = NULL, theme_background = NULL,
+             theme_surface = NULL, theme_text = NULL WHERE id = true",
+        )
+        .execute(&self.0)
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn remove_member(&self, id: Uuid) -> Result<bool, DatabaseError> {
         let result = sqlx::query(
-            "UPDATE memberships SET removed_at = statement_timestamp()
+            "UPDATE memberships SET removed_at = statement_timestamp(),
+             thumbnail = NULL, thumbnail_hash = NULL
              WHERE id = $1 AND removed_at IS NULL",
         )
         .bind(id)
@@ -494,10 +604,14 @@ impl Store {
         if result.rows_affected() == 0 {
             return Err(SignupError::InviteUnusable);
         }
+        let (members, server_icon, theme) = appearance(&mut transaction).await?;
         transaction.commit().await?;
         Ok(HomeContents {
-            membership: membership(id, display_name, Some(username), false),
+            membership: membership(id, display_name, Some(username), false, None),
+            members,
             channels,
+            server_icon,
+            theme,
         })
     }
 
@@ -509,10 +623,15 @@ impl Store {
         match member_for_digest(&mut connection, digest).await? {
             MembershipAccess::Unknown => Ok(MembershipAccess::Unknown),
             MembershipAccess::Removed => Ok(MembershipAccess::Removed),
-            MembershipAccess::Active((id, display_name, username, is_admin)) => {
+            MembershipAccess::Active((id, display_name, username, is_admin, thumbnail_hash)) => {
+                let (members, server_icon, theme) = appearance(&mut connection).await?;
+                let avatar = thumbnail_hash.as_deref().map(|hash| avatar_url(id, hash));
                 Ok(MembershipAccess::Active(HomeContents {
-                    membership: membership(id, display_name, username, is_admin),
+                    membership: membership(id, display_name, username, is_admin, avatar),
+                    members,
                     channels: channels(&mut connection).await?,
+                    server_icon,
+                    theme,
                 }))
             }
         }
@@ -524,7 +643,7 @@ impl Store {
     ) -> Result<MembershipAccess<Uuid>, DatabaseError> {
         let mut connection = self.0.acquire().await?;
         Ok(match member_for_digest(&mut connection, digest).await? {
-            MembershipAccess::Active((id, _, _, _)) => MembershipAccess::Active(id),
+            MembershipAccess::Active((id, _, _, _, _)) => MembershipAccess::Active(id),
             MembershipAccess::Unknown => MembershipAccess::Unknown,
             MembershipAccess::Removed => MembershipAccess::Removed,
         })
@@ -536,7 +655,7 @@ impl Store {
     ) -> Result<MembershipAccess<(Uuid, String)>, DatabaseError> {
         let mut connection = self.0.acquire().await?;
         Ok(match member_for_digest(&mut connection, digest).await? {
-            MembershipAccess::Active((id, display_name, _, _)) => {
+            MembershipAccess::Active((id, display_name, _, _, _)) => {
                 MembershipAccess::Active((id, display_name))
             }
             MembershipAccess::Unknown => MembershipAccess::Unknown,
@@ -610,6 +729,7 @@ impl Store {
             display_name,
             Some(username),
             false,
+            None,
         )))
     }
 
@@ -730,13 +850,15 @@ impl Store {
 async fn member_for_digest(
     connection: &mut PgConnection,
     digest: &Digest,
-) -> Result<MembershipAccess<(Uuid, String, Option<String>, bool)>, sqlx::Error> {
-    let member = sqlx::query_as::<_, (Uuid, String, Option<String>, bool, bool)>(
-        "SELECT id, display_name, username, is_admin, removed FROM (
-             SELECT id, display_name, username, is_admin, removed_at IS NOT NULL AS removed
+) -> Result<MembershipAccess<(Uuid, String, Option<String>, bool, Option<String>)>, sqlx::Error> {
+    let member = sqlx::query_as::<_, (Uuid, String, Option<String>, bool, Option<String>, bool)>(
+        "SELECT id, display_name, username, is_admin, thumbnail_hash, removed FROM (
+             SELECT id, display_name, username, is_admin, thumbnail_hash,
+                    removed_at IS NOT NULL AS removed
              FROM memberships WHERE token_digest = $1
              UNION ALL
-             SELECT m.id, m.display_name, m.username, m.is_admin, m.removed_at IS NOT NULL
+             SELECT m.id, m.display_name, m.username, m.is_admin, m.thumbnail_hash,
+                    m.removed_at IS NOT NULL
              FROM sessions s JOIN memberships m ON m.id = s.membership_id
              WHERE s.token_digest = $1
          ) matched ORDER BY removed LIMIT 1",
@@ -746,9 +868,9 @@ async fn member_for_digest(
     .await?;
     Ok(match member {
         None => MembershipAccess::Unknown,
-        Some((_, _, _, _, true)) => MembershipAccess::Removed,
-        Some((id, display_name, username, is_admin, false)) => {
-            MembershipAccess::Active((id, display_name, username, is_admin))
+        Some((_, _, _, _, _, true)) => MembershipAccess::Removed,
+        Some((id, display_name, username, is_admin, thumbnail_hash, false)) => {
+            MembershipAccess::Active((id, display_name, username, is_admin, thumbnail_hash))
         }
     })
 }
@@ -758,13 +880,70 @@ fn membership(
     display_name: String,
     username: Option<String>,
     is_admin: bool,
+    avatar: Option<String>,
 ) -> Membership {
     Membership {
         id: id.to_string(),
         display_name,
         username,
         is_admin,
+        avatar,
     }
+}
+
+fn avatar_url(id: Uuid, hash: &str) -> String {
+    format!(
+        "/v1/members/{id}/avatar?v={}",
+        hash.get(..16).unwrap_or(hash)
+    )
+}
+
+fn icon_url(hash: &str) -> String {
+    format!("/v1/server-icon?v={}", hash.get(..16).unwrap_or(hash))
+}
+
+/// All active members (with avatar URLs) plus the server icon URL and theme.
+async fn appearance(
+    connection: &mut PgConnection,
+) -> Result<(Vec<Membership>, Option<String>, Option<ServerTheme>), sqlx::Error> {
+    let members = sqlx::query_as::<_, (Uuid, String, Option<String>, bool, Option<String>)>(
+        "SELECT id, display_name, username, is_admin, thumbnail_hash FROM memberships
+         WHERE removed_at IS NULL ORDER BY display_name_key",
+    )
+    .fetch_all(&mut *connection)
+    .await?
+    .into_iter()
+    .map(|(id, display_name, username, is_admin, hash)| {
+        let avatar = hash.as_deref().map(|hash| avatar_url(id, hash));
+        membership(id, display_name, username, is_admin, avatar)
+    })
+    .collect();
+    let row = sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT icon_hash, theme_accent, theme_background, theme_surface, theme_text
+         FROM server_appearance WHERE id = true",
+    )
+    .fetch_optional(&mut *connection)
+    .await?;
+    let (icon_hash, accent, background, surface, text) = row.unwrap_or_default();
+    let theme = match (accent, background, surface, text) {
+        (Some(accent), Some(background), Some(surface), Some(text)) => Some(ServerTheme {
+            accent,
+            background,
+            surface,
+            text,
+        }),
+        _ => None,
+    };
+    Ok((members, icon_hash.as_deref().map(icon_url), theme))
 }
 
 pub(crate) enum AdminOutcome {
@@ -1525,5 +1704,114 @@ mod tests {
             super::AdminOutcome::NotAnAccount
         ));
         assert!(!store.require_admin(legacy_id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn appearance_round_trip() {
+        use super::MembershipAccess;
+        use uuid::Uuid;
+        use voice_protocol::ServerTheme;
+
+        let Some(store) = test_store().await else {
+            return;
+        };
+        // Server appearance is global to the shared test database; start clean.
+        store.clear_server_icon().await.unwrap();
+        store.clear_theme().await.unwrap();
+
+        let invite = unique_code();
+        let token = unique_code();
+        let username = unique_name("lookuser");
+        let display = unique_name("Look");
+        store.create_invite(&digest(&invite), 24).await.unwrap();
+        let created = match signup(&store, &invite, &token, &username, &display).await {
+            Ok(created) => created,
+            Err(_) => panic!("signup should succeed"),
+        };
+        let id: Uuid = created.membership.id.parse().unwrap();
+        assert!(created.membership.avatar.is_none());
+        let listed = created
+            .members
+            .iter()
+            .find(|member| member.id == created.membership.id)
+            .expect("self in members");
+        assert!(listed.avatar.is_none());
+        assert!(created.server_icon.is_none());
+        assert!(created.theme.is_none());
+
+        let hash = "a".repeat(64);
+        assert!(
+            store
+                .set_avatar(id, b"fake-png-bytes", &hash)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.member_avatar(id).await.unwrap(),
+            Some((b"fake-png-bytes".to_vec(), hash.clone()))
+        );
+
+        let theme = ServerTheme {
+            accent: "#ff8800".to_owned(),
+            background: "#101010".to_owned(),
+            surface: "#202020".to_owned(),
+            text: "#eeeeee".to_owned(),
+        };
+        store.set_theme(&theme).await.unwrap();
+        store
+            .set_server_icon(b"icon-bytes", &"b".repeat(64))
+            .await
+            .unwrap();
+
+        let home = match store.home(&digest(&token)).await.unwrap() {
+            MembershipAccess::Active(home) => home,
+            _ => panic!("active home"),
+        };
+        let expected_avatar = format!("/v1/members/{id}/avatar?v={}", &hash[..16]);
+        assert_eq!(
+            home.membership.avatar.as_deref(),
+            Some(expected_avatar.as_str())
+        );
+        assert_eq!(
+            home.members
+                .iter()
+                .find(|member| member.id == home.membership.id)
+                .and_then(|member| member.avatar.as_deref()),
+            Some(expected_avatar.as_str())
+        );
+        assert_eq!(
+            home.server_icon.as_deref(),
+            Some("/v1/server-icon?v=bbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(home.theme, Some(theme));
+
+        assert!(store.clear_avatar(id).await.unwrap());
+        assert!(store.member_avatar(id).await.unwrap().is_none());
+        store.clear_server_icon().await.unwrap();
+        store.clear_theme().await.unwrap();
+        let home = match store.home(&digest(&token)).await.unwrap() {
+            MembershipAccess::Active(home) => home,
+            _ => panic!("active home"),
+        };
+        assert!(home.membership.avatar.is_none());
+        assert!(home.server_icon.is_none());
+        assert!(home.theme.is_none());
+
+        // Removal hides the avatar from members and serving queries.
+        assert!(
+            store
+                .set_avatar(id, b"fake-png-bytes", &hash)
+                .await
+                .unwrap()
+        );
+        assert!(store.remove_member(id).await.unwrap());
+        assert!(store.member_avatar(id).await.unwrap().is_none());
+        let stored: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT thumbnail FROM memberships WHERE id = $1")
+                .bind(id)
+                .fetch_one(&store.0)
+                .await
+                .unwrap();
+        assert!(stored.is_none());
     }
 }

@@ -25,7 +25,10 @@ pub struct ResetPasswordRequest {
 pub struct Home {
     pub server_name: String,
     pub membership: Membership,
+    pub members: Vec<Membership>,
     pub channels: Vec<Channel>,
+    pub server_icon: Option<String>,
+    pub theme: Option<ServerTheme>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -34,6 +37,15 @@ pub struct Membership {
     pub display_name: String,
     pub username: Option<String>,
     pub is_admin: bool,
+    pub avatar: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServerTheme {
+    pub accent: String,
+    pub background: String,
+    pub surface: String,
+    pub text: String,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -35,6 +35,11 @@ Tickets: [01](issues/01-serve-thumbnails-and-theme.md), [02](issues/02-apply-ser
 - **State stays legible:** themes only recolor fills, text, and accent.
   Selected/offline/focus indicators keep their existing shapes, icons, and
   text and never depend on color alone.
+- **Default theme redesign:** the current default (light) palette is
+  retired as part of this work. Ticket 02 replaces it with a considered
+  default palette (dark surfaces, accessible contrast, state indicators
+  legible) that server themes override per selected server. The old light
+  default is not preserved as a user-selectable theme in this slice.
 - **Client caching:** thumbnails are cached in the profile directory keyed
   by content hash, fetched on demand, and the placeholder shows until (and
   unless) the image loads. Display center-crops to square; there is no

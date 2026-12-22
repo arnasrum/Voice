@@ -1,3 +1,4 @@
+mod appearance;
 mod text;
 mod voice;
 
@@ -12,7 +13,7 @@ use axum::{
     extract::{DefaultBodyLimit, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 use caseless::Caseless;
 use tokio::{net::TcpListener, sync::broadcast};
@@ -52,7 +53,10 @@ impl AppState {
         Home {
             server_name: self.server_name.clone(),
             membership: contents.membership,
+            members: contents.members,
             channels: contents.channels,
+            server_icon: contents.server_icon,
+            theme: contents.theme,
         }
     }
 }
@@ -117,9 +121,26 @@ pub(crate) async fn serve(
             "/v1/admin/members/{id}/admin",
             post(admin_set).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
+        .route("/v1/admin/members/{id}", delete(admin_remove))
         .route(
-            "/v1/admin/members/{id}",
-            axum::routing::delete(admin_remove),
+            "/v1/avatar",
+            put(appearance::put_avatar)
+                .delete(appearance::delete_avatar)
+                .layer(DefaultBodyLimit::max(appearance::MAX_IMAGE_BYTES + 4096)),
+        )
+        .route("/v1/server-icon", get(appearance::get_server_icon))
+        .route("/v1/members/{id}/avatar", get(appearance::get_avatar))
+        .route(
+            "/v1/admin/server-icon",
+            put(appearance::put_server_icon)
+                .delete(appearance::delete_server_icon)
+                .layer(DefaultBodyLimit::max(appearance::MAX_IMAGE_BYTES + 4096)),
+        )
+        .route(
+            "/v1/admin/server-theme",
+            put(appearance::put_server_theme)
+                .delete(appearance::delete_server_theme)
+                .layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route("/v1/home", get(home))
         .route("/v1/text", get(text::upgrade))
@@ -644,6 +665,7 @@ fn bearer_digest(headers: &HeaderMap) -> Option<Digest> {
     provided_digest(credential.trim_start_matches(' '))
 }
 
+#[derive(Debug)]
 struct ApiError(StatusCode, &'static str);
 
 impl ApiError {

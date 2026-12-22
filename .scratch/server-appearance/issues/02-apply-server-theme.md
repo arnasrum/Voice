@@ -11,6 +11,7 @@ contrast discard and immediate restore on switch. See the
 
 Spec: [Server appearance](../spec.md).
 
+- [ ] The default theme is redesigned as part of this ticket: the current light default is replaced with a considered dark palette (accessible text contrast, legible surfaces/borders/selection) used whenever no valid server theme applies.
 - [ ] While a server with a theme is selected, panels/window/text/selection use its palette (derived shades computed client-side); selecting another server (or a server without a theme) restores the default palette in the same frame.
 - [ ] A palette whose `text` color contrasts below 3:1 against `background` or `surface` is discarded wholesale in favor of the default theme.
 - [ ] Selected/offline/focus indicators keep shapes, icons, and text under any palette — state is never conveyed by color alone.
