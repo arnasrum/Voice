@@ -15,6 +15,10 @@ pub struct Origin(Url);
 pub const ORIGIN_ERROR: &str =
     "Enter an HTTPS server address with a hostname and no path, such as https://voice.example.com.";
 
+/// Cap for thumbnail responses; server re-encodes uploads to PNG and the
+/// largest legitimate icon/avatar fits comfortably below this.
+const MAX_THUMBNAIL_BYTES: usize = 8 * 1024 * 1024;
+
 impl Origin {
     pub fn parse(input: &str) -> Option<Self> {
         let input = input.trim();
@@ -72,6 +76,19 @@ impl Origin {
         let mut url = self.0.clone();
         url.set_path(path);
         url
+    }
+
+    /// Resolve a server-provided asset path (icon/avatar URL from the home
+    /// payload) without ever letting the bearer token leave this origin.
+    pub fn asset_endpoint(&self, path: &str) -> Option<Url> {
+        if !path.starts_with('/') || path.starts_with("//") {
+            return None;
+        }
+        let url = self.0.join(path).ok()?;
+        (url.scheme() == "https"
+            && url.host_str() == self.0.host_str()
+            && url.port_or_known_default() == self.0.port_or_known_default())
+        .then_some(url)
     }
 }
 
@@ -317,6 +334,40 @@ impl Api {
         Self::read(response, StatusCode::OK).await
     }
 
+    /// Fetch a server/member thumbnail from a home-payload asset path.
+    /// The response is capped so a hostile server cannot exhaust memory.
+    pub async fn thumbnail(
+        &self,
+        origin: &Origin,
+        token: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, ApiError> {
+        let url = origin
+            .asset_endpoint(path)
+            .ok_or(ApiError::UnexpectedResponse)?;
+        let mut response = self
+            .0
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(ApiError::transport)?;
+        if response.status() != StatusCode::OK {
+            return Err(ApiError::UnexpectedResponse);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(ApiError::transport)? {
+            if bytes.len() + chunk.len() > MAX_THUMBNAIL_BYTES {
+                return Err(ApiError::UnexpectedResponse);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(ApiError::UnexpectedResponse);
+        }
+        Ok(bytes)
+    }
+
     async fn read<T: DeserializeOwned>(
         response: Result<Response, reqwest::Error>,
         expected: StatusCode,
@@ -367,5 +418,31 @@ impl Api {
             (StatusCode::OK, StatusCode::GONE) => ApiError::MembershipLost,
             _ => ApiError::UnexpectedResponse,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asset_endpoint_stays_on_origin() {
+        let origin = Origin::parse("https://voice.example.com/").unwrap();
+        let url = origin
+            .asset_endpoint("/v1/server-icon?v=0123456789abcdef")
+            .expect("same-origin asset");
+        assert_eq!(
+            url.as_str(),
+            "https://voice.example.com/v1/server-icon?v=0123456789abcdef"
+        );
+        assert_eq!(url.host_str(), Some("voice.example.com"));
+        assert!(
+            origin
+                .asset_endpoint("https://evil.example/icon.png")
+                .is_none()
+        );
+        assert!(origin.asset_endpoint("//evil.example/icon.png").is_none());
+        assert!(origin.asset_endpoint("v1/relative.png").is_none());
+        assert!(origin.asset_endpoint("").is_none());
     }
 }

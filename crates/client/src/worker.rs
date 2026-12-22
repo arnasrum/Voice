@@ -60,6 +60,7 @@ pub enum Command {
     SetAudioDevices(AudioSettings),
     Text(Origin, u64, text::Command),
     Voice(Origin, u64, voice::Command),
+    FetchThumbnail(Origin, String),
 }
 
 pub enum Reply {
@@ -128,6 +129,10 @@ pub enum Reply {
         plaintext: Vec<Origin>,
     },
     AudioSettingsSaveFailed,
+    Thumbnail {
+        url: String,
+        result: Result<Vec<u8>, ApiError>,
+    },
 }
 
 pub enum ResetPasswordFailure {
@@ -311,6 +316,9 @@ impl Worker {
                                     NetworkReply::Admin { origin, members_request, result } => {
                                         state.admin_result(origin, members_request, result);
                                     }
+                                    NetworkReply::Thumbnail { url, result } => {
+                                        state.reply(Reply::Thumbnail { url, result });
+                                    }
                                 }
                             }
                             Some(event) = text_updates.recv() => state.text_update(event),
@@ -388,6 +396,10 @@ enum NetworkReply {
         members_request: bool,
         result: Result<AdminData, ApiError>,
     },
+    Thumbnail {
+        url: String,
+        result: Result<Vec<u8>, ApiError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -457,7 +469,56 @@ impl State {
             Command::Voice(origin, generation, command) => {
                 self.voice_command(origin, generation, command)
             }
+            Command::FetchThumbnail(origin, url) => self.fetch_thumbnail(origin, url),
         }
+    }
+
+    fn fetch_thumbnail(&mut self, origin: Origin, url: String) {
+        let Some(key) = thumbnail_cache_key(&url) else {
+            self.reply(Reply::Thumbnail {
+                url,
+                result: Err(ApiError::UnexpectedResponse),
+            });
+            return;
+        };
+        let Some(token) = self
+            .membership(&origin)
+            .and_then(|saved| saved.token.clone())
+        else {
+            self.reply(Reply::Thumbnail {
+                url,
+                result: Err(ApiError::MembershipUnknown),
+            });
+            return;
+        };
+        let cache_dir = self.profile.directory().join("thumbnails");
+        let cache_path = cache_dir.join(format!("{key}.png"));
+        if let Ok(bytes) = std::fs::read(&cache_path) {
+            if !bytes.is_empty() && thumbnail_dimensions(&bytes).is_some() {
+                self.reply(Reply::Thumbnail {
+                    url,
+                    result: Ok(bytes),
+                });
+                return;
+            }
+            let _ = std::fs::remove_file(&cache_path);
+        }
+        let api = self.api();
+        self.network.spawn(async move {
+            let result = match api {
+                Ok(api) => api.thumbnail(&origin, &token, &url).await,
+                Err(error) => Err(error),
+            };
+            let result = match result {
+                Ok(bytes) if validate_thumbnail(&bytes) => Ok(bytes),
+                Ok(_) => Err(ApiError::UnexpectedResponse),
+                Err(error) => Err(error),
+            };
+            if let Ok(bytes) = &result {
+                let _ = store_thumbnail(&cache_dir, &cache_path, bytes);
+            }
+            NetworkReply::Thumbnail { url, result }
+        });
     }
 
     fn reply(&self, reply: Reply) {
@@ -1236,5 +1297,122 @@ impl State {
                 }
             }
         }
+    }
+}
+
+/// The server versions every thumbnail URL with the content-hash prefix
+/// (`?v=<hex>`), so the cache file name is keyed by that hash version.
+fn thumbnail_cache_key(url: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    let value = query.split('&').find_map(|part| part.strip_prefix("v="))?;
+    if !value.is_empty() && value.len() <= 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(value.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Parse PNG dimensions without allocating pixel buffers. Server thumbnails
+/// are capped at 1024x1024; anything larger (or not a PNG) is rejected.
+fn thumbnail_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let (width, height) = reader.into_dimensions().ok()?;
+    (width > 0 && height > 0 && width <= 1024 && height <= 1024).then_some((width, height))
+}
+
+/// Full decode with the same caps before trusting (and caching) bytes, so a
+/// corrupt or oversized response degrades to a placeholder instead of a blank
+/// tile or a poisoned cache.
+fn validate_thumbnail(bytes: &[u8]) -> bool {
+    if thumbnail_dimensions(bytes).is_none() {
+        return false;
+    }
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().is_ok()
+}
+
+fn store_thumbnail(dir: &std::path::Path, path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let temp = tempfile::NamedTempFile::new_in(dir)?;
+    std::fs::write(temp.path(), bytes)?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_cache_keys_use_hash_version() {
+        assert_eq!(
+            thumbnail_cache_key("/v1/server-icon?v=0123456789ABCDEF").as_deref(),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(
+            thumbnail_cache_key("/v1/members/abc/avatar?x=1&v=deadbeef").as_deref(),
+            Some("deadbeef")
+        );
+        assert_eq!(thumbnail_cache_key("/v1/server-icon"), None);
+        assert_eq!(thumbnail_cache_key("/v1/server-icon?v="), None);
+        assert_eq!(thumbnail_cache_key("/v1/server-icon?v=nothex"), None);
+        assert_eq!(
+            thumbnail_cache_key(&format!("/v1/server-icon?v={}", "a".repeat(65))),
+            None
+        );
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn thumbnails_are_validated_before_caching() {
+        let valid = tiny_png();
+        assert_eq!(thumbnail_dimensions(&valid), Some((4, 4)));
+        assert!(validate_thumbnail(&valid));
+        assert!(!validate_thumbnail(b"not a png"));
+        assert!(!validate_thumbnail(&valid[..12]));
+        let mut corrupt = valid.clone();
+        let end = corrupt.len().saturating_sub(16);
+        corrupt[end..end + 8].fill(0xff);
+        assert!(!validate_thumbnail(&corrupt));
+    }
+
+    #[test]
+    fn thumbnail_cache_round_trip_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("thumbnails");
+        let cache_path = cache_dir.join("0123abcd.png");
+        assert!(std::fs::read(&cache_path).is_err());
+        store_thumbnail(&cache_dir, &cache_path, b"png-bytes").unwrap();
+        assert_eq!(std::fs::read(&cache_path).unwrap(), b"png-bytes");
+        store_thumbnail(&cache_dir, &cache_path, b"new-bytes").unwrap();
+        assert_eq!(std::fs::read(&cache_path).unwrap(), b"new-bytes");
     }
 }

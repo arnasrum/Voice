@@ -3,7 +3,8 @@
 //! worker-reply bridge.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -11,8 +12,9 @@ use futures_util::StreamExt as _;
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, QuitMode, ScrollHandle, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, px, rgb, size,
+    Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, QuitMode,
+    ScrollHandle, StyledImage, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px,
+    rgb, size,
 };
 use gpui_platform::application;
 use time::OffsetDateTime;
@@ -635,6 +637,7 @@ struct ShellServer {
     origin: Origin,
     name: Option<String>,
     theme: Option<ServerTheme>,
+    server_icon: Option<String>,
     channels: Vec<Channel>,
     members: Vec<Membership>,
     membership: Option<Membership>,
@@ -713,6 +716,8 @@ impl ShellServer {
     }
 }
 
+const MAX_THUMBNAIL_INFLIGHT: usize = 4;
+
 struct ShellState {
     servers: Vec<ShellServer>,
     selected: Option<usize>,
@@ -764,6 +769,9 @@ struct ShellState {
     playback_error: Option<String>,
     mic_was_recording: bool,
     tick_count: u64,
+    thumbnails: HashMap<String, Arc<Image>>,
+    thumbnail_pending: HashSet<String>,
+    thumbnail_failed: HashSet<String>,
 }
 
 impl ShellState {
@@ -883,6 +891,9 @@ impl ShellState {
             playback_error: None,
             mic_was_recording: false,
             tick_count: 0,
+            thumbnails: HashMap::new(),
+            thumbnail_pending: HashSet::new(),
+            thumbnail_failed: HashSet::new(),
         }
     }
 
@@ -1428,14 +1439,24 @@ impl ShellState {
             membership,
             members,
             channels,
+            server_icon,
             theme,
-            ..
         } = ready.home;
         let self_id = membership.id.clone();
+        // A refresh proves the server is reachable again; allow one retry
+        // for thumbnails that failed while it was offline or unreachable.
+        let reachable: Vec<String> = server_icon
+            .clone()
+            .into_iter()
+            .chain(members.iter().filter_map(|member| member.avatar.clone()))
+            .chain(membership.avatar.clone())
+            .collect();
+        self.thumbnail_failed.retain(|url| !reachable.contains(url));
         let mut entry = ShellServer {
             origin: origin.clone(),
             name: Some(server_name),
             theme,
+            server_icon,
             channels,
             members,
             membership: Some(membership),
@@ -1467,6 +1488,7 @@ impl ShellState {
             self.composer
                 .update(cx, |input, _cx| input.apply_palette(palette));
         }
+        self.prune_thumbnails();
         self.loaded = true;
         index
     }
@@ -1692,6 +1714,7 @@ impl ShellState {
             return;
         };
         self.servers.remove(index);
+        self.prune_thumbnails();
         match self.selected {
             Some(selected) if selected == index => {
                 self.selected =
@@ -2401,6 +2424,91 @@ impl ShellState {
         panel.into_any_element()
     }
 
+    fn ensure_thumbnails(&mut self) {
+        let mut wanted: Vec<(Origin, String)> = Vec::new();
+        for server in &self.servers {
+            if let Some(url) = &server.server_icon {
+                wanted.push((server.origin.clone(), url.clone()));
+            }
+        }
+        if let Some(server) = self.selected.and_then(|index| self.servers.get(index)) {
+            if let Some(conversation) = &server.chat.conversation {
+                for visible in conversation.messages.values() {
+                    if let Some(avatar) = server
+                        .members
+                        .iter()
+                        .find(|member| member.id == visible.message.author_id)
+                        .and_then(|member| member.avatar.as_deref())
+                    {
+                        wanted.push((server.origin.clone(), avatar.to_owned()));
+                    }
+                }
+            }
+            if let Some(presence) = &server.chat.voice_presence {
+                for parts in presence.values() {
+                    for participant in parts {
+                        if let Some(avatar) = server
+                            .members
+                            .iter()
+                            .find(|member| member.id == participant.member_id)
+                            .and_then(|member| member.avatar.as_deref())
+                        {
+                            wanted.push((server.origin.clone(), avatar.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        for (origin, url) in wanted {
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            if self.thumbnails.contains_key(&url)
+                || self.thumbnail_pending.contains(&url)
+                || self.thumbnail_failed.contains(&url)
+            {
+                continue;
+            }
+            if self.thumbnail_pending.len() >= MAX_THUMBNAIL_INFLIGHT {
+                break;
+            }
+            self.thumbnail_pending.insert(url.clone());
+            if self
+                .commands
+                .send(Command::FetchThumbnail(origin, url.clone()))
+                .is_err()
+            {
+                self.thumbnail_pending.remove(&url);
+                self.thumbnail_failed.insert(url);
+            }
+        }
+    }
+
+    /// Drop cached decodes for URLs no longer referenced by any home
+    /// payload, so changed/removed thumbnails do not accumulate memory.
+    fn prune_thumbnails(&mut self) {
+        let mut live: HashSet<String> = HashSet::new();
+        for server in &self.servers {
+            if let Some(url) = &server.server_icon {
+                live.insert(url.clone());
+            }
+            for member in &server.members {
+                if let Some(url) = &member.avatar {
+                    live.insert(url.clone());
+                }
+            }
+            if let Some(member) = &server.membership
+                && let Some(url) = &member.avatar
+            {
+                live.insert(url.clone());
+            }
+        }
+        self.thumbnails.retain(|url, _| live.contains(url));
+        self.thumbnail_failed.retain(|url| live.contains(url));
+        self.thumbnail_pending.retain(|url| live.contains(url));
+    }
+
     fn apply(&mut self, reply: Reply, cx: &mut Context<Self>) {
         match reply {
             Reply::ProfileOpened {
@@ -2415,6 +2523,7 @@ impl ShellState {
                             origin,
                             name: None,
                             theme: None,
+                            server_icon: None,
                             channels: Vec::new(),
                             members: Vec::new(),
                             membership: None,
@@ -2617,6 +2726,7 @@ impl ShellState {
                             server.members.clear();
                             server.name = None;
                             server.theme = None;
+                            server.server_icon = None;
                             server.channels.clear();
                             server.self_id.clear();
                             server.generation = 0;
@@ -2627,6 +2737,7 @@ impl ShellState {
                                 origin: origin.clone(),
                                 name: None,
                                 theme: None,
+                                server_icon: None,
                                 channels: Vec::new(),
                                 members: Vec::new(),
                                 membership: None,
@@ -2645,6 +2756,7 @@ impl ShellState {
                             self.show_join = false;
                         }
                     }
+                    self.prune_thumbnails();
                     self.loaded = true;
                 }
             }
@@ -2655,6 +2767,20 @@ impl ShellState {
             }
             Reply::Voice { id, update } => {
                 self.voice.update(id, update);
+            }
+            Reply::Thumbnail { url, result } => {
+                self.thumbnail_pending.remove(&url);
+                match result {
+                    Ok(bytes) => {
+                        self.thumbnail_failed.remove(&url);
+                        self.thumbnails
+                            .insert(url, Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                    }
+                    Err(_) => {
+                        self.thumbnail_failed.insert(url);
+                    }
+                }
+                self.prune_thumbnails();
             }
             Reply::AudioSettingsSaveFailed => {
                 self.audio_save_failed = true;
@@ -2667,11 +2793,13 @@ impl ShellState {
                     server.members.clear();
                     server.name = None;
                     server.theme = None;
+                    server.server_icon = None;
                     server.channels.clear();
                     server.self_id.clear();
                     server.generation = 0;
                     server.chat = ChatData::default();
                 }
+                self.prune_thumbnails();
             }
         }
         if self.voice.target().is_none() {
@@ -2820,19 +2948,63 @@ fn device_rows(
     rows
 }
 
-fn participant_row(
-    palette: Palette,
+fn member_avatar_image(
+    server: Option<&ShellServer>,
+    images: &HashMap<String, Arc<Image>>,
+    member_id: &str,
+) -> Option<Arc<Image>> {
+    server?
+        .members
+        .iter()
+        .find(|member| member.id == member_id)
+        .and_then(|member| member.avatar.as_deref())
+        .and_then(|url| images.get(url))
+        .cloned()
+}
+
+fn avatar_element(
+    image: Option<&Arc<Image>>,
     member_id: &str,
     display_name: &str,
-    speaking: bool,
-    muted: bool,
+    size: f32,
+    small_text: bool,
 ) -> gpui::AnyElement {
+    if let Some(image) = image {
+        return img(image.clone())
+            .size(px(size))
+            .rounded(px(size / 2.0))
+            .object_fit(ObjectFit::Cover)
+            .into_any_element();
+    }
     let initial = display_name
         .chars()
         .next()
         .unwrap_or('#')
         .to_uppercase()
         .collect::<String>();
+    let mut placeholder = div()
+        .size(px(size))
+        .rounded_full()
+        .bg(col(avatar_color(member_id)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(col((255, 255, 255)))
+        .child(initial);
+    if small_text {
+        placeholder = placeholder.text_sm();
+    }
+    placeholder.into_any_element()
+}
+
+fn participant_row(
+    palette: Palette,
+    member_id: &str,
+    display_name: &str,
+    speaking: bool,
+    muted: bool,
+    avatar: Option<&Arc<Image>>,
+) -> gpui::AnyElement {
     div()
         .flex()
         .flex_row()
@@ -2843,18 +3015,7 @@ fn participant_row(
         .when(speaking, |this| {
             this.child(div().text_sm().text_color(col((34, 150, 84))).child("●"))
         })
-        .child(
-            div()
-                .size(px(20.0))
-                .rounded_full()
-                .bg(col(avatar_color(member_id)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(col((255, 255, 255)))
-                .text_sm()
-                .child(initial),
-        )
+        .child(avatar_element(avatar, member_id, display_name, 20.0, true))
         .child(
             div()
                 .when(speaking, |this| this.font_weight(gpui::FontWeight::BOLD))
@@ -2907,6 +3068,7 @@ impl Render for ShellState {
             };
             window.focus(&entity.read(cx).focus_handle(cx), cx);
         }
+        self.ensure_thumbnails();
         let palette = self.palette();
         self.sync_form_palette(palette, cx);
         let default = Palette::DEFAULT;
@@ -2915,6 +3077,11 @@ impl Render for ShellState {
         let tile = |state: &Self, index: usize, cx: &mut Context<Self>| {
             let server = &state.servers[index];
             let selected = state.selected == Some(index);
+            let icon = server
+                .server_icon
+                .as_deref()
+                .and_then(|url| state.thumbnails.get(url))
+                .cloned();
             div()
                 .id(format!("gpui-tile-{index}"))
                 .size(px(44.0))
@@ -2936,7 +3103,15 @@ impl Render for ShellState {
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.switch_server(index, cx);
                 }))
-                .child(server.tile_label())
+                .child(if let Some(icon) = icon {
+                    img(icon)
+                        .size(px(44.0))
+                        .rounded(px(12.0))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    server.tile_label().into_any_element()
+                })
         };
 
         let pane = {
@@ -3244,16 +3419,32 @@ impl Render for ShellState {
                     }
 
                     // Snapshot rows (owned) so listeners can borrow freely.
-                    let visible: Vec<(String, String, String, Option<String>, bool)> = conversation
+                    let visible: Vec<(
+                        String,
+                        String,
+                        String,
+                        Option<String>,
+                        bool,
+                        Option<Arc<Image>>,
+                    )> = conversation
                         .messages
                         .values()
                         .map(|visible| {
+                            let author_id = visible.message.author_id.clone();
+                            let avatar = server
+                                .members
+                                .iter()
+                                .find(|member| member.id == author_id)
+                                .and_then(|member| member.avatar.as_deref())
+                                .and_then(|url| self.thumbnails.get(url))
+                                .cloned();
                             (
-                                visible.message.author_id.clone(),
+                                author_id,
                                 visible.message.author_name.clone(),
                                 visible.message.body.clone(),
                                 visible.short_timestamp.clone(),
                                 visible.message.author_id == server.self_id,
+                                avatar,
                             )
                         })
                         .collect();
@@ -3343,30 +3534,20 @@ impl Render for ShellState {
                                 .child("No messages yet."),
                         );
                     }
-                    for (author_id, author_name, body, short_ts, is_you) in visible {
-                        let initial = author_name
-                            .chars()
-                            .next()
-                            .unwrap_or('#')
-                            .to_uppercase()
-                            .collect::<String>();
+                    for (author_id, author_name, body, short_ts, is_you, avatar) in visible {
                         messages_column = messages_column.child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .gap_3()
                                 .py_1()
-                                .child(
-                                    div()
-                                        .size(px(28.0))
-                                        .rounded_full()
-                                        .bg(col(avatar_color(&author_id)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(col((255, 255, 255)))
-                                        .child(initial),
-                                )
+                                .child(avatar_element(
+                                    avatar.as_ref(),
+                                    &author_id,
+                                    &author_name,
+                                    28.0,
+                                    false,
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
@@ -4064,6 +4245,25 @@ impl Render for ShellState {
                     .and_then(|server| server.chat.conversation.as_ref())
                     .map(|c| c.channel_id.clone());
 
+                let (sidebar_name, sidebar_icon) = self
+                    .selected
+                    .and_then(|index| self.servers.get(index))
+                    .map(|server| {
+                        (
+                            server.name.clone().unwrap_or_else(|| server.tile_label()),
+                            server
+                                .server_icon
+                                .as_deref()
+                                .and_then(|url| self.thumbnails.get(url))
+                                .cloned(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let sidebar_initial = sidebar_name
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "?".to_owned());
                 let mut sidebar = div()
                     .w(px(230.0))
                     .h_full()
@@ -4074,6 +4274,42 @@ impl Render for ShellState {
                     .bg(col(palette.window_fill()))
                     .border_r_1()
                     .border_color(col(palette.outline()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .pb_1()
+                            .child(if let Some(icon) = sidebar_icon {
+                                img(icon)
+                                    .size(px(24.0))
+                                    .rounded(px(7.0))
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size(px(24.0))
+                                    .rounded(px(7.0))
+                                    .bg(col(palette.surface))
+                                    .border_1()
+                                    .border_color(col(palette.outline()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child(sidebar_initial)
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(col(palette.text))
+                                    .child(sidebar_name.clone()),
+                            ),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -4199,13 +4435,10 @@ impl Render for ShellState {
                                     .child("Empty"),
                             );
                         }
+                        let roster_server = self.selected.and_then(|index| self.servers.get(index));
                         for (member_id, display_name, speaking, muted) in parts {
-                            let initial = display_name
-                                .chars()
-                                .next()
-                                .unwrap_or('#')
-                                .to_uppercase()
-                                .collect::<String>();
+                            let avatar =
+                                member_avatar_image(roster_server, &self.thumbnails, member_id);
                             sidebar = sidebar.child(
                                 div()
                                     .flex()
@@ -4222,18 +4455,13 @@ impl Render for ShellState {
                                                 .child("●"),
                                         )
                                     })
-                                    .child(
-                                        div()
-                                            .size(px(20.0))
-                                            .rounded_full()
-                                            .bg(col(avatar_color(member_id)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_color(col((255, 255, 255)))
-                                            .text_sm()
-                                            .child(initial),
-                                    )
+                                    .child(avatar_element(
+                                        avatar.as_ref(),
+                                        member_id,
+                                        display_name,
+                                        20.0,
+                                        true,
+                                    ))
                                     .child(
                                         div()
                                             .when(*speaking, |this| {
@@ -4446,13 +4674,17 @@ impl Render for ShellState {
                 }
                 for (_pid, entry) in &presence_rows {
                     if let Some(parts) = entry {
+                        let roster_server = self.selected.and_then(|index| self.servers.get(index));
                         for (member_id, display_name, speaking, muted) in parts {
+                            let avatar =
+                                member_avatar_image(roster_server, &self.thumbnails, member_id);
                             voice_section = voice_section.child(participant_row(
                                 palette,
                                 member_id,
                                 display_name,
                                 *speaking,
                                 *muted,
+                                avatar.as_ref(),
                             ));
                         }
                     }
@@ -4982,6 +5214,7 @@ mod tests {
             origin,
             name: None,
             theme: None,
+            server_icon: None,
             channels: Vec::new(),
             members: Vec::new(),
             membership: None,
