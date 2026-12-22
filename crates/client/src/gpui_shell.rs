@@ -416,17 +416,20 @@ impl Focusable for TextInput {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.focus.is_focused(window);
         let (sel_start, sel_end) = self.selected_range();
         let mut segments: Vec<gpui::AnyElement> = Vec::new();
         if self.content.is_empty() {
-            segments.push(
-                div()
-                    .w(px(1.0))
-                    .h(px(18.0))
-                    .bg(col(self.accent))
-                    .into_any_element(),
-            );
+            if focused {
+                segments.push(
+                    div()
+                        .w(px(1.0))
+                        .h(px(18.0))
+                        .bg(col(self.accent))
+                        .into_any_element(),
+                );
+            }
             segments.push(
                 div()
                     .text_color(col(self.muted))
@@ -439,7 +442,7 @@ impl Render for TextInput {
             points.dedup();
             for window in points.windows(2) {
                 let (a, b) = (window[0], window[1]);
-                if a == self.cursor {
+                if focused && a == self.cursor {
                     segments.push(
                         div()
                             .w(px(1.0))
@@ -449,7 +452,7 @@ impl Render for TextInput {
                     );
                 }
                 if a < b {
-                    let selected = a >= sel_start && a < sel_end;
+                    let selected = focused && a >= sel_start && a < sel_end;
                     let text = if self.masked {
                         "\u{2022}".repeat(self.content[a..b].chars().count())
                     } else {
@@ -463,7 +466,7 @@ impl Render for TextInput {
                     });
                 }
             }
-            if self.cursor == self.content.len() {
+            if focused && self.cursor == self.content.len() {
                 segments.push(
                     div()
                         .w(px(1.0))
