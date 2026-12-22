@@ -9143,4 +9143,118 @@ mod dm_tests {
             assert!(state.servers[0].chat.direct.open.is_none());
         });
     }
+
+    #[gpui::test]
+    fn display_name_change_is_scoped_to_its_server(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            let origin0 = state.servers[0].origin.clone();
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    VisibleMessage::from(TextMessage {
+                        id: 1,
+                        channel_id: "general".into(),
+                        author_id: "me".into(),
+                        author_name: "Me".into(),
+                        body: "target server".into(),
+                        sent_at_unix_ms: Some(1_700_000_000_000),
+                        expires_in_ms: None,
+                    }),
+                )]),
+                oldest: Some(1),
+                has_more: false,
+                awaiting: None,
+                loaded: true,
+                timeline: 1,
+            });
+            let mut other = server(&Options {
+                origin: Origin::parse("https://other.example").unwrap(),
+            });
+            other.chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    VisibleMessage::from(TextMessage {
+                        id: 1,
+                        channel_id: "general".into(),
+                        author_id: "me".into(),
+                        author_name: "Me".into(),
+                        body: "other server".into(),
+                        sent_at_unix_ms: Some(1_700_000_000_000),
+                        expires_in_ms: None,
+                    }),
+                )]),
+                oldest: Some(1),
+                has_more: false,
+                awaiting: None,
+                loaded: true,
+                timeline: 1,
+            });
+            state.servers.push(other);
+            state.selected = Some(0);
+            state.display_name_origin = Some(origin0.clone());
+            state.display_name_input.update(cx, |input, cx| {
+                input.set_content("Me".into(), "Display name".into(), cx)
+            });
+            let new_name = member("me", "New Me");
+            let home = Home {
+                server_name: "Server".into(),
+                membership: new_name.clone(),
+                members: vec![new_name.clone(), member("bob", "Bob")],
+                channels: Vec::new(),
+                server_icon: None,
+                theme: None,
+            };
+            state.apply(
+                Reply::DisplayNameChanged {
+                    origin: origin0.clone(),
+                    server: ReadyServer {
+                        home,
+                        generation: 8,
+                    },
+                },
+                cx,
+            );
+            assert_eq!(state.servers[0].members[0].display_name, "New Me");
+            assert_eq!(
+                state.servers[0]
+                    .chat
+                    .conversation
+                    .as_ref()
+                    .unwrap()
+                    .messages[&1]
+                    .message
+                    .author_name,
+                "New Me"
+            );
+            assert_eq!(state.display_name_input.read(cx).value(), "New Me");
+            assert_eq!(
+                state.servers[1]
+                    .chat
+                    .conversation
+                    .as_ref()
+                    .unwrap()
+                    .messages[&1]
+                    .message
+                    .author_name,
+                "Me"
+            );
+            assert_eq!(
+                state.servers[1].membership.as_ref().unwrap().display_name,
+                "Me"
+            );
+            assert!(state.display_name_error.is_none());
+            state.apply(
+                Reply::DisplayNameChangeFailed {
+                    origin: state.servers[1].origin.clone(),
+                    error: ApiError::NameTaken,
+                },
+                cx,
+            );
+            assert!(state.display_name_error.is_none());
+        });
+    }
 }

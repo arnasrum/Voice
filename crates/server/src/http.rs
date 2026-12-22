@@ -492,6 +492,7 @@ async fn change_display_name(
             .map_err(|error| ApiError::database("load a membership", error))?,
     )?;
     let display_name_key: String = display_name.nfd().default_case_fold().nfc().collect();
+    let display_name_for_voice = display_name.clone();
     match state
         .store
         .change_display_name(membership_id, display_name, &display_name_key)
@@ -511,6 +512,9 @@ async fn change_display_name(
                 "The host removed this membership.",
             ));
         }
+    }
+    if let Some(voice) = &state.voice {
+        voice.rooms.rename(membership_id, &display_name_for_voice);
     }
     let contents = ApiError::require_membership(
         state

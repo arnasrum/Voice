@@ -65,6 +65,28 @@ impl Rooms {
         snapshot(&self.registry.lock().unwrap())
     }
 
+    /// Update the roster name for a member who is currently in (or joining) a
+    /// voice room; publishes a presence change so text sessions refresh.
+    pub(crate) fn rename(&self, member_id: Uuid, display_name: &str) {
+        let changed = {
+            let mut registry = self.registry.lock().unwrap();
+            let Some((_, id)) = registry.members.get(&member_id).copied() else {
+                return;
+            };
+            let Some(name) = registry.names.get_mut(&id) else {
+                return;
+            };
+            if name == display_name {
+                return;
+            }
+            *name = display_name.to_owned();
+            true
+        };
+        if changed {
+            publish(&self.presence);
+        }
+    }
+
     pub(super) fn join(
         &self,
         member_id: Uuid,
@@ -327,5 +349,35 @@ mod tests {
         ann_new.activate();
         assert_eq!(names(&rooms.presence_snapshot()), vec![vec![("Ann", true)]]);
         assert_ne!(rooms.presence_snapshot()[0].channel_id, room.0.to_string());
+    }
+
+    #[test]
+    fn rename_updates_active_presence_and_notifies() {
+        let (presence_tx, mut presence_rx) = broadcast::channel(8);
+        let rooms = Rooms::new(presence_tx);
+        let room = (Uuid::new_v4(), 1);
+        let ann_id = Uuid::new_v4();
+        let bob_id = Uuid::new_v4();
+        let ann = rooms.join(ann_id, "Ann".to_owned(), room);
+        ann.activate();
+        let bob = rooms.join(bob_id, "Bob".to_owned(), room);
+        bob.activate();
+        while presence_rx.try_recv().is_ok() {}
+
+        rooms.rename(ann_id, "Ann New");
+        assert_eq!(presence_rx.try_recv(), Ok(()));
+        assert_eq!(
+            names(&rooms.presence_snapshot()),
+            vec![vec![("Ann New", true), ("Bob", true)]]
+        );
+
+        rooms.rename(bob_id, "Bob");
+        assert!(presence_rx.try_recv().is_err());
+        rooms.rename(Uuid::new_v4(), "Ghost");
+        assert!(presence_rx.try_recv().is_err());
+        assert_eq!(
+            names(&rooms.presence_snapshot()),
+            vec![vec![("Ann New", true), ("Bob", true)]]
+        );
     }
 }
