@@ -167,12 +167,14 @@ pub(crate) async fn run() -> Result<()> {
             let server_name = setting("VOICE_SERVER_NAME", "Voice")?;
             let retention_days = text_retention_days()?;
             let attachment_limits = attachment_limits()?;
+            let link_previews = link_previews_enabled()?;
             http::serve(
                 store,
                 &listen,
                 server_name,
                 retention_days,
                 attachment_limits,
+                link_previews,
                 media_settings(),
             )
             .await
@@ -364,6 +366,21 @@ fn parse_attachment_limits(upload: &str, storage: &str) -> Result<http::Attachme
     })
 }
 
+fn link_previews_enabled() -> Result<bool> {
+    parse_link_previews(&setting("VOICE_LINK_PREVIEWS", "on")?)
+}
+
+fn parse_link_previews(value: &str) -> Result<bool> {
+    if value.is_empty() {
+        return Ok(true);
+    }
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => bail!("VOICE_LINK_PREVIEWS must be on or off."),
+    }
+}
+
 fn text_retention_days() -> Result<Option<i32>> {
     let value = setting("VOICE_TEXT_RETENTION_DAYS", "")?;
     if value.is_empty() {
@@ -435,5 +452,15 @@ mod tests {
         assert!(parse_attachment_limits("1024.5", "").is_err());
         assert!(parse_attachment_limits("1024", "1099511627777").is_err());
         assert!(parse_attachment_limits("1024", "-1").is_err());
+    }
+
+    #[test]
+    fn link_previews_parse_default_off_and_invalid_values() {
+        assert!(parse_link_previews("").unwrap());
+        assert!(parse_link_previews("on").unwrap());
+        assert!(parse_link_previews("ON").unwrap());
+        assert!(!parse_link_previews("off").unwrap());
+        assert!(!parse_link_previews("false").unwrap());
+        assert!(parse_link_previews("maybe").is_err());
     }
 }

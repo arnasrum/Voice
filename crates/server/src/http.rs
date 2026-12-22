@@ -26,6 +26,7 @@ use voice_protocol::{
 
 use crate::{
     name::{self, NameError},
+    previews::PreviewConfig,
     secret::{Digest, Secret, provided_digest},
     store::{
         AdminOutcome, ChangeNameOutcome, DatabaseError, HomeContents, MembershipAccess,
@@ -41,6 +42,7 @@ struct AppState {
     text: text::TextState,
     voice: Option<voice::VoiceState>,
     attachments: AttachmentLimits,
+    previews: PreviewConfig,
     hash_slots: Arc<tokio::sync::Semaphore>,
     dummy_hash: String,
 }
@@ -85,6 +87,7 @@ pub(crate) async fn serve(
     server_name: String,
     retention_days: Option<i32>,
     attachment_limits: AttachmentLimits,
+    link_previews: bool,
     media: anyhow::Result<MediaSettings>,
 ) -> anyhow::Result<()> {
     if let Some(days) = retention_days {
@@ -115,6 +118,7 @@ pub(crate) async fn serve(
         text: text::TextState::new(retention_days, presence),
         voice,
         attachments: attachment_limits,
+        previews: PreviewConfig::network(link_previews),
         hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         dummy_hash: hash_password("voice-dummy-password-for-timing")
             .map_err(|_| anyhow::anyhow!("Could not initialize password verifier"))?,
@@ -929,6 +933,7 @@ mod tests {
             text: TextState::new(None, broadcast::channel(64).0),
             voice: None,
             attachments: crate::http::AttachmentLimits::default(),
+            previews: crate::previews::PreviewConfig::disabled(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             dummy_hash: hash_password("voice-dummy-password-for-timing")
                 .map(|_| String::new())

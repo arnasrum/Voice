@@ -75,6 +75,8 @@ The server keeps text messages indefinitely by default. To expire older messages
 
 Attachment uploads are stored in PostgreSQL. Set `VOICE_UPLOAD_MAX_BYTES` (1024–67108864 bytes, default 8388608) for the per-file limit and `VOICE_STORAGE_MAX_BYTES` (0 disables new uploads; default 1073741824, up to 1099511627776) for total attachment storage, then recreate the server container. Pending upload drafts expire after one hour; attachment bytes follow message retention and are deleted with expired messages.
 
+Link previews are enabled by default. After a message is accepted, the server may make one outbound HTTP(S) request for the first URL in its body to fetch a public page title and final domain. Set `VOICE_LINK_PREVIEWS=off` in `.env` and apply the change with `docker compose up -d` to disable all outbound preview fetching and preview storage. Previews only fetch public internet destinations, follow at most three redirects, time out within three seconds, and read at most 64 KiB.
+
 From a machine that can reach PostgreSQL, use a `pg_dump` client at least as new as the database server. Configure a libpq connection service called `voice` with the same database and TLS settings. Store backups somewhere private; they contain membership data and messages.
 
 ```sh

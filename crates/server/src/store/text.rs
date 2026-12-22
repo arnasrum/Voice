@@ -2,18 +2,19 @@ use std::collections::{HashMap, HashSet};
 
 use sqlx::{PgConnection, postgres::PgListener};
 use uuid::Uuid;
-use voice_protocol::{Attachment, Channel, ChannelSummary, ReplyPreview, TextMessage};
+use voice_protocol::{Attachment, Channel, ChannelSummary, LinkPreview, ReplyPreview, TextMessage};
 
 use super::attachments::{
     attach_text_attachments, load_text_attachments, parse_attachment_ids,
     validate_body_with_attachments,
 };
+use super::previews::load_text_previews;
 use super::{ChannelRow, DatabaseError, Store};
 
 pub(super) const PAGE_SIZE: usize = 50;
 const MAX_BODY_BYTES: usize = 4096;
 const MAX_RECONCILE_IDS: usize = 256;
-const TEXT_EVENTS: &str = "voice_text_events";
+pub(super) const TEXT_EVENTS: &str = "voice_text_events";
 
 pub(crate) struct HistoryPage {
     pub(crate) channel_id: Uuid,
@@ -170,6 +171,7 @@ impl Store {
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         let mut mentions = text_mentions(&mut transaction, &ids).await?;
         let mut attachments = load_text_attachments(&mut transaction, &ids).await?;
+        let mut previews = load_text_previews(&mut transaction, &ids).await?;
         let messages = rows
             .into_iter()
             .rev()
@@ -178,6 +180,7 @@ impl Store {
                 row.into_message(
                     mentions.remove(&id).unwrap_or_default(),
                     attachments.remove(&id).unwrap_or_default(),
+                    previews.remove(&id),
                 )
             })
             .collect();
@@ -504,9 +507,11 @@ async fn retained_message(
     let id = row.id;
     let mut mentions = text_mentions(&mut *connection, &[id]).await?;
     let mut attachments = load_text_attachments(&mut *connection, &[id]).await?;
+    let mut previews = load_text_previews(&mut *connection, &[id]).await?;
     Ok(Some(row.into_message(
         mentions.remove(&id).unwrap_or_default(),
         attachments.remove(&id).unwrap_or_default(),
+        previews.remove(&id),
     )))
 }
 
@@ -606,7 +611,12 @@ struct MessageRow {
 }
 
 impl MessageRow {
-    fn into_message(self, mentions: Vec<String>, attachments: Vec<Attachment>) -> TextMessage {
+    fn into_message(
+        self,
+        mentions: Vec<String>,
+        attachments: Vec<Attachment>,
+        preview: Option<LinkPreview>,
+    ) -> TextMessage {
         let reply_to = reply_preview(
             self.reply_id,
             self.reply_author_id,
@@ -625,6 +635,7 @@ impl MessageRow {
             reply_to,
             mentions,
             attachments,
+            preview,
         }
     }
 }

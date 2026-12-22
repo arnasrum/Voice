@@ -381,6 +381,7 @@ mod tests {
             text: TextState::new(None, broadcast::channel(64).0),
             voice: None,
             attachments: crate::http::AttachmentLimits::default(),
+            previews: crate::previews::PreviewConfig::disabled(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             dummy_hash: hash_password("voice-dummy-password-for-timing")
                 .map(|_| String::new())

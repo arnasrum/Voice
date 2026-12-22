@@ -140,6 +140,13 @@ pub struct Attachment {
     pub height: Option<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPreview {
+    pub url: String,
+    pub domain: String,
+    pub title: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentDraft {
     pub id: String,
@@ -169,6 +176,8 @@ pub struct TextMessage {
     pub mentions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<LinkPreview>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -185,6 +194,8 @@ pub struct DirectMessage {
     pub reply_to: Option<ReplyPreview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<LinkPreview>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -291,6 +302,11 @@ pub enum TextEvent {
     DirectAccepted {
         send_id: String,
         message: Option<DirectMessage>,
+    },
+    PreviewUpdated {
+        channel_id: String,
+        message_id: i64,
+        preview: LinkPreview,
     },
     MembershipRemoved,
 }

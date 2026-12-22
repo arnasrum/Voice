@@ -3431,7 +3431,7 @@ impl ShellState {
 
     fn apply_text_event(&mut self, index: usize, event: TextEvent, cx: &mut Context<Self>) {
         match event {
-            TextEvent::SelectionCleared => {}
+            TextEvent::SelectionCleared | TextEvent::PreviewUpdated { .. } => {}
             TextEvent::History {
                 channel_id,
                 before,
@@ -10626,6 +10626,7 @@ mod dm_tests {
             expires_in_ms: Some(60_000),
             reply_to: None,
             attachments: Vec::new(),
+            preview: None,
         }
     }
 
@@ -10657,6 +10658,7 @@ mod dm_tests {
             reply_to,
             mentions: Vec::new(),
             attachments: Vec::new(),
+            preview: None,
         })
     }
 
@@ -11435,6 +11437,7 @@ mod dm_tests {
                 reply_to: None,
                 mentions: Vec::new(),
                 attachments: Vec::new(),
+                preview: None,
             })
         };
         shell.chat.conversation = Some(Conversation {
@@ -11703,6 +11706,7 @@ mod dm_tests {
                         reply_to: None,
                         mentions: Vec::new(),
                         attachments: Vec::new(),
+                        preview: None,
                     }),
                 )]),
                 oldest: Some(1),
@@ -11729,6 +11733,7 @@ mod dm_tests {
                         reply_to: None,
                         mentions: Vec::new(),
                         attachments: Vec::new(),
+                        preview: None,
                     }),
                 )]),
                 oldest: Some(1),
@@ -12274,6 +12279,7 @@ mod dm_tests {
                         reply_to: None,
                         mentions: Vec::new(),
                         attachments: Vec::new(),
+                        preview: None,
                     }),
                 },
                 cx,
@@ -12314,6 +12320,7 @@ mod dm_tests {
                         reply_to: None,
                         mentions: Vec::new(),
                         attachments: Vec::new(),
+                        preview: None,
                     },
                 },
                 cx,
@@ -12537,6 +12544,7 @@ mod dm_tests {
             reply_to: Some(preview.clone()),
             mentions: Vec::new(),
             attachments: Vec::new(),
+            preview: None,
         });
         assert_eq!(visible.message.reply_to, Some(preview.clone()));
         let direct = DirectVisible::from(DirectMessage {
@@ -12549,6 +12557,7 @@ mod dm_tests {
             expires_in_ms: None,
             reply_to: Some(preview),
             attachments: Vec::new(),
+            preview: None,
         });
         assert_eq!(
             direct.message.reply_to.as_ref().map(|reply| reply.id),
@@ -12565,6 +12574,7 @@ mod dm_tests {
             reply_to: None,
             mentions: Vec::new(),
             attachments: Vec::new(),
+            preview: None,
         });
         assert!(expired.message.reply_to.is_none());
     }
@@ -12951,6 +12961,7 @@ mod dm_tests {
             reply_to: None,
             mentions: Vec::new(),
             attachments,
+            preview: None,
         })
     }
 
@@ -12970,6 +12981,7 @@ mod dm_tests {
             expires_in_ms,
             reply_to: None,
             attachments,
+            preview: None,
         })
     }
 
@@ -13278,6 +13290,7 @@ mod dm_tests {
                         reply_to: None,
                         mentions: Vec::new(),
                         attachments: vec![test_attachment("final-one", AttachmentKind::Image)],
+                        preview: None,
                     }),
                 },
                 cx,
@@ -13372,6 +13385,7 @@ mod dm_tests {
                         expires_in_ms: None,
                         reply_to: None,
                         attachments: vec![test_attachment("dm-final", AttachmentKind::Image)],
+                        preview: None,
                     }),
                 },
                 cx,

@@ -750,6 +750,7 @@ mod tests {
                 upload_max_bytes: 1024,
                 storage_max_bytes: 1 << 40,
             },
+            previews: crate::previews::PreviewConfig::disabled(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             dummy_hash: hash_password("voice-dummy-password-for-timing")
                 .map(|_| String::new())

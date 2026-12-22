@@ -1,11 +1,12 @@
 use sqlx::PgConnection;
 use uuid::Uuid;
-use voice_protocol::{Attachment, DirectConversation, DirectMessage};
+use voice_protocol::{Attachment, DirectConversation, DirectMessage, LinkPreview};
 
 use super::attachments::{
     attach_direct_attachments, load_direct_attachments, parse_attachment_ids,
     validate_body_with_attachments,
 };
+use super::previews::load_direct_previews;
 use super::text::{PAGE_SIZE, is_active, lock_active_member, parse_send_id, reply_preview};
 use super::{Store, TextError, avatar_url, membership};
 
@@ -130,14 +131,16 @@ impl Store {
         .await?;
         let message_ids: Vec<i64> = rows.iter().filter_map(|row| row.message_id).collect();
         let mut attachments = load_direct_attachments(&mut transaction, &message_ids).await?;
+        let mut previews = load_direct_previews(&mut transaction, &message_ids).await?;
         let conversations = rows
             .into_iter()
             .map(|row| {
-                let attachments = row
-                    .message_id
+                let message_id = row.message_id;
+                let attachments = message_id
                     .and_then(|id| attachments.remove(&id))
                     .unwrap_or_default();
-                row.into_conversation(attachments)
+                let preview = message_id.and_then(|id| previews.remove(&id));
+                row.into_conversation(attachments, preview)
             })
             .collect();
         transaction.commit().await?;
@@ -193,12 +196,16 @@ impl Store {
         }
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         let mut attachments = load_direct_attachments(&mut transaction, &ids).await?;
+        let mut previews = load_direct_previews(&mut transaction, &ids).await?;
         let messages = rows
             .into_iter()
             .rev()
             .map(|row| {
                 let id = row.id;
-                row.into_message(attachments.remove(&id).unwrap_or_default())
+                row.into_message(
+                    attachments.remove(&id).unwrap_or_default(),
+                    previews.remove(&id),
+                )
             })
             .collect();
         transaction.commit().await?;
@@ -370,9 +377,11 @@ async fn last_direct_message(
     };
     let id = row.id;
     let mut attachments = load_direct_attachments(&mut *connection, &[id]).await?;
-    Ok(Some(
-        row.into_message(attachments.remove(&id).unwrap_or_default()),
-    ))
+    let mut previews = load_direct_previews(&mut *connection, &[id]).await?;
+    Ok(Some(row.into_message(
+        attachments.remove(&id).unwrap_or_default(),
+        previews.remove(&id),
+    )))
 }
 
 async fn retained_direct_message(
@@ -405,9 +414,11 @@ async fn retained_direct_message(
     };
     let id = row.id;
     let mut attachments = load_direct_attachments(&mut *connection, &[id]).await?;
-    Ok(Some(
-        row.into_message(attachments.remove(&id).unwrap_or_default()),
-    ))
+    let mut previews = load_direct_previews(&mut *connection, &[id]).await?;
+    Ok(Some(row.into_message(
+        attachments.remove(&id).unwrap_or_default(),
+        previews.remove(&id),
+    )))
 }
 
 /// The other participant's id, but only when `member_id` is a participant.
@@ -448,7 +459,11 @@ struct DirectMessageRow {
 }
 
 impl DirectMessageRow {
-    fn into_message(self, attachments: Vec<Attachment>) -> DirectMessage {
+    fn into_message(
+        self,
+        attachments: Vec<Attachment>,
+        preview: Option<LinkPreview>,
+    ) -> DirectMessage {
         let reply_to = reply_preview(
             self.reply_id,
             self.reply_author_id,
@@ -466,6 +481,7 @@ impl DirectMessageRow {
             expires_in_ms: self.expires_in_ms,
             reply_to,
             attachments,
+            preview,
         }
     }
 }
@@ -493,7 +509,11 @@ struct ConversationRow {
 }
 
 impl ConversationRow {
-    fn into_conversation(self, attachments: Vec<Attachment>) -> DirectConversation {
+    fn into_conversation(
+        self,
+        attachments: Vec<Attachment>,
+        preview: Option<LinkPreview>,
+    ) -> DirectConversation {
         let avatar = self
             .other_thumbnail_hash
             .as_deref()
@@ -514,6 +534,7 @@ impl ConversationRow {
                 self.reply_sent_at_unix_ms,
             ),
             attachments,
+            preview,
         });
         DirectConversation {
             id: self.conversation_id.to_string(),
