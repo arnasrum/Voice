@@ -7,15 +7,13 @@ edition = "2024"
 base64 = "0.22"
 cpal = "0.15"
 dirs = "6"
-eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 futures-channel = "0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
-image = { version = "0.25", default-features = false, features = ["png"] }
-log = "0.4"
 nnnoiseless = { version = "0.5.2", default-features = false }
+log = "0.4"
 opus = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }

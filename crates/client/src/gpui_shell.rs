@@ -1,8 +1,6 @@
-//! GPUI shell: the migration-target UI (see `.scratch/gpui-migration`).
-//! Ticket 01 scope: window, server rail, channel sidebar, placeholder
-//! conversation pane, palette parity with the egui client, and the
-//! worker-reply bridge. The egui UI remains the default entry point
-//! until the final migration ticket.
+//! Desktop client UI built on GPUI: server rail, channel sidebar, chat
+//! and direct voice/settings surfaces, palette theming, and the
+//! worker-reply bridge.
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -28,8 +26,7 @@ use voice_protocol::{
 use crate::{
     api::{ApiError, ORIGIN_ERROR, Origin},
     audio::{self, AudioSettings, DeviceChoice, DeviceLists, LocalPlayback, MicTest, SampleState},
-    call::VoiceBar,
-    chat::VoiceChannel,
+    call::{VoiceBar, VoiceChannel},
     profile::{Profile, ProfileError},
     text, voice,
     worker::{
@@ -123,9 +120,6 @@ struct Palette {
     text: Rgb,
 }
 
-// Some derivations are exercised only by tests until later migration
-// tickets consume them in widgets.
-#[allow(dead_code)]
 impl Palette {
     const DEFAULT: Self = Self {
         accent: (150, 160, 255),
@@ -138,20 +132,8 @@ impl Palette {
         mix(self.background, self.surface, 0.5)
     }
 
-    fn extreme_bg(&self) -> Rgb {
-        mix(self.background, (0, 0, 0), 0.35)
-    }
-
     fn outline(&self) -> Rgb {
         mix(self.text, self.background, 0.7)
-    }
-
-    fn inactive_fill(&self) -> Rgb {
-        mix(self.surface, (255, 255, 255), 0.07)
-    }
-
-    fn hover_fill(&self) -> Rgb {
-        mix(self.surface, (255, 255, 255), 0.15)
     }
 
     fn selection_fill(&self) -> Rgb {
@@ -4646,16 +4628,15 @@ impl Render for ShellState {
 }
 
 pub fn run(profile: Profile) -> Result<(), String> {
+    // Tungstenite traces the serialized upgrade request, including
+    // sensitive headers; keep trace logging off if a logger is connected.
+    log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
     let (audio_settings, audio_load_failed) = match profile.load_audio_settings() {
         Ok(settings) => (settings, false),
         Err(_) => (AudioSettings::default(), true),
     };
-    let worker = Worker::start(
-        profile,
-        audio_settings.clone(),
-        eframe::egui::Context::default(),
-    )
-    .map_err(|error| error.to_string())?;
+    let worker =
+        Worker::start(profile, audio_settings.clone()).map_err(|error| error.to_string())?;
     let commands = worker.commands;
     let _ = commands.send(Command::OpenProfile);
     let replies = worker.replies;
@@ -5036,10 +5017,11 @@ mod tests {
         assert_eq!(mix((0, 0, 0), (255, 255, 255), 1.0), (255, 255, 255));
         assert_eq!(mix((0, 0, 0), (100, 200, 50), 0.5), (50, 100, 25));
         let luminance = relative_luminance;
-        assert!(luminance(palette.extreme_bg()) < luminance(palette.background));
         assert!(luminance(palette.background) < luminance(palette.window_fill()));
         assert!(luminance(palette.window_fill()) < luminance(palette.surface));
-        assert!(luminance(palette.surface) < luminance(palette.hover_fill()));
+        assert!(luminance(palette.surface) < luminance(palette.muted()));
+        assert!(luminance(palette.surface) < luminance(palette.call_fill()));
+        assert!(luminance(palette.outline()) < luminance(palette.text));
         assert!(
             (contrast_ratio(palette.text, palette.background)
                 - contrast_ratio(palette.background, palette.text))

@@ -2,7 +2,7 @@
 
 Install Docker Compose and Rust. For the desktop audio build, install `opus` and `pkg-config` on macOS (for example, with Homebrew), or `libopus-dev`, `libasound2-dev`, and `pkg-config` on Debian or Ubuntu. macOS may ask for microphone permission the first time you unmute.
 
-The GPUI client (migration in progress) compiles Metal shaders on macOS and additionally requires the Metal Toolchain component: `xcodebuild -downloadComponent MetalToolchain` (about 840 MB, one time). If `xcode-select -p` points at Command Line Tools, builds need `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`; `scripts/dev-client` sets this automatically when `metal` is missing from the selected developer dir. Plain `cargo build`/`cargo run` outside the script needs the variable exported manually in that case.
+The desktop client uses GPUI, which compiles Metal shaders on macOS and additionally requires the Metal Toolchain component: `xcodebuild -downloadComponent MetalToolchain` (about 840 MB, one time). If `xcode-select -p` points at Command Line Tools, builds need `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`; `scripts/dev-client` sets this automatically when `metal` is missing from the selected developer dir. Plain `cargo build`/`cargo run` outside the script needs the variable exported manually in that case. Linux and Windows builds were not verified here. On Linux, GPUI and CPAL also need native build libraries (for example X11/Wayland and ALSA development packages). Windows has no credential-store dependency declared yet (the `keyring` backend is configured for macOS and Linux only), so it needs one in addition to the GPUI and CPAL libraries.
 
 From the repository root:
 
@@ -23,5 +23,5 @@ For a second client, create another invite with the command above, then open a s
 ```
 
 Use a different display name. When testing voice between two clients on the same machine, use headphones or keep all but one microphone muted to avoid feedback. Test data and the local CA survive `docker compose -f compose.dev.yaml down`; run `up --build --wait` again to resume. Use the [self-hosting guide](self-hosting.md) for public deployments.
-+
-+In **Settings → Audio**, **Noise suppression** starts off and can be changed during a call. To compare it outside a call, start the microphone test, record a three-second sample, then play it with and without suppression. The sample stays in memory and is discarded when the test closes. Use headphones for this check: an unmuted microphone on another client can still pick up sound from your speakers.
+
+In **Settings → Audio**, **Noise suppression** starts off and can be changed during a call. To compare it outside a call, start the microphone test, record a three-second sample, then play it with and without suppression. The sample stays in memory and is discarded when the test closes. Use headphones for this check: an unmuted microphone on another client can still pick up sound from your speakers.

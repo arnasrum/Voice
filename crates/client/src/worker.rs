@@ -12,7 +12,6 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use eframe::egui::Context;
 use tokio::{
     runtime,
     sync::{
@@ -246,7 +245,7 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(profile: Profile, audio: AudioSettings, ctx: Context) -> io::Result<Self> {
+    pub fn start(profile: Profile, audio: AudioSettings) -> io::Result<Self> {
         let runtime = runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -277,7 +276,6 @@ impl Worker {
                         text_generation: 0,
                         voice: None,
                         responses,
-                        ctx,
                     };
                     loop {
                         tokio::select! {
@@ -420,7 +418,6 @@ struct State {
     text_generation: u64,
     voice: Option<ActiveVoice>,
     responses: mpsc::Sender<Reply>,
-    ctx: Context,
 }
 
 fn generate_token() -> Result<String, JoinFailure> {
@@ -464,9 +461,7 @@ impl State {
     }
 
     fn reply(&self, reply: Reply) {
-        if self.responses.send(reply).is_ok() {
-            self.ctx.request_repaint();
-        }
+        let _ = self.responses.send(reply);
     }
 
     fn open_profile(&mut self) {
