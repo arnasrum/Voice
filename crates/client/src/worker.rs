@@ -23,11 +23,11 @@ use tokio::{
 use uuid::Uuid;
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, Home, JoinRequest, Membership, ResetPasswordRequest,
-    SignInRequest, UpgradeRequest,
+    ServerTheme, SignInRequest, UpgradeRequest,
 };
 
 use crate::{
-    api::{Api, ApiError, Origin},
+    api::{Api, ApiError, AppearanceError, Origin},
     audio::AudioSettings,
     creds::{CredentialStore, KeyringStore},
     profile::{Profile, ProfileError, SavedMembership},
@@ -39,6 +39,38 @@ pub enum AdminAction {
     ResetToken(String),
     SetAdmin(String, bool),
     Remove(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppearanceKind {
+    Avatar,
+    ServerIcon,
+    Theme,
+}
+
+pub enum AppearanceAction {
+    UploadAvatar(Vec<u8>),
+    RemoveAvatar,
+    UploadServerIcon(Vec<u8>),
+    RemoveServerIcon,
+    SetTheme(ServerTheme),
+    ClearTheme,
+}
+
+pub enum AppearanceResult {
+    Done,
+    ThemeSet(ServerTheme),
+    ThemeCleared,
+}
+
+impl AppearanceAction {
+    fn kind(&self) -> AppearanceKind {
+        match self {
+            Self::UploadAvatar(_) | Self::RemoveAvatar => AppearanceKind::Avatar,
+            Self::UploadServerIcon(_) | Self::RemoveServerIcon => AppearanceKind::ServerIcon,
+            Self::SetTheme(_) | Self::ClearTheme => AppearanceKind::Theme,
+        }
+    }
 }
 
 pub enum AdminData {
@@ -56,6 +88,7 @@ pub enum Command {
     Admin(Origin, AdminAction),
     UpgradeAccount(Origin, UpgradeRequest),
     FetchHome(Origin),
+    Appearance(Origin, AppearanceAction),
     SetRememberMe(bool),
     SetAudioDevices(AudioSettings),
     Text(Origin, u64, text::Command),
@@ -132,6 +165,11 @@ pub enum Reply {
     Thumbnail {
         url: String,
         result: Result<Vec<u8>, ApiError>,
+    },
+    Appearance {
+        origin: Origin,
+        action: AppearanceKind,
+        result: Result<AppearanceResult, AppearanceError>,
     },
 }
 
@@ -319,6 +357,20 @@ impl Worker {
                                     NetworkReply::Thumbnail { url, result } => {
                                         state.reply(Reply::Thumbnail { url, result });
                                     }
+                                    NetworkReply::Appearance { origin, action, result } => {
+                                        let refresh = result.is_ok()
+                                            || result
+                                                .as_ref()
+                                                .is_err_and(|error| error.needs_refresh());
+                                        state.reply(Reply::Appearance {
+                                            origin: origin.clone(),
+                                            action,
+                                            result,
+                                        });
+                                        if refresh {
+                                            state.refresh_home_now(origin);
+                                        }
+                                    }
                                 }
                             }
                             Some(event) = text_updates.recv() => state.text_update(event),
@@ -400,6 +452,11 @@ enum NetworkReply {
         url: String,
         result: Result<Vec<u8>, ApiError>,
     },
+    Appearance {
+        origin: Origin,
+        action: AppearanceKind,
+        result: Result<AppearanceResult, AppearanceError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -448,6 +505,7 @@ impl State {
             Command::Admin(origin, action) => self.admin(origin, action),
             Command::UpgradeAccount(origin, request) => self.upgrade_account(origin, request),
             Command::FetchHome(origin) => self.fetch_home(origin),
+            Command::Appearance(origin, action) => self.appearance(origin, action),
             Command::SetRememberMe(remember) => self.set_remember_me(remember),
             Command::SetAudioDevices(settings) => {
                 self.noise_suppression
@@ -649,6 +707,67 @@ impl State {
             self.api = Some(Arc::new(Api::new()?));
         }
         Ok(Arc::clone(self.api.as_ref().expect("client initialized")))
+    }
+
+    fn refresh_home_now(&mut self, origin: Origin) {
+        if let Some(task) = self.homes.remove(&origin) {
+            task.abort.abort();
+        }
+        self.start_home(origin, Duration::ZERO);
+    }
+
+    fn appearance(&mut self, origin: Origin, action: AppearanceAction) {
+        let kind = action.kind();
+        let fail = |state: &Self, error: AppearanceError| {
+            state.reply(Reply::Appearance {
+                origin: origin.clone(),
+                action: kind,
+                result: Err(error),
+            });
+        };
+        let Some(token) = self
+            .membership(&origin)
+            .and_then(|saved| saved.token.clone())
+        else {
+            return fail(self, AppearanceError::Api(ApiError::MembershipUnknown));
+        };
+        let api = match self.api() {
+            Ok(api) => api,
+            Err(error) => return fail(self, AppearanceError::Api(error)),
+        };
+        self.network.spawn(async move {
+            let result = match action {
+                AppearanceAction::UploadAvatar(bytes) => api
+                    .upload_avatar(&origin, &token, bytes)
+                    .await
+                    .map(|()| AppearanceResult::Done),
+                AppearanceAction::RemoveAvatar => api
+                    .delete_avatar(&origin, &token)
+                    .await
+                    .map(|()| AppearanceResult::Done),
+                AppearanceAction::UploadServerIcon(bytes) => api
+                    .upload_server_icon(&origin, &token, bytes)
+                    .await
+                    .map(|()| AppearanceResult::Done),
+                AppearanceAction::RemoveServerIcon => api
+                    .delete_server_icon(&origin, &token)
+                    .await
+                    .map(|()| AppearanceResult::Done),
+                AppearanceAction::SetTheme(theme) => api
+                    .set_server_theme(&origin, &token, &theme)
+                    .await
+                    .map(AppearanceResult::ThemeSet),
+                AppearanceAction::ClearTheme => api
+                    .clear_server_theme(&origin, &token)
+                    .await
+                    .map(|()| AppearanceResult::ThemeCleared),
+            };
+            NetworkReply::Appearance {
+                origin,
+                action: kind,
+                result,
+            }
+        });
     }
 
     fn fetch_home(&mut self, origin: Origin) {
@@ -1355,6 +1474,23 @@ fn store_thumbnail(dir: &std::path::Path, path: &std::path::Path, bytes: &[u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_actions_map_to_kinds() {
+        assert_eq!(
+            AppearanceAction::UploadAvatar(vec![1]).kind(),
+            AppearanceKind::Avatar
+        );
+        assert_eq!(
+            AppearanceAction::RemoveAvatar.kind(),
+            AppearanceKind::Avatar
+        );
+        assert_eq!(
+            AppearanceAction::UploadServerIcon(vec![1]).kind(),
+            AppearanceKind::ServerIcon
+        );
+        assert_eq!(AppearanceAction::ClearTheme.kind(), AppearanceKind::Theme);
+    }
 
     #[test]
     fn thumbnail_cache_keys_use_hash_version() {

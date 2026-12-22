@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, ErrorResponse, Home,
-    JoinRequest, Membership, ResetPasswordRequest, SignInRequest, UpgradeRequest,
+    JoinRequest, Membership, ResetPasswordRequest, ServerTheme, SignInRequest, UpgradeRequest,
 };
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
@@ -96,6 +96,32 @@ impl<'de> Deserialize<'de> for Origin {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::parse(&String::deserialize(deserializer)?)
             .ok_or_else(|| serde::de::Error::custom(ORIGIN_ERROR))
+    }
+}
+
+/// Appearance operations can be rejected with a server-authored
+/// validation message (image format/size/dimensions, bad theme colors)
+/// that should be shown verbatim to the member.
+pub enum AppearanceError {
+    Api(ApiError),
+    Rejected(String),
+}
+
+impl AppearanceError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Api(error) => error.message(),
+            Self::Rejected(message) => message,
+        }
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        matches!(
+            self,
+            Self::Api(
+                ApiError::MembershipUnknown | ApiError::MembershipLost | ApiError::AdminRequired
+            )
+        )
     }
 }
 
@@ -334,6 +360,136 @@ impl Api {
         Self::read(response, StatusCode::OK).await
     }
 
+    pub async fn upload_avatar(
+        &self,
+        origin: &Origin,
+        token: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), AppearanceError> {
+        let response = self
+            .0
+            .put(origin.endpoint("/v1/avatar"))
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await;
+        Self::appearance_result(response, StatusCode::NO_CONTENT)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn delete_avatar(&self, origin: &Origin, token: &str) -> Result<(), AppearanceError> {
+        let response = self
+            .0
+            .delete(origin.endpoint("/v1/avatar"))
+            .bearer_auth(token)
+            .send()
+            .await;
+        Self::appearance_result(response, StatusCode::NO_CONTENT)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn upload_server_icon(
+        &self,
+        origin: &Origin,
+        token: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), AppearanceError> {
+        let response = self
+            .0
+            .put(origin.endpoint("/v1/admin/server-icon"))
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await;
+        Self::appearance_result(response, StatusCode::NO_CONTENT)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn delete_server_icon(
+        &self,
+        origin: &Origin,
+        token: &str,
+    ) -> Result<(), AppearanceError> {
+        let response = self
+            .0
+            .delete(origin.endpoint("/v1/admin/server-icon"))
+            .bearer_auth(token)
+            .send()
+            .await;
+        Self::appearance_result(response, StatusCode::NO_CONTENT)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn set_server_theme(
+        &self,
+        origin: &Origin,
+        token: &str,
+        theme: &ServerTheme,
+    ) -> Result<ServerTheme, AppearanceError> {
+        let response = self
+            .0
+            .put(origin.endpoint("/v1/admin/server-theme"))
+            .bearer_auth(token)
+            .json(theme)
+            .send()
+            .await;
+        let response = Self::appearance_result(response, StatusCode::OK).await?;
+        response
+            .json::<ServerTheme>()
+            .await
+            .map_err(|_| AppearanceError::Api(ApiError::UnexpectedResponse))
+    }
+
+    pub async fn clear_server_theme(
+        &self,
+        origin: &Origin,
+        token: &str,
+    ) -> Result<(), AppearanceError> {
+        let response = self
+            .0
+            .delete(origin.endpoint("/v1/admin/server-theme"))
+            .bearer_auth(token)
+            .send()
+            .await;
+        Self::appearance_result(response, StatusCode::NO_CONTENT)
+            .await
+            .map(|_| ())
+    }
+
+    async fn appearance_result(
+        response: Result<Response, reqwest::Error>,
+        expected: StatusCode,
+    ) -> Result<Response, AppearanceError> {
+        let response =
+            response.map_err(|error| AppearanceError::Api(ApiError::transport(error)))?;
+        let status = response.status();
+        if status == expected {
+            return Ok(response);
+        }
+        let message = response
+            .json::<ErrorResponse>()
+            .await
+            .ok()
+            .map(|error| error.message)
+            .unwrap_or_default();
+        match status {
+            StatusCode::UNAUTHORIZED => Err(AppearanceError::Api(ApiError::MembershipUnknown)),
+            StatusCode::FORBIDDEN => Err(AppearanceError::Api(ApiError::AdminRequired)),
+            StatusCode::GONE => Err(AppearanceError::Api(ApiError::MembershipLost)),
+            StatusCode::PAYLOAD_TOO_LARGE if message.is_empty() => Err(AppearanceError::Rejected(
+                "That image is too large (2 MiB limit).".to_owned(),
+            )),
+            _ if !message.is_empty() => Err(AppearanceError::Rejected(message)),
+            _ => Err(AppearanceError::Api(ApiError::UnexpectedResponse)),
+        }
+    }
+
     /// Fetch a server/member thumbnail from a home-payload asset path.
     /// The response is capped so a hostile server cannot exhaust memory.
     pub async fn thumbnail(
@@ -424,6 +580,23 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_errors_keep_server_messages() {
+        let rejected =
+            AppearanceError::Rejected("That image is too large (1024x1024 limit).".into());
+        assert_eq!(
+            rejected.message(),
+            "That image is too large (1024x1024 limit)."
+        );
+        assert!(!rejected.needs_refresh());
+        let unknown = AppearanceError::Api(ApiError::MembershipUnknown);
+        assert!(unknown.needs_refresh());
+        assert!(AppearanceError::Api(ApiError::MembershipLost).needs_refresh());
+        assert!(AppearanceError::Api(ApiError::AdminRequired).needs_refresh());
+        assert!(!AppearanceError::Api(ApiError::UnexpectedResponse).needs_refresh());
+        assert_eq!(unknown.message(), ApiError::MembershipUnknown.message());
+    }
 
     #[test]
     fn asset_endpoint_stays_on_origin() {

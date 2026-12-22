@@ -12,9 +12,9 @@ use futures_util::StreamExt as _;
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, QuitMode,
-    ScrollHandle, StyledImage, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px,
-    rgb, size,
+    Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions,
+    QuitMode, ScrollHandle, StyledImage, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    img, px, rgb, size,
 };
 use gpui_platform::application;
 use time::OffsetDateTime;
@@ -32,8 +32,8 @@ use crate::{
     profile::{Profile, ProfileError},
     text, voice,
     worker::{
-        AdminAction, AdminData, Command, JoinFailure, ReadyServer, Reply, ResetPasswordFailure,
-        SignInFailure, Worker,
+        AdminAction, AdminData, AppearanceAction, AppearanceKind, AppearanceResult, Command,
+        JoinFailure, ReadyServer, Reply, ResetPasswordFailure, SignInFailure, Worker,
     },
 };
 
@@ -614,6 +614,41 @@ impl Default for ChatData {
     }
 }
 
+const MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Read a picked image on a background executor with the same 2 MiB cap
+/// the server enforces. Regular files only, and the read itself is
+/// bounded so a growing or special file cannot freeze or exhaust us.
+fn read_upload_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let not_file = || "Choose an image file.".to_owned();
+    let unreadable = || "Could not read the selected file.".to_owned();
+    let too_large = || "That image is too large (2 MiB limit).".to_owned();
+    let metadata = std::fs::metadata(path).map_err(|_| unreadable())?;
+    if !metadata.is_file() {
+        return Err(not_file());
+    }
+    if metadata.len() > MAX_UPLOAD_BYTES {
+        return Err(too_large());
+    }
+    let file = std::fs::File::open(path).map_err(|_| unreadable())?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_UPLOAD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable())?;
+    if bytes.len() as u64 > MAX_UPLOAD_BYTES {
+        return Err(too_large());
+    }
+    if bytes.is_empty() {
+        return Err("The selected file is empty.".to_owned());
+    }
+    Ok(bytes)
+}
+
+fn rgb_hex(color: Rgb) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.0, color.1, color.2)
+}
+
 fn avatar_color(member_id: &str) -> Rgb {
     const PALETTE: [Rgb; 8] = [
         (124, 92, 191),
@@ -772,6 +807,15 @@ struct ShellState {
     thumbnails: HashMap<String, Arc<Image>>,
     thumbnail_pending: HashSet<String>,
     thumbnail_failed: HashSet<String>,
+    appearance_error: Option<(Origin, String)>,
+    appearance_notice: Option<(Origin, String)>,
+    appearance_success: Option<String>,
+    appearance_busy: Option<Origin>,
+    appearance_picking: Option<Origin>,
+    theme_accent: Entity<TextInput>,
+    theme_background: Entity<TextInput>,
+    theme_surface: Entity<TextInput>,
+    theme_text: Entity<TextInput>,
 }
 
 impl ShellState {
@@ -807,6 +851,10 @@ impl ShellState {
         let join_password = input(cx, true, "");
         let upgrade_username = input(cx, false, "");
         let upgrade_password = input(cx, true, "");
+        let theme_accent = input(cx, false, "#rrggbb");
+        let theme_background = input(cx, false, "#rrggbb");
+        let theme_surface = input(cx, false, "#rrggbb");
+        let theme_text = input(cx, false, "#rrggbb");
         for entity in [
             &join_origin,
             &join_invite,
@@ -834,7 +882,7 @@ impl ShellState {
             })
             .detach();
         }
-        Self {
+        let mut state = Self {
             servers: Vec::new(),
             selected: None,
             loaded: false,
@@ -894,7 +942,18 @@ impl ShellState {
             thumbnails: HashMap::new(),
             thumbnail_pending: HashSet::new(),
             thumbnail_failed: HashSet::new(),
-        }
+            appearance_error: None,
+            appearance_notice: None,
+            appearance_success: None,
+            appearance_busy: None,
+            appearance_picking: None,
+            theme_accent,
+            theme_background,
+            theme_surface,
+            theme_text,
+        };
+        state.sync_theme_form(cx);
+        state
     }
 
     fn draft_key(origin: &Origin, channel_id: &str) -> String {
@@ -1125,6 +1184,9 @@ impl ShellState {
         self.composer
             .update(cx, |input, _cx| input.apply_palette(palette));
         self.focus_composer = true;
+        if self.show_settings {
+            self.sync_theme_form(cx);
+        }
         cx.notify();
     }
 
@@ -1452,6 +1514,11 @@ impl ShellState {
             .chain(membership.avatar.clone())
             .collect();
         self.thumbnail_failed.retain(|url| !reachable.contains(url));
+        let previous_theme = self
+            .servers
+            .iter()
+            .find(|server| server.origin == origin)
+            .map(|server| server.theme.clone());
         let mut entry = ShellServer {
             origin: origin.clone(),
             name: Some(server_name),
@@ -1467,6 +1534,7 @@ impl ShellState {
             unavailable: None,
             chat: ChatData::default(),
         };
+        let theme_changed = previous_theme.is_none_or(|old| old != entry.theme);
         let index = if let Some(index) = self.servers.iter().position(|s| s.origin == origin) {
             entry.chat = std::mem::take(&mut self.servers[index].chat);
             self.servers[index] = entry;
@@ -1487,6 +1555,9 @@ impl ShellState {
             let palette = self.palette();
             self.composer
                 .update(cx, |input, _cx| input.apply_palette(palette));
+        }
+        if theme_changed && self.show_settings && self.selected == Some(index) {
+            self.sync_theme_form(cx);
         }
         self.prune_thumbnails();
         self.loaded = true;
@@ -1703,6 +1774,10 @@ impl ShellState {
             &self.join_password,
             &self.upgrade_username,
             &self.upgrade_password,
+            &self.theme_accent,
+            &self.theme_background,
+            &self.theme_surface,
+            &self.theme_text,
         ] {
             entity.update(cx, |input, _cx| input.apply_palette(palette));
         }
@@ -1819,6 +1894,7 @@ impl ShellState {
             self.show_join = false;
             self.account_checked_origin = None;
             self.device_lists = Some(audio::list_devices());
+            self.sync_theme_form(cx);
         }
         cx.notify();
     }
@@ -2032,6 +2108,11 @@ impl ShellState {
 
     fn account_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         self.account_ensure(cx);
+        let appearance_locked = self.appearance_busy.is_some() || self.appearance_picking.is_some();
+        let selected_origin = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .map(|server| server.origin.clone());
         let mut panel = div().flex().flex_col().gap_2().w_full();
         let remember = self.remember_me;
         panel = panel.child(
@@ -2077,6 +2158,26 @@ impl ShellState {
                         )),
                 );
             }
+        }
+        if let Some((origin, error)) = &self.appearance_error
+            && selected_origin.as_ref() == Some(origin)
+        {
+            panel = panel.child(
+                div()
+                    .text_sm()
+                    .text_color(col((219, 105, 105)))
+                    .child(error.clone()),
+            );
+        }
+        if let Some((origin, notice)) = &self.appearance_notice
+            && selected_origin.as_ref() == Some(origin)
+        {
+            panel = panel.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child(notice.clone()),
+            );
         }
 
         let rows: Vec<(String, String, bool, Option<String>, Option<&'static str>)> = self
@@ -2159,20 +2260,94 @@ impl ShellState {
             .and_then(|index| self.servers.get(index))
             .and_then(|server| {
                 server.membership.as_ref().map(|membership| {
+                    let avatar_image = membership
+                        .avatar
+                        .as_deref()
+                        .and_then(|url| self.thumbnails.get(url))
+                        .cloned();
                     (
                         server.origin.clone(),
                         membership.id.clone(),
                         membership.username.clone(),
                         membership.is_admin,
+                        membership.display_name.clone(),
+                        membership.avatar.is_some(),
+                        avatar_image,
                     )
                 })
             });
-        if let Some((origin, member_id, username, is_admin)) = selected_info {
+        if let Some((
+            origin,
+            member_id,
+            username,
+            is_admin,
+            display_name,
+            has_avatar,
+            avatar_image,
+        )) = selected_info
+        {
             panel = panel.child(div().h(px(1.0)).w_full().bg(col(palette.outline())));
             panel = panel.child(
                 div()
                     .font_weight(gpui::FontWeight::BOLD)
                     .child("Membership"),
+            );
+            let upload_origin = origin.clone();
+            let mut avatar_buttons = div().flex().flex_col().gap_1().child(
+                div()
+                    .id("avatar-upload")
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(col(palette.outline()))
+                    .rounded_md()
+                    .px_3()
+                    .py_1()
+                    .when(appearance_locked, |this| this.opacity(0.5))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.pick_appearance_file(
+                            upload_origin.clone(),
+                            AppearanceKind::Avatar,
+                            cx,
+                        );
+                    }))
+                    .child("Upload thumbnail"),
+            );
+            if has_avatar {
+                let remove_origin = origin.clone();
+                avatar_buttons = avatar_buttons.child(
+                    div()
+                        .id("avatar-remove")
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(col(palette.outline()))
+                        .rounded_md()
+                        .px_3()
+                        .py_1()
+                        .when(appearance_locked, |this| this.opacity(0.5))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.send_appearance(
+                                remove_origin.clone(),
+                                AppearanceAction::RemoveAvatar,
+                                cx,
+                            );
+                        }))
+                        .child("Remove thumbnail"),
+                );
+            }
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(avatar_element(
+                        avatar_image.as_ref(),
+                        &member_id,
+                        &display_name,
+                        48.0,
+                        false,
+                    ))
+                    .child(avatar_buttons),
             );
             match username {
                 Some(username) => {
@@ -2255,6 +2430,181 @@ impl ShellState {
                             .child(error.clone()),
                     );
                 }
+                let (icon_image, has_icon, icon_label) = self
+                    .selected
+                    .and_then(|index| self.servers.get(index))
+                    .map(|server| {
+                        (
+                            server
+                                .server_icon
+                                .as_deref()
+                                .and_then(|url| self.thumbnails.get(url))
+                                .cloned(),
+                            server.server_icon.is_some(),
+                            server.tile_label(),
+                        )
+                    })
+                    .unwrap_or((None, false, String::new()));
+                let icon_preview = if let Some(icon) = icon_image.as_ref() {
+                    img(icon.clone())
+                        .size(px(48.0))
+                        .rounded(px(12.0))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    div()
+                        .size(px(48.0))
+                        .rounded(px(12.0))
+                        .bg(col(palette.surface))
+                        .border_1()
+                        .border_color(col(palette.outline()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_lg()
+                        .text_color(col(palette.muted()))
+                        .child(icon_label)
+                        .into_any_element()
+                };
+                let icon_upload_origin = origin.clone();
+                let mut icon_buttons = div().flex().flex_col().gap_1().child(
+                    div()
+                        .id("server-icon-upload")
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(col(palette.outline()))
+                        .rounded_md()
+                        .px_3()
+                        .py_1()
+                        .when(appearance_locked, |this| this.opacity(0.5))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.pick_appearance_file(
+                                icon_upload_origin.clone(),
+                                AppearanceKind::ServerIcon,
+                                cx,
+                            );
+                        }))
+                        .child("Upload server icon"),
+                );
+                if has_icon {
+                    let icon_remove_origin = origin.clone();
+                    icon_buttons = icon_buttons.child(
+                        div()
+                            .id("server-icon-remove")
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .rounded_md()
+                            .px_3()
+                            .py_1()
+                            .when(appearance_locked, |this| this.opacity(0.5))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.send_appearance(
+                                    icon_remove_origin.clone(),
+                                    AppearanceAction::RemoveServerIcon,
+                                    cx,
+                                );
+                            }))
+                            .child("Remove server icon"),
+                    );
+                }
+                panel = panel
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Server appearance"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(icon_preview)
+                            .child(icon_buttons),
+                    );
+                let theme_field = |label: &'static str, input: Entity<TextInput>| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child(label),
+                        )
+                        .child(input)
+                };
+                panel = panel
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Server theme"),
+                    )
+                    .child(theme_field("Accent", self.theme_accent.clone()))
+                    .child(theme_field("Background", self.theme_background.clone()))
+                    .child(theme_field("Surface", self.theme_surface.clone()))
+                    .child(theme_field("Text", self.theme_text.clone()));
+                let apply_origin = origin.clone();
+                let clear_origin = origin.clone();
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("theme-apply")
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .rounded_md()
+                                .px_3()
+                                .py_1()
+                                .when(appearance_locked, |this| this.opacity(0.5))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    let accent =
+                                        this.theme_accent.read(cx).value().trim().to_owned();
+                                    let background =
+                                        this.theme_background.read(cx).value().trim().to_owned();
+                                    let surface =
+                                        this.theme_surface.read(cx).value().trim().to_owned();
+                                    let text = this.theme_text.read(cx).value().trim().to_owned();
+                                    this.send_appearance(
+                                        apply_origin.clone(),
+                                        AppearanceAction::SetTheme(ServerTheme {
+                                            accent,
+                                            background,
+                                            surface,
+                                            text,
+                                        }),
+                                        cx,
+                                    );
+                                }))
+                                .child("Apply theme"),
+                        )
+                        .child(
+                            div()
+                                .id("theme-clear")
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .rounded_md()
+                                .px_3()
+                                .py_1()
+                                .when(appearance_locked, |this| this.opacity(0.5))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.send_appearance(
+                                        clear_origin.clone(),
+                                        AppearanceAction::ClearTheme,
+                                        cx,
+                                    );
+                                }))
+                                .child("Clear theme"),
+                        ),
+                );
                 if let Some(token) = &self.admin_token {
                     panel = panel
                         .child(
@@ -2424,6 +2774,127 @@ impl ShellState {
         panel.into_any_element()
     }
 
+    fn sync_theme_form(&mut self, cx: &mut Context<Self>) {
+        let theme = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .and_then(|server| server.theme.as_ref());
+        let (accent, background, surface, text) = match theme {
+            Some(theme) => (
+                theme.accent.clone(),
+                theme.background.clone(),
+                theme.surface.clone(),
+                theme.text.clone(),
+            ),
+            None => (
+                rgb_hex(Palette::DEFAULT.accent),
+                rgb_hex(Palette::DEFAULT.background),
+                rgb_hex(Palette::DEFAULT.surface),
+                rgb_hex(Palette::DEFAULT.text),
+            ),
+        };
+        self.theme_accent.update(cx, |input, cx| {
+            input.set_content(accent, "#rrggbb".into(), cx)
+        });
+        self.theme_background.update(cx, |input, cx| {
+            input.set_content(background, "#rrggbb".into(), cx)
+        });
+        self.theme_surface.update(cx, |input, cx| {
+            input.set_content(surface, "#rrggbb".into(), cx)
+        });
+        self.theme_text.update(cx, |input, cx| {
+            input.set_content(text, "#rrggbb".into(), cx)
+        });
+    }
+
+    fn pick_appearance_file(
+        &mut self,
+        origin: Origin,
+        kind: AppearanceKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.appearance_busy.is_some() || self.appearance_picking.is_some() {
+            return;
+        }
+        self.appearance_picking = Some(origin.clone());
+        cx.notify();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose an image".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                _ => None,
+            };
+            let Some(path) = path else {
+                let _ = this.update(cx, |state, cx| {
+                    state.appearance_picking = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { read_upload_file(&path) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.appearance_picking = None;
+                match outcome {
+                    Ok(bytes) => {
+                        let action = match kind {
+                            AppearanceKind::Avatar => AppearanceAction::UploadAvatar(bytes),
+                            AppearanceKind::ServerIcon => AppearanceAction::UploadServerIcon(bytes),
+                            AppearanceKind::Theme => return,
+                        };
+                        state.send_appearance(origin.clone(), action, cx);
+                    }
+                    Err(message) => {
+                        state.appearance_error = Some((origin.clone(), message));
+                        state.appearance_notice = None;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn send_appearance(
+        &mut self,
+        origin: Origin,
+        action: AppearanceAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.appearance_busy.is_some() {
+            return;
+        }
+        let success_text = match &action {
+            AppearanceAction::UploadAvatar(_) => "Profile thumbnail updated.",
+            AppearanceAction::RemoveAvatar => "Profile thumbnail removed.",
+            AppearanceAction::UploadServerIcon(_) => "Server icon updated.",
+            AppearanceAction::RemoveServerIcon => "Server icon removed.",
+            AppearanceAction::SetTheme(_) => "Server theme applied.",
+            AppearanceAction::ClearTheme => "Server theme cleared.",
+        };
+        self.appearance_busy = Some(origin.clone());
+        self.appearance_error = None;
+        self.appearance_notice = None;
+        self.appearance_success = Some(success_text.to_owned());
+        if self
+            .commands
+            .send(Command::Appearance(origin.clone(), action))
+            .is_err()
+        {
+            self.appearance_busy = None;
+            self.appearance_success = None;
+            self.appearance_error = Some((origin, "The background worker stopped.".to_owned()));
+        }
+        cx.notify();
+    }
+
     fn ensure_thumbnails(&mut self) {
         let mut wanted: Vec<(Origin, String)> = Vec::new();
         for server in &self.servers {
@@ -2457,6 +2928,11 @@ impl ShellState {
                         }
                     }
                 }
+            }
+            if let Some(member) = &server.membership
+                && let Some(avatar) = &member.avatar
+            {
+                wanted.push((server.origin.clone(), avatar.clone()));
             }
         }
         let mut seen = HashSet::new();
@@ -2767,6 +3243,56 @@ impl ShellState {
             }
             Reply::Voice { id, update } => {
                 self.voice.update(id, update);
+            }
+            Reply::Appearance {
+                origin,
+                action: _action,
+                result,
+            } => {
+                if self.appearance_busy.as_ref() == Some(&origin) {
+                    self.appearance_busy = None;
+                }
+                match result {
+                    Ok(outcome) => {
+                        self.appearance_error = None;
+                        let text = self
+                            .appearance_success
+                            .take()
+                            .unwrap_or_else(|| "Saved.".to_owned());
+                        self.appearance_notice = Some((origin.clone(), text));
+                        let mut theme_changed = false;
+                        match outcome {
+                            AppearanceResult::Done => {}
+                            AppearanceResult::ThemeSet(theme) => {
+                                if let Some(server) =
+                                    self.servers.iter_mut().find(|s| s.origin == origin)
+                                {
+                                    theme_changed = server.theme.as_ref() != Some(&theme);
+                                    server.theme = Some(theme);
+                                }
+                            }
+                            AppearanceResult::ThemeCleared => {
+                                if let Some(server) =
+                                    self.servers.iter_mut().find(|s| s.origin == origin)
+                                {
+                                    theme_changed = server.theme.is_some();
+                                    server.theme = None;
+                                }
+                            }
+                        }
+                        let selected_matches = self
+                            .selected
+                            .and_then(|index| self.servers.get(index))
+                            .is_some_and(|server| server.origin == origin);
+                        if theme_changed && self.show_settings && selected_matches {
+                            self.sync_theme_form(cx);
+                        }
+                    }
+                    Err(error) => {
+                        self.appearance_success = None;
+                        self.appearance_error = Some((origin, error.message().to_owned()));
+                    }
+                }
             }
             Reply::Thumbnail { url, result } => {
                 self.thumbnail_pending.remove(&url);
@@ -5265,5 +5791,166 @@ mod tests {
                 < 0.001
         );
         assert!(contrast_ratio(palette.text, palette.background) > 7.0);
+    }
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+    use crate::api::AppearanceError;
+    use crate::worker::AppearanceResult;
+
+    #[gpui::test]
+    fn appearance_commands_and_replies_update_state(cx: &mut gpui::TestAppContext) {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let state = cx.new(|cx| ShellState::new(sender, AudioSettings::default(), false, cx));
+        let origin = Origin::parse("https://voice.example.com").unwrap();
+        state.update(cx, |state, cx| {
+            assert_eq!(state.theme_accent.read(cx).value(), "#96a0ff");
+            state.send_appearance(
+                origin.clone(),
+                AppearanceAction::SetTheme(ServerTheme {
+                    accent: "#ff8800".into(),
+                    background: "#101010".into(),
+                    surface: "#202020".into(),
+                    text: "#eeeeee".into(),
+                }),
+                cx,
+            );
+            assert!(state.appearance_busy.is_some());
+            state.send_appearance(origin.clone(), AppearanceAction::RemoveAvatar, cx);
+        });
+        match receiver.try_recv() {
+            Ok(Command::Appearance(command_origin, AppearanceAction::SetTheme(theme))) => {
+                assert!(command_origin == origin);
+                assert_eq!(theme.accent, "#ff8800");
+            }
+            _ => panic!("expected appearance command"),
+        }
+        assert!(
+            receiver.try_recv().is_err(),
+            "busy state must drop duplicates"
+        );
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::Appearance {
+                    origin: origin.clone(),
+                    action: AppearanceKind::Theme,
+                    result: Ok(AppearanceResult::ThemeCleared),
+                },
+                cx,
+            );
+            assert!(state.appearance_busy.is_none());
+            assert_eq!(
+                state
+                    .appearance_notice
+                    .as_ref()
+                    .map(|(o, notice)| (o == &origin, notice.as_str())),
+                Some((true, "Server theme applied."))
+            );
+            state.send_appearance(origin.clone(), AppearanceAction::UploadAvatar(vec![1]), cx);
+            state.apply(
+                Reply::Appearance {
+                    origin: origin.clone(),
+                    action: AppearanceKind::Avatar,
+                    result: Err(AppearanceError::Rejected(
+                        "That image is too large (1024x1024 limit).".into(),
+                    )),
+                },
+                cx,
+            );
+            assert!(state.appearance_busy.is_none());
+            assert_eq!(
+                state
+                    .appearance_error
+                    .as_ref()
+                    .map(|(o, error)| (o == &origin, error.as_str())),
+                Some((true, "That image is too large (1024x1024 limit)."))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn applied_theme_updates_server_and_form_immediately(cx: &mut gpui::TestAppContext) {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let state = cx.new(|cx| ShellState::new(sender, AudioSettings::default(), false, cx));
+        let origin = Origin::parse("https://voice.example.com").unwrap();
+        let theme = ServerTheme {
+            accent: "#ff8800".into(),
+            background: "#2a0a0a".into(),
+            surface: "#3d1111".into(),
+            text: "#ffe8d6".into(),
+        };
+        state.update(cx, |state, cx| {
+            state.servers.push(ShellServer {
+                origin: origin.clone(),
+                name: Some("Server".into()),
+                theme: None,
+                server_icon: None,
+                channels: Vec::new(),
+                members: Vec::new(),
+                membership: None,
+                self_id: String::new(),
+                generation: 0,
+                signed_out: false,
+                removed: None,
+                unavailable: None,
+                chat: ChatData::default(),
+            });
+            state.selected = Some(0);
+            state.show_settings = true;
+            state.sync_theme_form(cx);
+            state.apply(
+                Reply::Appearance {
+                    origin: origin.clone(),
+                    action: AppearanceKind::Theme,
+                    result: Ok(AppearanceResult::ThemeSet(theme.clone())),
+                },
+                cx,
+            );
+            assert_eq!(state.servers[0].theme, Some(theme.clone()));
+            assert_eq!(state.palette().accent, (255, 136, 0));
+            assert_eq!(state.theme_accent.read(cx).value(), "#ff8800");
+            state.apply(
+                Reply::Appearance {
+                    origin,
+                    action: AppearanceKind::Theme,
+                    result: Ok(AppearanceResult::ThemeCleared),
+                },
+                cx,
+            );
+            assert_eq!(state.servers[0].theme, None);
+            assert_eq!(state.palette(), Palette::DEFAULT);
+            assert_eq!(state.theme_accent.read(cx).value(), "#96a0ff");
+        });
+    }
+
+    #[test]
+    fn upload_file_read_is_bounded_to_two_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.png");
+        std::fs::write(&small, b"abc").unwrap();
+        assert_eq!(read_upload_file(&small).unwrap(), b"abc");
+
+        let empty = dir.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_upload_file(&empty).unwrap_err().contains("empty"));
+
+        assert!(read_upload_file(dir.path()).is_err());
+
+        let exact = dir.path().join("exact.png");
+        std::fs::write(&exact, vec![1u8; MAX_UPLOAD_BYTES as usize]).unwrap();
+        assert_eq!(
+            read_upload_file(&exact).unwrap().len(),
+            MAX_UPLOAD_BYTES as usize
+        );
+
+        let too_big = dir.path().join("big.png");
+        std::fs::write(&too_big, vec![1u8; MAX_UPLOAD_BYTES as usize + 1]).unwrap();
+        assert!(
+            read_upload_file(&too_big)
+                .unwrap_err()
+                .contains("2 MiB limit")
+        );
     }
 }
