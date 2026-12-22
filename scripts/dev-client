@@ -6,7 +6,7 @@ cd "$root"
 
 ca=$(mktemp "${TMPDIR:-/tmp}/voice-dev-ca.XXXXXX")
 trap 'rm -f "$ca"' EXIT
-if ! docker compose -f compose.dev.yaml cp caddy:/data/caddy/pki/authorities/local/root.crt "$ca"; then
+if ! docker-compose -f compose.dev.yaml cp caddy:/data/caddy/pki/authorities/local/root.crt "$ca"; then
     printf '%s\n' 'Start the local stack first: docker compose -f compose.dev.yaml up --build --wait' >&2
     exit 1
 fi
