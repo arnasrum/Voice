@@ -46,10 +46,12 @@ use crate::{
     },
 };
 
+mod markdown;
 mod message_actions;
 mod message_updates;
 mod ui;
 
+use markdown::message_body_element;
 use message_actions::{MessageDelete, MessageEdit, MessageMenu, MessageThread};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1263,48 +1265,6 @@ fn preview_card_data(preview: &LinkPreview) -> Option<PreviewCardData> {
         title: bounded_display_text(&preview.title, MAX_PREVIEW_TITLE_CHARS),
         url,
     })
-}
-
-fn message_body_element(palette: Palette, element_id: String, body: String) -> gpui::AnyElement {
-    let links = link_spans(&body);
-    if links.is_empty() {
-        return div()
-            .min_w_0()
-            .text_sm()
-            .text_color(col(palette.text))
-            .child(body)
-            .into_any_element();
-    }
-    let ranges: Vec<Range<usize>> = links.iter().map(|link| link.range.clone()).collect();
-    let urls: Vec<String> = links.into_iter().map(|link| link.url).collect();
-    let link_color = col(palette.accent_text());
-    let highlight = HighlightStyle {
-        color: Some(link_color),
-        underline: Some(UnderlineStyle {
-            thickness: px(1.0),
-            color: Some(link_color),
-            wavy: false,
-        }),
-        ..Default::default()
-    };
-    let highlights = ranges
-        .iter()
-        .cloned()
-        .map(|range| (range, highlight))
-        .collect::<Vec<_>>();
-    let text = StyledText::new(body).with_highlights(highlights);
-    let interactive =
-        InteractiveText::new(element_id, text).on_click(ranges, move |clicked, _window, cx| {
-            if let Some(url) = urls.get(clicked) {
-                open_external_url(cx, url);
-            }
-        });
-    div()
-        .min_w_0()
-        .text_sm()
-        .text_color(col(palette.text))
-        .child(interactive)
-        .into_any_element()
 }
 
 fn preview_card_element(
