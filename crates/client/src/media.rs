@@ -3,7 +3,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -22,18 +22,30 @@ pub(crate) trait AudioControl: Send {
     fn stop(&self);
     fn finished(&self) -> bool;
     fn take_error(&self) -> Option<String>;
+    fn position(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn duration(&self) -> Option<Duration> {
+        None
+    }
+    fn seek(&self, _position: Duration) {}
+    fn set_volume(&self, _volume: f32) {}
 }
 
 enum AudioCommand {
     Pause,
     Resume,
     Stop,
+    Seek(Duration),
+    SetVolume(f32),
 }
 
 pub(crate) struct InlineAudio {
     commands: mpsc::Sender<AudioCommand>,
     finished: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
+    position_ms: Arc<AtomicU64>,
+    duration_ms: Arc<AtomicU64>,
 }
 
 impl AudioControl for InlineAudio {
@@ -56,6 +68,25 @@ impl AudioControl for InlineAudio {
     fn take_error(&self) -> Option<String> {
         self.error.lock().unwrap().take()
     }
+
+    fn position(&self) -> Duration {
+        Duration::from_millis(self.position_ms.load(Ordering::Acquire))
+    }
+
+    fn duration(&self) -> Option<Duration> {
+        let duration = self.duration_ms.load(Ordering::Acquire);
+        (duration > 0).then(|| Duration::from_millis(duration))
+    }
+
+    fn seek(&self, position: Duration) {
+        self.position_ms
+            .store(position.as_millis() as u64, Ordering::Release);
+        let _ = self.commands.send(AudioCommand::Seek(position));
+    }
+
+    fn set_volume(&self, volume: f32) {
+        let _ = self.commands.send(AudioCommand::SetVolume(volume));
+    }
 }
 
 impl Drop for InlineAudio {
@@ -66,28 +97,51 @@ impl Drop for InlineAudio {
 
 /// Decode and play attachment audio on a dedicated thread. Decoding and output
 /// device access stay off the UI thread; the controller only sends commands.
-pub(crate) fn start_inline_audio(bytes: Vec<u8>) -> Result<Box<dyn AudioControl>, String> {
+pub(crate) fn start_inline_audio(
+    bytes: Vec<u8>,
+    volume: f32,
+) -> Result<Box<dyn AudioControl>, String> {
     let (commands, command_rx) = mpsc::channel();
     let finished = Arc::new(AtomicBool::new(false));
     let worker_finished = Arc::clone(&finished);
     let error = Arc::new(Mutex::new(None));
     let worker_error = Arc::clone(&error);
+    let position_ms = Arc::new(AtomicU64::new(0));
+    let worker_position = Arc::clone(&position_ms);
+    let duration_ms = Arc::new(AtomicU64::new(0));
+    let worker_duration = Arc::clone(&duration_ms);
     thread::Builder::new()
         .name("voice-inline-audio".into())
         .spawn(move || {
             let outcome = (|| -> Result<(), String> {
+                use rodio::Source as _;
+
                 let (stream, handle) = rodio::OutputStream::try_default()
                     .map_err(|error| format!("Could not open the audio output: {error}"))?;
-                let player = handle
-                    .play_once(Cursor::new(bytes))
+                let decoder = rodio::Decoder::new(Cursor::new(bytes))
                     .map_err(|error| format!("Could not play this audio: {error}"))?;
+                if let Some(duration) = decoder.total_duration() {
+                    worker_duration.store(duration.as_millis() as u64, Ordering::Release);
+                }
+                let player = rodio::Sink::try_new(&handle)
+                    .map_err(|error| format!("Could not play this audio: {error}"))?;
+                player.set_volume(volume);
+                player.append(decoder);
                 while !player.empty() {
+                    worker_position.store(player.get_pos().as_millis() as u64, Ordering::Release);
                     match command_rx.recv_timeout(Duration::from_millis(40)) {
                         Ok(AudioCommand::Pause) => player.pause(),
                         Ok(AudioCommand::Resume) => player.play(),
                         Ok(AudioCommand::Stop) => {
                             player.stop();
                             break;
+                        }
+                        Ok(AudioCommand::Seek(position)) => {
+                            let _ = player.try_seek(position);
+                            worker_position.store(position.as_millis() as u64, Ordering::Release);
+                        }
+                        Ok(AudioCommand::SetVolume(volume)) => {
+                            player.set_volume(volume.clamp(0.0, 1.0));
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -110,6 +164,8 @@ pub(crate) fn start_inline_audio(bytes: Vec<u8>) -> Result<Box<dyn AudioControl>
         commands,
         finished,
         error,
+        position_ms,
+        duration_ms,
     }) as Box<dyn AudioControl>)
 }
 

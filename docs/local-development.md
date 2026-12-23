@@ -4,6 +4,10 @@ Install Docker Compose and Rust. For the desktop audio build, install `opus` and
 
 The desktop client uses GPUI, which compiles Metal shaders on macOS and additionally requires the Metal Toolchain component: `xcodebuild -downloadComponent MetalToolchain` (about 840 MB, one time). If `xcode-select -p` points at Command Line Tools, builds need `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`; `scripts/dev-client` sets this automatically when `metal` is missing from the selected developer dir. Plain `cargo build`/`cargo run` outside the script needs the variable exported manually in that case. Linux and Windows builds were not verified here. On Linux, GPUI and CPAL also need native build libraries (for example X11/Wayland and ALSA development packages). Windows has no credential-store dependency declared yet (the `keyring` backend is configured for macOS and Linux only), so it needs one in addition to the GPUI and CPAL libraries.
 
+Inline MP4 playback needs libmpv 2.x (mpv 0.35 or later): install `mpv` with
+Homebrew on macOS, or `libmpv-dev` on Debian or Ubuntu. Keep the shared library
+installed at runtime.
+
 From the repository root:
 
 ```sh

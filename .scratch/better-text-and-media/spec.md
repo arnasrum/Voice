@@ -77,13 +77,16 @@ Tickets: [01](issues/01-server-conversation-context.md), [02](issues/02-client-c
   last message has attachments and an empty body.
 - **Image, audio and video presentation (text channels and direct messages):**
   images render inline in the message with a bounded preview. Audio renders as
-  an inline card with an explicit play/pause control that fetches and plays
-  only after a click. Video renders as a card with an explicit Play action that
-  fetches on demand and opens the downloaded file in the operating system's
-  default player; the client does not embed a video decoder in 0.3. Playback
-  errors are shown beside the attachment. Audio and video never autoplay, and
-  playing one stops any other inline audio playback. Staged files are in-memory
-  UI state; if the app exits before sending, those drafts expire on the server.
+  an inline card with an explicit play/pause control and always-visible time
+  and volume sliders. Volume can be set before playback; seeking is disabled
+  until playback has a known duration. Playback fetches and starts only after
+  a Play click. The inline MP4 player on macOS and Linux has sound, pause,
+  resume, replay, and visible time and volume sliders. WebM still opens in the
+  operating system's default player. Video fetches only after Play. Playback
+  errors are shown beside the attachment, and only one inline audio or video
+  clip plays at a time.
+  Staged files are in-memory UI state; if the app exits before sending, those
+  drafts expire on the server.
 - **Link previews:** the server detects the first `http`/`https` URL in a
   message body and fetches one preview after the message is accepted, without
   blocking delivery, for both text-channel and direct messages. Reader clients
@@ -117,7 +120,7 @@ Tickets: [01](issues/01-server-conversation-context.md), [02](issues/02-client-c
   text/Markdown rendering, and inline mention highlighting beyond the mention
   chip and marker are out of scope.
 - File types outside the supported list, server-side transcoding, generated
-  video thumbnails, embedded video decoding, persistent media downloads, and
+  video thumbnails, inline playback of WebM, persistent media downloads, and
   cloud/object-storage backends.
 - Mentions and mention markers in direct messages, and live/push direct-message
   delivery beyond existing list/history behavior.

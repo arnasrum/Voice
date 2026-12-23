@@ -17,9 +17,9 @@ use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
     HighlightStyle, Hsla, Image, ImageFormat, InteractiveText, KeyDownEvent, MouseButton,
-    MouseDownEvent, ObjectFit, PathPromptOptions, QuitMode, ScrollAnchor, ScrollHandle,
-    StyledImage, StyledText, TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowOptions,
-    canvas, div, img, px, quad, rgb, size,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, PathPromptOptions, QuitMode, RenderImage,
+    ScrollAnchor, ScrollHandle, StyledImage, StyledText, Task, TitlebarOptions, UnderlineStyle,
+    Window, WindowBounds, WindowOptions, canvas, div, img, px, quad, rgb, size,
 };
 use gpui_platform::application;
 use time::OffsetDateTime;
@@ -38,7 +38,7 @@ use crate::{
     call::{VoiceBar, VoiceChannel},
     media,
     profile::{Profile, ProfileError},
-    text, voice,
+    text, video, voice,
     worker::{
         AdminAction, AdminData, AppearanceAction, AppearanceKind, AppearanceResult, Command,
         JoinFailure, ReadyServer, Reply, ResetPasswordFailure, SignInFailure, Worker,
@@ -627,6 +627,18 @@ struct VideoPlayback {
     launch: media::OpenVideo,
 }
 
+struct InlineVideo {
+    temp: Arc<media::TempVideoFile>,
+    frame: Option<Arc<RenderImage>>,
+    playing: Option<std::sync::mpsc::Sender<video::Command>>,
+    paused: bool,
+    position: f64,
+    duration: Option<f64>,
+    volume: f32,
+    error: Option<String>,
+    task: Task<()>,
+}
+
 const MAX_MENTIONS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -656,8 +668,12 @@ struct AttachmentRow {
     audio_busy: bool,
     audio_playing: bool,
     audio_paused: bool,
+    audio_position_ms: Option<u64>,
+    audio_duration_ms: Option<u64>,
+    audio_volume: f32,
     video_busy: bool,
     video_ready: bool,
+    inline_video: Option<Entity<InlineVideo>>,
     error: Option<String>,
 }
 
@@ -1407,12 +1423,15 @@ struct ShellState {
     media_images: HashMap<String, Arc<Image>>,
     media_image_failed: HashSet<String>,
     media_audio_bytes: HashMap<String, Vec<u8>>,
+    media_audio_volumes: HashMap<String, f32>,
     media_pending: HashSet<String>,
     media_errors: HashMap<String, String>,
     audio_playback: Option<ActiveAudio>,
     audio_requested: Option<String>,
     video_playbacks: HashMap<String, VideoPlayback>,
-    audio_starter: fn(Vec<u8>) -> Result<Box<dyn media::AudioControl>, String>,
+    inline_video: Option<(String, Entity<InlineVideo>)>,
+    video_requested: Option<String>,
+    audio_starter: fn(Vec<u8>, f32) -> Result<Box<dyn media::AudioControl>, String>,
     video_opener: fn(&std::path::Path) -> Result<media::OpenVideo, String>,
     highlight_message: Option<i64>,
     dm_filter: Option<Origin>,
@@ -1594,11 +1613,14 @@ impl ShellState {
             media_images: HashMap::new(),
             media_image_failed: HashSet::new(),
             media_audio_bytes: HashMap::new(),
+            media_audio_volumes: HashMap::new(),
             media_pending: HashSet::new(),
             media_errors: HashMap::new(),
             audio_playback: None,
             audio_requested: None,
             video_playbacks: HashMap::new(),
+            inline_video: None,
+            video_requested: None,
             audio_starter: media::start_inline_audio,
             video_opener: media::open_video_file,
             highlight_message: None,
@@ -1963,6 +1985,7 @@ impl ShellState {
         self.media_images.retain(|key, _| live.contains(key));
         self.media_image_failed.retain(|key| live.contains(key));
         self.media_audio_bytes.retain(|key, _| live.contains(key));
+        self.media_audio_volumes.retain(|key, _| live.contains(key));
         self.media_pending.retain(|key| live.contains(key));
         self.media_errors.retain(|key, _| live.contains(key));
         if self
@@ -1983,6 +2006,20 @@ impl ShellState {
             self.audio_requested = None;
         }
         self.video_playbacks.retain(|key, _| live.contains(key));
+        if self
+            .inline_video
+            .as_ref()
+            .is_some_and(|(key, _)| !live.contains(key))
+        {
+            self.inline_video = None;
+        }
+        if self
+            .video_requested
+            .as_ref()
+            .is_some_and(|key| !live.contains(key))
+        {
+            self.video_requested = None;
+        }
     }
 
     fn attachment_rows(&self, origin: &Origin, attachments: &[Attachment]) -> Vec<AttachmentRow> {
@@ -1990,10 +2027,16 @@ impl ShellState {
             .iter()
             .map(|attachment| {
                 let key = attachment_media_key(origin, &attachment.id);
-                let (audio_playing, audio_paused) = match &self.audio_playback {
-                    Some(active) if active.key == key => (true, active.paused),
-                    _ => (false, false),
-                };
+                let (audio_playing, audio_paused, audio_position_ms, audio_duration_ms) =
+                    match &self.audio_playback {
+                        Some(active) if active.key == key => (
+                            true,
+                            active.paused,
+                            Some(active.control.position().as_millis() as u64),
+                            active.control.duration().map(|d| d.as_millis() as u64),
+                        ),
+                        _ => (false, false, None, None),
+                    };
                 let busy = self.media_pending.contains(&key);
                 AttachmentRow {
                     attachment: attachment.clone(),
@@ -2002,8 +2045,16 @@ impl ShellState {
                     audio_busy: busy && attachment.kind == AttachmentKind::Audio,
                     audio_playing,
                     audio_paused,
+                    audio_position_ms,
+                    audio_duration_ms,
+                    audio_volume: self.media_audio_volumes.get(&key).copied().unwrap_or(1.0),
                     video_busy: busy && attachment.kind == AttachmentKind::Video,
                     video_ready: self.video_playbacks.contains_key(&key),
+                    inline_video: self
+                        .inline_video
+                        .as_ref()
+                        .filter(|(playing, _)| playing == &key)
+                        .map(|(_, view)| view.clone()),
                     error: self.media_errors.get(&key).cloned(),
                 }
             })
@@ -2083,7 +2134,8 @@ impl ShellState {
         let Some(bytes) = self.media_audio_bytes.get(key).cloned() else {
             return;
         };
-        match (self.audio_starter)(bytes) {
+        let volume = self.media_audio_volumes.get(key).copied().unwrap_or(1.0);
+        match (self.audio_starter)(bytes, volume) {
             Ok(control) => {
                 self.audio_playback = Some(ActiveAudio {
                     key: key.to_owned(),
@@ -2109,6 +2161,8 @@ impl ShellState {
             return;
         }
         let key = attachment_media_key(&origin, &attachment.id);
+        self.inline_video = None;
+        self.video_requested = None;
         if self
             .audio_playback
             .as_ref()
@@ -2171,6 +2225,53 @@ impl ShellState {
         cx.notify();
     }
 
+    fn seek_attachment_audio(
+        &mut self,
+        origin: &Origin,
+        attachment_id: &str,
+        fraction: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let key = attachment_media_key(origin, attachment_id);
+        let Some(active) = self.audio_playback.as_mut() else {
+            return;
+        };
+        if active.key != key {
+            return;
+        }
+        let Some(duration) = active.control.duration() else {
+            return;
+        };
+        let millis = duration.as_millis() as f64 * f64::from(fraction.clamp(0.0, 1.0));
+        active
+            .control
+            .seek(Duration::from_millis(millis.round() as u64));
+        cx.notify();
+    }
+
+    fn set_attachment_audio_volume(
+        &mut self,
+        origin: &Origin,
+        attachment_id: &str,
+        fraction: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.attachment_is_live(origin, attachment_id) {
+            return;
+        }
+        let key = attachment_media_key(origin, attachment_id);
+        let volume = fraction.clamp(0.0, 1.0);
+        if let Some(active) = self
+            .audio_playback
+            .as_ref()
+            .filter(|active| active.key == key)
+        {
+            active.control.set_volume(volume);
+        }
+        self.media_audio_volumes.insert(key, volume);
+        cx.notify();
+    }
+
     fn play_attachment_video(
         &mut self,
         origin: Origin,
@@ -2181,6 +2282,12 @@ impl ShellState {
             return;
         }
         let key = attachment_media_key(&origin, &attachment.id);
+        self.inline_video = None;
+        if let Some(active) = self.audio_playback.take() {
+            active.control.stop();
+        }
+        self.audio_requested = None;
+        self.video_requested = (attachment.media_type == "video/mp4").then(|| key.clone());
         if let Some(playback) = self.video_playbacks.get(&key) {
             let path = playback.temp.path().to_path_buf();
             match (self.video_opener)(&path) {
@@ -2198,9 +2305,11 @@ impl ShellState {
             return;
         }
         if self.media_pending.contains(&key) {
+            cx.notify();
             return;
         }
         if origin.asset_endpoint(&attachment.url).is_none() {
+            self.video_requested = None;
             self.media_errors
                 .insert(key, "That video URL is not on this server.".to_owned());
             cx.notify();
@@ -2219,6 +2328,7 @@ impl ShellState {
             .is_err()
         {
             self.media_pending.remove(&key);
+            self.video_requested = None;
             self.media_errors
                 .insert(key, "The background worker stopped.".to_owned());
         }
@@ -2229,6 +2339,8 @@ impl ShellState {
         self.editing = None;
         self.deleting = None;
         self.pending_reply = None;
+        self.inline_video = None;
+        self.video_requested = None;
         self.pending_mentions.clear();
         self.mention_picker_open = false;
         self.staged_attachments.clear();
@@ -3339,6 +3451,9 @@ impl ShellState {
                         self.media_errors.insert(key, message);
                     }
                     AttachmentKind::Video => {
+                        if self.video_requested.as_deref() == Some(key.as_str()) {
+                            self.video_requested = None;
+                        }
                         self.media_errors.insert(key, message);
                     }
                 }
@@ -3403,6 +3518,12 @@ impl ShellState {
                     return;
                 };
                 let media_type = attachment.media_type;
+                let inline = media_type == "video/mp4";
+                if inline && self.video_requested.as_deref() != Some(key.as_str()) {
+                    self.media_pending.remove(&key);
+                    cx.notify();
+                    return;
+                }
                 let task_origin = origin;
                 let task_id = attachment_id;
                 let task_key = key;
@@ -3419,22 +3540,34 @@ impl ShellState {
                         if !state.attachment_is_live(&task_origin, &task_id) {
                             return;
                         }
-                        match created {
-                            Ok(temp) => {
-                                let path = temp.path().to_path_buf();
-                                match (state.video_opener)(&path) {
-                                    Ok(launch) => {
-                                        state.video_playbacks.insert(
-                                            task_key.clone(),
-                                            VideoPlayback { temp, launch },
-                                        );
-                                        state.media_errors.remove(&task_key);
+                        if inline {
+                            if state.video_requested.as_deref() == Some(task_key.as_str()) {
+                                state.video_requested = None;
+                                match created {
+                                    Ok(temp) => {
+                                        let view = cx.new(|cx| InlineVideo::new(temp, cx));
+                                        state.inline_video = Some((task_key, view));
                                     }
                                     Err(message) => {
-                                        state.media_errors.insert(task_key.clone(), message);
+                                        state.media_errors.insert(task_key, message);
                                     }
                                 }
                             }
+                            cx.notify();
+                            return;
+                        }
+                        match created {
+                            Ok(temp) => match (state.video_opener)(temp.path()) {
+                                Ok(launch) => {
+                                    state
+                                        .video_playbacks
+                                        .insert(task_key.clone(), VideoPlayback { temp, launch });
+                                    state.media_errors.remove(&task_key);
+                                }
+                                Err(message) => {
+                                    state.media_errors.insert(task_key.clone(), message);
+                                }
+                            },
                             Err(message) => {
                                 state.media_errors.insert(task_key.clone(), message);
                             }
@@ -4735,6 +4868,8 @@ impl ShellState {
                 }
             } else if let Some(error) = active.control.take_error() {
                 audio_failure = Some((active.key.clone(), error));
+            } else if !active.paused {
+                changed = true;
             }
         }
         if audio_finished {
@@ -6913,6 +7048,137 @@ fn slider_gain_from_x(x: f32, left: f32, width: f32) -> f32 {
     fraction * audio::MAX_GAIN
 }
 
+fn slider_fraction_from_x(x: f32, left: f32, width: f32) -> f32 {
+    if width <= 0.0 {
+        return 0.0;
+    }
+    ((x - left) / width).clamp(0.0, 1.0)
+}
+
+fn format_media_time(ms: u64) -> String {
+    let total_seconds = ms / 1_000;
+    let hours = total_seconds / 3_600;
+    let minutes = (total_seconds % 3_600) / 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+fn media_slider<V: 'static>(
+    palette: Palette,
+    id: String,
+    fraction: f32,
+    grow: bool,
+    on_change: Option<impl Fn(&mut V, f32, &mut Context<V>) + 'static>,
+    cx: &mut Context<V>,
+) -> gpui::AnyElement {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let geometry = on_change.as_ref().map(|_| Rc::new(RefCell::new(None)));
+    let mut slider = div()
+        .debug_selector(|| id.clone())
+        .id(id)
+        .h(px(14.0))
+        .child(canvas(
+            {
+                let geometry = geometry.clone();
+                move |bounds, _, _| {
+                    if let Some(geometry) = &geometry {
+                        *geometry.borrow_mut() =
+                            Some((f32::from(bounds.origin.x), f32::from(bounds.size.width)));
+                    }
+                }
+            },
+            move |bounds, _, window, _| {
+                window.paint_quad(quad(
+                    bounds,
+                    px(3.0),
+                    col(palette.surface),
+                    px(1.0),
+                    col(palette.text),
+                    Default::default(),
+                ));
+                if fraction > 0.0 {
+                    let width: f32 = bounds.size.width.into();
+                    let filled = Bounds {
+                        origin: bounds.origin,
+                        size: size(px(width * fraction), bounds.size.height),
+                    };
+                    window.paint_quad(quad(
+                        filled,
+                        px(3.0),
+                        col(palette.accent),
+                        px(0.0),
+                        gpui::transparent_black(),
+                        Default::default(),
+                    ));
+                }
+            },
+        ));
+    if let Some((on_change, geometry)) = on_change.zip(geometry) {
+        let input = Rc::new(move |this: &mut V, x, cx: &mut Context<V>| {
+            if let Some((left, width)) = *geometry.borrow() {
+                on_change(this, slider_fraction_from_x(f32::from(x), left, width), cx);
+            }
+        });
+        let drag = input.clone();
+        slider = slider
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    input(this, event.position.x, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if event.dragging() {
+                    drag(this, event.position.x, cx);
+                }
+            }));
+    }
+    if grow {
+        slider = slider.flex_1().min_w(px(96.0));
+    } else {
+        slider = slider.w(px(84.0));
+    }
+    slider.into_any_element()
+}
+
+fn media_time_row(
+    palette: Palette,
+    position_ms: u64,
+    duration_ms: Option<u64>,
+    slider: gpui::AnyElement,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .text_color(col(palette.text))
+        .child(div().min_w(px(34.0)).child(format_media_time(position_ms)))
+        .child(slider)
+        .child(
+            div()
+                .min_w(px(34.0))
+                .child(duration_ms.map_or_else(|| "—".into(), format_media_time)),
+        )
+}
+
+fn media_volume_row(palette: Palette, volume: f32, slider: gpui::AnyElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .text_color(col(palette.text))
+        .child("Volume")
+        .child(slider)
+        .child(format!("{}%", (volume * 100.0).round() as u8))
+}
+
 fn gain_slider(
     palette: Palette,
     origin: &Origin,
@@ -7133,6 +7399,215 @@ fn message_body_visible(body: &str, has_attachments: bool) -> bool {
     !body.trim().is_empty() || !has_attachments
 }
 
+impl InlineVideo {
+    fn new(temp: media::TempVideoFile, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this, app| {
+            if let Some(frame) = this.frame.take() {
+                app.drop_image(frame, None);
+            }
+        })
+        .detach();
+        let mut player = Self {
+            temp: Arc::new(temp),
+            frame: None,
+            playing: None,
+            paused: false,
+            position: 0.0,
+            duration: None,
+            volume: 1.0,
+            error: None,
+            task: Task::ready(()),
+        };
+        player.start(cx);
+        player
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.paused = false;
+        self.position = 0.0;
+        self.duration = None;
+        match video::play(self.temp.clone(), self.volume) {
+            Ok(video::Playback {
+                commands,
+                mut updates,
+            }) => {
+                self.playing = Some(commands);
+                self.task = cx.spawn(async move |this, cx| {
+                    while updates.changed().await.is_ok() {
+                        let update = updates.borrow_and_update().clone();
+                        let done = update.finished.is_some();
+                        if this
+                            .update(cx, |player, cx| {
+                                if let Some(frame) = update.frame
+                                    && player.frame.as_ref().is_none_or(|old| old.id != frame.id)
+                                {
+                                    if let Some(old) = player.frame.replace(frame) {
+                                        cx.drop_image(old, None);
+                                    }
+                                }
+                                player.position = update.position;
+                                player.duration = update.duration;
+                                player.volume = update.volume;
+                                if let Some(result) = update.finished {
+                                    player.playing = None;
+                                    if result.is_ok() {
+                                        player.position =
+                                            player.duration.unwrap_or(player.position);
+                                    }
+                                    player.error = result.err();
+                                }
+                                cx.notify();
+                            })
+                            .is_err()
+                            || done
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn toggle(&mut self, cx: &mut Context<Self>) {
+        if let Some(commands) = &self.playing {
+            if commands.send(video::Command::Pause(!self.paused)).is_ok() {
+                self.paused = !self.paused;
+                cx.notify();
+            }
+        } else {
+            self.start(cx);
+        }
+    }
+
+    fn seek(&mut self, fraction: f32, _cx: &mut Context<Self>) {
+        if let (Some(commands), Some(duration)) = (&self.playing, self.duration) {
+            let _ = commands.send(video::Command::Seek(f64::from(fraction) * duration));
+        }
+    }
+
+    fn set_volume(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if let Some(commands) = &self.playing {
+            let _ = commands.send(video::Command::Volume(fraction));
+        } else {
+            self.volume = fraction;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for InlineVideo {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = if self.error.is_some() {
+            "Retry"
+        } else if self.playing.is_none() {
+            "Replay"
+        } else if self.paused {
+            "Resume"
+        } else {
+            "Pause"
+        };
+        // Keep controls legible regardless of the server's theme or the video frame.
+        let palette = Palette::DEFAULT;
+        let progress = self
+            .duration
+            .map_or(0.0, |duration| (self.position / duration) as f32);
+        let seek = self.playing.is_some() && self.duration.is_some() && self.frame.is_some();
+        let timeline = media_slider(
+            palette,
+            "video-seek".into(),
+            progress,
+            true,
+            seek.then_some(Self::seek),
+            cx,
+        );
+        let volume = media_slider(
+            palette,
+            "video-volume".into(),
+            self.volume,
+            false,
+            Some(Self::set_volume),
+            cx,
+        );
+        div()
+            .id("inline-mp4-player")
+            .debug_selector(|| "inline-mp4-player".into())
+            .w_full()
+            .max_w(px(384.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .items_start()
+            .child(
+                div()
+                    .w_full()
+                    .rounded_md()
+                    .bg(col(palette.background))
+                    .px_2()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("inline-video-toggle")
+                                    .debug_selector(|| "inline-video-toggle".into())
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(col(palette.muted()))
+                                    .bg(col(palette.surface))
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(col(palette.text))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+                                    .child(label),
+                            )
+                            .child(media_volume_row(palette, self.volume, volume)),
+                    )
+                    .child(media_time_row(
+                        palette,
+                        (self.position * 1000.0) as u64,
+                        self.duration.map(|seconds| (seconds * 1000.0) as u64),
+                        timeline,
+                    ))
+                    .when_some(self.error.clone(), |this, error| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(col((219, 105, 105)))
+                                .child(error),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .aspect_ratio(video::WIDTH as f32 / video::HEIGHT as f32)
+                    .bg(col((0, 0, 0)))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .when_some(self.frame.clone(), |this, frame| {
+                        this.debug_selector(|| "inline-video-frame".into()).child(
+                            img(gpui::ImageSource::Render(frame))
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    }),
+            )
+    }
+}
+
 fn attachment_card(
     palette: Palette,
     _index: usize,
@@ -7203,9 +7678,7 @@ fn attachment_card(
             let mut card = div()
                 .id(format!("audio-card-{position}-{suffix}"))
                 .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
+                .flex_col()
                 .gap_2()
                 .rounded_md()
                 .border_1()
@@ -7215,31 +7688,89 @@ fn attachment_card(
                 .py_2()
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(col(palette.text))
-                        .child(format!("Audio · {} · {}", attachment.name, size)),
-                )
-                .child(
-                    div()
-                        .id(format!("audio-toggle-{position}-{suffix}"))
-                        .cursor_pointer()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(col(palette.outline()))
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(col(palette.text))
-                        .when(row.audio_busy, |this| this.opacity(0.6))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.toggle_attachment_audio(
-                                click_origin.clone(),
-                                click_attachment.clone(),
-                                cx,
-                            );
-                        }))
-                        .child(button_label),
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.text))
+                                .child(format!("Audio · {} · {}", attachment.name, size)),
+                        )
+                        .child(
+                            div()
+                                .id(format!("audio-toggle-{position}-{suffix}"))
+                                .cursor_pointer()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(col(palette.outline()))
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(col(palette.text))
+                                .when(row.audio_busy, |this| this.opacity(0.6))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.toggle_attachment_audio(
+                                        click_origin.clone(),
+                                        click_attachment.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .child(button_label),
+                        ),
                 );
+            let duration = row.audio_duration_ms.filter(|ms| *ms > 0);
+            let position = row.audio_position_ms.unwrap_or(0);
+            let progress = duration.map_or(0.0, |duration| {
+                position.min(duration) as f32 / duration as f32
+            });
+            let seek = duration.map(|_| {
+                let origin = origin.clone();
+                let id = attachment.id.clone();
+                move |this: &mut ShellState, fraction, cx: &mut Context<ShellState>| {
+                    this.seek_attachment_audio(&origin, &id, fraction, cx);
+                }
+            });
+            let volume = row.audio_volume;
+            let volume_origin = origin.clone();
+            let volume_id = attachment.id;
+            card = card
+                .child(media_time_row(
+                    palette,
+                    position,
+                    duration,
+                    media_slider(
+                        palette,
+                        format!("audio-seek-{suffix}"),
+                        progress,
+                        true,
+                        seek,
+                        cx,
+                    ),
+                ))
+                .child(media_volume_row(
+                    palette,
+                    volume,
+                    media_slider(
+                        palette,
+                        format!("audio-volume-{suffix}"),
+                        volume,
+                        false,
+                        Some(
+                            move |this: &mut ShellState, fraction, cx: &mut Context<ShellState>| {
+                                this.set_attachment_audio_volume(
+                                    &volume_origin,
+                                    &volume_id,
+                                    fraction,
+                                    cx,
+                                );
+                            },
+                        ),
+                        cx,
+                    ),
+                ));
             if let Some(error) = row.error {
                 card = card.child(
                     div()
@@ -7251,6 +7782,7 @@ fn attachment_card(
             card.into_any_element()
         }
         AttachmentKind::Video => {
+            let inline = attachment.media_type == "video/mp4";
             let button_label = if row.video_busy {
                 "Loading…"
             } else if row.video_ready {
@@ -7266,6 +7798,7 @@ fn attachment_card(
                 .flex_row()
                 .flex_wrap()
                 .items_center()
+                .when(inline, |this| this.flex_col().items_start())
                 .gap_2()
                 .rounded_md()
                 .border_1()
@@ -7279,27 +7812,37 @@ fn attachment_card(
                         .text_color(col(palette.text))
                         .child(format!("Video · {} · {}", attachment.name, size)),
                 )
-                .child(
-                    div()
-                        .id(format!("video-play-{position}-{suffix}"))
-                        .cursor_pointer()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(col(palette.outline()))
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(col(palette.text))
-                        .when(row.video_busy, |this| this.opacity(0.6))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.play_attachment_video(
-                                click_origin.clone(),
-                                click_attachment.clone(),
-                                cx,
-                            );
-                        }))
-                        .child(button_label),
-                );
+                .when(row.inline_video.is_none(), |this| {
+                    this.child(
+                        div()
+                            .id(format!("video-play-{position}-{suffix}"))
+                            .debug_selector(|| format!("video-play-{position}-{suffix}"))
+                            .cursor_pointer()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(col(palette.text))
+                            .when(inline, |this| {
+                                let controls = Palette::DEFAULT;
+                                this.bg(col(controls.surface))
+                                    .border_color(col(controls.muted()))
+                                    .text_color(col(controls.text))
+                            })
+                            .when(row.video_busy, |this| this.opacity(0.6))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.play_attachment_video(
+                                    click_origin.clone(),
+                                    click_attachment.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(button_label),
+                    )
+                })
+                .when_some(row.inline_video, |this, player| this.child(player));
             if let Some(error) = row.error {
                 card = card.child(
                     div()
@@ -12298,6 +12841,18 @@ mod dm_tests {
         assert_eq!(slider_gain_from_x(10.0, 10.0, 0.0), 1.0);
     }
 
+    #[test]
+    fn media_slider_fraction_clamps_and_formats_time() {
+        assert_eq!(slider_fraction_from_x(10.0, 10.0, 100.0), 0.0);
+        assert_eq!(slider_fraction_from_x(60.0, 10.0, 100.0), 0.5);
+        assert_eq!(slider_fraction_from_x(110.0, 10.0, 100.0), 1.0);
+        assert_eq!(slider_fraction_from_x(200.0, 10.0, 100.0), 1.0);
+        assert_eq!(slider_fraction_from_x(60.0, 10.0, 0.0), 0.0);
+        assert_eq!(format_media_time(0), "0:00");
+        assert_eq!(format_media_time(65_000), "1:05");
+        assert_eq!(format_media_time(3_661_000), "1:01:01");
+    }
+
     #[gpui::test]
     fn reply_composer_channel_and_dm_retries_and_clears_on_switch(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -13324,7 +13879,7 @@ mod dm_tests {
     }
 
     use std::io::Cursor;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
     static FAKE_AUDIO_STOPS: AtomicUsize = AtomicUsize::new(0);
     static FAKE_AUDIO_FINISHED: AtomicBool = AtomicBool::new(false);
@@ -13345,11 +13900,60 @@ mod dm_tests {
         }
     }
 
-    fn fake_audio_start(_bytes: Vec<u8>) -> Result<Box<dyn media::AudioControl>, String> {
+    fn fake_audio_start(
+        _bytes: Vec<u8>,
+        _volume: f32,
+    ) -> Result<Box<dyn media::AudioControl>, String> {
         Ok(Box::new(FakeAudioControl))
     }
 
-    fn failing_audio_start(_bytes: Vec<u8>) -> Result<Box<dyn media::AudioControl>, String> {
+    static FAKE_SLIDER_DURATION_MS: AtomicU64 = AtomicU64::new(10_000);
+    static FAKE_SLIDER_POSITION_MS: AtomicU64 = AtomicU64::new(2_500);
+    static FAKE_SLIDER_SEEK_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    static FAKE_SLIDER_VOLUME_BITS: AtomicU32 = AtomicU32::new(0);
+
+    struct SliderAudioControl;
+
+    impl media::AudioControl for SliderAudioControl {
+        fn pause(&self) {}
+        fn resume(&self) {}
+        fn stop(&self) {}
+        fn finished(&self) -> bool {
+            false
+        }
+        fn take_error(&self) -> Option<String> {
+            None
+        }
+        fn position(&self) -> Duration {
+            Duration::from_millis(FAKE_SLIDER_POSITION_MS.load(Ordering::SeqCst))
+        }
+        fn duration(&self) -> Option<Duration> {
+            Some(Duration::from_millis(
+                FAKE_SLIDER_DURATION_MS.load(Ordering::SeqCst),
+            ))
+        }
+        fn seek(&self, position: Duration) {
+            let ms = position.as_millis() as u64;
+            FAKE_SLIDER_SEEK_MS.store(ms, Ordering::SeqCst);
+            FAKE_SLIDER_POSITION_MS.store(ms, Ordering::SeqCst);
+        }
+        fn set_volume(&self, volume: f32) {
+            FAKE_SLIDER_VOLUME_BITS.store(volume.to_bits(), Ordering::SeqCst);
+        }
+    }
+
+    fn slider_audio_start(
+        _bytes: Vec<u8>,
+        volume: f32,
+    ) -> Result<Box<dyn media::AudioControl>, String> {
+        FAKE_SLIDER_VOLUME_BITS.store(volume.to_bits(), Ordering::SeqCst);
+        Ok(Box::new(SliderAudioControl))
+    }
+
+    fn failing_audio_start(
+        _bytes: Vec<u8>,
+        _volume: f32,
+    ) -> Result<Box<dyn media::AudioControl>, String> {
         Err("No audio output".to_owned())
     }
 
@@ -13367,7 +13971,10 @@ mod dm_tests {
         }
     }
 
-    fn async_error_audio_start(_bytes: Vec<u8>) -> Result<Box<dyn media::AudioControl>, String> {
+    fn async_error_audio_start(
+        _bytes: Vec<u8>,
+        _volume: f32,
+    ) -> Result<Box<dyn media::AudioControl>, String> {
         Ok(Box::new(AsyncErrorAudio))
     }
 
@@ -13385,8 +13992,8 @@ mod dm_tests {
         ))
     }
 
-    fn test_mp4() -> Vec<u8> {
-        b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00".to_vec()
+    fn test_webm() -> Vec<u8> {
+        b"\x1a\x45\xdf\xa3webm".to_vec()
     }
 
     fn tiny_attachment_png() -> Vec<u8> {
@@ -13402,7 +14009,7 @@ mod dm_tests {
         let (extension, media_type, width, height) = match kind {
             AttachmentKind::Image => ("png", "image/png", Some(2), Some(2)),
             AttachmentKind::Audio => ("ogg", "audio/ogg", None, None),
-            AttachmentKind::Video => ("mp4", "video/mp4", None, None),
+            AttachmentKind::Video => ("webm", "video/webm", None, None),
         };
         Attachment {
             id: id.to_owned(),
@@ -13986,6 +14593,398 @@ mod dm_tests {
     }
 
     #[gpui::test]
+    fn audio_slider_seeks_clamps_volume_and_exposes_progress(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+        let audio = test_attachment("slider-a", AttachmentKind::Audio);
+        FAKE_SLIDER_DURATION_MS.store(10_000, Ordering::SeqCst);
+        FAKE_SLIDER_POSITION_MS.store(2_500, Ordering::SeqCst);
+        FAKE_SLIDER_SEEK_MS.store(u64::MAX, Ordering::SeqCst);
+        FAKE_SLIDER_VOLUME_BITS.store(0, Ordering::SeqCst);
+        state.update(cx, |state, cx| {
+            state.audio_starter = slider_audio_start;
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    attached_text_message(1, "general", "", vec![audio.clone()], None),
+                )]),
+                loaded: true,
+                ..Conversation::default()
+            });
+            flush_commands(&mut receiver);
+            state.ensure_attachment_images();
+            state.set_attachment_audio_volume(&origin, "slider-a", 0.25, cx);
+            assert!(
+                receiver.try_recv().is_err(),
+                "changing volume must not fetch audio"
+            );
+            state.toggle_attachment_audio(origin.clone(), audio.clone(), cx);
+            state.set_attachment_audio_volume(&origin, "slider-a", 0.5, cx);
+        });
+        match receiver.try_recv() {
+            Ok(Command::FetchAttachment { attachment_id, .. }) => {
+                assert_eq!(attachment_id, "slider-a");
+            }
+            _ => panic!("expected explicit audio fetch"),
+        }
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AttachmentFetched {
+                    origin: origin.clone(),
+                    attachment_id: "slider-a".into(),
+                    kind: AttachmentKind::Audio,
+                    result: Ok(b"slider-audio".to_vec()),
+                },
+                cx,
+            );
+            let rows = state.attachment_rows(&origin, std::slice::from_ref(&audio));
+            assert_eq!(rows[0].audio_duration_ms, Some(10_000));
+            assert_eq!(rows[0].audio_position_ms, Some(2_500));
+            assert_eq!(rows[0].audio_volume, 0.5);
+            assert_eq!(
+                f32::from_bits(FAKE_SLIDER_VOLUME_BITS.load(Ordering::SeqCst)),
+                0.5
+            );
+            assert!(
+                state.periodic_tick(),
+                "playing audio must keep redrawing the time slider"
+            );
+            state.seek_attachment_audio(&origin, "slider-a", 0.5, cx);
+            let rows = state.attachment_rows(&origin, std::slice::from_ref(&audio));
+            assert_eq!(rows[0].audio_position_ms, Some(5_000));
+            state.set_attachment_audio_volume(&origin, "slider-a", 1.7, cx);
+            assert_eq!(
+                f32::from_bits(FAKE_SLIDER_VOLUME_BITS.load(Ordering::SeqCst)),
+                1.0
+            );
+            state.set_attachment_audio_volume(&origin, "slider-a", 0.35, cx);
+            let rows = state.attachment_rows(&origin, std::slice::from_ref(&audio));
+            assert_eq!(rows[0].audio_volume, 0.35);
+        });
+        assert_eq!(FAKE_SLIDER_SEEK_MS.load(Ordering::SeqCst), 5_000);
+        assert_eq!(
+            f32::from_bits(FAKE_SLIDER_VOLUME_BITS.load(Ordering::SeqCst)),
+            0.35
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    struct MediaTestView(Entity<ShellState>);
+
+    #[cfg(debug_assertions)]
+    impl Render for MediaTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clone()
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn rendered_mp4_plays_and_replays_inline_without_opening_another_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking(); // libmpv wakes the app from its worker thread.
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+        let mp4 = |id| Attachment {
+            media_type: "video/mp4".into(),
+            name: "inline.mp4".into(),
+            ..test_attachment(id, AttachmentKind::Video)
+        };
+        let audio = test_attachment("dm-audio", AttachmentKind::Audio);
+        let origin = state.update(cx, |state, cx| {
+            state.video_opener = |_| panic!("MP4 must not use the system player");
+            state.servers[0].theme = Some(ServerTheme {
+                accent: "#000000".into(),
+                background: "#ffffff".into(),
+                surface: "#ffffff".into(),
+                text: "#000000".into(),
+            });
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.servers[0].chat.direct.conversations =
+                vec![conversation("c-bob", member("bob", "Bob"), true, None)];
+            state.select_channel("general".into(), cx);
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    attached_text_message(1, "general", "", vec![mp4("inline-clip")], None),
+                )]),
+                loaded: true,
+                ..Conversation::default()
+            });
+            flush_commands(&mut commands);
+            state.servers[0].origin.clone()
+        });
+        let window = cx.add_window(|_, _| MediaTestView(state.clone()));
+        let mut view = gpui::VisualTestContext::from_window(*window, cx);
+        let click = |view: &mut gpui::VisualTestContext, selector| {
+            let at = view
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing rendered control {selector}"))
+                .center();
+            view.simulate_mouse_move(at, None, gpui::Modifiers::none());
+            view.simulate_click(at, gpui::Modifiers::none());
+        };
+        view.run_until_parked();
+        assert!(
+            commands.try_recv().is_err(),
+            "rendering must not fetch the MP4"
+        );
+        assert!(view.debug_bounds("inline-mp4-player").is_none());
+        let play = |view: &mut gpui::VisualTestContext,
+                    commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+                    selector,
+                    id| {
+            click(view, selector);
+            assert!(
+                matches!(
+                    commands.try_recv(),
+                    Ok(Command::FetchAttachment { kind: AttachmentKind::Video, attachment_id, .. })
+                        if attachment_id == id
+                ),
+                "Play must fetch {id}"
+            );
+        };
+        play(
+            &mut view,
+            &mut commands,
+            "video-play-0-1-inline-clip",
+            "inline-clip",
+        );
+        let fetch_complete = |cx: &mut gpui::TestAppContext, id: &str| {
+            state.update(cx, |state, cx| {
+                state.apply(
+                    Reply::AttachmentFetched {
+                        origin: origin.clone(),
+                        attachment_id: id.into(),
+                        kind: AttachmentKind::Video,
+                        result: Ok(include_bytes!("../tests/fixtures/inline.mp4").to_vec()),
+                    },
+                    cx,
+                );
+            });
+        };
+        fetch_complete(cx, "inline-clip");
+        let wait_for =
+            |view: &mut gpui::VisualTestContext, stage, ready: &mut dyn FnMut() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    view.run_until_parked();
+                    if ready() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "MP4 failed to reach {stage}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+        let shows_red = |cx: &gpui::TestAppContext| {
+            state.read_with(cx, |state, app| {
+                state.inline_video.as_ref().is_some_and(|(_, player)| {
+                    let player = player.read(app);
+                    assert_eq!(player.error, None);
+                    let center =
+                        ((video::HEIGHT / 2 * video::WIDTH + video::WIDTH / 2) * 4) as usize;
+                    player
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.as_bytes(0).unwrap()[center + 2] > 180)
+                })
+            })
+        };
+        wait_for(&mut view, "first red frame", &mut || shows_red(cx));
+        let frame = view.debug_bounds("inline-video-frame").unwrap();
+        assert!(frame.size.width >= px(240.0) && frame.size.height > px(0.0));
+        for selector in ["video-seek", "video-volume"] {
+            let slider = view.debug_bounds(selector).unwrap();
+            assert!(
+                slider.bottom() <= frame.top(),
+                "{selector} overlaps the video frame"
+            );
+        }
+        let button = view.debug_bounds("inline-video-toggle").unwrap();
+        let viewport = view.update(|window, _| {
+            let center = button.center().scale(window.scale_factor());
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds.contains(&center)
+                        && quad.content_mask.bounds.contains(&center)
+                        && quad.background == col(Palette::DEFAULT.surface).into()
+                }),
+                "the MP4 button needs an opaque surface independent of the server's theme"
+            );
+            window.viewport_size()
+        });
+        click(&mut view, "inline-video-toggle");
+        let player = state.read_with(cx, |state, _| {
+            state.inline_video.as_ref().unwrap().1.clone()
+        });
+        player.read_with(cx, |player, _| {
+            assert!(
+                player.paused,
+                "Pause click did not pause the video (button: {button:?}, frame: {frame:?}, viewport: {viewport:?}, active: {}, error: {:?})",
+                player.playing.is_some(),
+                player.error
+            );
+        });
+        wait_for(&mut view, "known seek duration", &mut || {
+            player.read_with(cx, |player, _| player.duration.is_some())
+        });
+        click(&mut view, "video-volume");
+        click(&mut view, "video-seek");
+        wait_for(&mut view, "volume and seek updates", &mut || {
+            player.read_with(cx, |player, _| {
+                assert_eq!(player.error, None);
+                player.paused
+                    && (player.volume - 0.5).abs() < 0.025
+                    && (player.position - 0.6).abs() < 0.12
+            })
+        });
+        click(&mut view, "inline-video-toggle");
+        player.read_with(cx, |player, _| assert!(!player.paused));
+        wait_for(&mut view, "end of video after Resume", &mut || {
+            player.read_with(cx, |player, _| {
+                assert_eq!(player.error, None);
+                player.playing.is_none()
+            })
+        });
+        assert!(view.debug_bounds("video-seek").is_some());
+        assert!(view.debug_bounds("video-volume").is_some());
+        let last_frame = player.read_with(cx, |player, _| player.frame.as_ref().unwrap().id);
+        click(&mut view, "inline-video-toggle");
+        wait_for(&mut view, "new frame after Replay", &mut || {
+            player.read_with(cx, |player, _| {
+                assert_eq!(player.error, None);
+                (player.volume - 0.5).abs() < 0.025
+                    && player
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.id != last_frame)
+            })
+        });
+        assert!(
+            commands.try_recv().is_err(),
+            "pause/resume/replay must not fetch again"
+        );
+        let path = player.read_with(cx, |player, _| player.temp.path().to_path_buf());
+        drop(player);
+        state.update(cx, |state, cx| {
+            state.open_dm_view(cx);
+            state.select_dm(0, "c-bob".into(), cx);
+            state.servers[0].chat.direct.open = Some(DirectChat {
+                messages: BTreeMap::from([(
+                    2,
+                    attached_direct_message(2, "", vec![mp4("dm-clip"), audio.clone()], None),
+                )]),
+                loaded: true,
+                ..DirectChat::new("c-bob".into())
+            });
+        });
+        wait_for(
+            &mut view,
+            "temporary video cleanup on navigation",
+            &mut || !path.exists(),
+        );
+        assert!(view.debug_bounds("inline-mp4-player").is_none());
+
+        flush_commands(&mut commands);
+        play(
+            &mut view,
+            &mut commands,
+            "video-play-0-2-dm-clip",
+            "dm-clip",
+        );
+        state.update(cx, |state, cx| {
+            state.toggle_attachment_audio(origin.clone(), audio.clone(), cx)
+        });
+        fetch_complete(cx, "dm-clip");
+        view.run_until_parked();
+        assert!(
+            view.debug_bounds("inline-mp4-player").is_none(),
+            "a superseded fetch must not start video"
+        );
+
+        flush_commands(&mut commands);
+        play(
+            &mut view,
+            &mut commands,
+            "video-play-0-2-dm-clip",
+            "dm-clip",
+        );
+        fetch_complete(cx, "dm-clip");
+        wait_for(
+            &mut view,
+            "inline playback in the direct conversation",
+            &mut || {
+                state.read_with(cx, |state, app| {
+                    state.inline_video.as_ref().is_some_and(|(_, player)| {
+                        let player = player.read(app);
+                        assert_eq!(player.error, None);
+                        player.frame.is_some()
+                    })
+                })
+            },
+        );
+        assert!(view.debug_bounds("inline-video-frame").is_some());
+        state.update(cx, |state, cx| {
+            state.toggle_attachment_audio(origin.clone(), audio, cx)
+        });
+        view.run_until_parked();
+        assert!(
+            view.debug_bounds("inline-mp4-player").is_none(),
+            "starting audio must stop inline video"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn rendered_audio_sliders_are_visible_and_volume_works_before_play(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let audio = test_attachment("idle-audio", AttachmentKind::Audio);
+        let origin = state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.select_channel("general".into(), cx);
+            state.servers[0].chat.conversation = Some(Conversation {
+                channel_id: "general".into(),
+                messages: BTreeMap::from([(
+                    1,
+                    attached_text_message(1, "general", "", vec![audio.clone()], None),
+                )]),
+                loaded: true,
+                ..Conversation::default()
+            });
+            state.servers[0].origin.clone()
+        });
+        let window = cx.add_window(|_, _| MediaTestView(state.clone()));
+        let mut view = gpui::VisualTestContext::from_window(*window, cx);
+        view.run_until_parked();
+        flush_commands(&mut receiver);
+        let time = view.debug_bounds("audio-seek-1-idle-audio").unwrap();
+        let volume = view.debug_bounds("audio-volume-1-idle-audio").unwrap();
+        for point in [time.center(), volume.center()] {
+            view.simulate_mouse_move(point, None, gpui::Modifiers::none());
+            view.simulate_click(point, gpui::Modifiers::none());
+        }
+        assert!(receiver.try_recv().is_err(), "sliders must not fetch audio");
+        state.update(cx, |state, cx| {
+            assert_eq!(
+                state.attachment_rows(&origin, std::slice::from_ref(&audio))[0].audio_volume,
+                0.5
+            );
+            state.toggle_attachment_audio(origin.clone(), audio.clone(), cx);
+        });
+        view.run_until_parked();
+        assert_eq!(view.debug_bounds("audio-seek-1-idle-audio"), Some(time));
+        assert_eq!(view.debug_bounds("audio-volume-1-idle-audio"), Some(volume));
+    }
+
+    #[gpui::test]
     fn audio_fetches_only_on_click_play_pause_stops_other_and_reports_errors(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -14243,7 +15242,7 @@ mod dm_tests {
                     origin: origin.clone(),
                     attachment_id: "cv".into(),
                     kind: AttachmentKind::Video,
-                    result: Ok(test_mp4()),
+                    result: Ok(test_webm()),
                 },
                 cx,
             );
@@ -14252,7 +15251,7 @@ mod dm_tests {
                     origin: origin.clone(),
                     attachment_id: "dv".into(),
                     kind: AttachmentKind::Video,
-                    result: Ok(test_mp4()),
+                    result: Ok(test_webm()),
                 },
                 cx,
             );
@@ -14354,7 +15353,7 @@ mod dm_tests {
                     origin: origin.clone(),
                     attachment_id: "vf".into(),
                     kind: AttachmentKind::Video,
-                    result: Ok(test_mp4()),
+                    result: Ok(test_webm()),
                 },
                 cx,
             );
@@ -14413,7 +15412,7 @@ mod dm_tests {
                     origin: origin.clone(),
                     attachment_id: "av".into(),
                     kind: AttachmentKind::Video,
-                    result: Ok(test_mp4()),
+                    result: Ok(test_webm()),
                 },
                 cx,
             );

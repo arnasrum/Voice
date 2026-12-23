@@ -10,6 +10,7 @@ dirs = "6"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+libmpv2-sys = "4.0.1"
 futures-channel = "0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"

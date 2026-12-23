@@ -91,7 +91,7 @@ pg_restore --exit-on-error --no-owner --no-acl --dbname=service=voice-restore vo
 
 ## Join from the desktop client
 
-Build on Apple Silicon macOS or x86-64 Linux with a current Rust toolchain and the platform's native build tools. See the [local development guide](local-development.md) for audio build dependencies. On Linux the desktop also needs its normal X11 or Wayland, OpenGL, and keyboard libraries.
+Build on Apple Silicon macOS or x86-64 Linux with a current Rust toolchain and the platform's native build tools. See the [local development guide](local-development.md) for audio and MP4 playback dependencies. On Linux the desktop also needs its normal X11 or Wayland, OpenGL, and keyboard libraries.
 
 ```sh
 cargo build --locked --release -p voice-client
