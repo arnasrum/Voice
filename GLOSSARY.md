@@ -32,6 +32,9 @@ A named live conversation on a server that members explicitly join and leave. Pa
 **Voice session**:
 A membership's active participation in a voice channel.
 
+**Pending send**:
+A message submitted from the composer whose acceptance the client has not confirmed. It may still be uploading attachments or need a retry.
+
 **Archived channel**:
 A channel removed from active use without being deleted. An archived text channel remains readable while its messages are retained; an archived voice channel cannot be joined.
 

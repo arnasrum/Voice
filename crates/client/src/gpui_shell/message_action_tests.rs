@@ -4647,6 +4647,50 @@ fn drafts_persist_debounced_restore_and_clear_only_on_confirmed_send(
 }
 
 #[gpui::test]
+fn late_send_receipt_preserves_a_newer_draft(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        while commands.try_recv().is_ok() {}
+        state.composer.update(cx, |input, cx| {
+            input.set_content("first message".into(), String::new(), cx)
+        });
+        state.submit_composer(cx);
+    });
+    let Ok(Command::Text(
+        _,
+        _,
+        text::Command::Request {
+            request: TextRequest::Send { send_id, .. },
+            ..
+        },
+    )) = commands.try_recv() else {
+        panic!("expected a text channel send");
+    };
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("new draft".into(), String::new(), cx)
+        });
+        state.submit_composer(cx);
+        state.flush_drafts(cx);
+        state.apply_text_event(0, TextEvent::Accepted { send_id, message: None }, cx);
+    });
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Text(_, _, text::Command::Request {
+            request: TextRequest::Send { body, .. },
+            ..
+        })) if body == "new draft"
+    ));
+    let (reopened, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    reopened.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        assert_eq!(state.composer.read(cx).content, "new draft");
+    });
+}
+
+#[gpui::test]
 fn draft_cleanup_removes_stale_channels_directs_and_servers(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
@@ -5035,7 +5079,7 @@ fn pending_attachments_show_state_cancel_and_retry_without_duplicates(
         );
     });
     state.update(cx, |state, _cx| {
-        state.retry_pending_attachment(0, &send_id, &second, false, _cx);
+        state.retry_pending_attachment(0, &send_id, &second, _cx);
     });
     match receiver.try_recv() {
         Ok(Command::UploadAttachment { client_id, .. }) => assert_eq!(client_id, second),
@@ -5086,7 +5130,7 @@ fn pending_attachments_show_state_cancel_and_retry_without_duplicates(
     }
     let cancel_client = cancel_upload.expect("cancel upload command");
     state.update(cx, |state, cx| {
-        state.cancel_pending_attachment(0, &cancel_send_id, &cancel_client, false, cx);
+        state.cancel_pending_attachment(0, &cancel_send_id, &cancel_client, cx);
     });
     state.read_with(cx, |state, _| {
         let item = state.servers[0]
@@ -5108,7 +5152,7 @@ fn pending_attachments_show_state_cancel_and_retry_without_duplicates(
             cx,
         );
     });
-    let mut sent_without_attachments = false;
+    let mut sent_without_attachments = 0;
     while let Ok(command) = receiver.try_recv() {
         if let Command::Text(
             _,
@@ -5121,10 +5165,13 @@ fn pending_attachments_show_state_cancel_and_retry_without_duplicates(
         {
             assert_eq!(body, "cancel me");
             assert!(attachments.is_empty());
-            sent_without_attachments = true;
+            sent_without_attachments += 1;
         }
     }
-    assert!(sent_without_attachments);
+    assert_eq!(
+        sent_without_attachments, 1,
+        "late upload must not send again"
+    );
 }
 
 #[gpui::test]

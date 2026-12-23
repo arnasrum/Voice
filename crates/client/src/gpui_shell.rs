@@ -58,6 +58,7 @@ mod markdown;
 mod media_viewer;
 mod message_actions;
 mod message_updates;
+mod pending_send;
 mod profile;
 mod ui;
 
@@ -75,6 +76,7 @@ use emotes::{
 use markdown::message_body_element;
 use media_viewer::{ImageModal, download_error_element};
 use message_actions::{MessageDelete, MessageEdit, MessageMenu, MessageThread};
+use pending_send::PendingSend;
 use profile::ProfilePopup;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1365,25 +1367,6 @@ enum SendStatus {
     Failed(String),
 }
 
-struct PendingSend {
-    id: String,
-    channel_id: String,
-    body: String,
-    reply_to_id: Option<i64>,
-    mentions: Vec<String>,
-    attachments: Vec<PendingAttachment>,
-    status: SendStatus,
-}
-
-struct DirectPending {
-    id: String,
-    conversation_id: String,
-    body: String,
-    reply_to_id: Option<i64>,
-    attachments: Vec<PendingAttachment>,
-    status: SendStatus,
-}
-
 struct ActiveAudio {
     key: String,
     paused: bool,
@@ -1684,7 +1667,6 @@ struct DirectData {
     list_error: Option<String>,
     opening: Option<String>,
     open: Option<DirectChat>,
-    pending: Vec<DirectPending>,
     warning: Option<String>,
     next_read: u64,
 }
@@ -1699,7 +1681,6 @@ impl Default for DirectData {
             list_error: None,
             opening: None,
             open: None,
-            pending: Vec::new(),
             warning: None,
             next_read: 0,
         }
@@ -3269,19 +3250,6 @@ impl ShellState {
         }
     }
 
-    fn remove_pending_draft_for_send(&mut self, send_id: &str) -> bool {
-        let Some(key) = self
-            .pending_drafts
-            .iter()
-            .find(|(_, (pending_id, _))| pending_id == send_id)
-            .map(|(key, _)| key.clone())
-        else {
-            return false;
-        };
-        self.pending_drafts.remove(&key);
-        true
-    }
-
     fn draft_snapshot(&self, current: &str) -> HashMap<String, String> {
         let mut snapshot = self.drafts.clone();
         if let Some(key) = self.draft_key_for_active() {
@@ -3309,36 +3277,6 @@ impl ShellState {
             self.draft_save_due = None;
         } else {
             self.draft_save_due = Some(Instant::now() + DRAFT_SAVE_DEBOUNCE);
-        }
-    }
-
-    fn clear_confirmed_drafts(&mut self, send_ids: &[String], cx: &mut Context<Self>) {
-        let current_key = self.draft_key_for_active();
-        let current = self.composer.read(cx).content.clone();
-        let mut changed = false;
-        for send_id in send_ids {
-            let Some(key) = self
-                .pending_drafts
-                .iter()
-                .find(|(_, (pending_id, _))| pending_id == send_id)
-                .map(|(key, _)| key.clone())
-            else {
-                continue;
-            };
-            let (_, body) = self.pending_drafts.remove(&key).unwrap();
-            let active_same = current_key.as_deref() == Some(key.as_str());
-            let still_draft = if active_same {
-                !current.is_empty() && current != body
-            } else {
-                self.drafts.get(&key).is_some_and(|draft| draft != &body)
-            };
-            if !still_draft {
-                self.drafts.remove(&key);
-                changed = true;
-            }
-        }
-        if changed {
-            self.flush_drafts(cx);
         }
     }
 
@@ -4190,232 +4128,6 @@ impl ShellState {
             });
         })
         .detach();
-    }
-
-    fn cancel_pending_attachment(
-        &mut self,
-        index: usize,
-        send_id: &str,
-        attachment_id: &str,
-        direct: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let mut dispatch = false;
-        let mut remove_item = false;
-        if direct {
-            let Some(position) = self.servers[index]
-                .chat
-                .direct
-                .pending
-                .iter()
-                .position(|item| item.id == send_id)
-            else {
-                return;
-            };
-            let item = &mut self.servers[index].chat.direct.pending[position];
-            item.attachments
-                .retain(|attachment| attachment.id != attachment_id);
-            if item.attachments.is_empty() {
-                if item.body.trim().is_empty() {
-                    remove_item = true;
-                } else if !matches!(
-                    item.status,
-                    SendStatus::Pending(_) | SendStatus::Unconfirmed
-                ) {
-                    item.status = SendStatus::Uploading;
-                    dispatch = true;
-                }
-            } else if item
-                .attachments
-                .iter()
-                .all(|attachment| attachment.uploaded.is_some())
-            {
-                if !matches!(
-                    item.status,
-                    SendStatus::Pending(_) | SendStatus::Unconfirmed
-                ) {
-                    dispatch = true;
-                }
-            } else if matches!(item.status, SendStatus::Failed(_))
-                && item
-                    .attachments
-                    .iter()
-                    .all(|attachment| attachment.failed.is_none())
-            {
-                item.status = SendStatus::Uploading;
-            }
-            if remove_item {
-                self.servers[index].chat.direct.pending.remove(position);
-            }
-        } else {
-            let Some(position) = self.servers[index]
-                .chat
-                .pending
-                .iter()
-                .position(|item| item.id == send_id)
-            else {
-                return;
-            };
-            let item = &mut self.servers[index].chat.pending[position];
-            item.attachments
-                .retain(|attachment| attachment.id != attachment_id);
-            if item.attachments.is_empty() {
-                if item.body.trim().is_empty() {
-                    remove_item = true;
-                } else if !matches!(
-                    item.status,
-                    SendStatus::Pending(_) | SendStatus::Unconfirmed
-                ) {
-                    item.status = SendStatus::Uploading;
-                    dispatch = true;
-                }
-            } else if item
-                .attachments
-                .iter()
-                .all(|attachment| attachment.uploaded.is_some())
-            {
-                if !matches!(
-                    item.status,
-                    SendStatus::Pending(_) | SendStatus::Unconfirmed
-                ) {
-                    dispatch = true;
-                }
-            } else if matches!(item.status, SendStatus::Failed(_))
-                && item
-                    .attachments
-                    .iter()
-                    .all(|attachment| attachment.failed.is_none())
-            {
-                item.status = SendStatus::Uploading;
-            }
-            if remove_item {
-                self.servers[index].chat.pending.remove(position);
-            }
-        }
-        if dispatch {
-            self.dispatch_pending(index, send_id, direct);
-        }
-        cx.notify();
-    }
-
-    fn retry_pending_attachment(
-        &mut self,
-        index: usize,
-        send_id: &str,
-        attachment_id: &str,
-        direct: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let target_available = if direct {
-            self.servers[index]
-                .chat
-                .direct
-                .pending
-                .iter()
-                .find(|item| item.id == send_id)
-                .is_some_and(|item| self.pending_direct_available(index, &item.conversation_id))
-        } else {
-            self.servers[index]
-                .chat
-                .pending
-                .iter()
-                .find(|item| item.id == send_id)
-                .is_some_and(|item| self.pending_channel_available(index, &item.channel_id))
-        };
-        if !target_available {
-            return;
-        }
-        let origin = self.servers[index].origin.clone();
-        let target = if direct {
-            let Some(item) = self.servers[index]
-                .chat
-                .direct
-                .pending
-                .iter_mut()
-                .find(|item| item.id == send_id)
-            else {
-                return;
-            };
-            let Some(attachment) = item
-                .attachments
-                .iter_mut()
-                .find(|attachment| attachment.id == attachment_id)
-            else {
-                return;
-            };
-            if attachment.failed.is_none() || attachment.uploaded.is_some() || attachment.uploading
-            {
-                return;
-            }
-            attachment.failed = None;
-            attachment.uploading = true;
-            item.status = SendStatus::Uploading;
-            (
-                UploadTarget::Direct(item.conversation_id.clone()),
-                (
-                    attachment.id.clone(),
-                    attachment.name.clone(),
-                    attachment.content_type.clone(),
-                    attachment.bytes.clone(),
-                ),
-            )
-        } else {
-            let Some(item) = self.servers[index]
-                .chat
-                .pending
-                .iter_mut()
-                .find(|item| item.id == send_id)
-            else {
-                return;
-            };
-            let Some(attachment) = item
-                .attachments
-                .iter_mut()
-                .find(|attachment| attachment.id == attachment_id)
-            else {
-                return;
-            };
-            if attachment.failed.is_none() || attachment.uploaded.is_some() || attachment.uploading
-            {
-                return;
-            }
-            attachment.failed = None;
-            attachment.uploading = true;
-            item.status = SendStatus::Uploading;
-            (
-                UploadTarget::Channel(item.channel_id.clone()),
-                (
-                    attachment.id.clone(),
-                    attachment.name.clone(),
-                    attachment.content_type.clone(),
-                    attachment.bytes.clone(),
-                ),
-            )
-        };
-        let (target, (client_id, name, content_type, bytes)) = target;
-        if self
-            .commands
-            .send(Command::UploadAttachment {
-                origin,
-                client_id: client_id.clone(),
-                target,
-                name,
-                content_type,
-                bytes,
-            })
-            .is_err()
-        {
-            if let Some((attachments, status)) =
-                self.pending_attachments_mut(index, send_id, direct)
-            {
-                if let Some(attachment) = attachments.iter_mut().find(|item| item.id == client_id) {
-                    attachment.uploading = false;
-                    attachment.failed = Some("The background worker stopped.".to_owned());
-                }
-                *status = SendStatus::Failed("The background worker stopped.".to_owned());
-            }
-        }
-        cx.notify();
     }
 
     fn pick_attachments(&mut self, cx: &mut Context<Self>) {
@@ -6626,48 +6338,6 @@ impl ShellState {
             .is_some_and(|conversation| conversation.available)
     }
 
-    fn retry_direct_pending(&mut self, index: usize, send_id: &str) {
-        let available = self.servers[index]
-            .chat
-            .direct
-            .pending
-            .iter()
-            .find(|item| item.id == send_id)
-            .is_some_and(|item| self.pending_direct_available(index, &item.conversation_id));
-        if !available {
-            return;
-        }
-        if let Some((conversation_id, body)) = self.servers[index]
-            .chat
-            .direct
-            .pending
-            .iter()
-            .find(|item| item.id == send_id)
-            .map(|item| (item.conversation_id.clone(), item.body.clone()))
-            .filter(|(_, body)| !body.is_empty())
-        {
-            let key = Self::dm_draft_key(&self.servers[index].origin, &conversation_id);
-            self.pending_drafts.insert(key, (send_id.to_owned(), body));
-            self.schedule_draft_save();
-        }
-        let all_uploaded = self.servers[index]
-            .chat
-            .direct
-            .pending
-            .iter()
-            .find(|item| item.id == send_id)
-            .is_some_and(|item| {
-                item.attachments
-                    .iter()
-                    .all(|attachment| attachment.uploaded.is_some())
-            });
-        if !all_uploaded {
-            self.spawn_pending_uploads(index, send_id, true);
-            return;
-        }
-        self.dispatch_pending(index, send_id, true);
-    }
-
     fn clear_server_channel_selection(&mut self, index: usize) {
         let Some(server) = self.servers.get(index) else {
             return;
@@ -6744,29 +6414,8 @@ impl ShellState {
             .chat
             .pending
             .iter()
-            .filter(|item| {
-                !matches!(item.status, SendStatus::Pending(_) | SendStatus::Uploading)
-                    && item
-                        .attachments
-                        .iter()
-                        .all(|attachment| attachment.uploaded.is_some())
-            })
+            .filter(|item| item.needs_reconciliation())
             .map(|item| item.id.clone())
-            .chain(
-                server
-                    .chat
-                    .direct
-                    .pending
-                    .iter()
-                    .filter(|item| {
-                        !matches!(item.status, SendStatus::Pending(_) | SendStatus::Uploading)
-                            && item
-                                .attachments
-                                .iter()
-                                .all(|attachment| attachment.uploaded.is_some())
-                    })
-                    .map(|item| item.id.clone()),
-            )
             .collect();
         let origin = server.origin.clone();
         let generation = server.generation;
@@ -7032,359 +6681,6 @@ impl ShellState {
         cx.notify();
     }
 
-    fn spawn_pending_uploads(&mut self, index: usize, send_id: &str, direct: bool) {
-        let origin = self.servers[index].origin.clone();
-        let mut requests: Vec<(String, String, String, Vec<u8>)> = Vec::new();
-        let mut ready = false;
-        let target: UploadTarget;
-        if direct {
-            let Some(item) = self.servers[index]
-                .chat
-                .direct
-                .pending
-                .iter_mut()
-                .find(|item| item.id == send_id)
-            else {
-                return;
-            };
-            target = UploadTarget::Direct(item.conversation_id.clone());
-            if item.attachments.is_empty()
-                || item
-                    .attachments
-                    .iter()
-                    .all(|attachment| attachment.uploaded.is_some())
-            {
-                ready = true;
-            } else {
-                item.status = SendStatus::Uploading;
-                for attachment in &mut item.attachments {
-                    if attachment.uploaded.is_none() && !attachment.uploading {
-                        attachment.uploading = true;
-                        attachment.failed = None;
-                        requests.push((
-                            attachment.id.clone(),
-                            attachment.name.clone(),
-                            attachment.content_type.clone(),
-                            attachment.bytes.clone(),
-                        ));
-                    }
-                }
-            }
-        } else {
-            let Some(item) = self.servers[index]
-                .chat
-                .pending
-                .iter_mut()
-                .find(|item| item.id == send_id)
-            else {
-                return;
-            };
-            target = UploadTarget::Channel(item.channel_id.clone());
-            if item.attachments.is_empty()
-                || item
-                    .attachments
-                    .iter()
-                    .all(|attachment| attachment.uploaded.is_some())
-            {
-                ready = true;
-            } else {
-                item.status = SendStatus::Uploading;
-                for attachment in &mut item.attachments {
-                    if attachment.uploaded.is_none() && !attachment.uploading {
-                        attachment.uploading = true;
-                        attachment.failed = None;
-                        requests.push((
-                            attachment.id.clone(),
-                            attachment.name.clone(),
-                            attachment.content_type.clone(),
-                            attachment.bytes.clone(),
-                        ));
-                    }
-                }
-            }
-        }
-        if ready {
-            self.dispatch_pending(index, send_id, direct);
-            return;
-        }
-        for (client_id, name, content_type, bytes) in requests {
-            if self
-                .commands
-                .send(Command::UploadAttachment {
-                    origin: origin.clone(),
-                    client_id: client_id.clone(),
-                    target: target.clone(),
-                    name,
-                    content_type,
-                    bytes,
-                })
-                .is_err()
-            {
-                if let Some((attachments, status)) =
-                    self.pending_attachments_mut(index, send_id, direct)
-                {
-                    if let Some(attachment) =
-                        attachments.iter_mut().find(|item| item.id == client_id)
-                    {
-                        attachment.uploading = false;
-                        attachment.failed = Some("The background worker stopped.".to_owned());
-                    }
-                    *status = SendStatus::Failed("The background worker stopped.".to_owned());
-                }
-                return;
-            }
-        }
-    }
-
-    fn pending_channel_available(&self, index: usize, channel_id: &str) -> bool {
-        let Some(server) = self.servers.get(index) else {
-            return false;
-        };
-        server
-            .channels
-            .iter()
-            .find(|channel| channel.id == channel_id)
-            .map_or(server.channels.is_empty(), |channel| !channel.archived)
-    }
-
-    fn pending_direct_available(&self, index: usize, conversation_id: &str) -> bool {
-        let Some(server) = self.servers.get(index) else {
-            return false;
-        };
-        if !server.chat.direct.list_loaded {
-            return true;
-        }
-        server
-            .chat
-            .direct
-            .conversations
-            .iter()
-            .find(|conversation| conversation.id == conversation_id)
-            .is_some_and(|conversation| conversation.available)
-    }
-
-    fn pending_attachments_mut(
-        &mut self,
-        index: usize,
-        send_id: &str,
-        direct: bool,
-    ) -> Option<(&mut Vec<PendingAttachment>, &mut SendStatus)> {
-        if direct {
-            let item = self.servers[index]
-                .chat
-                .direct
-                .pending
-                .iter_mut()
-                .find(|item| item.id == send_id)?;
-            Some((&mut item.attachments, &mut item.status))
-        } else {
-            let item = self.servers[index]
-                .chat
-                .pending
-                .iter_mut()
-                .find(|item| item.id == send_id)?;
-            Some((&mut item.attachments, &mut item.status))
-        }
-    }
-
-    fn dispatch_pending(&mut self, index: usize, send_id: &str, direct: bool) {
-        let Conn::Online(epoch) = self.servers[index].chat.connection else {
-            if let Some((_, status)) = self.pending_attachments_mut(index, send_id, direct) {
-                *status = SendStatus::Unconfirmed;
-            }
-            return;
-        };
-        let (target_available, blocked_message) = if direct {
-            let Some(item) = self.servers[index]
-                .chat
-                .direct
-                .pending
-                .iter()
-                .find(|item| item.id == send_id)
-            else {
-                return;
-            };
-            (
-                self.pending_direct_available(index, &item.conversation_id),
-                "This direct conversation is no longer available.",
-            )
-        } else {
-            let Some(item) = self.servers[index]
-                .chat
-                .pending
-                .iter()
-                .find(|item| item.id == send_id)
-            else {
-                return;
-            };
-            (
-                self.pending_channel_available(index, &item.channel_id),
-                "This channel is archived and cannot receive messages.",
-            )
-        };
-        if !target_available {
-            if let Some((_, status)) = self.pending_attachments_mut(index, send_id, direct) {
-                *status = SendStatus::Failed(blocked_message.to_owned());
-            }
-            return;
-        }
-        let origin = self.servers[index].origin.clone();
-        let generation = self.servers[index].generation;
-        let request = if direct {
-            let Some(item) = self.servers[index]
-                .chat
-                .direct
-                .pending
-                .iter_mut()
-                .find(|item| item.id == send_id)
-            else {
-                return;
-            };
-            if !item
-                .attachments
-                .iter()
-                .all(|attachment| attachment.uploaded.is_some())
-            {
-                return;
-            }
-            item.status = SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT);
-            TextRequest::DirectSend {
-                conversation_id: item.conversation_id.clone(),
-                send_id: item.id.clone(),
-                body: item.body.clone(),
-                reply_to_id: item.reply_to_id,
-                attachments: item
-                    .attachments
-                    .iter()
-                    .filter_map(|attachment| {
-                        attachment.uploaded.as_ref().map(|draft| draft.id.clone())
-                    })
-                    .collect(),
-            }
-        } else {
-            let Some(item) = self.servers[index]
-                .chat
-                .pending
-                .iter_mut()
-                .find(|item| item.id == send_id)
-            else {
-                return;
-            };
-            if !item
-                .attachments
-                .iter()
-                .all(|attachment| attachment.uploaded.is_some())
-            {
-                return;
-            }
-            item.status = SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT);
-            TextRequest::Send {
-                channel_id: item.channel_id.clone(),
-                send_id: item.id.clone(),
-                body: item.body.clone(),
-                reply_to_id: item.reply_to_id,
-                mentions: item.mentions.clone(),
-                attachments: item
-                    .attachments
-                    .iter()
-                    .filter_map(|attachment| {
-                        attachment.uploaded.as_ref().map(|draft| draft.id.clone())
-                    })
-                    .collect(),
-            }
-        };
-        if self
-            .commands
-            .send(Command::Text(
-                origin,
-                generation,
-                text::Command::Request { epoch, request },
-            ))
-            .is_err()
-        {
-            if let Some((_, status)) = self.pending_attachments_mut(index, send_id, direct) {
-                *status = SendStatus::Failed("The background worker stopped.".to_owned());
-            }
-        }
-    }
-
-    fn apply_attachment_uploaded(
-        &mut self,
-        index: usize,
-        client_id: &str,
-        result: Result<AttachmentDraft, AttachmentError>,
-        cx: &mut Context<Self>,
-    ) {
-        let update = |attachments: &mut [PendingAttachment], status: &mut SendStatus| -> bool {
-            let Some(attachment) = attachments.iter_mut().find(|item| item.id == client_id) else {
-                return false;
-            };
-            attachment.uploading = false;
-            match result {
-                Ok(draft) => {
-                    attachment.uploaded = Some(draft);
-                    attachment.bytes.clear();
-                    attachment.failed = None;
-                }
-                Err(error) => {
-                    let message = error.message().to_owned();
-                    attachment.failed = Some(message.clone());
-                    *status = SendStatus::Failed(message);
-                    return false;
-                }
-            }
-            let ready = attachments
-                .iter()
-                .all(|attachment| attachment.uploaded.is_some());
-            if !ready
-                && let Some(error) = attachments
-                    .iter()
-                    .find_map(|attachment| attachment.failed.clone())
-            {
-                *status = SendStatus::Failed(error);
-            }
-            ready
-        };
-        let channel_pos = self.servers[index].chat.pending.iter().position(|item| {
-            item.attachments
-                .iter()
-                .any(|attachment| attachment.id == client_id)
-        });
-        if let Some(position) = channel_pos {
-            let (send_id, ready) = {
-                let item = &mut self.servers[index].chat.pending[position];
-                let ready = update(&mut item.attachments, &mut item.status);
-                (item.id.clone(), ready)
-            };
-            if ready {
-                self.dispatch_pending(index, &send_id, false);
-            }
-            cx.notify();
-            return;
-        }
-        let direct_pos = self.servers[index]
-            .chat
-            .direct
-            .pending
-            .iter()
-            .position(|item| {
-                item.attachments
-                    .iter()
-                    .any(|attachment| attachment.id == client_id)
-            });
-        if let Some(position) = direct_pos {
-            let (send_id, ready) = {
-                let item = &mut self.servers[index].chat.direct.pending[position];
-                let ready = update(&mut item.attachments, &mut item.status);
-                (item.id.clone(), ready)
-            };
-            if ready {
-                self.dispatch_pending(index, &send_id, true);
-            }
-            cx.notify();
-        }
-    }
-
     fn apply_attachment_fetched(
         &mut self,
         origin: Origin,
@@ -7565,212 +6861,53 @@ impl ShellState {
         if body.trim().is_empty() && self.staged_attachments.is_empty() {
             return;
         }
-        if self.servers[index].chat.direct.open.is_some() {
+        let server = &self.servers[index];
+        let Conn::Online(epoch) = server.chat.connection else {
+            return;
+        };
+        let target = if let Some(open) = &server.chat.direct.open {
             if !self.direct_available(index) {
                 return;
             }
-            let (epoch, conversation_id, origin, generation) = {
-                let server = &self.servers[index];
-                let Conn::Online(epoch) = server.chat.connection else {
-                    return;
-                };
-                let Some(open) = server.chat.direct.open.as_ref() else {
-                    return;
-                };
-                (
-                    epoch,
-                    open.conversation_id.clone(),
-                    server.origin.clone(),
-                    server.generation,
-                )
-            };
-            let reply_to_id = self.pending_reply.take().map(|reply| reply.id);
-            self.pending_mentions.clear();
-            self.mention_picker_open = false;
-            self.emote_picker_open = false;
-            let staged = std::mem::take(&mut self.staged_attachments);
-            let attachments: Vec<PendingAttachment> = staged
-                .into_iter()
-                .map(PendingAttachment::from_staged)
-                .collect();
-            let has_attachments = !attachments.is_empty();
-            let item = DirectPending {
-                id: Uuid::new_v4().to_string(),
-                conversation_id: conversation_id.clone(),
-                body: body.clone(),
-                reply_to_id,
-                attachments,
-                status: if has_attachments {
-                    SendStatus::Uploading
-                } else {
-                    SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT)
-                },
-            };
-            let send_id = item.id.clone();
-            if !body.is_empty()
-                && let Some(key) = self.draft_key_for_active()
-            {
-                self.pending_drafts
-                    .insert(key, (send_id.clone(), body.clone()));
-            }
-            self.inline_autocomplete = None;
-            if !has_attachments {
-                let _ = self.commands.send(Command::Text(
-                    origin,
-                    generation,
-                    text::Command::Request {
-                        epoch,
-                        request: TextRequest::DirectSend {
-                            conversation_id,
-                            send_id: item.id.clone(),
-                            body,
-                            reply_to_id,
-                            attachments: Vec::new(),
-                        },
-                    },
-                ));
-            }
-            if let Some(open) = self.servers[index].chat.direct.open.as_mut() {
-                open.scroll.scroll_to_bottom();
-            }
-            self.servers[index].chat.direct.pending.push(item);
-            if has_attachments {
-                self.spawn_pending_uploads(index, &send_id, true);
-            }
-            self.servers[index].chat.direct.warning = None;
-            self.attachment_error = None;
-            let composer = self.composer.clone();
-            composer.update(cx, |input, cx| {
-                let placeholder = input.placeholder.clone();
-                input.set_content(String::new(), placeholder, cx);
-            });
-            self.focus_composer = true;
-            cx.notify();
-            return;
-        }
-        if self.servers[index].selected_channel_archived() {
-            return;
-        }
-        let (epoch, origin, generation, channel_id) = {
-            let server = &self.servers[index];
-            let Conn::Online(epoch) = server.chat.connection else {
+            UploadTarget::Direct(open.conversation_id.clone())
+        } else {
+            if server.selected_channel_archived() {
                 return;
-            };
+            }
             let Some(conversation) = &server.chat.conversation else {
                 return;
             };
-            (
-                epoch,
-                server.origin.clone(),
-                server.generation,
-                conversation.channel_id.clone(),
-            )
+            UploadTarget::Channel(conversation.channel_id.clone())
+        };
+        let direct = matches!(&target, UploadTarget::Direct(_));
+        let mentions = if direct {
+            self.pending_mentions.clear();
+            Vec::new()
+        } else {
+            self.pending_mentions.drain(..).map(|chip| chip.id).collect()
         };
         let reply_to_id = self.pending_reply.take().map(|reply| reply.id);
-        let mentions: Vec<String> = self
-            .pending_mentions
-            .drain(..)
-            .map(|chip| chip.id)
-            .collect();
+        self.begin_pending_send(index, epoch, target, body, reply_to_id, mentions);
+        let chat = &mut self.servers[index].chat;
+        if direct {
+            if let Some(open) = &chat.direct.open {
+                open.scroll.scroll_to_bottom();
+            }
+            chat.direct.warning = None;
+        } else {
+            chat.scroll.scroll_to_bottom();
+            chat.notice = None;
+        }
         self.mention_picker_open = false;
         self.emote_picker_open = false;
-        let staged = std::mem::take(&mut self.staged_attachments);
-        let attachments: Vec<PendingAttachment> = staged
-            .into_iter()
-            .map(PendingAttachment::from_staged)
-            .collect();
-        let has_attachments = !attachments.is_empty();
-        let item = PendingSend {
-            id: Uuid::new_v4().to_string(),
-            channel_id: channel_id.clone(),
-            body: body.clone(),
-            reply_to_id,
-            mentions: mentions.clone(),
-            attachments,
-            status: if has_attachments {
-                SendStatus::Uploading
-            } else {
-                SendStatus::Pending(Instant::now() + CONFIRM_TIMEOUT)
-            },
-        };
-        let send_id = item.id.clone();
-        if !body.is_empty()
-            && let Some(key) = self.draft_key_for_active()
-        {
-            self.pending_drafts
-                .insert(key, (send_id.clone(), body.clone()));
-        }
         self.inline_autocomplete = None;
-        if !has_attachments {
-            let _ = self.commands.send(Command::Text(
-                origin,
-                generation,
-                text::Command::Request {
-                    epoch,
-                    request: TextRequest::Send {
-                        channel_id,
-                        send_id: item.id.clone(),
-                        body,
-                        reply_to_id,
-                        mentions,
-                        attachments: Vec::new(),
-                    },
-                },
-            ));
-        }
-        self.servers[index].chat.pending.push(item);
-        if has_attachments {
-            self.spawn_pending_uploads(index, &send_id, false);
-        }
         self.attachment_error = None;
-        self.servers[index].chat.notice = None;
-        self.servers[index].chat.scroll.scroll_to_bottom();
-        let composer = self.composer.clone();
-        composer.update(cx, |input, cx| {
+        self.composer.update(cx, |input, cx| {
             let placeholder = input.placeholder.clone();
             input.set_content(String::new(), placeholder, cx);
         });
         self.focus_composer = true;
         cx.notify();
-    }
-
-    fn retry_pending(&mut self, index: usize, send_id: &str) {
-        let available = self.servers[index]
-            .chat
-            .pending
-            .iter()
-            .find(|item| item.id == send_id)
-            .is_some_and(|item| self.pending_channel_available(index, &item.channel_id));
-        if !available {
-            return;
-        }
-        if let Some((channel_id, body)) = self.servers[index]
-            .chat
-            .pending
-            .iter()
-            .find(|item| item.id == send_id)
-            .map(|item| (item.channel_id.clone(), item.body.clone()))
-            .filter(|(_, body)| !body.is_empty())
-        {
-            let key = Self::draft_key(&self.servers[index].origin, &channel_id);
-            self.pending_drafts.insert(key, (send_id.to_owned(), body));
-            self.schedule_draft_save();
-        }
-        let all_uploaded = self.servers[index]
-            .chat
-            .pending
-            .iter()
-            .find(|item| item.id == send_id)
-            .is_some_and(|item| {
-                item.attachments
-                    .iter()
-                    .all(|attachment| attachment.uploaded.is_some())
-            });
-        if !all_uploaded {
-            self.spawn_pending_uploads(index, send_id, false);
-            return;
-        }
-        self.dispatch_pending(index, send_id, false);
     }
 
     fn expire_pending_all(&mut self) -> bool {
@@ -7780,20 +6917,7 @@ impl ShellState {
             let mut expired = self.prune_expired_chat_messages(index, now);
             let server = &mut self.servers[index];
             for item in &mut server.chat.pending {
-                if let SendStatus::Pending(deadline) = item.status
-                    && now >= deadline
-                {
-                    item.status = SendStatus::Unconfirmed;
-                    expired = true;
-                }
-            }
-            for item in &mut server.chat.direct.pending {
-                if let SendStatus::Pending(deadline) = item.status
-                    && now >= deadline
-                {
-                    item.status = SendStatus::Unconfirmed;
-                    expired = true;
-                }
+                expired |= item.mark_unconfirmed(now);
             }
             if expired {
                 changed = true;
@@ -7987,19 +7111,12 @@ impl ShellState {
                     conversation.awaiting = None;
                 }
                 for item in &mut server.chat.pending {
-                    if matches!(item.status, SendStatus::Pending(_)) {
-                        item.status = SendStatus::Unconfirmed;
-                    }
+                    item.disconnected();
                 }
                 server.chat.direct.list_awaiting = false;
                 server.chat.direct.opening = None;
                 if let Some(open) = &mut server.chat.direct.open {
                     open.awaiting = None;
-                }
-                for item in &mut server.chat.direct.pending {
-                    if matches!(item.status, SendStatus::Pending(_)) {
-                        item.status = SendStatus::Unconfirmed;
-                    }
                 }
             }
             text::Update::Event(event) => self.apply_text_event(index, event, cx),
@@ -8131,20 +7248,13 @@ impl ShellState {
                 self.note_selected_channel_message(index, &channel_id, message_id);
             }
             TextEvent::Accepted { send_id, message } => {
-                let cleared_send_id = send_id.clone();
-                let removed = self.servers[index]
-                    .chat
-                    .pending
-                    .iter()
-                    .position(|item| item.id == send_id)
-                    .map(|pos| self.servers[index].chat.pending.remove(pos));
-                if let Some(item) = removed
+                if let Some(item) = self.acknowledge_pending(index, &send_id, cx)
                     && message.is_none()
                     && self.servers[index]
                         .chat
                         .conversation
                         .as_ref()
-                        .is_some_and(|c| c.channel_id == item.channel_id)
+                        .is_some_and(|c| item.is_for_channel(&c.channel_id))
                 {
                     self.servers[index].chat.notice =
                         Some("Send confirmed. The server no longer retains this message.".into());
@@ -8155,48 +7265,15 @@ impl ShellState {
                     self.insert_message(index, message);
                     self.note_selected_channel_message(index, &channel_id, message_id);
                 }
-                self.clear_confirmed_drafts(&[cleared_send_id], cx);
             }
             TextEvent::Reconciled { confirmed } => {
                 self.servers[index].chat.expected.pop_front();
-                let confirmed_ids = confirmed.clone();
-                let confirmed: std::collections::HashSet<&str> =
-                    confirmed.iter().map(String::as_str).collect();
-                self.servers[index]
-                    .chat
-                    .pending
-                    .retain(|item| !confirmed.contains(item.id.as_str()));
-                self.servers[index]
-                    .chat
-                    .direct
-                    .pending
-                    .retain(|item| !confirmed.contains(item.id.as_str()));
-                self.clear_confirmed_drafts(&confirmed_ids, cx);
+                self.reconcile_pending(index, &confirmed, cx);
             }
             TextEvent::Rejected {
                 send_id: Some(id),
                 message,
-            } => {
-                if let Some(item) = self.servers[index]
-                    .chat
-                    .pending
-                    .iter_mut()
-                    .find(|item| item.id == id)
-                {
-                    item.status = SendStatus::Failed(message);
-                } else if let Some(item) = self.servers[index]
-                    .chat
-                    .direct
-                    .pending
-                    .iter_mut()
-                    .find(|item| item.id == id)
-                {
-                    item.status = SendStatus::Failed(message);
-                }
-                if self.remove_pending_draft_for_send(&id) {
-                    self.schedule_draft_save();
-                }
-            }
+            } => self.reject_pending(index, &id, message),
             TextEvent::Rejected {
                 send_id: None,
                 message,
@@ -8606,23 +7683,14 @@ impl ShellState {
                 }
             }
             TextEvent::DirectAccepted { send_id, message } => {
-                let cleared_send_id = send_id.clone();
-                let removed = self.servers[index]
-                    .chat
-                    .direct
-                    .pending
-                    .iter()
-                    .position(|item| item.id == send_id)
-                    .map(|pos| self.servers[index].chat.direct.pending.remove(pos));
-                let open_id = self.servers[index]
-                    .chat
-                    .direct
-                    .open
-                    .as_ref()
-                    .map(|open| open.conversation_id.clone());
-                if let Some(item) = &removed
+                if let Some(item) = self.acknowledge_pending(index, &send_id, cx)
                     && message.is_none()
-                    && open_id.as_deref() == Some(item.conversation_id.as_str())
+                    && self.servers[index]
+                        .chat
+                        .direct
+                        .open
+                        .as_ref()
+                        .is_some_and(|open| item.is_for_direct(&open.conversation_id))
                 {
                     self.servers[index].chat.direct.warning =
                         Some("Send confirmed. The server no longer retains this message.".into());
@@ -8678,7 +7746,6 @@ impl ShellState {
                         self.mark_dm_read(index, &conversation_id, Some(message_id));
                     }
                 }
-                self.clear_confirmed_drafts(&[cleared_send_id], cx);
             }
             event @ (TextEvent::EditAccepted { .. }
             | TextEvent::DeleteAccepted { .. }
@@ -16573,7 +15640,6 @@ fn pending_attachment_list(
     index: usize,
     send_id: &str,
     files: &[PendingAttachmentDisplay],
-    direct: bool,
     cx: &mut Context<ShellState>,
 ) -> Div {
     let mut list = div().flex().flex_col().gap_1();
@@ -16617,13 +15683,7 @@ fn pending_attachment_list(
                     ui::ButtonKind::Secondary,
                 )
                 .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.retry_pending_attachment(
-                        index,
-                        &retry_send,
-                        &retry_attachment,
-                        direct,
-                        cx,
-                    );
+                    this.retry_pending_attachment(index, &retry_send, &retry_attachment, cx);
                 })),
             );
         }
@@ -16638,13 +15698,7 @@ fn pending_attachment_list(
                     ui::ButtonKind::Secondary,
                 )
                 .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.cancel_pending_attachment(
-                        index,
-                        &cancel_send,
-                        &cancel_attachment,
-                        direct,
-                        cx,
-                    );
+                    this.cancel_pending_attachment(index, &cancel_send, &cancel_attachment, cx);
                 })),
             );
         }
@@ -17931,10 +16985,9 @@ impl Render for ShellState {
                         bool,
                     )> = server
                         .chat
-                        .direct
                         .pending
                         .iter()
-                        .filter(|item| item.conversation_id == conversation_id)
+                        .filter(|item| item.is_for_direct(&conversation_id))
                         .map(|item| {
                             let (text, retryable) = match &item.status {
                                 SendStatus::Uploading => {
@@ -18115,7 +17168,7 @@ impl Render for ShellState {
                         }
                         if !files.is_empty() {
                             row = row.child(pending_attachment_list(
-                                palette, index, &send_id, &files, true, cx,
+                                palette, index, &send_id, &files, cx,
                             ));
                         }
                         row = row.child(
@@ -18137,7 +17190,7 @@ impl Render for ShellState {
                                 .on_click(cx.listener(
                                     move |this, _ev, _w, cx| {
                                         if let Some(index) = this.selected {
-                                            this.retry_direct_pending(index, &retry_id);
+                                            this.retry_pending(index, &retry_id);
                                             cx.notify();
                                         }
                                     },
@@ -18540,7 +17593,7 @@ impl Render for ShellState {
                         .chat
                         .pending
                         .iter()
-                        .filter(|item| item.channel_id == channel_id)
+                        .filter(|item| item.is_for_channel(&channel_id))
                         .map(|item| {
                             let (text, retryable) = match &item.status {
                                 SendStatus::Uploading => {
@@ -18723,7 +17776,7 @@ impl Render for ShellState {
                         }
                         if !files.is_empty() {
                             row = row.child(pending_attachment_list(
-                                palette, index, &send_id, &files, false, cx,
+                                palette, index, &send_id, &files, cx,
                             ));
                         }
                         row = row.child(
@@ -22314,7 +21367,7 @@ mod dm_tests {
                 input.set_content("hello bob".into(), String::new(), cx)
             });
             state.submit_composer(cx);
-            assert_eq!(state.servers[0].chat.direct.pending.len(), 1);
+            assert_eq!(state.servers[0].chat.pending.len(), 1);
             assert_eq!(state.composer.read(cx).content, "");
         });
         let (send_id, sent_body) = match receiver.try_recv() {
@@ -22355,7 +21408,7 @@ mod dm_tests {
                 },
                 cx,
             );
-            assert!(state.servers[0].chat.direct.pending.is_empty());
+            assert!(state.servers[0].chat.pending.is_empty());
             let open = state.servers[0].chat.direct.open.as_ref().unwrap();
             assert!(open.messages.contains_key(&10));
             assert_eq!(
@@ -22401,9 +21454,9 @@ mod dm_tests {
                 },
                 cx,
             );
-            let pending = &state.servers[0].chat.direct.pending;
+            let pending = &state.servers[0].chat.pending;
             assert!(matches!(&pending[0].status, SendStatus::Failed(message) if message == "nope"));
-            state.retry_direct_pending(0, &retry_id);
+            state.retry_pending(0, &retry_id);
         });
         assert!(matches!(
             receiver.try_recv(),
@@ -22465,7 +21518,7 @@ mod dm_tests {
                 input.set_content("should not send".into(), String::new(), cx)
             });
             state.submit_composer(cx);
-            assert!(state.servers[0].chat.direct.pending.is_empty());
+            assert!(state.servers[0].chat.pending.is_empty());
             assert_eq!(state.composer.read(cx).content, "should not send");
         });
         while let Ok(command) = receiver.try_recv() {
@@ -23570,10 +22623,6 @@ mod dm_tests {
             assert_eq!(state.composer.read(cx).content, "dm reply");
             state.submit_composer(cx);
             assert!(state.pending_reply.is_none());
-            assert_eq!(
-                state.servers[0].chat.direct.pending[0].reply_to_id,
-                Some(10)
-            );
         });
         let dm_send_id = match receiver.try_recv().expect("dm send") {
             Command::Text(
@@ -23607,11 +22656,15 @@ mod dm_tests {
                 },
                 cx,
             );
-            assert!(matches!(
-                state.servers[0].chat.direct.pending[0].status,
-                SendStatus::Failed(_)
+            let pending = &state.servers[0].chat.pending;
+            assert!(pending.iter().any(
+                |item| item.id == send_id && matches!(item.status, SendStatus::Pending(_))
             ));
-            state.retry_direct_pending(0, &dm_send_id);
+            assert!(pending.iter().any(|item| {
+                item.id == dm_send_id
+                    && matches!(&item.status, SendStatus::Failed(message) if message == "dm rejected")
+            }));
+            state.retry_pending(0, &dm_send_id);
         });
         match receiver.try_recv().expect("dm retry") {
             Command::Text(
@@ -25524,7 +24577,7 @@ mod dm_tests {
             });
             flush_commands(&mut receiver);
             state.submit_composer(cx);
-            assert_eq!(state.servers[0].chat.direct.pending.len(), 1);
+            assert_eq!(state.servers[0].chat.pending.len(), 1);
         });
         let client_id = match receiver.try_recv() {
             Ok(Command::UploadAttachment {
@@ -25585,7 +24638,7 @@ mod dm_tests {
                 },
                 cx,
             );
-            assert!(state.servers[0].chat.direct.pending.is_empty());
+            assert!(state.servers[0].chat.pending.is_empty());
             let open = state.servers[0].chat.direct.open.as_ref().unwrap();
             assert_eq!(open.messages[&50].message.attachments[0].id, "dm-final");
             assert!(

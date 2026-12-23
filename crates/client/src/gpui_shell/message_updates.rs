@@ -256,7 +256,7 @@ impl ShellState {
             self.is_composer_target(id) && self.visible_message_in(index, id, false, channel_id);
         let chat = &mut self.servers[index].chat;
         for item in &mut chat.pending {
-            if item.channel_id == channel_id && item.reply_to_id == Some(id) {
+            if item.is_for_channel(channel_id) && item.reply_to_id == Some(id) {
                 item.reply_to_id = None;
             }
         }
@@ -293,12 +293,13 @@ impl ShellState {
     ) {
         let selected_target =
             self.is_composer_target(id) && self.visible_message_in(index, id, true, thread_id);
-        let direct = &mut self.servers[index].chat.direct;
-        for item in &mut direct.pending {
-            if item.conversation_id == thread_id && item.reply_to_id == Some(id) {
+        let chat = &mut self.servers[index].chat;
+        for item in &mut chat.pending {
+            if item.is_for_direct(thread_id) && item.reply_to_id == Some(id) {
                 item.reply_to_id = None;
             }
         }
+        let direct = &mut chat.direct;
         let open = direct
             .open
             .as_mut()
@@ -430,7 +431,7 @@ impl ShellState {
                     clear_quote(&mut row.message.reply_to, expired);
                 }
                 for item in &mut chat.pending {
-                    if item.channel_id == conversation.channel_id
+                    if item.is_for_channel(&conversation.channel_id)
                         && item.reply_to_id.is_some_and(expired)
                     {
                         item.reply_to_id = None;
@@ -459,8 +460,8 @@ impl ShellState {
                 for row in open.messages.values_mut() {
                     clear_quote(&mut row.message.reply_to, expired);
                 }
-                for item in &mut direct.pending {
-                    if item.conversation_id == open.conversation_id
+                for item in &mut chat.pending {
+                    if item.is_for_direct(&open.conversation_id)
                         && item.reply_to_id.is_some_and(expired)
                     {
                         item.reply_to_id = None;
