@@ -1,0 +1,731 @@
+use super::*;
+
+#[gpui::test]
+fn rendered_settings_dialog_groups_sections_preserves_state_and_admin_visibility(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state.admin_origin = Some(origin);
+        state.admin_members = state.servers[0].members.clone();
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Audio;
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "settings-dialog",
+            "settings-tab-Account",
+            "settings-tab-Audio",
+            "settings-tab-Notifications",
+            "settings-tab-Server",
+            "noise-toggle",
+        ],
+        &["remember-me", "admin-emote-list"],
+    );
+    let account_tab = view.debug_bounds("settings-tab-Account").unwrap();
+    let audio_tab = view.debug_bounds("settings-tab-Audio").unwrap();
+    let notifications_tab = view.debug_bounds("settings-tab-Notifications").unwrap();
+    let server_tab = view.debug_bounds("settings-tab-Server").unwrap();
+    assert!(account_tab.top() < audio_tab.top());
+    assert!(audio_tab.top() < notifications_tab.top());
+    assert!(notifications_tab.top() < server_tab.top());
+    assert_eq!(account_tab.left(), audio_tab.left());
+
+    click(&mut view, "settings-tab-Account");
+    expect_controls(
+        &mut view,
+        &[
+            "settings-account",
+            "remember-me",
+            "avatar-upload",
+            "display-name-save",
+            "sign-out",
+        ],
+        &["noise-toggle", "admin-emote-list"],
+    );
+    state.update(cx, |state, cx| {
+        state.display_name_input.update(cx, |input, cx| {
+            input.set_content("Draft Name".into(), "Display name".into(), cx)
+        });
+    });
+    click(&mut view, "settings-tab-Audio");
+    click(&mut view, "settings-tab-Account");
+    state.read_with(cx, |state, cx| {
+        assert_eq!(state.display_name_input.read(cx).value(), "Draft Name");
+    });
+    state.update(cx, |state, cx| {
+        state.appearance_error = Some((
+            state.servers[0].origin.clone(),
+            AppearanceKind::Avatar,
+            "Avatar too large".into(),
+        ));
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(&mut view, &["avatar-error"], &["server-theme-error"]);
+    click(&mut view, "settings-tab-Server");
+    expect_controls(&mut view, &[], &["avatar-error", "server-theme-error"]);
+    state.update(cx, |state, cx| {
+        state.appearance_error = Some((
+            state.servers[0].origin.clone(),
+            AppearanceKind::Theme,
+            "Theme rejected".into(),
+        ));
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["server-theme-error"],
+        &["avatar-error"],
+    );
+    state.update(cx, |state, cx| {
+        state.appearance_error = None;
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "settings-server",
+            "server-icon-upload",
+            "theme-apply",
+            "attachment-limits-save",
+            "admin-emote-list",
+            "admin-refresh",
+            "admin-remove-bob",
+        ],
+        &["remember-me", "noise-toggle"],
+    );
+
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = false;
+        state.admin_origin = None;
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "settings-tab-Account",
+            "settings-tab-Audio",
+            "settings-tab-Notifications",
+            "remember-me",
+        ],
+        &[
+            "settings-tab-Server",
+            "settings-server",
+            "admin-emote-list",
+            "server-icon-upload",
+        ],
+    );
+
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state.settings_section = SettingsSection::Notifications;
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "settings-tab-Server",
+            "settings-notifications",
+            "notifications-server-0-all",
+            "notifications-server-0-mentions-dms",
+            "notifications-server-0-muted",
+        ],
+        &["settings-server", "remember-me", "noise-toggle"],
+    );
+}
+
+#[gpui::test]
+fn rendered_settings_dialog_compact_navigation_stays_inside_window(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Account;
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(700.0), px(600.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    let dialog = view.debug_bounds("settings-dialog").unwrap();
+    assert!(dialog.left() >= px(0.0) && dialog.top() >= px(0.0));
+    assert!(dialog.right() <= px(700.0) && dialog.bottom() <= px(600.0));
+    for id in [
+        "settings-tab-Account",
+        "settings-tab-Audio",
+        "settings-tab-Notifications",
+        "settings-tab-Server",
+    ] {
+        let tab = view.debug_bounds(id).unwrap();
+        assert!(tab.left() >= dialog.left() && tab.right() <= dialog.right());
+        assert!(tab.top() >= dialog.top() && tab.bottom() <= dialog.bottom());
+    }
+    let account_tab = view.debug_bounds("settings-tab-Account").unwrap();
+    let audio_tab = view.debug_bounds("settings-tab-Audio").unwrap();
+    assert!(account_tab.left() < audio_tab.left());
+    assert_eq!(account_tab.top(), audio_tab.top());
+    let remember = view.debug_bounds("remember-me").unwrap();
+    assert!(remember.left() >= dialog.left() && remember.right() <= dialog.right());
+    let scroll = view.debug_bounds("settings-scroll").unwrap();
+    assert!(scroll.size.width > px(0.0) && scroll.right() <= dialog.right());
+    click(&mut view, "settings-tab-Server");
+    expect_controls(
+        &mut view,
+        &["settings-server", "server-icon-upload", "settings-scroll"],
+        &["remember-me"],
+    );
+}
+
+#[gpui::test]
+fn rendered_settings_sign_out_confirms_and_reports_errors(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Account;
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    while commands.try_recv().is_ok() {}
+
+    expect_controls(
+        &mut view,
+        &["sign-out"],
+        &["sign-out-confirm", "sign-out-cancel", "sign-out-error"],
+    );
+    settings_click(&mut view, &state, "sign-out");
+    expect_controls(
+        &mut view,
+        &["sign-out-confirm", "sign-out-cancel"],
+        &["sign-out"],
+    );
+    settings_click(&mut view, &state, "sign-out-cancel");
+    expect_controls(&mut view, &["sign-out"], &["sign-out-confirm", "sign-out-cancel"]);
+    assert!(commands.try_recv().is_err());
+
+    settings_click(&mut view, &state, "sign-out");
+    settings_click(&mut view, &state, "sign-out-confirm");
+    expect_controls(
+        &mut view,
+        &["sign-out-pending"],
+        &["sign-out", "sign-out-confirm", "sign-out-cancel"],
+    );
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::SignOut(replied)) if replied == origin
+    ));
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::SignedOut {
+                origin: origin.clone(),
+                cleared: false,
+            },
+            cx,
+        );
+        state.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        cx.notify();
+    });
+    view.run_until_parked();
+    assert!(state.read_with(cx, |state, _| state.sign_out_error.is_some()));
+    settings_scroll_to(&mut view, &state, "sign-out-error");
+    expect_controls(
+        &mut view,
+        &["sign-out-error", "sign-out"],
+        &["sign-out-confirm"],
+    );
+
+    settings_click(&mut view, &state, "sign-out");
+    settings_click(&mut view, &state, "sign-out-confirm");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::SignOut(replied)) if replied == origin
+    ));
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::SignedOut {
+                origin: origin.clone(),
+                cleared: true,
+            },
+            cx,
+        );
+        state.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["settings-sign-in"],
+        &["sign-out", "sign-out-error"],
+    );
+    state.read_with(cx, |state, _| {
+        assert!(state.servers[0].signed_out);
+        assert!(state.servers[0].membership.is_none());
+    });
+    click(&mut view, "settings-sign-in");
+    state.read_with(cx, |state, _| {
+        assert!(!state.show_settings);
+        assert!(state.show_join);
+        assert!(state.join_mode == JoinMode::SignIn);
+    });
+    view.update(|window, cx| {
+        let expected = state
+            .read(cx)
+            .join_username
+            .read(cx)
+            .focus_handle(cx);
+        assert_eq!(window.focused(cx), Some(expected));
+    });
+}
+
+#[gpui::test]
+fn rendered_settings_admin_member_remove_requires_confirmation(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Server;
+        state.admin_origin = Some(origin.clone());
+        state.admin_members = state.servers[0].members.clone();
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    while commands.try_recv().is_ok() {}
+
+    settings_click(&mut view, &state, "admin-remove-bob");
+    expect_controls(
+        &mut view,
+        &["admin-remove-confirm-bob", "admin-remove-cancel-bob"],
+        &["admin-remove-bob"],
+    );
+    assert!(commands.try_recv().is_err());
+    settings_click(&mut view, &state, "admin-remove-cancel-bob");
+    expect_controls(
+        &mut view,
+        &["admin-remove-bob"],
+        &["admin-remove-confirm-bob", "admin-remove-cancel-bob"],
+    );
+    settings_click(&mut view, &state, "admin-remove-bob");
+    settings_click(&mut view, &state, "admin-remove-confirm-bob");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Admin(replied, AdminAction::Remove(id)))
+            if replied == origin && id == "bob"
+    ));
+}
+
+#[gpui::test]
+fn rendered_settings_escape_and_close_restore_focus_to_opener(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    click(&mut view, "settings-open-rail");
+    assert!(state.read_with(cx, |state, _| state.show_settings));
+    let opener = state.read_with(cx, |state, _| state.settings_return_focus.clone());
+    let opener = opener.expect("settings opener focus should be captured");
+    view.update(|window, cx| {
+        let settings_focus = state.read(cx).settings_focus.clone();
+        assert_eq!(window.focused(cx), Some(settings_focus));
+    });
+    for _ in 0..40 {
+        view.simulate_keystrokes("tab");
+        view.update(|window, cx| {
+            let settings_focus = state.read(cx).settings_focus.clone();
+            let focused = window.focused(cx).expect("Tab should focus a dialog control");
+            assert!(
+                focused == settings_focus || settings_focus.contains(&focused, window),
+                "Tab escaped the settings dialog"
+            );
+        });
+    }
+    for _ in 0..40 {
+        view.simulate_keystrokes("shift-tab");
+        view.update(|window, cx| {
+            let settings_focus = state.read(cx).settings_focus.clone();
+            let focused = window.focused(cx).expect("Shift+Tab should focus a dialog control");
+            assert!(
+                focused == settings_focus || settings_focus.contains(&focused, window),
+                "Shift+Tab escaped the settings dialog"
+            );
+        });
+    }
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    assert!(!state.read_with(cx, |state, _| state.show_settings));
+    view.update(|window, cx| {
+        assert_eq!(window.focused(cx), Some(opener.clone()));
+    });
+
+    click(&mut view, "settings-open-rail");
+    assert!(state.read_with(cx, |state, _| state.show_settings));
+    let opener = state
+        .read_with(cx, |state, _| state.settings_return_focus.clone())
+        .unwrap();
+    click(&mut view, "settings-close");
+    assert!(!state.read_with(cx, |state, _| state.show_settings));
+    view.update(|window, cx| {
+        assert_eq!(window.focused(cx), Some(opener));
+    });
+}
+
+#[gpui::test]
+fn rendered_admin_channel_management_actions_and_errors(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state.admin_origin = Some(origin.clone());
+        state.admin_channels_loaded = true;
+        state.admin_channels = vec![
+            text_channel("general", "General", false),
+            Channel {
+                id: "voice".into(),
+                name: "Lounge".into(),
+                kind: ChannelKind::Voice,
+                archived: true,
+            },
+        ];
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Server;
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(900.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "settings-server",
+            "admin-channel-create",
+            "admin-channel-kind-text",
+            "admin-channel-kind-voice",
+            "admin-channel-row-general",
+            "admin-channel-row-voice",
+            "admin-channel-rename-general",
+            "admin-channel-archive-general",
+            "admin-channel-restore-voice",
+        ],
+        &[],
+    );
+    while commands.try_recv().is_ok() {}
+
+    // Validation rejects an empty name inline without sending a request.
+    settings_click(&mut view, &state, "admin-channel-kind-voice");
+    state.update(cx, |state, cx| {
+        state.admin_channel_create_name.update(cx, |input, cx| {
+            input.set_content("   ".into(), "New channel name".into(), cx)
+        });
+    });
+    view.run_until_parked();
+    settings_click(&mut view, &state, "admin-channel-create");
+    assert!(commands.try_recv().is_err());
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.admin_channel_create_kind, ChannelKind::Voice);
+        assert!(state.admin_channel_error.is_some());
+        assert!(state.admin_channel_busy.is_none());
+    });
+    view.run_until_parked();
+    assert!(view.debug_bounds("admin-channel-error").is_some());
+
+    // Creating disables duplicate requests until the reply lands, then clears input.
+    state.update(cx, |state, cx| {
+        state.admin_channel_create_name.update(cx, |input, cx| {
+            input.set_content("  New Voice  ".into(), "New channel name".into(), cx)
+        });
+    });
+    view.run_until_parked();
+    settings_click(&mut view, &state, "admin-channel-create");
+    match commands.try_recv() {
+        Ok(Command::Admin(_, AdminAction::CreateChannel { name, kind })) => {
+            assert_eq!(name, "New Voice");
+            assert_eq!(kind, ChannelKind::Voice);
+        }
+        _ => panic!("expected create channel command"),
+    }
+    state.read_with(cx, |state, _| assert!(state.admin_channel_busy.is_some()));
+    settings_click(&mut view, &state, "admin-channel-create");
+    assert!(commands.try_recv().is_err());
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AdminUpdated {
+                origin: origin.clone(),
+                data: AdminData::Channel(Channel {
+                    id: "new".into(),
+                    name: "New Voice".into(),
+                    kind: ChannelKind::Voice,
+                    archived: false,
+                }),
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(state.admin_channel_busy.is_none());
+        assert!(state.admin_channels.iter().any(|channel| channel.id == "new"));
+    });
+    let create_cleared = state.read_with(cx, |state, app| {
+        state.admin_channel_create_name.read(app).value().is_empty()
+    });
+    assert!(create_cleared);
+
+    // Archive requires confirmation before sending.
+    settings_click(&mut view, &state, "admin-channel-archive-general");
+    assert!(commands.try_recv().is_err());
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["admin-channel-archive-confirm-general", "admin-channel-archive-cancel-general"],
+        &["admin-channel-archive-general"],
+    );
+    settings_click(&mut view, &state, "admin-channel-archive-confirm-general");
+    match commands.try_recv() {
+        Ok(Command::Admin(_, AdminAction::ArchiveChannel(id))) => assert_eq!(id, "general"),
+        _ => panic!("expected archive channel command"),
+    }
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AdminUpdated {
+                origin: origin.clone(),
+                data: AdminData::Channel(Channel {
+                    id: "general".into(),
+                    name: "General".into(),
+                    kind: ChannelKind::Text,
+                    archived: true,
+                }),
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["admin-channel-restore-general"],
+        &[
+            "admin-channel-archive-general",
+            "admin-channel-archive-confirm-general",
+        ],
+    );
+
+    // Rename edits inline and sends the trimmed name.
+    settings_click(&mut view, &state, "admin-channel-rename-general");
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["admin-channel-rename-input", "admin-channel-rename-save", "admin-channel-rename-cancel"],
+        &["admin-channel-rename-general"],
+    );
+    state.update(cx, |state, cx| {
+        state.admin_channel_rename_input.update(cx, |input, cx| {
+            input.set_content("  Lobby  ".into(), "Channel name".into(), cx)
+        });
+    });
+    view.run_until_parked();
+    settings_click(&mut view, &state, "admin-channel-rename-save");
+    match commands.try_recv() {
+        Ok(Command::Admin(_, AdminAction::RenameChannel { id, name })) => {
+            assert_eq!(id, "general");
+            assert_eq!(name, "Lobby");
+        }
+        _ => panic!("expected rename channel command"),
+    }
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AdminUpdated {
+                origin: origin.clone(),
+                data: AdminData::Channel(Channel {
+                    id: "general".into(),
+                    name: "Lobby".into(),
+                    kind: ChannelKind::Text,
+                    archived: true,
+                }),
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["admin-channel-restore-general", "admin-channel-rename-general"],
+        &["admin-channel-rename-input"],
+    );
+
+    // Restore sends the archived channel id.
+    settings_click(&mut view, &state, "admin-channel-restore-voice");
+    match commands.try_recv() {
+        Ok(Command::Admin(_, AdminAction::RestoreChannel(id))) => assert_eq!(id, "voice"),
+        _ => panic!("expected restore channel command"),
+    }
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AdminChannelFailed {
+                origin: origin.clone(),
+                error: crate::api::ChannelError::Rejected("No channel has that ID.".into()),
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(state.admin_channel_busy.is_none());
+        assert_eq!(
+            state.admin_channel_error.as_deref(),
+            Some("No channel has that ID.")
+        );
+    });
+    state.update(&mut view.cx, |state, cx| {
+        state.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        cx.notify();
+    });
+    view.run_until_parked();
+    assert!(view.debug_bounds("admin-channel-error").is_some());
+
+    // The admin section disappears when membership loses admin.
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = false;
+        state.admin_origin = None;
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["settings-tab-Account"],
+        &["settings-server", "admin-channel-create", "admin-channel-row-general"],
+    );
+}
+
+#[gpui::test]
+fn admin_channel_actions_wait_for_initial_load_and_apply_live_updates(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state.admin_origin = Some(origin.clone());
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Server;
+        state.admin_channel_create_name.update(cx, |input, cx| {
+            input.set_content("lobby".into(), "New channel name".into(), cx)
+        });
+        state.submit_admin_channel_create(cx);
+    });
+    while commands.try_recv().is_ok() {}
+    state.update(cx, |state, cx| {
+        state.submit_admin_channel_create(cx);
+        assert!(state.admin_channel_locked());
+        assert!(state.admin_channel_busy.is_none());
+        assert!(state.admin_channel_error.is_none());
+    });
+    assert!(commands.try_recv().is_err());
+
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AdminChannelFailed {
+                origin: origin.clone(),
+                error: crate::api::ChannelError::Rejected("Could not load channels.".into()),
+            },
+            cx,
+        );
+        assert!(!state.admin_channels_loaded);
+        assert!(state.admin_channel_error.is_some());
+        state.retry_admin_channels(cx);
+        assert!(state.admin_channel_error.is_none());
+    });
+    match commands.try_recv() {
+        Ok(Command::Admin(_, AdminAction::Channels)) => {}
+        _ => panic!("expected retry channels request"),
+    }
+
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AdminUpdated {
+                origin: origin.clone(),
+                data: AdminData::Channels(vec![
+                    text_channel("voice", "Voice", false),
+                    text_channel("general", "General", false),
+                ]),
+            },
+            cx,
+        );
+    });
+    assert!(!state.read_with(cx, |state, _| state.admin_channel_locked()));
+    let ordered: Vec<String> = state.read_with(cx, |state, _| {
+        state
+            .admin_channels
+            .iter()
+            .map(|channel| channel.id.clone())
+            .collect()
+    });
+    assert_eq!(ordered, vec!["general", "voice"]);
+
+    state.update(cx, |state, cx| {
+        state.apply_text_event(
+            0,
+            TextEvent::Channels {
+                channels: vec![
+                    text_channel("general", "General", false),
+                    text_channel("voice", "Voice", true),
+                    text_channel("remote", "Remote", false),
+                ],
+            },
+            cx,
+        );
+    });
+    let live: Vec<(String, bool)> = state.read_with(cx, |state, _| {
+        state
+            .admin_channels
+            .iter()
+            .map(|channel| (channel.id.clone(), channel.archived))
+            .collect()
+    });
+    assert_eq!(
+        live,
+        vec![
+            ("general".to_owned(), false),
+            ("remote".to_owned(), false),
+            ("voice".to_owned(), true),
+        ]
+    );
+}
