@@ -15,11 +15,12 @@ use std::{
 use futures_util::StreamExt as _;
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    HighlightStyle, Hsla, Image, ImageFormat, InteractiveText, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, PathPromptOptions, QuitMode, RenderImage,
-    ScrollAnchor, ScrollHandle, StyledImage, StyledText, Task, TitlebarOptions, UnderlineStyle,
-    Window, WindowBounds, WindowOptions, canvas, div, img, px, quad, rgb, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, Hsla, Image, ImageFormat, InteractiveText, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point,
+    QuitMode, RenderImage, ScrollAnchor, ScrollHandle, StyledImage, StyledText, Task,
+    TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowOptions, anchored, canvas,
+    deferred, div, img, px, quad, rgb, size,
 };
 use gpui_platform::application;
 use time::OffsetDateTime;
@@ -49,7 +50,7 @@ mod message_actions;
 mod message_updates;
 mod ui;
 
-use message_actions::{MessageDelete, MessageEdit, MessageThread};
+use message_actions::{MessageDelete, MessageEdit, MessageMenu, MessageThread};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JoinMode {
@@ -329,6 +330,14 @@ struct Submit;
 
 impl EventEmitter<Submit> for TextInput {}
 
+struct EditLast;
+
+impl EventEmitter<EditLast> for TextInput {}
+
+struct PasteImage(Image);
+
+impl EventEmitter<PasteImage> for TextInput {}
+
 /// Single-line composer input (GPUI port of the egui TextEdit usage:
 /// typing, selection, Enter-to-send via [`Submit`], 8192-char limit).
 struct TextInput {
@@ -346,6 +355,7 @@ struct TextInput {
     outline: Rgb,
     undo_stack: Vec<(String, usize)>,
     hscroll: ScrollHandle,
+    framed: bool,
 }
 
 impl TextInput {
@@ -366,7 +376,16 @@ impl TextInput {
             outline: default.outline(),
             undo_stack: Vec::new(),
             hscroll: ScrollHandle::new(),
+            framed: true,
         }
+    }
+
+    fn set_frameless(&mut self) {
+        self.framed = false;
+    }
+
+    fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
 
     fn apply_palette(&mut self, palette: Palette) {
@@ -509,6 +528,7 @@ impl TextInput {
                 };
                 self.move_cursor(target, shift);
             }
+            "up" if !command && !shift && self.content.is_empty() => cx.emit(EditLast),
             "home" => self.move_cursor(0, shift),
             "end" => self.move_cursor(self.content.len(), shift),
             "a" if command => {
@@ -533,8 +553,18 @@ impl TextInput {
                 }
             }
             "v" if command => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.replace_selection(&text);
+                if let Some(item) = cx.read_from_clipboard() {
+                    if let Some(text) = item.text() {
+                        self.replace_selection(&text);
+                    } else if let Some(image) = item.entries().iter().find_map(|entry| {
+                        if let ClipboardEntry::Image(image) = entry {
+                            Some(image.clone())
+                        } else {
+                            None
+                        }
+                    }) {
+                        cx.emit(PasteImage(image));
+                    }
                 }
             }
             "z" if command && !keystroke.modifiers.shift => {
@@ -628,7 +658,8 @@ impl Render for TextInput {
                 );
             }
         }
-        div()
+        let framed = self.framed;
+        let mut input = div()
             .id("composer-input")
             .debug_selector(|| "composer-input".into())
             .track_focus(&self.focus)
@@ -647,16 +678,21 @@ impl Render for TextInput {
             .flex_row()
             .items_center()
             .w_full()
-            .rounded(px(9.0))
-            .border_1()
-            .border_color(col(if focused { self.accent } else { self.outline }))
-            .bg(col(self.surface))
-            .px_3()
-            .py_2()
             .track_scroll(&self.hscroll)
             .overflow_x_scroll()
-            .text_size(px(15.0))
-            .child(div().flex().flex_row().items_center().children(segments))
+            .text_size(px(15.0));
+        if framed {
+            input = input
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(col(if focused { self.accent } else { self.outline }))
+                .bg(col(self.surface))
+                .px_3()
+                .py_2();
+        } else {
+            input = input.h(px(20.0));
+        }
+        input.child(div().flex().flex_row().items_center().children(segments))
     }
 }
 
@@ -1528,6 +1564,7 @@ struct ShellState {
     composer: Entity<TextInput>,
     editing: Option<MessageEdit>,
     deleting: Option<MessageDelete>,
+    message_menu: Option<MessageMenu>,
     drafts: HashMap<String, String>,
     focus_composer: bool,
     voice: VoiceBar,
@@ -1605,11 +1642,23 @@ impl ShellState {
         let member_gains = Profile::new(profile_dir.clone())
             .load_member_gains()
             .unwrap_or_default();
-        let composer = cx.new(|cx| TextInput::new(cx));
+        let composer = cx.new(|cx| {
+            let mut input = TextInput::new(cx);
+            input.set_frameless();
+            input
+        });
         cx.subscribe(&composer, |this, _input, _event: &Submit, cx| {
             if this.editing.is_none() {
                 this.submit_composer(cx);
             }
+        })
+        .detach();
+        cx.subscribe(&composer, |this, _input, _event: &EditLast, cx| {
+            this.edit_last_message(cx);
+        })
+        .detach();
+        cx.subscribe(&composer, |this, _input, event: &PasteImage, cx| {
+            this.paste_image(event.0.clone(), cx);
         })
         .detach();
         cx.observe(&composer, |_this, _input, cx| {
@@ -1711,6 +1760,7 @@ impl ShellState {
             composer,
             editing: None,
             deleting: None,
+            message_menu: None,
             drafts: HashMap::new(),
             focus_composer: false,
             voice: VoiceBar::default(),
@@ -1966,6 +2016,28 @@ impl ShellState {
         if self.staged_attachments.is_empty() {
             self.attachment_error = None;
         }
+    }
+
+    fn paste_image(&mut self, image: Image, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            if self.reject_attachment_paste() {
+                cx.notify();
+            }
+            return;
+        }
+        let extension = match image.format {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::Webp => "webp",
+            _ => {
+                self.attachment_error =
+                    Some("Clipboard image format is not supported. Use PNG, JPEG or WebP.".into());
+                cx.notify();
+                return;
+            }
+        };
+        self.stage_attachment(format!("pasted-image.{extension}"), image.bytes);
+        cx.notify();
     }
 
     fn pick_attachments(&mut self, cx: &mut Context<Self>) {
@@ -2486,6 +2558,7 @@ impl ShellState {
     fn clear_composer_context(&mut self) {
         self.editing = None;
         self.deleting = None;
+        self.message_menu = None;
         self.pending_reply = None;
         self.inline_video = None;
         self.video_requested = None;
@@ -3968,6 +4041,7 @@ impl ShellState {
     fn apply_text_update(&mut self, index: usize, update: text::Update, cx: &mut Context<Self>) {
         match update {
             text::Update::Connected { epoch, channels } => {
+                self.message_menu = None;
                 let server = &mut self.servers[index];
                 server.chat.connection = Conn::Online(epoch);
                 server.chat.warning = None;
@@ -4005,6 +4079,7 @@ impl ShellState {
                 }
             }
             text::Update::Disconnected(message) => {
+                self.message_menu = None;
                 self.fail_unconfirmed_mutations(Some(index), Instant::now());
                 let server = &mut self.servers[index];
                 server.chat.connection = Conn::Offline(message.to_owned());
@@ -7152,6 +7227,8 @@ fn avatar_element(
         .flex()
         .items_center()
         .justify_center()
+        .line_height(px(size))
+        .pt(px(1.0))
         .text_color(col((255, 255, 255)))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(initial);
@@ -8181,7 +8258,6 @@ fn message_row(
                 .child("Reply"),
         );
     }
-    header = header.children(state.message_buttons(index, id, palette, cx));
     let mut inner = div()
         .flex_1()
         .min_w_0()
@@ -8262,6 +8338,8 @@ fn message_row(
         .px_2()
         .py_2()
         .rounded(px(10.0))
+        .border_b_1()
+        .border_color(col(palette.hairline()))
         .hover(|style| style.bg(col(palette.row_hover())))
         .when(highlighted, |this| {
             this.bg(col(palette.selection_fill()))
@@ -8270,6 +8348,12 @@ fn message_row(
                 .pl_2()
         })
         .when(anchor.is_some(), |this| this.anchor_scroll(anchor))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                this.open_message_menu(index, id, event.position, cx);
+            }),
+        )
         .child(avatar_element(
             avatar.as_ref(),
             &author_id,
@@ -9291,24 +9375,47 @@ impl Render for ShellState {
                         ) {
                             composer_block = composer_block.child(extra);
                         }
-                        let dm_attach_button = ui::button(
+                        let composer_focused = self.composer.read(cx).is_focused(window);
+                        let dm_attach_button = ui::icon_button(
                             palette,
                             "dm-attach-btn",
-                            "Attach",
-                            ui::ButtonKind::Secondary,
+                            include_bytes!("../assets/paperclip.svg"),
+                            "Attach files",
+                            false,
+                            self.attachment_picking,
                         )
-                        .when(self.attachment_picking, |this| ui::disabled(this, palette))
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.pick_attachments(cx);
                         }));
+                        let composer_frame = div()
+                            .id("composer-frame")
+                            .debug_selector(|| "composer-frame".into())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(px(9.0))
+                            .border_1()
+                            .border_color(col(if composer_focused {
+                                palette.accent
+                            } else {
+                                palette.outline()
+                            }))
+                            .bg(col(palette.input_bg()))
+                            .pl_3()
+                            .pr_1()
+                            .py_1()
+                            .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                            .child(dm_attach_button);
                         composer_block = composer_block.child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(div().flex_1().child(self.composer.clone()))
-                                .child(dm_attach_button)
+                                .child(composer_frame)
                                 .child(
                                     ui::button(
                                         palette,
@@ -9772,31 +9879,60 @@ impl Render for ShellState {
                         ) {
                             composer_block = composer_block.child(extra);
                         }
-                        let attach_button =
-                            ui::button(palette, "attach-btn", "Attach", ui::ButtonKind::Secondary)
-                                .when(self.attachment_picking, |this| ui::disabled(this, palette))
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                    this.pick_attachments(cx);
-                                }));
-                        let mention_button =
-                            ui::button(palette, "mention-btn", "@", ui::ButtonKind::Secondary)
-                                .when(self.mention_picker_open, |this| {
-                                    this.bg(col(palette.selection_fill()))
-                                        .border_color(col(palette.accent))
-                                })
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.toggle_mention_picker(index);
-                                    cx.notify();
-                                }));
+                        let composer_focused = self.composer.read(cx).is_focused(window);
+                        let attach_button = ui::icon_button(
+                            palette,
+                            "attach-btn",
+                            include_bytes!("../assets/paperclip.svg"),
+                            "Attach files",
+                            false,
+                            self.attachment_picking,
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.pick_attachments(cx);
+                        }));
+                        let mention_button = ui::icon_button(
+                            palette,
+                            "mention-btn",
+                            include_bytes!("../assets/at-sign.svg"),
+                            "Mention a member",
+                            self.mention_picker_open,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.toggle_mention_picker(index);
+                            cx.notify();
+                        }));
+                        let composer_frame = div()
+                            .id("composer-frame")
+                            .debug_selector(|| "composer-frame".into())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(px(9.0))
+                            .border_1()
+                            .border_color(col(if composer_focused {
+                                palette.accent
+                            } else {
+                                palette.outline()
+                            }))
+                            .bg(col(palette.input_bg()))
+                            .pl_3()
+                            .pr_1()
+                            .py_1()
+                            .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                            .child(attach_button)
+                            .child(mention_button);
                         composer_block = composer_block.child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(div().flex_1().child(self.composer.clone()))
-                                .child(attach_button)
-                                .child(mention_button)
+                                .child(composer_frame)
                                 .child(
                                     ui::button(
                                         palette,
@@ -11594,8 +11730,53 @@ impl Render for ShellState {
             bar
         };
 
+        let mut overlays: Vec<gpui::AnyElement> = Vec::new();
+        if let Some(menu) = self.message_menu.clone()
+            && menu.index < self.servers.len()
+        {
+            let buttons = self.message_buttons(menu.index, menu.id, palette, cx);
+            if buttons.is_empty() {
+                self.message_menu = None;
+            } else {
+                let menu_view = div()
+                    .id("message-menu")
+                    .debug_selector(|| "message-menu".into())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w(px(124.0))
+                    .p_1()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(col(palette.outline()))
+                    .bg(col(palette.surface))
+                    .shadow_lg()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.message_menu = None;
+                        cx.notify();
+                    }))
+                    .children(buttons);
+                overlays.push(
+                    deferred(
+                        anchored()
+                            .position(menu.position)
+                            .snap_to_window_with_margin(px(8.0))
+                            .child(menu_view),
+                    )
+                    .with_priority(20)
+                    .into_any_element(),
+                );
+            }
+        }
+
         div()
-            .on_key_down(|event: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && (this.message_menu.is_some()) {
+                    this.message_menu = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "tab" {
                     if event.keystroke.modifiers.shift {
                         window.focus_prev(cx);
@@ -11604,7 +11785,7 @@ impl Render for ShellState {
                     }
                     cx.stop_propagation();
                 }
-            })
+            }))
             .font_family("Helvetica")
             .size_full()
             .flex()
@@ -11612,6 +11793,7 @@ impl Render for ShellState {
             .bg(col(palette.background))
             .text_color(col(palette.text))
             .child(body)
+            .children(overlays)
             .child(voice_bar)
     }
 }

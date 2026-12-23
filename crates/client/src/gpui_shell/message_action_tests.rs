@@ -34,6 +34,22 @@ fn click(view: &mut VisualTestContext, control: &'static str) {
     view.run_until_parked();
 }
 
+fn right_click(view: &mut VisualTestContext, message: &'static str) {
+    let point = view
+        .debug_bounds(message)
+        .unwrap_or_else(|| panic!("missing rendered message {message}"))
+        .center();
+    view.simulate_mouse_move(point, None, gpui::Modifiers::none());
+    view.simulate_mouse_down(point, MouseButton::Right, gpui::Modifiers::none());
+    view.simulate_mouse_up(point, MouseButton::Right, gpui::Modifiers::none());
+    view.run_until_parked();
+}
+
+fn menu_click(view: &mut VisualTestContext, message: &'static str, action: &'static str) {
+    right_click(view, message);
+    click(view, action);
+}
+
 fn expect_controls(view: &mut VisualTestContext, shown: &[&'static str], hidden: &[&'static str]) {
     view.run_until_parked();
     for &id in shown {
@@ -41,22 +57,6 @@ fn expect_controls(view: &mut VisualTestContext, shown: &[&'static str], hidden:
     }
     for &id in hidden {
         assert!(view.debug_bounds(id).is_none(), "unexpected {id}");
-    }
-}
-
-fn press_keys(view: &mut VisualTestContext, keys: &str) {
-    for key in keys.split(' ') {
-        let source = match key {
-            "enter" => "enter",
-            "space" => "space",
-            "tab" => "tab",
-            other => panic!("unsupported test key {other}"),
-        };
-        view.simulate_keystrokes(key);
-        view.run_until_parked();
-        view.simulate_event(gpui::KeyUpEvent {
-            keystroke: gpui::Keystroke::parse(source).unwrap(),
-        });
     }
 }
 
@@ -80,27 +80,38 @@ fn rendered_channel_actions_distinguish_author_admin_and_archived(
     let mut view = VisualTestContext::from_window(*window, cx);
     expect_controls(
         &mut view,
-        &["edit-0-1", "delete-0-1", "send-btn"],
+        &["message-0-1", "message-0-2", "send-btn"],
+        &["edit-0-1", "delete-0-1", "edit-0-2", "delete-0-2", "message-menu"],
+    );
+    right_click(&mut view, "message-0-1");
+    expect_controls(
+        &mut view,
+        &["message-menu", "edit-0-1", "delete-0-1"],
         &["edit-0-2", "delete-0-2"],
     );
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    expect_controls(&mut view, &["message-0-1"], &["message-menu", "edit-0-1"]);
 
     state.update(cx, |state, cx| {
         state.servers[0].membership.as_mut().unwrap().is_admin = true;
         cx.notify();
     });
+    right_click(&mut view, "message-0-2");
     expect_controls(
         &mut view,
-        &["edit-0-1", "delete-0-1", "delete-0-2"],
-        &["edit-0-2"],
+        &["message-menu", "delete-0-2"],
+        &["edit-0-2", "edit-0-1", "delete-0-1"],
     );
 
     state.update(cx, |state, cx| {
         state.servers[0].channels[0].archived = true;
         cx.notify();
     });
+    right_click(&mut view, "message-0-1");
     expect_controls(
         &mut view,
-        &["delete-0-1", "delete-0-2"],
+        &["delete-0-1"],
         &["edit-0-1", "edit-0-2", "send-btn"],
     );
 
@@ -108,9 +119,12 @@ fn rendered_channel_actions_distinguish_author_admin_and_archived(
         state.servers[0].membership.as_mut().unwrap().is_admin = false;
         cx.notify();
     });
+    right_click(&mut view, "message-0-2");
+    expect_controls(&mut view, &["message-0-2"], &["message-menu", "delete-0-2"]);
+    right_click(&mut view, "message-0-1");
     expect_controls(
         &mut view,
-        &["delete-0-1"],
+        &["message-menu", "delete-0-1"],
         &["edit-0-1", "edit-0-2", "delete-0-2"],
     );
 
@@ -121,20 +135,20 @@ fn rendered_channel_actions_distinguish_author_admin_and_archived(
     expect_controls(
         &mut view,
         &["message-0-1", "message-0-2"],
-        &["edit-0-1", "delete-0-1", "delete-0-2"],
+        &["message-menu", "edit-0-1", "delete-0-1", "delete-0-2"],
     );
     state.update(cx, |state, cx| {
         state.servers[0].chat.connection = Conn::Online(7);
         state.servers[0].removed = Some(true);
         cx.notify();
     });
-    expect_controls(&mut view, &[], &["edit-0-1", "delete-0-1", "delete-0-2"]);
+    expect_controls(&mut view, &[], &["message-menu", "edit-0-1", "delete-0-1", "delete-0-2"]);
     state.update(cx, |state, cx| {
         state.servers[0].removed = None;
         state.servers[0].membership = None;
         cx.notify();
     });
-    expect_controls(&mut view, &[], &["edit-0-1", "delete-0-1", "delete-0-2"]);
+    expect_controls(&mut view, &[], &["message-menu", "edit-0-1", "delete-0-1", "delete-0-2"]);
 }
 
 #[gpui::test]
@@ -214,9 +228,10 @@ fn rendered_direct_actions_are_author_only_and_require_an_available_conversation
     });
     let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
     let mut view = VisualTestContext::from_window(*window, cx);
+    right_click(&mut view, "message-0-1");
     expect_controls(
         &mut view,
-        &["edit-0-1", "delete-0-1"],
+        &["message-menu", "edit-0-1", "delete-0-1"],
         &["edit-0-2", "delete-0-2"],
     );
 
@@ -286,9 +301,10 @@ fn rendered_direct_edit_and_delete_handle_errors_attachments_and_quotes(
     let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
     let mut view = VisualTestContext::from_window(*window, cx);
     flush_commands(&mut commands);
+    right_click(&mut view, "message-0-1");
     expect_controls(
         &mut view,
-        &["edit-0-1", "delete-0-1", "staged-attachments"],
+        &["message-menu", "edit-0-1", "delete-0-1", "staged-attachments"],
         &["edit-0-2", "delete-0-2"],
     );
     click(&mut view, "edit-0-1");
@@ -374,7 +390,7 @@ fn rendered_direct_edit_and_delete_handle_errors_attachments_and_quotes(
         assert_eq!(state.staged_attachments[0].name, "dm-draft.png");
     });
 
-    click(&mut view, "edit-0-1");
+    menu_click(&mut view, "message-0-1", "edit-0-1");
     state.update(cx, |state, cx| {
         state.composer_input().update(cx, |input, cx| {
             input.set_content("Final DM".into(), "Edit message".into(), cx);
@@ -422,7 +438,7 @@ fn rendered_direct_edit_and_delete_handle_errors_attachments_and_quotes(
         );
     });
 
-    click(&mut view, "delete-0-1");
+    menu_click(&mut view, "message-0-1", "delete-0-1");
     expect_controls(
         &mut view,
         &["message-0-1", "delete-confirm-0-1", "delete-cancel-0-1"],
@@ -477,7 +493,7 @@ fn rendered_direct_edit_and_delete_handle_errors_attachments_and_quotes(
         &["delete-error-0-1", "delete-confirm-0-1"],
     );
 
-    click(&mut view, "delete-0-1");
+    menu_click(&mut view, "message-0-1", "delete-0-1");
     click(&mut view, "delete-confirm-0-1");
     let accepted_delete = match commands.try_recv() {
         Ok(Command::Text(
@@ -545,7 +561,7 @@ fn rendered_edit_and_delete_timeouts_and_invalid_bodies_keep_draft_and_message(
     let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
     let mut view = VisualTestContext::from_window(*window, cx);
     flush_commands(&mut commands);
-    click(&mut view, "edit-0-1");
+    menu_click(&mut view, "message-0-1", "edit-0-1");
     click(&mut view, "composer-input");
     view.simulate_keystrokes("home shift-end backspace");
     click(&mut view, "edit-save");
@@ -603,7 +619,7 @@ fn rendered_edit_and_delete_timeouts_and_invalid_bodies_keep_draft_and_message(
         assert_eq!(state.composer_input().read(app).content, "Keep draft");
     });
 
-    click(&mut view, "delete-0-1");
+    menu_click(&mut view, "message-0-1", "delete-0-1");
     click(&mut view, "delete-confirm-0-1");
     expect_controls(
         &mut view,
@@ -664,13 +680,13 @@ fn rendered_edit_and_delete_handle_confirmation_rejection_and_acceptance(
     let mut view = VisualTestContext::from_window(*window, cx);
     expect_controls(
         &mut view,
-        &["attach-btn", "staged-attachments", "edit-0-1"],
-        &["edited-0-1"],
+        &["attach-btn", "staged-attachments"],
+        &["edit-0-1", "edited-0-1"],
     );
     flush_commands(&mut commands);
 
-    click(&mut view, "composer-input");
-    press_keys(&mut view, "tab enter");
+    right_click(&mut view, "message-0-1");
+    click(&mut view, "edit-0-1");
     expect_controls(
         &mut view,
         &["edit-save", "edit-cancel", "edit-original-attachments"],
@@ -734,7 +750,7 @@ fn rendered_edit_and_delete_handle_confirmation_rejection_and_acceptance(
         assert_eq!(state.staged_attachments[0].name, "draft.png");
     });
 
-    click(&mut view, "edit-0-1");
+    menu_click(&mut view, "message-0-1", "edit-0-1");
     click(&mut view, "composer-input");
     view.simulate_keystrokes("home shift-end backspace");
     click(&mut view, "edit-save");
@@ -779,7 +795,7 @@ fn rendered_edit_and_delete_handle_confirmation_rejection_and_acceptance(
         assert_eq!(state.composer_input().read(app).content, "My unsent draft");
     });
 
-    click(&mut view, "delete-0-1");
+    menu_click(&mut view, "message-0-1", "delete-0-1");
     expect_controls(
         &mut view,
         &["message-0-1", "delete-confirm-0-1", "delete-cancel-0-1"],
@@ -789,8 +805,9 @@ fn rendered_edit_and_delete_handle_confirmation_rejection_and_acceptance(
     click(&mut view, "delete-cancel-0-1");
     expect_controls(&mut view, &["message-0-1"], &["delete-confirm-0-1"]);
     assert!(commands.try_recv().is_err(), "Cancel must not delete the message");
+    right_click(&mut view, "message-0-1");
     click(&mut view, "delete-0-1");
-    press_keys(&mut view, "tab tab enter");
+    click(&mut view, "delete-confirm-0-1");
     let rejected_delete = match commands.try_recv() {
         Ok(Command::Text(
             _,
@@ -826,8 +843,9 @@ fn rendered_edit_and_delete_handle_confirmation_rejection_and_acceptance(
         &["message-0-1", "edited-0-1", "delete-error-0-1"],
         &["delete-pending-0-1"],
     );
+    right_click(&mut view, "message-0-1");
     click(&mut view, "delete-0-1");
-    press_keys(&mut view, "tab tab enter");
+    click(&mut view, "delete-confirm-0-1");
     let accepted_delete = match commands.try_recv() {
         Ok(Command::Text(
             _,
@@ -1058,14 +1076,22 @@ fn rendered_wide_composer_controls_share_height(cx: &mut gpui::TestAppContext) {
     assert!(view.debug_bounds("sidebar-scroll").is_some());
     assert!(view.debug_bounds("members-sidebar").is_some());
     assert!(view.debug_bounds("settings-open-narrow").is_none());
+    let frame = view.debug_bounds("composer-frame").unwrap();
     let attach = view.debug_bounds("attach-btn").unwrap();
     let mention = view.debug_bounds("mention-btn").unwrap();
     let send = view.debug_bounds("send-btn").unwrap();
-    assert_eq!(attach.size.height, px(32.0));
-    assert_eq!(mention.size.height, attach.size.height);
-    assert_eq!(send.size.height, attach.size.height);
+    assert_eq!(attach.size, size(px(28.0), px(28.0)));
+    assert_eq!(mention.size, attach.size);
+    assert_eq!(send.size.height, px(32.0));
     assert_eq!(attach.top(), mention.top());
-    assert_eq!(attach.top(), send.top());
+    for control in [attach, mention] {
+        assert!(control.left() >= frame.left());
+        assert!(control.right() <= frame.right());
+        assert!(control.top() >= frame.top());
+        assert!(control.bottom() <= frame.bottom());
+    }
+    assert!(send.left() >= frame.right());
+    assert!((send.center().y - frame.center().y).abs() <= px(1.0));
 }
 
 #[gpui::test]
@@ -1085,9 +1111,277 @@ fn rendered_compact_shell_chips_and_composer_controls_share_height(
     assert!(view.debug_bounds("sidebar-scroll").is_none());
     assert!(view.debug_bounds("members-sidebar").is_none());
     assert!(view.debug_bounds("settings-open-narrow").is_some());
+    let frame = view.debug_bounds("composer-frame").unwrap();
     let attach = view.debug_bounds("attach-btn").unwrap();
     let mention = view.debug_bounds("mention-btn").unwrap();
     let send = view.debug_bounds("send-btn").unwrap();
-    assert_eq!(send.size.height, attach.size.height);
-    assert_eq!(attach.size.height, mention.size.height);
+    assert_eq!(attach.size, size(px(28.0), px(28.0)));
+    assert_eq!(mention.size, attach.size);
+    assert_eq!(send.size.height, px(32.0));
+    for control in [attach, mention] {
+        assert!(control.left() >= frame.left());
+        assert!(control.right() <= frame.right());
+        assert!(control.top() >= frame.top());
+        assert!(control.bottom() <= frame.bottom());
+    }
+    assert!(send.left() >= frame.right());
+}
+
+#[gpui::test]
+fn right_click_menu_closes_on_outside_click(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(1, channel_message(
+                1, "general", "me", "Me", "Mine", None,
+            ))]),
+            cx,
+        );
+    });
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    right_click(&mut view, "message-0-1");
+    assert!(view.debug_bounds("message-menu").is_some());
+    view.simulate_click(gpui::point(px(2.0), px(2.0)), gpui::Modifiers::none());
+    view.run_until_parked();
+    assert!(view.debug_bounds("message-menu").is_none());
+}
+
+#[gpui::test]
+fn pasted_clipboard_image_stages_attachment_and_text_still_pastes(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+    });
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    let paste = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    click(&mut view, "composer-input");
+    let png = tiny_attachment_png();
+    let image = Image::from_bytes(ImageFormat::Png, png.clone());
+    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+    view.simulate_keystrokes(paste);
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.staged_attachments.len(), 1);
+        assert_eq!(state.staged_attachments[0].name, "pasted-image.png");
+        assert_eq!(state.staged_attachments[0].content_type, "image/png");
+        assert_eq!(state.staged_attachments[0].bytes, png);
+        assert_eq!(state.attachment_error, None);
+    });
+
+    let unsupported = Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec());
+    cx.write_to_clipboard(ClipboardItem::new_image(&unsupported));
+    view.simulate_keystrokes(paste);
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.staged_attachments.len(), 1);
+        assert!(state
+            .attachment_error
+            .as_deref()
+            .is_some_and(|error| error.contains("not supported")));
+    });
+
+    let jpeg = Image::from_bytes(
+        ImageFormat::Jpeg,
+        vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10],
+    );
+    cx.write_to_clipboard(ClipboardItem::new_image(&jpeg));
+    view.simulate_keystrokes(paste);
+    view.run_until_parked();
+    let webp = Image::from_bytes(
+        ImageFormat::Webp,
+        b"RIFF\x04\x00\x00\x00WEBPVP8 ".to_vec(),
+    );
+    cx.write_to_clipboard(ClipboardItem::new_image(&webp));
+    view.simulate_keystrokes(paste);
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.staged_attachments.len(), 3);
+        assert_eq!(state.staged_attachments[1].name, "pasted-image.jpg");
+        assert_eq!(state.staged_attachments[1].content_type, "image/jpeg");
+        assert_eq!(state.staged_attachments[2].name, "pasted-image.webp");
+        assert_eq!(state.staged_attachments[2].content_type, "image/webp");
+        assert_eq!(state.attachment_error, None);
+    });
+
+    cx.write_to_clipboard(ClipboardItem::new_string("hello".into()));
+    view.simulate_keystrokes(paste);
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "hello");
+    });
+}
+
+#[gpui::test]
+fn pasted_image_while_editing_reports_the_edit_error(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(1, channel_message(
+                1, "general", "me", "Me", "Original", None,
+            ))]),
+            cx,
+        );
+    });
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    menu_click(&mut view, "message-0-1", "edit-0-1");
+    click(&mut view, "composer-input");
+    let paste = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    let png = tiny_attachment_png();
+    let image = Image::from_bytes(ImageFormat::Png, png);
+    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+    view.simulate_keystrokes(paste);
+    view.run_until_parked();
+    assert!(view.debug_bounds("edit-error").is_some());
+    state.read_with(cx, |state, _| {
+        assert!(state.editing.is_some());
+        assert!(state.staged_attachments.is_empty());
+    });
+}
+
+#[gpui::test]
+fn message_menu_clears_on_disconnect_and_channel_switch(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(1, channel_message(
+                1, "general", "me", "Me", "Mine", None,
+            ))]),
+            cx,
+        );
+        state.servers[0].channels.push(text_channel("other", "Other", false));
+    });
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    right_click(&mut view, "message-0-1");
+    assert!(view.debug_bounds("message-menu").is_some());
+    state.update(cx, |state, cx| {
+        state.apply_text_update(
+            0,
+            text::Update::Disconnected("Offline".into()),
+            cx,
+        );
+        cx.notify();
+    });
+    view.run_until_parked();
+    assert!(view.debug_bounds("message-menu").is_none());
+    state.update(cx, |state, cx| {
+        state.servers[0].chat.connection = Conn::Online(9);
+        cx.notify();
+    });
+    view.run_until_parked();
+    assert!(view.debug_bounds("message-menu").is_none());
+    right_click(&mut view, "message-0-1");
+    assert!(view.debug_bounds("message-menu").is_some());
+    state.update(cx, |state, cx| {
+        state.select_channel("other".into(), cx);
+    });
+    view.run_until_parked();
+    assert!(view.debug_bounds("message-menu").is_none());
+}
+
+#[gpui::test]
+fn up_in_empty_composer_edits_latest_own_message(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([
+                (1, channel_message(1, "general", "me", "Me", "First mine", None)),
+                (2, channel_message(2, "general", "bob", "Bob", "His", None)),
+                (3, channel_message(3, "general", "me", "Me", "Latest mine", None)),
+                (4, channel_message(4, "general", "bob", "Bob", "Latest his", None)),
+            ]),
+            cx,
+        );
+    });
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("up");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert!(state.editing.is_some());
+        assert_eq!(state.composer_input().read(app).content, "Latest mine");
+    });
+    state.update(cx, |state, cx| {
+        state.cancel_message_edit();
+        state.composer.update(cx, |input, cx| {
+            input.set_content("draft".into(), "Message".into(), cx)
+        });
+    });
+    view.run_until_parked();
+    view.simulate_keystrokes("up");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert!(state.editing.is_none());
+        assert_eq!(state.composer_input().read(app).content, "draft");
+    });
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        state.servers[0].channels[0].archived = true;
+        cx.notify();
+    });
+    view.run_until_parked();
+    view.simulate_keystrokes("up");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| assert!(state.editing.is_none()));
+
+    state.update(cx, |state, cx| {
+        state.servers[0].channels[0].archived = false;
+        state.servers[0].chat.connection = Conn::Offline("Offline".into());
+        cx.notify();
+    });
+    view.run_until_parked();
+    view.simulate_keystrokes("up");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| assert!(state.editing.is_none()));
+
+    state.update(cx, |state, cx| {
+        state.servers[0].chat.connection = Conn::Online(7);
+        state.dm_view = true;
+        state.servers[0].chat.direct.conversations =
+            vec![conversation("c-bob", member("bob", "Bob"), true, None)];
+        let mut open = DirectChat::new("c-bob".into());
+        open.loaded = true;
+        open.messages.insert(
+            5,
+            message(5, "c-bob", "me", "Me", "Latest DM", 50).into(),
+        );
+        state.servers[0].chat.direct.open = Some(open);
+        cx.notify();
+    });
+    view.run_until_parked();
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("up");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert!(state.editing.is_some());
+        assert_eq!(state.composer_input().read(app).content, "Latest DM");
+    });
 }

@@ -87,6 +87,61 @@ pub(super) fn disabled(button: gpui::Stateful<Div>, palette: Palette) -> gpui::S
         .text_color(col(palette.muted()))
 }
 
+pub(super) fn icon_button(
+    palette: Palette,
+    id: impl Into<String>,
+    icon: &'static [u8],
+    label: &'static str,
+    active: bool,
+    disabled: bool,
+) -> gpui::Stateful<Div> {
+    let id = id.into();
+    let debug_id = id.clone();
+    let icon_color = col(if disabled {
+        palette.muted()
+    } else if active {
+        palette.text
+    } else {
+        palette.secondary_text()
+    });
+    let mut button = div()
+        .id(id)
+        .debug_selector(move || debug_id.clone().into())
+        .aria_label(label)
+        .role(gpui::Role::Button)
+        .size(px(28.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1();
+    if disabled {
+        button = button
+            .bg(col(palette.surface))
+            .border_color(col(palette.hairline()));
+    } else if active {
+        button = button
+            .cursor_pointer()
+            .bg(col(palette.selection_fill()))
+            .border_color(col(palette.accent_text()))
+            .text_color(col(palette.text));
+    } else {
+        button = button
+            .cursor_pointer()
+            .border_color(col(palette.outline()))
+            .text_color(col(palette.secondary_text()))
+            .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)));
+    }
+    button.child(
+        gpui::svg()
+            .data(icon)
+            .size(px(16.0))
+            .flex_none()
+            .text_color(icon_color),
+    )
+}
+
 pub(super) fn section_label(muted: Rgb, text: &'static str) -> Div {
     div()
         .px_2()

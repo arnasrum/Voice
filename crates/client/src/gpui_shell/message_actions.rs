@@ -13,6 +13,13 @@ pub(super) struct MessageTarget {
     pub(super) id: i64,
 }
 
+#[derive(Clone)]
+pub(super) struct MessageMenu {
+    pub(super) index: usize,
+    pub(super) id: i64,
+    pub(super) position: Point<Pixels>,
+}
+
 pub(super) struct MessageEdit {
     target: MessageTarget,
     input: Entity<TextInput>,
@@ -130,6 +137,14 @@ impl ShellState {
         .then_some(index)
     }
 
+    pub(super) fn reject_attachment_paste(&mut self) -> bool {
+        let Some(edit) = self.editing.as_mut().filter(|edit| edit.request.is_none()) else {
+            return false;
+        };
+        edit.error = Some("Save or cancel the edit before attaching images.".to_owned());
+        true
+    }
+
     pub(super) fn composer_input(&self) -> &Entity<TextInput> {
         self.editing
             .as_ref()
@@ -152,6 +167,7 @@ impl ShellState {
         if self.editing.is_some() || self.attachment_picking {
             return;
         }
+        self.message_menu = None;
         let Some(index) = self.target_index(&target) else {
             return;
         };
@@ -199,6 +215,10 @@ impl ShellState {
         })
         .detach();
         cx.observe(&input, |_this, _input, cx| cx.notify()).detach();
+        cx.subscribe(&input, |this, _input, event: &PasteImage, cx| {
+            this.paste_image(event.0.clone(), cx);
+        })
+        .detach();
         self.editing = Some(MessageEdit {
             target,
             input,
@@ -304,6 +324,7 @@ impl ShellState {
         {
             return;
         }
+        self.message_menu = None;
         let Some(index) = self.target_index(&target) else {
             return;
         };
@@ -447,7 +468,92 @@ impl ShellState {
         }
     }
 
+    pub(super) fn edit_last_message(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() || self.attachment_picking {
+            return;
+        }
+        let Some(index) = self.selected else {
+            return;
+        };
+        let latest = {
+            let server = &self.servers[index];
+            if let Some(open) = &server.chat.direct.open {
+                open.messages.keys().rev().copied().find(|id| {
+                    self.action_message(index, *id)
+                        .is_some_and(|message| message.can_edit)
+                })
+            } else {
+                server.chat.conversation.as_ref().and_then(|conversation| {
+                    conversation.messages.keys().rev().copied().find(|id| {
+                        self.action_message(index, *id)
+                            .is_some_and(|message| message.can_edit)
+                    })
+                })
+            }
+        };
+        let Some(id) = latest else {
+            return;
+        };
+        let Some(target) = self.current_message_target(index, id) else {
+            return;
+        };
+        self.start_message_edit(target, cx);
+    }
+
+    pub(super) fn open_message_menu(
+        &mut self,
+        index: usize,
+        id: i64,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.servers[index].chat.connection, Conn::Online(_))
+            || self.editing.is_some()
+            || self.attachment_picking
+        {
+            self.message_menu = None;
+            cx.notify();
+            return;
+        }
+        let Some(message) = self.action_message(index, id) else {
+            self.message_menu = None;
+            cx.notify();
+            return;
+        };
+        let editable = message.can_edit
+            && self.editing.is_none()
+            && self
+                .deleting
+                .as_ref()
+                .is_none_or(|delete| delete.request.is_none());
+        let deletable = message.can_delete
+            && self
+                .deleting
+                .as_ref()
+                .is_none_or(|delete| delete.request.is_none());
+        self.message_menu = (editable || deletable).then_some(MessageMenu {
+            index,
+            id,
+            position,
+        });
+        cx.notify();
+    }
+
     pub(super) fn prune_message_actions(&mut self) {
+        if self.message_menu.as_ref().is_some_and(|menu| {
+            !matches!(
+                self.servers
+                    .get(menu.index)
+                    .map(|server| &server.chat.connection),
+                Some(Conn::Online(_))
+            ) || self.editing.is_some()
+                || self.attachment_picking
+                || !self
+                    .action_message(menu.index, menu.id)
+                    .is_some_and(|message| message.can_edit || message.can_delete)
+        }) {
+            self.message_menu = None;
+        }
         if self
             .editing
             .as_ref()

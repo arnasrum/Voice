@@ -1,4 +1,4 @@
-Lucide icons "mic-off" (mic-off.png) and "settings" (settings.png), from lucide-static v1.94.0.
+Lucide icons "mic-off" (mic-off.png), "settings" (settings.png), "paperclip" (paperclip.svg) and "at-sign" (at-sign.svg), from lucide-static v1.94.0.
 
 ISC License
 
