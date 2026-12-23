@@ -98,6 +98,7 @@ enum SettingsSection {
     Account,
     Audio,
     Notifications,
+    Shortcuts,
     Server,
 }
 
@@ -824,6 +825,10 @@ impl TextInput {
         let key = keystroke.key.as_str();
         let command = keystroke.modifiers.control || keystroke.modifiers.platform;
         let shift = keystroke.modifiers.shift;
+        if keystroke.modifiers.alt && !command && matches!(key, "up" | "down") {
+            cx.stop_propagation();
+            return;
+        }
         match key {
             "enter" => {
                 if self.multiline && shift {
@@ -2365,6 +2370,14 @@ struct ShellState {
     download_pending: HashSet<String>,
     download_paths: HashMap<String, PathBuf>,
     download_errors: HashMap<String, String>,
+    quick_switcher_input: Entity<TextInput>,
+    quick_switcher_open: bool,
+    quick_switcher_selected: usize,
+    focus_quick_switcher: bool,
+    quick_switcher_return_focus: Option<FocusHandle>,
+    quick_switcher_scroll: ScrollHandle,
+    read_marker_rollbacks: HashMap<String, ReadMarkerRollback>,
+    conversation_menu: Option<ConversationMenu>,
     drafts: HashMap<String, String>,
     draft_save_due: Option<Instant>,
     draft_observed: Option<(Option<String>, String)>,
@@ -2542,6 +2555,30 @@ impl ShellState {
             input.placeholder = "Search emotes".into();
             input
         });
+        let quick_switcher_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx);
+            input.set_frameless();
+            input.set_element_id("quick-switcher-input");
+            input.placeholder = "Jump to server, channel, or DM".into();
+            input
+        });
+        cx.subscribe(&quick_switcher_input, |this, _input, _: &Submit, cx| {
+            this.select_quick_switcher_current(cx);
+        })
+        .detach();
+        cx.subscribe(&quick_switcher_input, |this, _input, _: &Edited, cx| {
+            this.quick_switcher_selected = 0;
+            this.quick_switcher_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&quick_switcher_input, |this, _input, cx| {
+            if this.quick_switcher_open {
+                cx.notify();
+            }
+        })
+        .detach();
         for entity in [
             &join_origin,
             &join_invite,
@@ -2661,6 +2698,14 @@ impl ShellState {
             download_pending: HashSet::new(),
             download_paths: HashMap::new(),
             download_errors: HashMap::new(),
+            quick_switcher_input,
+            quick_switcher_open: false,
+            quick_switcher_selected: 0,
+            focus_quick_switcher: false,
+            quick_switcher_return_focus: None,
+            quick_switcher_scroll: ScrollHandle::new(),
+            read_marker_rollbacks: HashMap::new(),
+            conversation_menu: None,
             drafts,
             draft_save_due: None,
             draft_observed: None,
@@ -2676,6 +2721,7 @@ impl ShellState {
             settings_section: match open_settings.as_deref() {
                 Some("account") => SettingsSection::Account,
                 Some("notifications") => SettingsSection::Notifications,
+                Some("shortcuts") => SettingsSection::Shortcuts,
                 Some("server") => SettingsSection::Server,
                 _ => SettingsSection::Audio,
             },
@@ -3341,6 +3387,226 @@ impl ShellState {
                 },
             },
         ));
+        true
+    }
+
+    fn send_channel_mark_unread(
+        &mut self,
+        index: usize,
+        channel_id: &str,
+        message_id: i64,
+    ) -> bool {
+        let Some(server) = self.servers.get_mut(index) else {
+            return false;
+        };
+        let Conn::Online(epoch) = server.chat.connection else {
+            return false;
+        };
+        let _ = self.commands.send(Command::Text(
+            server.origin.clone(),
+            server.generation,
+            text::Command::Request {
+                epoch,
+                request: TextRequest::MarkUnread {
+                    channel_id: channel_id.to_owned(),
+                    message_id,
+                },
+            },
+        ));
+        true
+    }
+
+    fn send_direct_mark_unread(
+        &mut self,
+        index: usize,
+        conversation_id: &str,
+        message_id: i64,
+    ) -> bool {
+        let Some(server) = self.servers.get_mut(index) else {
+            return false;
+        };
+        let Conn::Online(epoch) = server.chat.connection else {
+            return false;
+        };
+        let _ = self.commands.send(Command::Text(
+            server.origin.clone(),
+            server.generation,
+            text::Command::Request {
+                epoch,
+                request: TextRequest::DirectMarkUnread {
+                    conversation_id: conversation_id.to_owned(),
+                    message_id,
+                },
+            },
+        ));
+        true
+    }
+
+    fn read_rollback_key(origin: &Origin, kind: &str, id: &str) -> String {
+        format!("{}|{kind}|{id}", origin.as_str())
+    }
+
+    fn mark_channel_conversation_read(
+        &mut self,
+        index: usize,
+        channel_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(server) = self.servers.get(index) else {
+            return false;
+        };
+        let Some(summary) = server.chat.channel_summaries.get(channel_id).cloned() else {
+            return false;
+        };
+        let message_id = summary.latest_message_id.or(summary.last_read_message_id);
+        if !self.send_channel_mark_read(index, channel_id, message_id) {
+            return false;
+        }
+        let key = Self::read_rollback_key(&self.servers[index].origin, "channel", channel_id);
+        self.read_marker_rollbacks
+            .insert(key, ReadMarkerRollback::Channel(summary));
+        if let Some(summary) = self.servers[index]
+            .chat
+            .channel_summaries
+            .get_mut(channel_id)
+        {
+            if let Some(message_id) = message_id {
+                summary.last_read_message_id = Some(message_id);
+            }
+            summary.unread_count = 0;
+            summary.mention_count = 0;
+            summary.latest_mention_id = None;
+        }
+        cx.notify();
+        true
+    }
+
+    fn mark_channel_conversation_unread(
+        &mut self,
+        index: usize,
+        channel_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(summary) = self
+            .servers
+            .get(index)
+            .and_then(|server| server.chat.channel_summaries.get(channel_id))
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(message_id) = summary.latest_message_id else {
+            return false;
+        };
+        if !self.send_channel_mark_unread(index, channel_id, message_id) {
+            return false;
+        }
+        let key = Self::read_rollback_key(&self.servers[index].origin, "channel", channel_id);
+        self.read_marker_rollbacks
+            .insert(key, ReadMarkerRollback::Channel(summary));
+        if let Some(summary) = self.servers[index]
+            .chat
+            .channel_summaries
+            .get_mut(channel_id)
+        {
+            summary.unread_count = summary.unread_count.max(1);
+        }
+        cx.notify();
+        true
+    }
+
+    fn mark_direct_conversation_read(
+        &mut self,
+        index: usize,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(server) = self.servers.get(index) else {
+            return false;
+        };
+        if !matches!(server.chat.connection, Conn::Online(_)) {
+            return false;
+        }
+        let Some(conversation) = server
+            .chat
+            .direct
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+            .cloned()
+        else {
+            return false;
+        };
+        if !conversation.available {
+            return false;
+        }
+        let message_id = conversation.last_message.as_ref().map(|message| message.id);
+        if !self.send_direct_mark_read(index, conversation_id, message_id) {
+            return false;
+        }
+        let key = Self::read_rollback_key(&self.servers[index].origin, "direct", conversation_id);
+        self.read_marker_rollbacks
+            .insert(key, ReadMarkerRollback::Direct(conversation));
+        if let Some(conversation) = self.servers[index]
+            .chat
+            .direct
+            .conversations
+            .iter_mut()
+            .find(|conversation| conversation.id == conversation_id)
+        {
+            if message_id.is_some() {
+                conversation.last_read_message_id = message_id;
+            }
+            conversation.unread_count = 0;
+            conversation.mention_count = 0;
+        }
+        cx.notify();
+        true
+    }
+
+    fn mark_direct_conversation_unread(
+        &mut self,
+        index: usize,
+        conversation_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(conversation) = self
+            .servers
+            .get(index)
+            .and_then(|server| {
+                server
+                    .chat
+                    .direct
+                    .conversations
+                    .iter()
+                    .find(|conversation| conversation.id == conversation_id)
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        if !conversation.available {
+            return false;
+        }
+        let Some(message_id) = conversation.last_message.as_ref().map(|message| message.id) else {
+            return false;
+        };
+        if !self.send_direct_mark_unread(index, conversation_id, message_id) {
+            return false;
+        }
+        let key = Self::read_rollback_key(&self.servers[index].origin, "direct", conversation_id);
+        self.read_marker_rollbacks
+            .insert(key, ReadMarkerRollback::Direct(conversation));
+        if let Some(conversation) = self.servers[index]
+            .chat
+            .direct
+            .conversations
+            .iter_mut()
+            .find(|conversation| conversation.id == conversation_id)
+        {
+            conversation.unread_count = conversation.unread_count.max(1);
+        }
+        cx.notify();
         true
     }
 
@@ -4673,6 +4939,7 @@ impl ShellState {
         self.editing = None;
         self.deleting = None;
         self.message_menu = None;
+        self.conversation_menu = None;
         self.profile_popup = None;
         self.image_modal = None;
         self.pending_reply = None;
@@ -5603,6 +5870,447 @@ impl ShellState {
             .update(cx, |input, _cx| input.apply_palette(palette));
         self.read_direct(index, None);
         cx.notify();
+    }
+
+    fn quick_switcher_entries(&self) -> Vec<QuickSwitcherEntry> {
+        let mut entries = Vec::new();
+        for (server_index, server) in self.servers.iter().enumerate() {
+            let server_name = server_display_label(server);
+            let server_subtitle = server.origin.as_str().trim_end_matches('/').to_owned();
+            entries.push(QuickSwitcherEntry {
+                server_index,
+                kind: QuickSwitcherKind::Server,
+                id: String::new(),
+                label: server_name.clone(),
+                subtitle: server_subtitle,
+            });
+            for channel in &server.channels {
+                match channel.kind {
+                    ChannelKind::Text => entries.push(QuickSwitcherEntry {
+                        server_index,
+                        kind: QuickSwitcherKind::TextChannel,
+                        id: channel.id.clone(),
+                        label: channel.name.clone(),
+                        subtitle: if channel.archived {
+                            format!("{server_name} · archived")
+                        } else {
+                            server_name.clone()
+                        },
+                    }),
+                    ChannelKind::Voice if !channel.archived => entries.push(QuickSwitcherEntry {
+                        server_index,
+                        kind: QuickSwitcherKind::VoiceChannel,
+                        id: channel.id.clone(),
+                        label: channel.name.clone(),
+                        subtitle: server_name.clone(),
+                    }),
+                    ChannelKind::Voice => {}
+                }
+            }
+            for conversation in &server.chat.direct.conversations {
+                entries.push(QuickSwitcherEntry {
+                    server_index,
+                    kind: QuickSwitcherKind::Direct,
+                    id: conversation.id.clone(),
+                    label: conversation.member.display_name.clone(),
+                    subtitle: if conversation.available {
+                        server_name.clone()
+                    } else {
+                        format!("{server_name} · unavailable")
+                    },
+                });
+            }
+        }
+        entries
+    }
+
+    fn quick_switcher_filtered(&self, query: &str) -> Vec<QuickSwitcherEntry> {
+        let query = query.trim().to_lowercase();
+        self.quick_switcher_entries()
+            .into_iter()
+            .filter(|entry| query.is_empty() || entry.label.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    fn open_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_switcher_open {
+            return;
+        }
+        if self.show_settings {
+            self.dismiss_settings();
+            self.quick_switcher_return_focus = None;
+        } else {
+            self.quick_switcher_return_focus = window.focused(cx);
+        }
+        self.quick_switcher_open = true;
+        self.quick_switcher_selected = 0;
+        self.conversation_menu = None;
+        self.message_menu = None;
+        self.profile_popup = None;
+        self.quick_switcher_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        self.quick_switcher_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.focus_quick_switcher = true;
+        cx.notify();
+    }
+
+    fn close_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.quick_switcher_open {
+            return;
+        }
+        let return_focus = self.quick_switcher_return_focus.take();
+        self.quick_switcher_open = false;
+        self.quick_switcher_selected = 0;
+        self.quick_switcher_input
+            .update(cx, |input, cx| input.clear(cx));
+        if let Some(handle) = return_focus {
+            window.focus(&handle, cx);
+        } else {
+            self.focus_composer = true;
+        }
+        cx.notify();
+    }
+
+    fn dismiss_quick_switcher(&mut self, cx: &mut Context<Self>) {
+        if !self.quick_switcher_open {
+            return;
+        }
+        self.quick_switcher_open = false;
+        self.quick_switcher_selected = 0;
+        self.quick_switcher_return_focus = None;
+        self.quick_switcher_input
+            .update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    }
+
+    fn select_quick_switcher_current(&mut self, cx: &mut Context<Self>) {
+        if !self.quick_switcher_open {
+            return;
+        }
+        let query = self.quick_switcher_input.read(cx).value().to_owned();
+        let entries = self.quick_switcher_filtered(&query);
+        let Some(index) = (!entries.is_empty()).then(|| {
+            self.quick_switcher_selected
+                .min(entries.len().saturating_sub(1))
+        }) else {
+            self.dismiss_quick_switcher(cx);
+            self.dismiss_settings();
+            self.focus_composer = true;
+            cx.notify();
+            return;
+        };
+        self.select_quick_switcher_entry(index, cx);
+    }
+
+    fn select_quick_switcher_entry(&mut self, selected: usize, cx: &mut Context<Self>) {
+        let query = self.quick_switcher_input.read(cx).value().to_owned();
+        let entries = self.quick_switcher_filtered(&query);
+        let Some(entry) = entries.get(selected).cloned() else {
+            self.dismiss_quick_switcher(cx);
+            self.dismiss_settings();
+            self.focus_composer = true;
+            cx.notify();
+            return;
+        };
+        self.quick_switcher_open = false;
+        self.quick_switcher_selected = 0;
+        self.quick_switcher_return_focus = None;
+        self.dismiss_settings();
+        self.quick_switcher_input
+            .update(cx, |input, cx| input.clear(cx));
+        match entry.kind {
+            QuickSwitcherKind::Server => self.open_server(entry.server_index, cx),
+            QuickSwitcherKind::TextChannel => {
+                if self.dm_view || self.selected != Some(entry.server_index) {
+                    self.open_server(entry.server_index, cx);
+                }
+                self.select_channel(entry.id, cx);
+            }
+            QuickSwitcherKind::VoiceChannel => {
+                if self.dm_view || self.selected != Some(entry.server_index) {
+                    self.open_server(entry.server_index, cx);
+                }
+                self.join_voice(
+                    entry.server_index,
+                    VoiceChannel {
+                        id: entry.id,
+                        name: entry.label,
+                    },
+                    cx,
+                );
+            }
+            QuickSwitcherKind::Direct => {
+                self.open_aggregate_dm(entry.server_index, entry.id, cx);
+            }
+        }
+        self.focus_composer = true;
+        cx.notify();
+    }
+
+    fn handle_quick_switcher_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.quick_switcher_open {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            return false;
+        }
+        if key == "escape" {
+            self.close_quick_switcher(window, cx);
+            return true;
+        }
+        if key == "tab" {
+            return true;
+        }
+        if key == "up" || key == "down" {
+            let query = self.quick_switcher_input.read(cx).value().to_owned();
+            let count = self.quick_switcher_filtered(&query).len();
+            if count > 0 {
+                let delta = if key == "up" { -1 } else { 1 };
+                self.quick_switcher_selected = ((self.quick_switcher_selected as isize + delta)
+                    .rem_euclid(count as isize))
+                    as usize;
+                self.quick_switcher_scroll
+                    .scroll_to_item(self.quick_switcher_selected);
+                cx.notify();
+            }
+            return true;
+        }
+        if key == "enter" {
+            self.select_quick_switcher_current(cx);
+            return true;
+        }
+        false
+    }
+
+    fn ordered_conversation_targets(&self) -> Vec<ConversationTarget> {
+        let mut targets = Vec::new();
+        for (server_index, server) in self.servers.iter().enumerate() {
+            for channel in &server.channels {
+                if channel.kind != ChannelKind::Text || channel.archived {
+                    continue;
+                }
+                targets.push(ConversationTarget {
+                    server_index,
+                    direct: false,
+                    id: channel.id.clone(),
+                });
+            }
+            for conversation in &server.chat.direct.conversations {
+                if conversation.available {
+                    targets.push(ConversationTarget {
+                        server_index,
+                        direct: true,
+                        id: conversation.id.clone(),
+                    });
+                }
+            }
+        }
+        targets
+    }
+
+    fn unread_conversation_targets(&self) -> Vec<ConversationTarget> {
+        let mut targets = Vec::new();
+        for (server_index, server) in self.servers.iter().enumerate() {
+            for channel in &server.channels {
+                if channel.kind != ChannelKind::Text || channel.archived {
+                    continue;
+                }
+                let unread = server
+                    .chat
+                    .channel_summaries
+                    .get(&channel.id)
+                    .is_some_and(|summary| summary.unread_count > 0 || summary.mention_count > 0);
+                if unread {
+                    targets.push(ConversationTarget {
+                        server_index,
+                        direct: false,
+                        id: channel.id.clone(),
+                    });
+                }
+            }
+            for conversation in &server.chat.direct.conversations {
+                if conversation.available
+                    && (conversation.unread_count > 0 || conversation.mention_count > 0)
+                {
+                    targets.push(ConversationTarget {
+                        server_index,
+                        direct: true,
+                        id: conversation.id.clone(),
+                    });
+                }
+            }
+        }
+        targets
+    }
+
+    fn cycle_unread_conversation(&mut self, direction: isize, cx: &mut Context<Self>) -> bool {
+        let ordered = self.ordered_conversation_targets();
+        let targets: Vec<ConversationTarget> = self
+            .unread_conversation_targets()
+            .into_iter()
+            .filter(|target| ordered.contains(target))
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let current = self.selected.and_then(|server_index| {
+            let server = self.servers.get(server_index)?;
+            if let Some(open) = &server.chat.direct.open {
+                Some(ConversationTarget {
+                    server_index,
+                    direct: true,
+                    id: open.conversation_id.clone(),
+                })
+            } else if !self.dm_view {
+                server
+                    .chat
+                    .conversation
+                    .as_ref()
+                    .map(|conversation| ConversationTarget {
+                        server_index,
+                        direct: false,
+                        id: conversation.channel_id.clone(),
+                    })
+            } else {
+                None
+            }
+        });
+        let current_order =
+            current.and_then(|current| ordered.iter().position(|target| target == &current));
+        let target = match current_order {
+            Some(current_order) if direction >= 0 => targets
+                .iter()
+                .filter(|target| {
+                    ordered
+                        .iter()
+                        .position(|entry| entry == *target)
+                        .is_some_and(|order| order > current_order)
+                })
+                .min_by_key(|target| {
+                    ordered
+                        .iter()
+                        .position(|entry| entry == *target)
+                        .unwrap_or(usize::MAX)
+                })
+                .cloned()
+                .unwrap_or_else(|| targets[0].clone()),
+            Some(current_order) => targets
+                .iter()
+                .filter(|target| {
+                    ordered
+                        .iter()
+                        .position(|entry| entry == *target)
+                        .is_some_and(|order| order < current_order)
+                })
+                .max_by_key(|target| {
+                    ordered
+                        .iter()
+                        .position(|entry| entry == *target)
+                        .unwrap_or(0)
+                })
+                .cloned()
+                .unwrap_or_else(|| targets[targets.len() - 1].clone()),
+            None => {
+                if direction >= 0 {
+                    targets[0].clone()
+                } else {
+                    targets[targets.len() - 1].clone()
+                }
+            }
+        };
+        if target.direct {
+            self.open_aggregate_dm(target.server_index, target.id, cx);
+        } else {
+            if self.dm_view || self.selected != Some(target.server_index) {
+                self.open_server(target.server_index, cx);
+            }
+            self.select_channel(target.id, cx);
+        }
+        true
+    }
+
+    fn conversation_menu_can_toggle(&self, menu: &ConversationMenu) -> bool {
+        let Some(server) = self.servers.get(menu.server_index) else {
+            return false;
+        };
+        if !matches!(server.chat.connection, Conn::Online(_)) {
+            return false;
+        }
+        match &menu.kind {
+            ConversationMenuKind::Channel(channel_id) => server
+                .chat
+                .channel_summaries
+                .get(channel_id)
+                .is_some_and(|summary| summary.latest_message_id.is_some()),
+            ConversationMenuKind::Direct(conversation_id) => server
+                .chat
+                .direct
+                .conversations
+                .iter()
+                .find(|conversation| conversation.id == *conversation_id)
+                .is_some_and(|conversation| {
+                    conversation.available && conversation.last_message.is_some()
+                }),
+        }
+    }
+
+    fn conversation_menu_is_unread(&self, menu: &ConversationMenu) -> bool {
+        let Some(server) = self.servers.get(menu.server_index) else {
+            return false;
+        };
+        match &menu.kind {
+            ConversationMenuKind::Channel(channel_id) => server
+                .chat
+                .channel_summaries
+                .get(channel_id)
+                .is_some_and(|summary| summary.unread_count > 0 || summary.mention_count > 0),
+            ConversationMenuKind::Direct(conversation_id) => server
+                .chat
+                .direct
+                .conversations
+                .iter()
+                .find(|conversation| conversation.id == *conversation_id)
+                .is_some_and(|conversation| {
+                    conversation.unread_count > 0 || conversation.mention_count > 0
+                }),
+        }
+    }
+
+    fn activate_conversation_menu(&mut self, mark_read: bool, cx: &mut Context<Self>) {
+        let Some(menu) = self.conversation_menu.take() else {
+            return;
+        };
+        if !self.conversation_menu_can_toggle(&menu) {
+            cx.notify();
+            return;
+        }
+        let changed = match menu.kind {
+            ConversationMenuKind::Channel(channel_id) => {
+                if mark_read {
+                    self.mark_channel_conversation_read(menu.server_index, &channel_id, cx)
+                } else {
+                    self.mark_channel_conversation_unread(menu.server_index, &channel_id, cx)
+                }
+            }
+            ConversationMenuKind::Direct(conversation_id) => {
+                if mark_read {
+                    self.mark_direct_conversation_read(menu.server_index, &conversation_id, cx)
+                } else {
+                    self.mark_direct_conversation_unread(menu.server_index, &conversation_id, cx)
+                }
+            }
+        };
+        if !changed {
+            cx.notify();
+        }
     }
 
     fn open_dm_view(&mut self, cx: &mut Context<Self>) {
@@ -7408,6 +8116,11 @@ impl ShellState {
             }
             TextEvent::ChannelSummaryUpdated { summary } => {
                 let origin = self.servers[index].origin.clone();
+                self.read_marker_rollbacks.remove(&Self::read_rollback_key(
+                    &origin,
+                    "channel",
+                    &summary.channel_id,
+                ));
                 if summary.last_read_message_id.is_some() {
                     let key = Self::channel_read_key(&origin, &summary.channel_id);
                     self.clear_legacy_channel_read(&key);
@@ -7562,6 +8275,11 @@ impl ShellState {
             TextEvent::DirectConversationUpdated { conversation } => {
                 let origin = self.servers[index].origin.clone();
                 let conversation_id = conversation.id.clone();
+                self.read_marker_rollbacks.remove(&Self::read_rollback_key(
+                    &origin,
+                    "direct",
+                    &conversation_id,
+                ));
                 if conversation.last_read_message_id.is_some() {
                     self.clear_legacy_dm_read(&Self::dm_read_key(&origin, &conversation_id));
                     self.read_migrations_sent.remove(&Self::migration_key(
@@ -7778,10 +8496,20 @@ impl ShellState {
             TextEvent::ReadMarkerRejected {
                 channel_id,
                 conversation_id,
-                ..
+                message,
             } => {
                 let origin = self.servers[index].origin.clone();
                 if let Some(channel_id) = channel_id {
+                    let key = Self::read_rollback_key(&origin, "channel", &channel_id);
+                    if let Some(ReadMarkerRollback::Channel(summary)) =
+                        self.read_marker_rollbacks.remove(&key)
+                    {
+                        self.servers[index]
+                            .chat
+                            .channel_summaries
+                            .insert(channel_id.clone(), summary);
+                    }
+                    self.servers[index].chat.notice = Some(message.clone());
                     self.clear_legacy_channel_read(&Self::channel_read_key(&origin, &channel_id));
                     self.read_migrations_sent.remove(&Self::migration_key(
                         &origin,
@@ -7790,6 +8518,21 @@ impl ShellState {
                     ));
                 }
                 if let Some(conversation_id) = conversation_id {
+                    let key = Self::read_rollback_key(&origin, "direct", &conversation_id);
+                    if let Some(ReadMarkerRollback::Direct(conversation)) =
+                        self.read_marker_rollbacks.remove(&key)
+                    {
+                        if let Some(current) = self.servers[index]
+                            .chat
+                            .direct
+                            .conversations
+                            .iter_mut()
+                            .find(|current| current.id == conversation_id)
+                        {
+                            *current = conversation;
+                        }
+                    }
+                    self.servers[index].chat.direct.warning = Some(message.clone());
                     self.clear_legacy_dm_read(&Self::dm_read_key(&origin, &conversation_id));
                     self.read_migrations_sent.remove(&Self::migration_key(
                         &origin,
@@ -8422,6 +9165,7 @@ impl ShellState {
             &self.theme_text,
             &self.admin_emote_name,
             &self.emote_search,
+            &self.quick_switcher_input,
         ] {
             entity.update(cx, |input, _cx| input.apply_palette(palette));
         }
@@ -8615,10 +9359,14 @@ impl ShellState {
             self.close_settings(window, cx);
             return;
         }
+        if self.quick_switcher_open {
+            self.close_quick_switcher(window, cx);
+        }
         let restore = window.focused(cx);
         self.leave_dm_view(cx);
         self.message_menu = None;
         self.profile_popup = None;
+        self.conversation_menu = None;
         self.attachment_drop_hovered = false;
         self.show_settings = true;
         self.settings_section = SettingsSection::Audio;
@@ -9338,6 +10086,90 @@ impl ShellState {
             .into_any_element()
     }
 
+    fn shortcuts_panel(&self, palette: Palette) -> gpui::AnyElement {
+        let primary = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        let shortcuts = [
+            (format!("{primary}+K"), "Open quick switcher"),
+            (format!("{primary}+,"), "Open settings"),
+            ("Alt+Shift+Down".to_owned(), "Next unread conversation"),
+            ("Alt+Shift+Up".to_owned(), "Previous unread conversation"),
+            (
+                "Enter".to_owned(),
+                "Send message / open selected switcher result",
+            ),
+            ("Shift+Enter".to_owned(), "Insert a new line"),
+            ("Up / Down".to_owned(), "Move picker or switcher selection"),
+            (
+                "Right click".to_owned(),
+                "Mark a channel or direct message read/unread",
+            ),
+            ("Esc".to_owned(), "Close the topmost menu or overlay"),
+        ];
+        let mut panel = div()
+            .id("settings-shortcuts")
+            .debug_selector(|| "settings-shortcuts".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Keyboard shortcuts"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Global shortcuts work from anywhere; navigation shortcuts do not fire while you are typing in a field."),
+            );
+        for (keys, action) in shortcuts {
+            panel = panel.child(
+                div()
+                    .id(format!("shortcut-row-{}", action.replace(' ', "-")))
+                    .aria_label(format!("{keys}: {action}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.window_fill()))
+                    .px_3()
+                    .py_2()
+                    .child(
+                        div()
+                            .min_w(px(138.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .bg(col(palette.input_bg()))
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(col(palette.text))
+                            .child(keys),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(col(palette.secondary_text()))
+                            .child(action),
+                    ),
+            );
+        }
+        panel.into_any_element()
+    }
+
     fn render_settings_dialog(
         &mut self,
         palette: Palette,
@@ -9435,7 +10267,8 @@ impl ShellState {
                 "Notifications",
                 SettingsSection::Notifications,
                 cx,
-            ));
+            ))
+            .child(nav_button("Shortcuts", SettingsSection::Shortcuts, cx));
         if selected_is_admin {
             nav = nav.child(nav_button("Server", SettingsSection::Server, cx));
         }
@@ -9453,6 +10286,7 @@ impl ShellState {
                 .child(self.update_panel(palette, cx)),
             SettingsSection::Audio => content.child(self.audio_panel(palette, cx)),
             SettingsSection::Notifications => content.child(self.notifications_panel(palette, cx)),
+            SettingsSection::Shortcuts => content.child(self.shortcuts_panel(palette)),
             SettingsSection::Server => content.child(self.server_panel(palette, cx)),
         };
         let scroll = div()
@@ -9512,6 +10346,9 @@ impl ShellState {
                                 SettingsSection::Account => "Account and memberships",
                                 SettingsSection::Audio => "Devices, noise suppression, and tests",
                                 SettingsSection::Notifications => "Desktop notifications",
+                                SettingsSection::Shortcuts => {
+                                    "Quick switcher and keyboard shortcuts"
+                                }
                                 SettingsSection::Server => "Server administration",
                             },
                         )),
@@ -11849,6 +12686,49 @@ fn device_rows(
     rows
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum QuickSwitcherKind {
+    Server,
+    TextChannel,
+    VoiceChannel,
+    Direct,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuickSwitcherEntry {
+    server_index: usize,
+    kind: QuickSwitcherKind,
+    id: String,
+    label: String,
+    subtitle: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConversationTarget {
+    server_index: usize,
+    direct: bool,
+    id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConversationMenuKind {
+    Channel(String),
+    Direct(String),
+}
+
+#[derive(Clone)]
+enum ReadMarkerRollback {
+    Channel(ChannelSummary),
+    Direct(DirectConversation),
+}
+
+#[derive(Clone)]
+struct ConversationMenu {
+    server_index: usize,
+    kind: ConversationMenuKind,
+    position: Point<Pixels>,
+}
+
 #[derive(Clone)]
 struct DirectListRow {
     server_index: usize,
@@ -12132,12 +13012,14 @@ fn dm_list_panel(
     } else {
         for row in rows {
             let row_id = row.id.clone();
+            let debug_row = row_id.clone();
             let row_server_index = row.server_index;
             let is_selected =
                 selected == Some(row_server_index) && direct_open_id == Some(row.id.as_str());
             panel = panel.child(
                 div()
                     .id(format!("dm-{row_id}"))
+                    .debug_selector(move || format!("dm-{debug_row}"))
                     .w_full()
                     .px_2()
                     .py_2()
@@ -12158,6 +13040,20 @@ fn dm_list_panel(
                             .border_color(col(palette.window_fill()))
                             .hover(|style| style.bg(col(palette.hover())))
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener({
+                            let menu_conversation = row.id.clone();
+                            move |this, event: &MouseDownEvent, _window, cx| {
+                                this.conversation_menu = Some(ConversationMenu {
+                                    server_index: row_server_index,
+                                    kind: ConversationMenuKind::Direct(menu_conversation.clone()),
+                                    position: event.position,
+                                });
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.open_aggregate_dm(row_server_index, row_id.clone(), cx);
                     }))
@@ -14257,6 +15153,290 @@ fn composer_extras(
     extras
 }
 
+impl ShellState {
+    fn render_quick_switcher(
+        &mut self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.quick_switcher_open {
+            return None;
+        }
+        let query = self.quick_switcher_input.read(cx).value().to_owned();
+        let entries = self.quick_switcher_filtered(&query);
+        let selected_index = self
+            .quick_switcher_selected
+            .min(entries.len().saturating_sub(1));
+        let results_scroll = self.quick_switcher_scroll.clone();
+        let mut results = div()
+            .id("quick-switcher-results")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(340.0))
+            .track_scroll(&results_scroll)
+            .overflow_y_scroll()
+            .p_1();
+        if entries.is_empty() {
+            results = results.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("No matching servers, channels, or direct messages."),
+            );
+        } else {
+            for (index, entry) in entries.iter().enumerate() {
+                let selected = index == selected_index;
+                let display = match entry.kind {
+                    QuickSwitcherKind::Server => entry.label.clone(),
+                    QuickSwitcherKind::TextChannel => format!("# {}", entry.label),
+                    QuickSwitcherKind::VoiceChannel => format!("Voice · {}", entry.label),
+                    QuickSwitcherKind::Direct => format!("@ {}", entry.label),
+                };
+                let kind_label = match entry.kind {
+                    QuickSwitcherKind::Server => "Server",
+                    QuickSwitcherKind::TextChannel => "Text channel",
+                    QuickSwitcherKind::VoiceChannel => "Voice channel",
+                    QuickSwitcherKind::Direct => "Direct message",
+                };
+                let debug_index = index;
+                results = results.child(
+                    div()
+                        .id(format!("quick-switcher-result-{index}"))
+                        .debug_selector(move || format!("quick-switcher-result-{debug_index}"))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!(
+                            "{} {display} — {}",
+                            if selected { "Selected " } else { "" },
+                            entry.subtitle
+                        ))
+                        .aria_selected(selected)
+                        .cursor_pointer()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(col(if selected {
+                            palette.accent
+                        } else {
+                            palette.hairline()
+                        }))
+                        .bg(col(if selected {
+                            palette.selection_fill()
+                        } else {
+                            palette.surface
+                        }))
+                        .px_2()
+                        .py_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .hover(|style| style.bg(col(palette.hover())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.select_quick_switcher_entry(index, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .text_color(col(if selected {
+                                    palette.accent
+                                } else {
+                                    palette.muted()
+                                }))
+                                .child(if selected { "›" } else { "" }),
+                        )
+                        .child(
+                            div()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(col(palette.hairline()))
+                                .px_1()
+                                .text_xs()
+                                .text_color(col(palette.muted()))
+                                .child(kind_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(col(palette.text))
+                                        .child(display),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(col(palette.muted()))
+                                        .child(entry.subtitle.clone()),
+                                ),
+                        ),
+                );
+            }
+        }
+        let input = div()
+            .id("quick-switcher-input-wrap")
+            .aria_label("Quick switcher query")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_quick_switcher_key(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(col(palette.outline()))
+            .bg(col(palette.input_bg()))
+            .px_2()
+            .py_2()
+            .child(self.quick_switcher_input.clone());
+        let card = div()
+            .id("quick-switcher")
+            .debug_selector(|| "quick-switcher".into())
+            .role(gpui::Role::Dialog)
+            .aria_label("Quick switcher")
+            .w(px(540.0))
+            .max_w(gpui::relative(0.9))
+            .max_h(px(460.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.outline()))
+            .bg(col(palette.surface))
+            .p_2()
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(input)
+            .child(results)
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(col(palette.muted()))
+                    .child("Up/Down to move · Enter to open · Esc to close"),
+            );
+        let overlay = div()
+            .id("quick-switcher-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(72.0))
+            .bg(rgb(0x000000).opacity(0.45))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.dismiss_quick_switcher(cx);
+                    this.dismiss_settings();
+                    this.focus_composer = true;
+                    cx.notify();
+                }),
+            )
+            .child(card);
+        Some(deferred(overlay).with_priority(26).into_any_element())
+    }
+
+    fn render_conversation_menu(
+        &mut self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let menu = self.conversation_menu.clone()?;
+        let unread = self.conversation_menu_is_unread(&menu);
+        let enabled = self.conversation_menu_can_toggle(&menu);
+        let label = if !enabled {
+            "Mark read/unread unavailable"
+        } else if unread {
+            "Mark as read"
+        } else {
+            "Mark as unread"
+        };
+        let id = if !enabled {
+            "conversation-mark-disabled"
+        } else if unread {
+            "conversation-mark-read"
+        } else {
+            "conversation-mark-unread"
+        };
+        let mark_read = unread;
+        let card = div()
+            .id("conversation-menu")
+            .debug_selector(|| "conversation-menu".into())
+            .role(gpui::Role::MenuListPopup)
+            .aria_label("Conversation actions")
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(col(palette.outline()))
+            .bg(col(palette.surface))
+            .p_1()
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                ui::button(palette, id, label, ui::ButtonKind::Secondary)
+                    .when(!enabled, |this| ui::disabled(this, palette))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.activate_conversation_menu(mark_read, cx);
+                    })),
+            );
+        let backdrop = div()
+            .id("conversation-menu-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.conversation_menu = None;
+                    cx.notify();
+                }),
+            );
+        let anchored_menu = deferred(
+            anchored()
+                .position(menu.position)
+                .offset(gpui::point(px(8.0), px(8.0)))
+                .snap_to_window_with_margin(px(8.0))
+                .child(card),
+        )
+        .with_priority(21);
+        Some(
+            div()
+                .child(deferred(backdrop).with_priority(20))
+                .child(anchored_menu)
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for ShellState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.focus_settings {
@@ -14283,6 +15463,12 @@ impl Render for ShellState {
             self.focus_emote_search = false;
             if self.emote_picker_open {
                 window.focus(&self.emote_search.read(cx).focus_handle(cx), cx);
+            }
+        }
+        if self.focus_quick_switcher {
+            self.focus_quick_switcher = false;
+            if self.quick_switcher_open {
+                window.focus(&self.quick_switcher_input.read(cx).focus_handle(cx), cx);
             }
         }
         if self.focus_composer {
@@ -16442,10 +17628,12 @@ impl Render for ShellState {
                     .child(ui::section_label(palette.muted(), "TEXT CHANNELS"));
                 for (id, name) in &text_rows {
                     let row_id = id.clone();
+                    let debug_row = row_id.clone();
                     let is_selected = selected_id_now.as_deref() == Some(id.as_str());
                     let marker = self.channel_marker(self.selected.unwrap_or(0), id);
                     let mut row = div()
                         .id(format!("channel-{row_id}"))
+                        .debug_selector(move || format!("channel-{debug_row}"))
                         .w_full()
                         .px_2()
                         .py_1()
@@ -16465,6 +17653,20 @@ impl Render for ShellState {
                                     style.bg(col(palette.hover())).text_color(col(palette.text))
                                 })
                         })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let menu_channel = id.clone();
+                                move |this, event: &MouseDownEvent, _window, cx| {
+                                    this.conversation_menu = Some(ConversationMenu {
+                                        server_index: this.selected.unwrap_or(0),
+                                        kind: ConversationMenuKind::Channel(menu_channel.clone()),
+                                        position: event.position,
+                                    });
+                                    cx.notify();
+                                }
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.select_channel(row_id.clone(), cx);
                         }))
@@ -16502,10 +17704,12 @@ impl Render for ShellState {
                         sidebar.child(ui::section_label(palette.muted(), "ARCHIVED CHANNELS"));
                     for (id, name) in &archived_rows {
                         let row_id = id.clone();
+                        let debug_row = row_id.clone();
                         let is_selected = selected_id_now.as_deref() == Some(id.as_str());
                         let marker = self.channel_marker(self.selected.unwrap_or(0), id);
                         let mut row = div()
                             .id(format!("archived-channel-{row_id}"))
+                            .debug_selector(move || format!("archived-channel-{debug_row}"))
                             .w_full()
                             .px_2()
                             .py_1()
@@ -16526,6 +17730,22 @@ impl Render for ShellState {
                                         .text_color(col(palette.secondary_text()))
                                 })
                             })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener({
+                                    let menu_channel = id.clone();
+                                    move |this, event: &MouseDownEvent, _window, cx| {
+                                        this.conversation_menu = Some(ConversationMenu {
+                                            server_index: this.selected.unwrap_or(0),
+                                            kind: ConversationMenuKind::Channel(
+                                                menu_channel.clone(),
+                                            ),
+                                            position: event.position,
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.select_channel(row_id.clone(), cx);
                             }))
@@ -17031,6 +18251,20 @@ impl Render for ShellState {
                                     style.bg(col(palette.hover())).text_color(col(palette.text))
                                 })
                         })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener({
+                                let menu_channel = id.clone();
+                                move |this, event: &MouseDownEvent, _window, cx| {
+                                    this.conversation_menu = Some(ConversationMenu {
+                                        server_index: this.selected.unwrap_or(0),
+                                        kind: ConversationMenuKind::Channel(menu_channel.clone()),
+                                        position: event.position,
+                                    });
+                                    cx.notify();
+                                }
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.select_channel(row_id.clone(), cx);
                         }))
@@ -17459,47 +18693,74 @@ impl Render for ShellState {
         if let Some(dialog) = self.render_settings_dialog(palette, !wide, cx) {
             overlays.push(dialog);
         }
+        if let Some(menu) = self.render_conversation_menu(palette, cx) {
+            overlays.push(menu);
+        }
+        if let Some(switcher) = self.render_quick_switcher(palette, cx) {
+            overlays.push(switcher);
+        }
 
         div()
             .track_focus(&self.image_modal_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.show_settings {
+                let key = event.keystroke.key.as_str();
+                let modifiers = &event.keystroke.modifiers;
+                let primary = if cfg!(target_os = "macos") {
+                    modifiers.platform
+                } else {
+                    modifiers.control
+                };
+                if primary && !modifiers.alt && !modifiers.shift && key == "k" {
+                    this.open_quick_switcher(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if primary && !modifiers.alt && !modifiers.shift && (key == "," || key == "comma") {
+                    this.toggle_settings(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if modifiers.alt
+                    && modifiers.shift
+                    && !primary
+                    && !modifiers.control
+                    && (key == "up" || key == "down")
+                    && !this.show_settings
+                    && this.image_modal.is_none()
+                    && !this.quick_switcher_open
+                    && this.message_menu.is_none()
+                    && this.profile_popup.is_none()
+                    && this.conversation_menu.is_none()
+                {
+                    this.cycle_unread_conversation(if key == "up" { -1 } else { 1 }, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.image_modal.is_some() {
+                    this.image_modal = None;
+                    this.focus_composer = true;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.quick_switcher_open {
+                    this.close_quick_switcher(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.show_settings {
                     this.close_settings(window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "escape" && this.inline_autocomplete.is_some() {
-                    this.inline_autocomplete = None;
+                if key == "escape" && this.conversation_menu.is_some() {
+                    this.conversation_menu = None;
                     cx.notify();
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "escape" && this.mention_picker_open {
-                    this.mention_picker_open = false;
-                    this.focus_composer = true;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.keystroke.key == "escape" && this.emote_picker_open {
-                    this.emote_picker_open = false;
-                    this.emote_search.update(cx, |input, cx| input.clear(cx));
-                    this.focus_composer = true;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.keystroke.key == "escape"
-                    && (this.message_menu.is_some()
-                        || this.profile_popup.is_some()
-                        || this.image_modal.is_some())
-                {
-                    let closed_menu = this.message_menu.take();
-                    let had_modal = this.image_modal.take().is_some();
-                    this.profile_popup = None;
-                    if had_modal {
-                        this.focus_composer = true;
-                    } else if let Some(menu) = closed_menu {
+                if key == "escape" && this.message_menu.is_some() {
+                    if let Some(menu) = this.message_menu.take() {
                         this.focused_message = Some(FocusedMessage {
                             index: menu.index,
                             id: menu.id,
@@ -17510,7 +18771,40 @@ impl Render for ShellState {
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "tab" {
+                if key == "escape" && this.profile_popup.is_some() {
+                    this.profile_popup = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.inline_autocomplete.is_some() {
+                    this.inline_autocomplete = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.mention_picker_open {
+                    this.mention_picker_open = false;
+                    this.focus_composer = true;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.emote_picker_open {
+                    this.emote_picker_open = false;
+                    this.emote_search.update(cx, |input, cx| input.clear(cx));
+                    this.focus_composer = true;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.dm_filter.is_some() {
+                    this.dm_filter = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "tab" {
                     if this.show_settings {
                         this.trap_settings_tab(event.keystroke.modifiers.shift, window, cx);
                     } else if event.keystroke.modifiers.shift {
