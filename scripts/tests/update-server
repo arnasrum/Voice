@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 
+unset DATABASE_URL VOICE_BACKUP_COMMAND VOICE_SERVER_IMAGE VOICE_AUTO_UPDATE_INTERVAL
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 script="$root/scripts/update-server"
 work=$(mktemp -d "${TMPDIR:-/tmp}/voice-update-test.XXXXXX")
@@ -102,6 +103,28 @@ if run_update "$case_dir"; then
     fi
 else
     fail 'stable update exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+# Custom backup command receives the backup file path.
+reset_case backupcommand
+cat > "$case_dir/custom-backup" <<'EOF'
+#!/bin/sh
+printf 'custom-backup %s\n' "$1" >> "$STUB_LOG"
+: > "$1"
+EOF
+chmod +x "$case_dir/custom-backup"
+printf "VOICE_BACKUP_COMMAND='%s'\n" "$case_dir/custom-backup" >> "$case_dir/.env"
+if run_update "$case_dir"; then
+    if grep -q '^custom-backup backups/voice-.*\.dump$' "$case_dir/log" &&
+        ls "$case_dir"/backups/voice-*.dump >/dev/null 2>&1; then
+        pass 'VOICE_BACKUP_COMMAND receives the backup file path'
+    else
+        fail 'custom backup command did not receive the backup file path'
+        cat "$case_dir/log" "$case_dir/out" "$case_dir/err" >&2
+    fi
+else
+    fail 'custom backup command update exited nonzero'
     cat "$case_dir/err" >&2
 fi
 

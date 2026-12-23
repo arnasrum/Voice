@@ -142,7 +142,7 @@ if [ "$backup" -eq 1 ]; then
     backup_command=$(dotenv_get VOICE_BACKUP_COMMAND)
     if [ -n "$backup_command" ]; then
         printf 'Backing up PostgreSQL to %s...\n' "$backup_file"
-        if ! sh -c "$backup_command" sh "$backup_file"; then
+        if ! sh -c "$backup_command \"\$1\"" sh "$backup_file"; then
             printf 'Backup failed; the server was not changed.\n' >&2
             exit 1
         fi
