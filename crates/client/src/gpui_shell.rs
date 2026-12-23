@@ -12181,11 +12181,8 @@ impl Render for ShellState {
             .as_ref()
             .filter(|origin| self.servers.iter().any(|server| &&server.origin == origin))
             .cloned();
-        let direct_rows = aggregate_direct_rows(
-            &self.servers,
-            &self.thumbnails,
-            dm_filter_active.as_ref(),
-        );
+        let direct_rows =
+            aggregate_direct_rows(&self.servers, &self.thumbnails, dm_filter_active.as_ref());
         let dm_filter_options: Vec<(usize, String, bool)> = self
             .servers
             .iter()
@@ -14644,6 +14641,13 @@ mod dm_tests {
                 Some(message(9, "c-bob", "bob", "Bob", "hey", 1_700_000_009_000)),
             );
             updated.last_read_message_id = Some(9);
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversationUpdated {
+                    conversation: updated,
+                },
+                cx,
+            );
             state.apply_text_event(
                 0,
                 TextEvent::DirectHistory {
