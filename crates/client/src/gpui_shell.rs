@@ -37,7 +37,7 @@ use voice_protocol::{
 use crate::{
     api::{ApiError, AttachmentError, ChannelError, ORIGIN_ERROR, Origin, UploadTarget},
     audio::{self, AudioSettings, DeviceChoice, DeviceLists, LocalPlayback, MicTest, SampleState},
-    call::{VoiceBar, VoiceChannel},
+    call::{Microphone, VoiceBar, VoiceChannel},
     media,
     notifications::{
         BadgeState, ConversationTarget as NotificationTarget, FocusRequest, IncomingNotification,
@@ -2407,8 +2407,6 @@ struct ShellState {
     focus_call_device_button: Option<CallDeviceKind>,
     voice_input_device_focus: FocusHandle,
     voice_output_device_focus: FocusHandle,
-    ptt_held: bool,
-    ptt_key_active: bool,
     capture_push_to_talk_key: bool,
     show_settings: bool,
     settings_section: SettingsSection,
@@ -2796,14 +2794,12 @@ impl ShellState {
             pending_drafts: HashMap::new(),
             inline_autocomplete: None,
             focus_composer: false,
-            voice: VoiceBar::default(),
+            voice: VoiceBar::new(audio_settings.push_to_talk),
             call_devices: None,
             call_device_menu: None,
             focus_call_device_button: None,
             voice_input_device_focus: cx.focus_handle(),
             voice_output_device_focus: cx.focus_handle(),
-            ptt_held: false,
-            ptt_key_active: false,
             capture_push_to_talk_key: false,
             // Smoke-test aid: VOICE_GPUI_OPEN_SETTINGS=1 opens Settings
             // (Audio tab); =account, =notifications or =server opens that
@@ -8756,8 +8752,6 @@ impl ShellState {
         let generation = server.generation;
         let server_name = server.name.clone().unwrap_or_default();
         self.stop_device_tests();
-        self.ptt_held = false;
-        self.ptt_key_active = false;
         self.call_device_menu = None;
         self.device_lists = Some(audio::list_devices());
         self.call_devices = Some(self.resolve_call_devices());
@@ -8772,14 +8766,10 @@ impl ShellState {
         }
         self.call_devices = None;
         self.call_device_menu = None;
-        self.ptt_held = false;
-        self.ptt_key_active = false;
         cx.notify();
     }
 
     fn rejoin_voice(&mut self, cx: &mut Context<Self>) {
-        self.ptt_held = false;
-        self.ptt_key_active = false;
         self.call_device_menu = None;
         self.device_lists = Some(audio::list_devices());
         let generation = self.voice.notice().and_then(|notice| {
@@ -8804,25 +8794,18 @@ impl ShellState {
         normalize_push_to_talk_key(&self.audio_settings.push_to_talk_key)
     }
 
-    fn sync_voice_mute(&mut self, cx: &mut Context<Self>) {
-        let Some(call) = self.voice.active() else {
-            self.ptt_held = false;
-            self.ptt_key_active = false;
-            return;
-        };
-        let muted = call.muted || (self.audio_settings.push_to_talk && !self.ptt_held);
-        if let Some(command) = self.voice.mute_command(muted) {
+    fn apply_push_to_talk_settings(&mut self, cx: &mut Context<Self>) {
+        self.apply_audio_settings(cx);
+        if let Some(command) = self.voice.configure_push_to_talk(self.audio_settings.push_to_talk) {
             let _ = self.commands.send(command);
         }
-        cx.notify();
     }
 
     fn toggle_mute_voice(&mut self, cx: &mut Context<Self>) {
-        if self.voice.toggle_mute_state().is_some() {
-            self.sync_voice_mute(cx);
-        } else {
-            cx.notify();
+        if let Some(command) = self.voice.toggle_mute() {
+            let _ = self.commands.send(command);
         }
+        cx.notify();
     }
 
     fn toggle_deafen_voice(&mut self, cx: &mut Context<Self>) {
@@ -8901,14 +8884,10 @@ impl ShellState {
             }
             self.audio_settings.push_to_talk_key = normalize_push_to_talk_key(&key);
             self.capture_push_to_talk_key = false;
-            self.ptt_held = false;
-            self.ptt_key_active = false;
-            self.apply_audio_settings(cx);
-            self.sync_voice_mute(cx);
+            self.apply_push_to_talk_settings(cx);
             return true;
         }
         if !self.audio_settings.push_to_talk
-            || self.ptt_key_active
             || event.keystroke.modifiers.platform
             || event.keystroke.modifiers.control
             || event.keystroke.modifiers.alt
@@ -8916,41 +8895,23 @@ impl ShellState {
         {
             return false;
         }
-        let Some((connected, muted)) = self.voice.active().map(|call| (call.connected, call.muted))
-        else {
-            return false;
-        };
-        if !connected {
-            return false;
-        }
-        self.ptt_key_active = true;
-        if !muted {
-            self.ptt_held = true;
-            self.sync_voice_mute(cx);
-        } else {
-            cx.notify();
-        }
-        true
+        self.route_push_to_talk_key(true, cx)
     }
 
     fn handle_push_to_talk_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) -> bool {
-        if self.capture_push_to_talk_key
-            || !self.audio_settings.push_to_talk
-            || !self.ptt_key_active
-        {
-            return false;
+        !self.capture_push_to_talk_key
+            && self.audio_settings.push_to_talk
+            && event.keystroke.key.to_lowercase() == self.push_to_talk_key()
+            && self.route_push_to_talk_key(false, cx)
+    }
+
+    fn route_push_to_talk_key(&mut self, pressed: bool, cx: &mut Context<Self>) -> bool {
+        let (consumed, command) = self.voice.push_to_talk_key(pressed);
+        if let Some(command) = command {
+            let _ = self.commands.send(command);
+            cx.notify();
         }
-        if event.keystroke.key.to_lowercase() == self.push_to_talk_key() {
-            self.ptt_held = false;
-            self.ptt_key_active = false;
-            if self.voice.active().is_some_and(|call| call.connected) {
-                self.sync_voice_mute(cx);
-            } else {
-                cx.notify();
-            }
-            return true;
-        }
-        false
+        consumed
     }
 
     fn stop_device_tests(&mut self) {
@@ -9109,13 +9070,10 @@ impl ShellState {
             self.flush_drafts(cx);
         }
         let mut changed = false;
-        if cx.active_window().is_none() && (self.ptt_held || self.ptt_key_active) {
-            let was_holding = self.ptt_held;
-            self.ptt_held = false;
-            self.ptt_key_active = false;
-            if was_holding && let Some(command) = self.voice.mute_command(true) {
-                let _ = self.commands.send(command);
-            }
+        if cx.active_window().is_none()
+            && let Some(command) = self.voice.cancel_push_to_talk()
+        {
+            let _ = self.commands.send(command);
             changed = true;
         }
         if self.tick_count % 20 == 0 {
@@ -9548,11 +9506,8 @@ impl ShellState {
                     .child("Hold the push-to-talk key to transmit when not muted")
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.audio_settings.push_to_talk = !this.audio_settings.push_to_talk;
-                        this.ptt_held = false;
-                        this.ptt_key_active = false;
                         this.capture_push_to_talk_key = false;
-                        this.apply_audio_settings(cx);
-                        this.sync_voice_mute(cx);
+                        this.apply_push_to_talk_settings(cx);
                     })),
             )
             .child(
@@ -13068,12 +13023,10 @@ impl ShellState {
                 let _ = id;
             }
             Reply::Voice { id, update } => {
-                self.voice.update(id, update);
-                if self.voice.active().is_some_and(|call| call.connected) {
-                    self.sync_voice_mute(cx);
+                if let Some(command) = self.voice.update(id, update) {
+                    let _ = self.commands.send(command);
+                    cx.notify();
                 } else if self.voice.active().is_none() {
-                    self.ptt_held = false;
-                    self.ptt_key_active = false;
                     self.call_device_menu = None;
                 }
             }
@@ -13239,8 +13192,6 @@ impl ShellState {
         if self.voice.target().is_none() {
             self.call_devices = None;
             self.call_device_menu = None;
-            self.ptt_held = false;
-            self.ptt_key_active = false;
         }
     }
 }
@@ -16326,13 +16277,8 @@ impl Render for ShellState {
             window.focus(handle, cx);
         }
         let window_active = window.is_window_active();
-        if !window_active && (self.ptt_held || self.ptt_key_active) {
-            let was_holding = self.ptt_held;
-            self.ptt_held = false;
-            self.ptt_key_active = false;
-            if was_holding && let Some(command) = self.voice.mute_command(true) {
-                let _ = self.commands.send(command);
-            }
+        if !window_active && let Some(command) = self.voice.cancel_push_to_talk() {
+            let _ = self.commands.send(command);
         }
         self.app_active = window_active;
         let badge = self.notification_badge_state();
@@ -19579,17 +19525,15 @@ impl Render for ShellState {
                     .and_then(|index| self.servers.get(index))
                     .is_some_and(|s| s.origin != call.origin);
                 let address = call.origin.as_str().trim_end_matches('/');
-                let ptt_key = push_to_talk_key_label(&self.push_to_talk_key());
-                let mic_state = if call.muted {
-                    "Microphone muted".to_owned()
-                } else if self.audio_settings.push_to_talk {
-                    if self.ptt_held {
-                        "Microphone live (push to talk)".to_owned()
-                    } else {
-                        format!("Microphone idle (hold {ptt_key})")
+                let microphone = self.voice.microphone();
+                let mic_state = match microphone {
+                    Microphone::Muted => "Microphone muted".to_owned(),
+                    Microphone::Open => "Microphone unmuted".to_owned(),
+                    Microphone::PushToTalkLive => "Microphone live (push to talk)".to_owned(),
+                    Microphone::PushToTalkIdle => {
+                        let key = push_to_talk_key_label(&self.push_to_talk_key());
+                        format!("Microphone idle (hold {key})")
                     }
-                } else {
-                    "Microphone unmuted".to_owned()
                 };
                 let speaker_state = if call.deafened {
                     "Deafened — incoming audio off"
@@ -19663,7 +19607,7 @@ impl Render for ShellState {
                 if !wide {
                     info = info.flex_shrink_0();
                 }
-                let mute_label = if call.muted {
+                let mute_label = if microphone == Microphone::Muted {
                     "Unmute microphone"
                 } else {
                     "Mute microphone"

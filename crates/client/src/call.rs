@@ -12,6 +12,23 @@ pub struct VoiceChannel {
 pub struct VoiceBar {
     active: Option<Call>,
     notice: Option<VoiceNotice>,
+    push_to_talk: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Microphone {
+    Muted,
+    PushToTalkIdle,
+    PushToTalkLive,
+    Open,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum TalkKey {
+    #[default]
+    Released,
+    Blocked,
+    Held,
 }
 
 pub(crate) struct VoiceNotice {
@@ -29,11 +46,45 @@ pub(crate) struct Call {
     pub(crate) server_name: String,
     pub(crate) channel: VoiceChannel,
     pub(crate) connected: bool,
-    pub(crate) muted: bool,
+    manual_mute: bool,
+    talk_key: TalkKey,
     pub(crate) deafened: bool,
 }
 
+impl Call {
+    fn microphone(&self, push_to_talk: bool) -> Microphone {
+        if self.manual_mute {
+            Microphone::Muted
+        } else if !push_to_talk {
+            Microphone::Open
+        } else if self.talk_key == TalkKey::Held {
+            Microphone::PushToTalkLive
+        } else {
+            Microphone::PushToTalkIdle
+        }
+    }
+
+    fn mute_command(&self, push_to_talk: bool) -> Command {
+        let muted = matches!(
+            self.microphone(push_to_talk),
+            Microphone::Muted | Microphone::PushToTalkIdle
+        );
+        Command::Voice(
+            self.origin.clone(),
+            self.generation,
+            voice::Command::SetMuted { id: self.id, muted },
+        )
+    }
+}
+
 impl VoiceBar {
+    pub(crate) fn new(push_to_talk: bool) -> Self {
+        Self {
+            push_to_talk,
+            ..Self::default()
+        }
+    }
+
     pub fn join(
         &mut self,
         origin: Origin,
@@ -50,7 +101,8 @@ impl VoiceBar {
             server_name,
             channel,
             connected: false,
-            muted: true,
+            manual_mute: true,
+            talk_key: TalkKey::Released,
             deafened: false,
         });
         self.notice = None;
@@ -85,26 +137,57 @@ impl VoiceBar {
         ))
     }
 
-    #[cfg(test)]
+    pub(crate) fn microphone(&self) -> Microphone {
+        self.active
+            .as_ref()
+            .map_or(Microphone::Muted, |call| call.microphone(self.push_to_talk))
+    }
+
     pub(crate) fn toggle_mute(&mut self) -> Option<Command> {
-        self.toggle_mute_state()?;
-        let call = self.active.as_ref().filter(|call| call.connected)?;
-        self.mute_command(call.muted)
-    }
-
-    pub(crate) fn toggle_mute_state(&mut self) -> Option<()> {
         let call = self.active.as_mut().filter(|call| call.connected)?;
-        call.muted = !call.muted;
-        Some(())
+        call.manual_mute = !call.manual_mute;
+        Some(call.mute_command(self.push_to_talk))
     }
 
-    pub(crate) fn mute_command(&self, muted: bool) -> Option<Command> {
-        let call = self.active.as_ref().filter(|call| call.connected)?;
-        Some(Command::Voice(
-            call.origin.clone(),
-            call.generation,
-            voice::Command::SetMuted { id: call.id, muted },
-        ))
+    /// Changing the mode or rebinding the key invalidates a held key.
+    pub(crate) fn configure_push_to_talk(&mut self, enabled: bool) -> Option<Command> {
+        self.push_to_talk = enabled;
+        let call = self.active.as_mut().filter(|call| call.connected)?;
+        call.talk_key = TalkKey::Released;
+        Some(call.mute_command(enabled))
+    }
+
+    /// Returns whether the binding consumed the key, plus any command to send.
+    pub(crate) fn push_to_talk_key(&mut self, pressed: bool) -> (bool, Option<Command>) {
+        let Some(call) = self
+            .active
+            .as_mut()
+            .filter(|call| call.connected && self.push_to_talk)
+        else {
+            return (false, None);
+        };
+        match (pressed, &call.talk_key) {
+            (true, TalkKey::Released) if call.manual_mute => {
+                // Unmuting mid-hold must not start transmitting.
+                call.talk_key = TalkKey::Blocked;
+                (true, None)
+            }
+            (true, TalkKey::Released) => {
+                call.talk_key = TalkKey::Held;
+                (true, Some(call.mute_command(self.push_to_talk)))
+            }
+            (false, TalkKey::Blocked | TalkKey::Held) => {
+                call.talk_key = TalkKey::Released;
+                (true, Some(call.mute_command(self.push_to_talk)))
+            }
+            _ => (false, None),
+        }
+    }
+
+    pub(crate) fn cancel_push_to_talk(&mut self) -> Option<Command> {
+        let call = self.active.as_mut()?;
+        let was_held = std::mem::take(&mut call.talk_key) == TalkKey::Held;
+        was_held.then(|| call.mute_command(self.push_to_talk))
     }
 
     pub(crate) fn toggle_deafen(&mut self) -> Option<Command> {
@@ -126,12 +209,13 @@ impl VoiceBar {
             .map(|call| (&call.origin, call.channel.id.as_str()))
     }
 
-    pub fn update(&mut self, id: Uuid, update: voice::Update) {
-        let Some(call) = self.active.as_mut().filter(|call| call.id == id) else {
-            return;
-        };
+    pub(crate) fn update(&mut self, id: Uuid, update: voice::Update) -> Option<Command> {
+        let call = self.active.as_mut().filter(|call| call.id == id)?;
         match update {
-            voice::Update::Connected => call.connected = true,
+            voice::Update::Connected => {
+                call.connected = true;
+                Some(call.mute_command(self.push_to_talk))
+            }
             voice::Update::Ended(end) => {
                 self.notice = self.active.take().map(|call| VoiceNotice {
                     origin: call.origin,
@@ -140,6 +224,7 @@ impl VoiceBar {
                     channel: call.channel,
                     end,
                 });
+                None
             }
         }
     }
@@ -179,6 +264,21 @@ mod tests {
         }
     }
 
+    fn join_id(command: Command) -> Uuid {
+        match command {
+            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
+            _ => panic!("expected join command"),
+        }
+    }
+
+    fn expect_mute(command: Option<Command>, id: Uuid, muted: bool) {
+        assert!(matches!(
+            command,
+            Some(Command::Voice(_, _, voice::Command::SetMuted { id: target, muted: value }))
+                if target == id && value == muted
+        ));
+    }
+
     #[test]
     fn join_then_leave_round_trip() {
         let (mut bar, origin) = bar();
@@ -204,31 +304,25 @@ mod tests {
     #[test]
     fn mute_toggle_requires_connection() {
         let (mut bar, origin) = bar();
-        let command = bar.join(origin.clone(), 3, "Srv".into(), channel());
-        let id = match command {
-            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
-            _ => unreachable!(),
-        };
-        // Not connected yet: toggle is a no-op.
+        let id = join_id(bar.join(origin, 3, "Srv".into(), channel()));
         assert!(bar.toggle_mute().is_none());
-        bar.update(id, voice::Update::Connected);
+        expect_mute(bar.update(id, voice::Update::Connected), id, true);
         let toggle = bar.toggle_mute().expect("mute command");
         assert!(matches!(
             toggle,
             Command::Voice(_, 3, voice::Command::SetMuted { muted: false, .. })
         ));
-        assert!(bar.active().is_some_and(|call| !call.muted));
+        assert_eq!(bar.microphone(), Microphone::Open);
     }
 
     #[test]
     fn ended_notice_clears_active() {
         let (mut bar, origin) = bar();
-        let command = bar.join(origin.clone(), 1, "Srv".into(), channel());
-        let id = match command {
-            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
-            _ => unreachable!(),
-        };
-        bar.update(id, voice::Update::Ended(voice::End::Left));
+        let id = join_id(bar.join(origin, 1, "Srv".into(), channel()));
+        assert!(
+            bar.update(id, voice::Update::Ended(voice::End::Left))
+                .is_none()
+        );
         assert!(bar.active().is_none());
         assert!(bar.notice().is_some());
     }
@@ -236,19 +330,13 @@ mod tests {
     #[test]
     fn deafen_and_mute_preserve_each_others_state() {
         let (mut bar, origin) = bar();
-        let command = bar.join(origin, 2, "Srv".into(), channel());
-        let id = match command {
-            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
-            _ => unreachable!(),
-        };
-        bar.update(id, voice::Update::Connected);
+        let id = join_id(bar.join(origin, 2, "Srv".into(), channel()));
+        expect_mute(bar.update(id, voice::Update::Connected), id, true);
         assert!(bar.toggle_deafen().is_some());
-        assert!(bar.active().is_some_and(|call| call.deafened && call.muted));
-        assert!(bar.toggle_mute().is_some());
-        assert!(
-            bar.active()
-                .is_some_and(|call| call.deafened && !call.muted)
-        );
+        assert!(bar.active().unwrap().deafened);
+        assert_eq!(bar.microphone(), Microphone::Muted);
+        expect_mute(bar.toggle_mute(), id, false);
+        assert!(bar.active().unwrap().deafened);
         let undeafen = bar.toggle_deafen().expect("undeafen command");
         assert!(matches!(
             undeafen,
@@ -261,39 +349,78 @@ mod tests {
                 }
             )
         ));
-        assert!(
-            bar.active()
-                .is_some_and(|call| !call.deafened && !call.muted)
-        );
+        assert!(!bar.active().unwrap().deafened);
+        assert_eq!(bar.microphone(), Microphone::Open);
     }
 
     #[test]
-    fn ptt_mute_command_does_not_change_manual_mute_state() {
+    fn push_to_talk_press_while_muted_requires_a_new_press_after_unmuting() {
         let (mut bar, origin) = bar();
-        let command = bar.join(origin, 4, "Srv".into(), channel());
-        let id = match command {
-            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
-            _ => unreachable!(),
-        };
-        bar.update(id, voice::Update::Connected);
-        assert!(bar.active().is_some_and(|call| call.muted));
-        let command = bar.mute_command(false).expect("mute command");
-        assert!(matches!(
-            command,
-            Command::Voice(_, 4, voice::Command::SetMuted { muted: false, .. })
-        ));
-        assert!(bar.active().is_some_and(|call| call.muted));
+        let _ = bar.configure_push_to_talk(true);
+        let id = join_id(bar.join(origin, 4, "Srv".into(), channel()));
+        expect_mute(bar.update(id, voice::Update::Connected), id, true);
+        let (consumed, command) = bar.push_to_talk_key(true);
+        assert!(consumed && command.is_none());
+        assert_eq!(bar.microphone(), Microphone::Muted);
+
+        expect_mute(bar.toggle_mute(), id, true);
+        assert_eq!(bar.microphone(), Microphone::PushToTalkIdle);
+        let (consumed, command) = bar.push_to_talk_key(true);
+        assert!(!consumed && command.is_none());
+        expect_mute(bar.push_to_talk_key(false).1, id, true);
+        expect_mute(bar.push_to_talk_key(true).1, id, false);
+        assert_eq!(bar.microphone(), Microphone::PushToTalkLive);
+        expect_mute(bar.cancel_push_to_talk(), id, true);
+        assert_eq!(bar.microphone(), Microphone::PushToTalkIdle);
+    }
+
+    #[test]
+    fn replacing_a_session_discards_the_old_hold_and_ignores_stale_updates() {
+        let (mut bar, origin) = bar();
+        let _ = bar.configure_push_to_talk(true);
+        let old = join_id(bar.join(origin.clone(), 4, "Srv".into(), channel()));
+        expect_mute(bar.update(old, voice::Update::Connected), old, true);
+        expect_mute(bar.toggle_mute(), old, true);
+        expect_mute(bar.push_to_talk_key(true).1, old, false);
+
+        let new = join_id(bar.join(origin, 4, "Srv".into(), channel()));
+        expect_mute(bar.update(new, voice::Update::Connected), new, true);
+        assert!(bar.update(old, voice::Update::Connected).is_none());
+        assert!(
+            bar.update(old, voice::Update::Ended(voice::End::Left))
+                .is_none()
+        );
+        assert!(bar.notice().is_none());
+        assert_eq!(bar.microphone(), Microphone::Muted);
+        expect_mute(bar.toggle_mute(), new, true);
+        assert_eq!(bar.microphone(), Microphone::PushToTalkIdle);
+        assert!(bar.cancel_push_to_talk().is_none());
+    }
+
+    #[test]
+    fn rebinding_a_held_key_mutes_until_the_new_key_is_pressed() {
+        let (mut bar, origin) = bar();
+        let _ = bar.configure_push_to_talk(true);
+        let id = join_id(bar.join(origin, 4, "Srv".into(), channel()));
+        expect_mute(bar.update(id, voice::Update::Connected), id, true);
+        expect_mute(bar.toggle_mute(), id, true);
+        expect_mute(bar.push_to_talk_key(true).1, id, false);
+
+        expect_mute(bar.configure_push_to_talk(true), id, true);
+        assert_eq!(bar.microphone(), Microphone::PushToTalkIdle);
+        assert!(!bar.push_to_talk_key(false).0);
+        expect_mute(bar.push_to_talk_key(true).1, id, false);
+
+        expect_mute(bar.configure_push_to_talk(false), id, false);
+        assert_eq!(bar.microphone(), Microphone::Open);
+        assert!(!bar.push_to_talk_key(false).0);
     }
 
     #[test]
     fn rejoin_starts_a_new_muted_session_for_the_same_channel() {
         let (mut bar, origin) = bar();
-        let command = bar.join(origin.clone(), 5, "Srv".into(), channel());
-        let id = match command {
-            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
-            _ => unreachable!(),
-        };
-        bar.update(
+        let id = join_id(bar.join(origin.clone(), 5, "Srv".into(), channel()));
+        let _ = bar.update(
             id,
             voice::Update::Ended(voice::End::Unavailable("lost".into())),
         );
@@ -303,9 +430,7 @@ mod tests {
             Command::Voice(ref o, 5, voice::Command::Join { ref channel_id, id: new_id })
                 if o == &origin && channel_id == "voice-1" && new_id != id
         ));
-        assert!(
-            bar.active()
-                .is_some_and(|call| call.muted && !call.deafened)
-        );
+        assert_eq!(bar.microphone(), Microphone::Muted);
+        assert!(!bar.active().unwrap().deafened);
     }
 }

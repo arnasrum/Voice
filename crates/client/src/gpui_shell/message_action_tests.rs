@@ -6288,8 +6288,13 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
     );
 
     state.update(cx, |state, cx| {
-        state.voice.update(call_id, voice::Update::Connected);
-        state.sync_voice_mute(cx);
+        state.apply(
+            Reply::Voice {
+                id: call_id,
+                update: voice::Update::Connected,
+            },
+            cx,
+        );
     });
     view.run_until_parked();
     while commands.try_recv().is_ok() {}
@@ -6312,7 +6317,8 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
         _ => panic!("expected deafen command"),
     }
     state.read_with(cx, |state, _| {
-        assert!(state.voice.active().is_some_and(|call| call.deafened && call.muted));
+        assert!(state.voice.active().unwrap().deafened);
+        assert_eq!(state.voice.microphone(), Microphone::Muted);
     });
     view.run_until_parked();
     expect_controls(
@@ -6327,7 +6333,8 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
         _ => panic!("expected effective unmute command"),
     }
     state.read_with(cx, |state, _| {
-        assert!(state.voice.active().is_some_and(|call| call.deafened && !call.muted));
+        assert!(state.voice.active().unwrap().deafened);
+        assert_eq!(state.voice.microphone(), Microphone::Open);
     });
     click(&mut view, "voice-deafen-btn");
     match commands.try_recv() {
@@ -6335,13 +6342,18 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
         _ => panic!("expected undeafen command"),
     }
     state.read_with(cx, |state, _| {
-        assert!(state.voice.active().is_some_and(|call| !call.deafened && !call.muted));
+        assert!(!state.voice.active().unwrap().deafened);
+        assert_eq!(state.voice.microphone(), Microphone::Open);
     });
 
     state.update(cx, |state, cx| {
-        state
-            .voice
-            .update(call_id, voice::Update::Ended(voice::End::Unavailable("lost".into())));
+        state.apply(
+            Reply::Voice {
+                id: call_id,
+                update: voice::Update::Ended(voice::End::Unavailable("lost".into())),
+            },
+            cx,
+        );
         cx.notify();
     });
     view.run_until_parked();
@@ -6359,12 +6371,9 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
         _ => panic!("expected muted rejoin command with current generation"),
     }
     state.read_with(cx, |state, _| {
-        assert!(
-            state
-                .voice
-                .active()
-                .is_some_and(|call| call.muted && !call.deafened && !call.connected)
-        );
+        let call = state.voice.active().unwrap();
+        assert!(!call.deafened && !call.connected);
+        assert_eq!(state.voice.microphone(), Microphone::Muted);
     });
 }
 
@@ -6373,7 +6382,7 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
     let dir = tempfile::tempdir().unwrap();
     let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
     let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
-    state.update(cx, |state, _cx| {
+    state.update(cx, |state, cx| {
         let command = state.voice.join(
             origin,
             3,
@@ -6387,10 +6396,17 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
             Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
             _ => unreachable!(),
         };
-        state.voice.update(id, voice::Update::Connected);
-        assert!(state.voice.toggle_mute_state().is_some());
         state.audio_settings.push_to_talk = true;
         state.audio_settings.push_to_talk_key = "v".into();
+        state.apply_push_to_talk_settings(cx);
+        state.apply(
+            Reply::Voice {
+                id,
+                update: voice::Update::Connected,
+            },
+            cx,
+        );
+        state.toggle_mute_voice(cx);
     });
     while commands.try_recv().is_ok() {}
 
@@ -6405,7 +6421,7 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
     };
     state.update(cx, |state, cx| {
         assert!(state.handle_push_to_talk_key_down(&down, cx));
-        assert!(state.ptt_held);
+        assert_eq!(state.voice.microphone(), Microphone::PushToTalkLive);
     });
     match commands.try_recv() {
         Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: false, .. })) => {}
@@ -6420,24 +6436,35 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
     };
     state.update(cx, |state, cx| {
         assert!(state.handle_push_to_talk_key_up(&up, cx));
-        assert!(!state.ptt_held);
+        assert_eq!(state.voice.microphone(), Microphone::PushToTalkIdle);
     });
     match commands.try_recv() {
         Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: true, .. })) => {}
         _ => panic!("expected PTT release-to-mute command"),
     }
 
-    // Manually muted calls do not transmit while the PTT key is held.
     state.update(cx, |state, cx| {
-        state.voice.toggle_mute_state();
-        while commands.try_recv().is_ok() {}
-        assert!(state.voice.active().is_some_and(|call| call.muted));
         assert!(state.handle_push_to_talk_key_down(&down, cx));
-        assert!(!state.ptt_held);
-        assert!(state.ptt_key_active);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: false, .. }))
+        ));
+        state.periodic_tick(cx);
+        assert_eq!(state.voice.microphone(), Microphone::PushToTalkIdle);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: true, .. }))
+        ));
+        assert!(!state.handle_push_to_talk_key_up(&up, cx));
+
+        // Losing focus must also clear a press blocked by manual mute.
+        state.toggle_mute_voice(cx);
+        while commands.try_recv().is_ok() {}
+        assert!(state.handle_push_to_talk_key_down(&down, cx));
+        assert_eq!(state.voice.microphone(), Microphone::Muted);
         assert!(commands.try_recv().is_err());
-        assert!(state.periodic_tick(cx));
-        assert!(!state.ptt_key_active);
+        state.periodic_tick(cx);
+        assert!(state.handle_push_to_talk_key_down(&down, cx));
         assert!(commands.try_recv().is_err());
     });
     while commands.try_recv().is_ok() {}
@@ -6538,7 +6565,13 @@ fn rendered_voice_device_pickers_show_in_use_choices_and_errors(cx: &mut gpui::T
             Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
             _ => unreachable!(),
         };
-        state.voice.update(id, voice::Update::Connected);
+        state.apply(
+            Reply::Voice {
+                id,
+                update: voice::Update::Connected,
+            },
+            cx,
+        );
         state.call_devices = Some(("Mic A".into(), "Out A".into()));
         state.device_lists = Some(DeviceLists {
             inputs: vec!["Mic A".into(), "Mic B".into()],
