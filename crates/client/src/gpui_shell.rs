@@ -87,6 +87,14 @@ enum UpgradeField {
     Password,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Account,
+    Audio,
+    Notifications,
+    Server,
+}
+
 type Rgb = (u8, u8, u8);
 
 fn col(c: Rgb) -> Hsla {
@@ -1809,7 +1817,15 @@ struct ShellState {
     voice: VoiceBar,
     call_devices: Option<(String, String)>,
     show_settings: bool,
-    settings_audio_tab: bool,
+    settings_section: SettingsSection,
+    settings_focus: FocusHandle,
+    settings_return_focus: Option<FocusHandle>,
+    settings_scroll: ScrollHandle,
+    focus_settings: bool,
+    sign_out_confirm: Option<Origin>,
+    sign_out_pending: Option<Origin>,
+    sign_out_error: Option<(Origin, String)>,
+    admin_remove_confirm: Option<String>,
     audio_settings: AudioSettings,
     audio_load_failed: bool,
     audio_save_failed: bool,
@@ -1825,8 +1841,8 @@ struct ShellState {
     thumbnails: HashMap<String, Arc<Image>>,
     thumbnail_pending: HashSet<String>,
     thumbnail_failed: HashSet<String>,
-    appearance_error: Option<(Origin, String)>,
-    appearance_notice: Option<(Origin, String)>,
+    appearance_error: Option<(Origin, AppearanceKind, String)>,
+    appearance_notice: Option<(Origin, AppearanceKind, String)>,
     appearance_success: Option<String>,
     appearance_busy: Option<Origin>,
     appearance_picking: Option<Origin>,
@@ -2078,10 +2094,23 @@ impl ShellState {
             voice: VoiceBar::default(),
             call_devices: None,
             // Smoke-test aid: VOICE_GPUI_OPEN_SETTINGS=1 opens Settings
-            // (Audio tab); =account opens the Account tab; VOICE_GPUI_OPEN_DMS=1
-            // opens the top-level DM view.
+            // (Audio tab); =account, =notifications or =server opens that
+            // section; VOICE_GPUI_OPEN_DMS=1 opens the top-level DM view.
             show_settings: open_settings.is_some(),
-            settings_audio_tab: open_settings.as_deref() != Some("account"),
+            settings_section: match open_settings.as_deref() {
+                Some("account") => SettingsSection::Account,
+                Some("notifications") => SettingsSection::Notifications,
+                Some("server") => SettingsSection::Server,
+                _ => SettingsSection::Audio,
+            },
+            settings_focus: cx.focus_handle(),
+            settings_return_focus: None,
+            settings_scroll: ScrollHandle::new(),
+            focus_settings: open_settings.is_some(),
+            sign_out_confirm: None,
+            sign_out_pending: None,
+            sign_out_error: None,
+            admin_remove_confirm: None,
             audio_settings,
             audio_load_failed,
             audio_save_failed: false,
@@ -3956,7 +3985,7 @@ impl ShellState {
         self.dm_view = true;
         self.dm_picker_open = false;
         self.show_join = false;
-        self.show_settings = false;
+        self.dismiss_settings();
         self.stop_device_tests();
         self.prune_media_state();
         cx.notify();
@@ -6072,6 +6101,7 @@ impl ShellState {
 
     fn signin_for(&mut self, index: usize, cx: &mut Context<Self>) {
         self.leave_dm_view(cx);
+        self.dismiss_settings();
         self.show_join = true;
         if !self.joining {
             self.reset_join_form(cx);
@@ -6087,6 +6117,7 @@ impl ShellState {
 
     fn invite_for(&mut self, index: usize, cx: &mut Context<Self>) {
         self.leave_dm_view(cx);
+        self.dismiss_settings();
         self.show_join = true;
         if !self.joining {
             self.reset_join_form(cx);
@@ -6102,7 +6133,7 @@ impl ShellState {
     fn open_join(&mut self, cx: &mut Context<Self>) {
         self.leave_dm_view(cx);
         self.show_join = true;
-        self.show_settings = false;
+        self.dismiss_settings();
         self.stop_device_tests();
         if self.join_error.is_none() && !self.joining {
             self.focus_join = Some(JoinField::Origin);
@@ -6207,6 +6238,25 @@ impl ShellState {
             .update(cx, |input, cx| input.clear(cx));
         self.upgrade_password
             .update(cx, |input, cx| input.clear(cx));
+    }
+
+    fn submit_sign_out(&mut self, origin: Origin, cx: &mut Context<Self>) {
+        if self.sign_out_confirm.as_ref() != Some(&origin)
+            || self.sign_out_pending.as_ref() == Some(&origin)
+        {
+            return;
+        }
+        self.sign_out_confirm = None;
+        self.sign_out_pending = Some(origin.clone());
+        if self
+            .commands
+            .send(Command::SignOut(origin.clone()))
+            .is_err()
+        {
+            self.sign_out_pending = None;
+            self.sign_out_error = Some((origin, "The background worker stopped.".to_owned()));
+        }
+        cx.notify();
     }
 
     fn submit_display_name(&mut self, cx: &mut Context<Self>) {
@@ -6459,11 +6509,28 @@ impl ShellState {
                 self.admin_emote_error = None;
                 self.admin_emote_notice = None;
                 self.admin_emote_delete_confirm = None;
+                self.admin_remove_confirm = None;
             }
             self.display_name_origin = None;
             self.display_name_error = None;
+            self.sign_out_confirm = None;
+            self.sign_out_pending = None;
+            self.sign_out_error = None;
             return;
         };
+        if self.sign_out_confirm.as_ref().is_some_and(|o| o != &origin) {
+            self.sign_out_confirm = None;
+        }
+        if self.sign_out_pending.as_ref().is_some_and(|o| o != &origin) {
+            self.sign_out_pending = None;
+        }
+        if self
+            .sign_out_error
+            .as_ref()
+            .is_some_and(|(o, _)| o != &origin)
+        {
+            self.sign_out_error = None;
+        }
         if self.display_name_origin.as_ref() != Some(&origin) {
             self.display_name_origin = Some(origin.clone());
             self.display_name_error = None;
@@ -6501,6 +6568,7 @@ impl ShellState {
             self.admin_emote_error = None;
             self.admin_emote_notice = None;
             self.admin_emote_delete_confirm = None;
+            self.admin_remove_confirm = None;
             if admin_should.is_some() {
                 let _ = self
                     .commands
@@ -6653,19 +6721,105 @@ impl ShellState {
         self.test_playback = None;
     }
 
-    fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        if self.show_settings {
-            self.show_settings = false;
+    fn dismiss_settings(&mut self) {
+        let was_open = self.show_settings;
+        self.show_settings = false;
+        if was_open {
             self.stop_device_tests();
-        } else {
-            self.leave_dm_view(cx);
-            self.show_settings = true;
-            self.settings_audio_tab = true;
-            self.show_join = false;
-            self.account_checked_origin = None;
-            self.device_lists = Some(audio::list_devices());
-            self.sync_theme_form(cx);
         }
+        self.settings_return_focus = None;
+        self.focus_settings = false;
+        self.sign_out_confirm = None;
+        self.sign_out_error = None;
+        self.admin_remove_confirm = None;
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_settings {
+            return;
+        }
+        let restore = self.settings_return_focus.take();
+        self.dismiss_settings();
+        if let Some(handle) = restore {
+            window.focus(&handle, cx);
+        } else {
+            self.focus_composer = true;
+        }
+        cx.notify();
+    }
+
+    fn trap_settings_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let settings_focus = self.settings_focus.clone();
+        let contains = |handle: &FocusHandle, window: &Window| {
+            handle == &settings_focus || settings_focus.contains(handle, window)
+        };
+        let current = window.focused(cx);
+        if !current
+            .as_ref()
+            .is_some_and(|handle| contains(handle, window))
+        {
+            window.focus(&settings_focus, cx);
+            if !shift {
+                window.focus_next(cx);
+            }
+            return;
+        }
+        if !shift {
+            window.focus_next(cx);
+            let inside = window
+                .focused(cx)
+                .as_ref()
+                .is_some_and(|handle| contains(handle, window));
+            if !inside {
+                window.focus(&settings_focus, cx);
+                window.focus_next(cx);
+            }
+            return;
+        }
+        window.focus_prev(cx);
+        let inside = window
+            .focused(cx)
+            .as_ref()
+            .is_some_and(|handle| contains(handle, window));
+        if inside {
+            return;
+        }
+        window.focus(&settings_focus, cx);
+        for _ in 0..256 {
+            let before = window.focused(cx);
+            window.focus_next(cx);
+            let after = window.focused(cx);
+            let after_inside = after
+                .as_ref()
+                .is_some_and(|handle| contains(handle, window));
+            if !after_inside || after == before {
+                if let Some(before) = before {
+                    window.focus(&before, cx);
+                }
+                break;
+            }
+        }
+    }
+
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_settings {
+            self.close_settings(window, cx);
+            return;
+        }
+        let restore = window.focused(cx);
+        self.leave_dm_view(cx);
+        self.message_menu = None;
+        self.profile_popup = None;
+        self.show_settings = true;
+        self.settings_section = SettingsSection::Audio;
+        self.settings_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.settings_return_focus = restore;
+        self.focus_settings = true;
+        self.show_join = false;
+        self.account_checked_origin = None;
+        self.device_lists = Some(audio::list_devices());
+        self.sync_theme_form(cx);
         cx.notify();
     }
 
@@ -6943,52 +7097,754 @@ impl ShellState {
             )
     }
 
-    fn account_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn audio_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let in_call = self.voice.target().is_some();
+        let label = |text: &'static str| ui::section_label(palette.muted(), text).px_0().pt_0();
+        let mut content = div()
+            .id("settings-audio")
+            .debug_selector(|| "settings-audio".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Audio settings"),
+            )
+            .child(div().text_sm().text_color(col(palette.muted())).child(
+                "Device selections apply on the next call. Settings are saved on this device.",
+            ));
+        if self.audio_load_failed {
+            content = content.child(
+                div()
+                    .id("audio-load-error")
+                    .debug_selector(|| "audio-load-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child("Saved audio settings could not be read; defaults are in use."),
+            );
+        }
+        if self.audio_save_failed {
+            content = content.child(
+                div()
+                    .id("audio-save-error")
+                    .debug_selector(|| "audio-save-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child("Could not save audio settings on this device."),
+            );
+        }
+        let lists = self.device_lists.clone().unwrap_or(DeviceLists {
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            default_input: None,
+            default_output: None,
+        });
+        let devices = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Devices"))
+            .child(div().text_sm().child("Microphone"))
+            .children(device_rows(
+                true,
+                &self.audio_settings.input,
+                &lists.inputs,
+                palette,
+                cx,
+            ))
+            .child(div().text_sm().child("Playback device"))
+            .children(device_rows(
+                false,
+                &self.audio_settings.output,
+                &lists.outputs,
+                palette,
+                cx,
+            ));
+        content = content.child(devices);
+
+        let noise_on = self.audio_settings.noise_suppression;
+        let noise = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Noise suppression"))
+            .child(
+                div()
+                    .id("noise-toggle")
+                    .debug_selector(|| "noise-toggle".into())
+                    .role(gpui::Role::CheckBox)
+                    .aria_label("Noise suppression")
+                    .aria_toggled(if noise_on {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .rounded(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .focus(|this| this.bg(col(palette.hover())))
+                    .child(
+                        div()
+                            .size(px(18.0))
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(col(palette.accent_text()))
+                            .when(noise_on, |this| this.child("✓")),
+                    )
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.audio_settings.noise_suppression =
+                            !this.audio_settings.noise_suppression;
+                        this.apply_audio_settings(cx);
+                    })),
+            )
+            .child(div().text_sm().text_color(col(palette.muted())).child(
+                "Reduce steady background noise in outgoing microphone audio. Applies immediately.",
+            ));
+        content = content.child(noise);
+
+        let mut tests = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Device tests"));
+        if in_call {
+            tests = tests.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Available outside a call."),
+            );
+        }
+        let mic_on = self.mic_test.is_some();
+        tests = tests.child(
+            ui::focusable_button(
+                palette,
+                "mic-test-toggle",
+                if mic_on {
+                    "Stop microphone test"
+                } else {
+                    "Test microphone"
+                },
+                ui::ButtonKind::Secondary,
+            )
+            .when(in_call, |this| ui::disabled(this, palette))
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                this.toggle_mic_test(cx);
+            })),
+        );
+        if self.mic_level_rx.is_some() {
+            let level = self.mic_level.clamp(0.0, 1.0);
+            tests = tests.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(240.0))
+                            .h(px(18.0))
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .h_full()
+                                    .w(px(240.0 * level))
+                                    .bg(col(palette.accent)),
+                            ),
+                    )
+                    .child(div().text_sm().child(format!("{:.0}%", level * 100.0))),
+            );
+        }
+        if let Some(error) = &self.mic_error {
+            tests = tests.child(
+                div()
+                    .id("mic-test-error")
+                    .debug_selector(|| "mic-test-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        if !in_call {
+            if let Some(test_state) = self.mic_test.as_ref().map(|t| t.sample_state()) {
+                let recording = test_state == SampleState::Recording;
+                let playing = self.test_playback.is_some();
+                tests = tests.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("Compare the same 3-second sample. It stays on this device and is discarded when the test closes."),
+                );
+                tests = tests.child(
+                    ui::focusable_button(
+                        palette,
+                        "record-sample-btn",
+                        "Record sample",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .when(playing || recording, |this| ui::disabled(this, palette))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        if this.test_playback.is_none()
+                            && this
+                                .mic_test
+                                .as_ref()
+                                .is_some_and(|t| t.sample_state() != SampleState::Recording)
+                        {
+                            if let Some(test) = &this.mic_test {
+                                test.record();
+                            }
+                            cx.notify();
+                        }
+                    })),
+                );
+                if recording {
+                    tests = tests.child(div().child("Recording…"));
+                } else if test_state == SampleState::Ready {
+                    tests = tests.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                ui::focusable_button(
+                                    palette,
+                                    "play-raw-btn",
+                                    "Play without suppression",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .when(playing, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(
+                                    |this, _ev, _w, cx| {
+                                        if this.test_playback.is_some() {
+                                            return;
+                                        }
+                                        this.playback_error = None;
+                                        let result = this.mic_test.as_ref().map(|test| {
+                                            test.play_sample(&this.audio_settings.output, false)
+                                        });
+                                        match result {
+                                            Some(Ok(handle)) => this.test_playback = Some(handle),
+                                            Some(Err(error)) => this.playback_error = Some(error),
+                                            None => {}
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::focusable_button(
+                                    palette,
+                                    "play-suppressed-btn",
+                                    "Play with suppression",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .when(playing, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(
+                                    |this, _ev, _w, cx| {
+                                        if this.test_playback.is_some() {
+                                            return;
+                                        }
+                                        this.playback_error = None;
+                                        let result = this.mic_test.as_ref().map(|test| {
+                                            test.play_sample(&this.audio_settings.output, true)
+                                        });
+                                        match result {
+                                            Some(Ok(handle)) => this.test_playback = Some(handle),
+                                            Some(Err(error)) => this.playback_error = Some(error),
+                                            None => {}
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    );
+                }
+            }
+            let playing = self.test_playback.is_some();
+            let recording = self
+                .mic_test
+                .as_ref()
+                .is_some_and(|t| t.sample_state() == SampleState::Recording);
+            tests = tests.child(
+                ui::focusable_button(
+                    palette,
+                    "test-speakers-btn",
+                    "Test speakers",
+                    ui::ButtonKind::Secondary,
+                )
+                .when(playing || recording, |this| ui::disabled(this, palette))
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    let recording = this
+                        .mic_test
+                        .as_ref()
+                        .is_some_and(|t| t.sample_state() == SampleState::Recording);
+                    if this.test_playback.is_none() && !recording {
+                        this.playback_error = None;
+                        match audio::play_tone(&this.audio_settings.output) {
+                            Ok(handle) => this.test_playback = Some(handle),
+                            Err(error) => this.playback_error = Some(error),
+                        }
+                        cx.notify();
+                    }
+                })),
+            );
+            if playing {
+                tests = tests.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().child("Playing local audio…"))
+                        .child(
+                            ui::focusable_button(
+                                palette,
+                                "stop-playback-btn",
+                                "Stop playback",
+                                ui::ButtonKind::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _ev, _w, cx| {
+                                    this.test_playback = None;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                );
+            }
+            if let Some(error) = &self.playback_error {
+                tests = tests.child(
+                    div()
+                        .id("playback-error")
+                        .debug_selector(|| "playback-error".into())
+                        .text_sm()
+                        .text_color(col(palette.danger()))
+                        .child(error.clone()),
+                );
+            }
+        }
+        content = content.child(tests);
+
+        if in_call {
+            let mut active = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w_full()
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.window_fill()))
+                .p_4()
+                .child(label("In use now"));
+            if let Some((input, output)) = &self.call_devices {
+                active = active
+                    .child(format!("Microphone: {input}"))
+                    .child(format!("Playback: {output}"));
+            }
+            content = content.child(active);
+        }
+        content.into_any_element()
+    }
+
+    fn notifications_panel(
+        &mut self,
+        palette: Palette,
+        _cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .id("settings-notifications")
+            .debug_selector(|| "settings-notifications".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Notifications"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Desktop notification preferences"),
+            )
+            .child(
+                div()
+                    .id("notifications-pending")
+                    .debug_selector(|| "notifications-pending".into())
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.window_fill()))
+                    .p_4()
+                    .text_sm()
+                    .text_color(col(palette.secondary_text()))
+                    .child("Per-server notification levels, mention and direct-message alerts, and unread badges will appear here."),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_dialog(
+        &mut self,
+        palette: Palette,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.show_settings {
+            return None;
+        }
         self.account_ensure(cx);
-        let appearance_locked = self.appearance_busy.is_some() || self.appearance_picking.is_some();
-        let selected_origin = self
+        let selected_is_admin = self
             .selected
             .and_then(|index| self.servers.get(index))
-            .map(|server| server.origin.clone());
-        let mut panel = div().flex().flex_col().gap_2().w_full();
-        let remember = self.remember_me;
-        panel = panel.child(
+            .and_then(|server| server.membership.as_ref())
+            .is_some_and(|membership| membership.is_admin);
+        let mut section = self.settings_section;
+        if section == SettingsSection::Server && !selected_is_admin {
+            section = SettingsSection::Account;
+        }
+        let nav_button =
+            |label: &'static str, target: SettingsSection, cx: &mut Context<ShellState>| {
+                let active = section == target;
+                div()
+                    .id(format!("settings-tab-{label}"))
+                    .debug_selector(move || format!("settings-tab-{label}"))
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .aria_selected(active)
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .px_3()
+                    .py_2()
+                    .text_sm()
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .when(active, |this| {
+                        this.bg(col(palette.selection_fill()))
+                            .border_color(col(palette.accent))
+                            .text_color(col(palette.text))
+                    })
+                    .when(!active, |this| {
+                        this.border_color(col(palette.hairline()))
+                            .text_color(col(palette.secondary_text()))
+                            .hover(|style| {
+                                style
+                                    .bg(col(palette.hover()))
+                                    .border_color(col(palette.outline()))
+                                    .text_color(col(palette.text))
+                            })
+                    })
+                    .focus(|this| this.border_color(col(palette.accent)))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if this.settings_section != target {
+                            if this.settings_section == SettingsSection::Audio {
+                                this.stop_device_tests();
+                            }
+                            this.settings_section = target;
+                            this.settings_scroll
+                                .set_offset(gpui::point(px(0.0), px(0.0)));
+                            this.sign_out_confirm = None;
+                            this.sign_out_error = None;
+                            this.admin_remove_confirm = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(label)
+            };
+        let mut nav = div().flex().gap_1().p_3();
+        nav = if compact {
+            nav.flex_row()
+                .flex_wrap()
+                .items_center()
+                .w_full()
+                .border_b_1()
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.window_fill()))
+        } else {
+            nav.flex_col()
+                .flex_none()
+                .w(px(188.0))
+                .border_r_1()
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.window_fill()))
+        };
+        nav = nav
+            .child(nav_button("Account", SettingsSection::Account, cx))
+            .child(nav_button("Audio", SettingsSection::Audio, cx))
+            .child(nav_button(
+                "Notifications",
+                SettingsSection::Notifications,
+                cx,
+            ));
+        if selected_is_admin {
+            nav = nav.child(nav_button("Server", SettingsSection::Server, cx));
+        }
+
+        let mut content = div()
+            .id("settings-content")
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .max_w(px(640.0));
+        content = match section {
+            SettingsSection::Account => content
+                .child(self.account_panel(palette, cx))
+                .child(self.update_panel(palette, cx)),
+            SettingsSection::Audio => content.child(self.audio_panel(palette, cx)),
+            SettingsSection::Notifications => content.child(self.notifications_panel(palette, cx)),
+            SettingsSection::Server => content.child(self.server_panel(palette, cx)),
+        };
+        let scroll = div()
+            .id("settings-scroll")
+            .debug_selector(|| "settings-scroll".into())
+            .flex()
+            .flex_col()
+            .items_center()
+            .flex_1()
+            .min_h_0()
+            .track_scroll(&self.settings_scroll)
+            .overflow_y_scroll()
+            .p_5()
+            .child(content);
+        let body = if compact {
             div()
-                .id("remember-me")
-                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(nav)
+                .child(scroll)
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h_0()
+                .child(nav)
+                .child(scroll)
+        };
+        let header =
+            div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .on_click(cx.listener(|this, _ev, _w, cx| {
-                    this.remember_me = !this.remember_me;
-                    if !this.remember_me {
-                        this.plaintext_credentials.clear();
-                    }
-                    let remember = this.remember_me;
-                    let _ = this.commands.send(Command::SetRememberMe(remember));
-                    cx.notify();
-                }))
+                .gap_3()
+                .px_5()
+                .py_4()
+                .border_b_1()
+                .border_color(col(palette.hairline()))
                 .child(
                     div()
-                        .size(px(18.0))
-                        .border_1()
-                        .border_color(col(palette.outline()))
-                        .rounded_md()
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(col(palette.accent))
-                        .when(remember, |this| this.child("✓")),
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Settings"),
+                        )
+                        .child(div().text_xs().text_color(col(palette.muted())).child(
+                            match section {
+                                SettingsSection::Account => "Account and memberships",
+                                SettingsSection::Audio => "Devices, noise suppression, and tests",
+                                SettingsSection::Notifications => "Desktop notifications",
+                                SettingsSection::Server => "Server administration",
+                            },
+                        )),
                 )
-                .child(div().child("Remember me on this device")),
-        );
+                .child(
+                    ui::focusable_button(
+                        palette,
+                        "settings-close",
+                        "Close",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.close_settings(window, cx);
+                    })),
+                );
+        let card = div()
+            .id("settings-dialog")
+            .debug_selector(|| "settings-dialog".into())
+            .role(gpui::Role::Dialog)
+            .aria_label("Settings")
+            .track_focus(&self.settings_focus)
+            .tab_group()
+            .tab_stop(true)
+            .flex()
+            .flex_col()
+            .w(gpui::relative(0.94))
+            .max_w(px(920.0))
+            .h(gpui::relative(0.92))
+            .max_h(px(720.0))
+            .min_h(px(0.0))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(col(palette.outline()))
+            .bg(col(palette.surface))
+            .text_color(col(palette.text))
+            .shadow_lg()
+            .overflow_hidden()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_settings(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(header)
+            .child(body);
+        let backdrop = div()
+            .id("settings-backdrop")
+            .debug_selector(|| "settings-backdrop".into())
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .bg(rgb(0x000000).opacity(0.55))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    this.close_settings(window, cx);
+                }),
+            )
+            .child(card);
+        Some(deferred(backdrop).with_priority(24).into_any_element())
+    }
+
+    fn account_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.account_ensure(cx);
+        let appearance_locked = self.appearance_busy.is_some() || self.appearance_picking.is_some();
+        let selected_index = self.selected;
+        let selected_signed_out = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .is_some_and(|server| server.signed_out);
+        let label = |text: &'static str| ui::section_label(palette.muted(), text).px_0().pt_0();
+        let mut panel = div()
+            .id("settings-account")
+            .debug_selector(|| "settings-account".into())
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full();
+
+        let remember = self.remember_me;
+        let mut preferences = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .child(label("Preferences"))
+            .child(
+                div()
+                    .id("remember-me")
+                    .debug_selector(|| "remember-me".into())
+                    .role(gpui::Role::CheckBox)
+                    .aria_label("Remember me on this device")
+                    .aria_toggled(if remember {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .rounded(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .focus(|this| this.bg(col(palette.hover())))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.remember_me = !this.remember_me;
+                        if !this.remember_me {
+                            this.plaintext_credentials.clear();
+                        }
+                        let remember = this.remember_me;
+                        let _ = this.commands.send(Command::SetRememberMe(remember));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(18.0))
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(col(palette.accent_text()))
+                            .when(remember, |this| this.child("✓")),
+                    )
+                    .child(div().child("Remember me on this device")),
+            );
         if self.remember_me {
             for origin in &self.plaintext_credentials {
-                panel = panel.child(
+                preferences = preferences.child(
                     div()
                         .text_sm()
-                        .text_color(col((219, 105, 105)))
+                        .text_color(col(palette.danger()))
                         .child(format!(
                             "Secure storage is unavailable on this system; the credential for {} is stored in plain text in this profile.",
                             origin.as_str()
@@ -6996,26 +7852,7 @@ impl ShellState {
                 );
             }
         }
-        if let Some((origin, error)) = &self.appearance_error
-            && selected_origin.as_ref() == Some(origin)
-        {
-            panel = panel.child(
-                div()
-                    .text_sm()
-                    .text_color(col((219, 105, 105)))
-                    .child(error.clone()),
-            );
-        }
-        if let Some((origin, notice)) = &self.appearance_notice
-            && selected_origin.as_ref() == Some(origin)
-        {
-            panel = panel.child(
-                div()
-                    .text_sm()
-                    .text_color(col(palette.muted()))
-                    .child(notice.clone()),
-            );
-        }
+        panel = panel.child(preferences);
 
         let rows: Vec<(String, String, bool, Option<String>, Option<&'static str>)> = self
             .servers
@@ -7037,13 +7874,18 @@ impl ShellState {
                 )
             })
             .collect();
+        let mut servers_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .child(label("Servers"));
         if rows.is_empty() {
-            panel = panel.child(
+            servers_section = servers_section.child(
                 div()
                     .text_color(col(palette.muted()))
                     .child("No servers joined yet. Use + to join a server."),
             );
-            return panel.into_any_element();
         }
         for (name, address, current, display_name, status) in rows {
             let mut entry = div()
@@ -7051,6 +7893,11 @@ impl ShellState {
                 .flex_col()
                 .gap_1()
                 .w_full()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.window_fill()))
+                .p_3()
                 .child(
                     div()
                         .flex()
@@ -7089,14 +7936,32 @@ impl ShellState {
                         .child(status),
                 );
             }
-            panel = panel.child(entry);
+            servers_section = servers_section.child(entry);
+        }
+        panel = panel.child(servers_section);
+
+        if selected_signed_out && let Some(index) = selected_index {
+            panel = panel
+                .child(label("Membership"))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.secondary_text()))
+                        .child("This server is signed out on this device."),
+                )
+                .child(
+                    ui::focusable_button(
+                        palette,
+                        "settings-sign-in",
+                        "Sign in",
+                        ui::ButtonKind::Primary,
+                    )
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.signin_for(index, cx);
+                    })),
+                );
         }
 
-        let selected_emotes: Vec<Emote> = self
-            .selected
-            .and_then(|index| self.servers.get(index))
-            .map(|server| server.emotes.clone())
-            .unwrap_or_default();
         let selected_info = self
             .selected
             .and_then(|index| self.servers.get(index))
@@ -7111,72 +7976,58 @@ impl ShellState {
                         server.origin.clone(),
                         membership.id.clone(),
                         membership.username.clone(),
-                        membership.is_admin,
                         membership.display_name.clone(),
                         membership.avatar.is_some(),
                         avatar_image,
                     )
                 })
             });
-        if let Some((
-            origin,
-            member_id,
-            username,
-            is_admin,
-            display_name,
-            has_avatar,
-            avatar_image,
-        )) = selected_info
+        if let Some((origin, member_id, username, display_name, has_avatar, avatar_image)) =
+            selected_info
         {
-            panel = panel.child(div().h(px(1.0)).w_full().bg(col(palette.outline())));
-            panel = panel.child(
-                div()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child("Membership"),
-            );
+            let mut membership = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .w_full()
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.window_fill()))
+                .p_4();
             let upload_origin = origin.clone();
             let mut avatar_buttons = div().flex().flex_col().gap_1().child(
-                div()
-                    .id("avatar-upload")
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(col(palette.outline()))
-                    .rounded_md()
-                    .px_3()
-                    .py_1()
-                    .when(appearance_locked, |this| this.opacity(0.5))
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        this.pick_appearance_file(
-                            upload_origin.clone(),
-                            AppearanceKind::Avatar,
-                            cx,
-                        );
-                    }))
-                    .child("Upload thumbnail"),
+                ui::focusable_button(
+                    palette,
+                    "avatar-upload",
+                    "Upload thumbnail",
+                    ui::ButtonKind::Secondary,
+                )
+                .when(appearance_locked, |this| ui::disabled(this, palette))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.pick_appearance_file(upload_origin.clone(), AppearanceKind::Avatar, cx);
+                })),
             );
             if has_avatar {
                 let remove_origin = origin.clone();
                 avatar_buttons = avatar_buttons.child(
-                    div()
-                        .id("avatar-remove")
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(col(palette.outline()))
-                        .rounded_md()
-                        .px_3()
-                        .py_1()
-                        .when(appearance_locked, |this| this.opacity(0.5))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.send_appearance(
-                                remove_origin.clone(),
-                                AppearanceAction::RemoveAvatar,
-                                cx,
-                            );
-                        }))
-                        .child("Remove thumbnail"),
+                    ui::focusable_button(
+                        palette,
+                        "avatar-remove",
+                        "Remove thumbnail",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .when(appearance_locked, |this| ui::disabled(this, palette))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.send_appearance(
+                            remove_origin.clone(),
+                            AppearanceAction::RemoveAvatar,
+                            cx,
+                        );
+                    })),
                 );
             }
-            panel = panel.child(
+            membership = membership.child(
                 div()
                     .flex()
                     .flex_row()
@@ -7191,7 +8042,33 @@ impl ShellState {
                     ))
                     .child(avatar_buttons),
             );
-            panel = panel.child(
+            if let Some((error_origin, kind, error)) = &self.appearance_error
+                && error_origin == &origin
+                && *kind == AppearanceKind::Avatar
+            {
+                membership = membership.child(
+                    div()
+                        .id("avatar-error")
+                        .debug_selector(|| "avatar-error".into())
+                        .text_sm()
+                        .text_color(col(palette.danger()))
+                        .child(error.clone()),
+                );
+            }
+            if let Some((notice_origin, kind, notice)) = &self.appearance_notice
+                && notice_origin == &origin
+                && *kind == AppearanceKind::Avatar
+            {
+                membership = membership.child(
+                    div()
+                        .id("avatar-notice")
+                        .debug_selector(|| "avatar-notice".into())
+                        .text_sm()
+                        .text_color(col(palette.success()))
+                        .child(notice.clone()),
+                );
+            }
+            membership = membership.child(
                 div()
                     .flex()
                     .flex_col()
@@ -7216,32 +8093,33 @@ impl ShellState {
                                     .child(self.display_name_input.clone()),
                             )
                             .child(
-                                div()
-                                    .id("display-name-save")
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(col(palette.outline()))
-                                    .rounded_md()
-                                    .px_3()
-                                    .py_2()
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                ui::focusable_button(
+                                    palette,
+                                    "display-name-save",
+                                    "Save",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _ev, _w, cx| {
                                         this.submit_display_name(cx);
-                                    }))
-                                    .child("Save"),
+                                    },
+                                )),
                             ),
                     ),
             );
             if let Some(error) = &self.display_name_error {
-                panel = panel.child(
+                membership = membership.child(
                     div()
+                        .id("display-name-error")
+                        .debug_selector(|| "display-name-error".into())
                         .text_sm()
-                        .text_color(col((219, 105, 105)))
+                        .text_color(col(palette.danger()))
                         .child(error.clone()),
                 );
             }
             match username {
                 Some(username) => {
-                    panel = panel.child(
+                    membership = membership.child(
                         div()
                             .text_sm()
                             .text_color(col(palette.muted()))
@@ -7249,7 +8127,7 @@ impl ShellState {
                     );
                 }
                 None => {
-                    panel = panel
+                    membership = membership
                         .child(div().text_sm().text_color(col(palette.muted())).child(
                             "Add a username and password so you can sign in on another device.",
                         ))
@@ -7282,655 +8160,915 @@ impl ShellState {
                                 .child(self.upgrade_password.clone()),
                         );
                     if let Some(error) = &self.upgrade_error {
-                        panel = panel.child(
+                        membership = membership.child(
                             div()
+                                .id("upgrade-error")
+                                .debug_selector(|| "upgrade-error".into())
                                 .text_sm()
-                                .text_color(col((219, 105, 105)))
+                                .text_color(col(palette.danger()))
                                 .child(error.clone()),
                         );
                     }
-                    panel = panel.child(
-                        div()
-                            .id("upgrade-submit")
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .rounded_md()
-                            .px_3()
-                            .py_1()
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.submit_upgrade(cx);
-                            }))
-                            .child("Add username and password"),
+                    membership = membership.child(
+                        ui::focusable_button(
+                            palette,
+                            "upgrade-submit",
+                            "Add username and password",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.submit_upgrade(cx);
+                        })),
                     );
                 }
             }
-            if is_admin {
-                panel = panel.child(div().h(px(1.0)).w_full().bg(col(palette.outline())));
-                panel = panel.child(
+            if let Some((error_origin, error)) = &self.sign_out_error
+                && error_origin == &origin
+            {
+                membership = membership.child(
                     div()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child("Administrator"),
+                        .id("sign-out-error")
+                        .debug_selector(|| "sign-out-error".into())
+                        .text_sm()
+                        .text_color(col(palette.danger()))
+                        .child(error.clone()),
                 );
-                if let Some(error) = &self.admin_error {
-                    panel = panel.child(
-                        div()
-                            .text_sm()
-                            .text_color(col((219, 105, 105)))
-                            .child(error.clone()),
-                    );
-                }
-                let (icon_image, has_icon, icon_label) = self
-                    .selected
-                    .and_then(|index| self.servers.get(index))
-                    .map(|server| {
-                        (
-                            server
-                                .server_icon
-                                .as_deref()
-                                .and_then(|url| self.thumbnails.get(url))
-                                .cloned(),
-                            server.server_icon.is_some(),
-                            server.tile_label(),
-                        )
-                    })
-                    .unwrap_or((None, false, String::new()));
-                let icon_preview = if let Some(icon) = icon_image.as_ref() {
-                    img(icon.clone())
-                        .size(px(48.0))
-                        .rounded(px(12.0))
-                        .object_fit(ObjectFit::Cover)
-                        .into_any_element()
-                } else {
+            }
+            if self.sign_out_pending.as_ref() == Some(&origin) {
+                membership = membership.child(
                     div()
-                        .size(px(48.0))
-                        .rounded(px(12.0))
-                        .bg(col(palette.surface))
-                        .border_1()
-                        .border_color(col(palette.outline()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_lg()
+                        .id("sign-out-pending")
+                        .debug_selector(|| "sign-out-pending".into())
+                        .text_sm()
                         .text_color(col(palette.muted()))
-                        .child(icon_label)
-                        .into_any_element()
-                };
-                let icon_upload_origin = origin.clone();
-                let mut icon_buttons = div().flex().flex_col().gap_1().child(
-                    div()
-                        .id("server-icon-upload")
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(col(palette.outline()))
-                        .rounded_md()
-                        .px_3()
-                        .py_1()
-                        .when(appearance_locked, |this| this.opacity(0.5))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.pick_appearance_file(
-                                icon_upload_origin.clone(),
-                                AppearanceKind::ServerIcon,
-                                cx,
-                            );
-                        }))
-                        .child("Upload server icon"),
+                        .child("Signing out…"),
                 );
-                if has_icon {
-                    let icon_remove_origin = origin.clone();
-                    icon_buttons = icon_buttons.child(
-                        div()
-                            .id("server-icon-remove")
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .rounded_md()
-                            .px_3()
-                            .py_1()
-                            .when(appearance_locked, |this| this.opacity(0.5))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.send_appearance(
-                                    icon_remove_origin.clone(),
-                                    AppearanceAction::RemoveServerIcon,
-                                    cx,
-                                );
-                            }))
-                            .child("Remove server icon"),
-                    );
-                }
-                panel = panel
+            } else if self.sign_out_confirm.as_ref() == Some(&origin) {
+                let confirm_origin = origin.clone();
+                membership = membership
                     .child(
                         div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("Server appearance"),
+                            .text_sm()
+                            .text_color(col(palette.secondary_text()))
+                            .child("Sign out of this server on this device?"),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(icon_preview)
-                            .child(icon_buttons),
-                    );
-                let theme_field = |label: &'static str, input: Entity<TextInput>| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .w_full()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child(label),
-                        )
-                        .child(input)
-                };
-                panel = panel
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("Server theme"),
-                    )
-                    .child(theme_field("Accent", self.theme_accent.clone()))
-                    .child(theme_field("Background", self.theme_background.clone()))
-                    .child(theme_field("Surface", self.theme_surface.clone()))
-                    .child(theme_field("Text", self.theme_text.clone()));
-                let apply_origin = origin.clone();
-                let clear_origin = origin.clone();
-                panel = panel.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("theme-apply")
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .rounded_md()
-                                .px_3()
-                                .py_1()
-                                .when(appearance_locked, |this| this.opacity(0.5))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    let accent =
-                                        this.theme_accent.read(cx).value().trim().to_owned();
-                                    let background =
-                                        this.theme_background.read(cx).value().trim().to_owned();
-                                    let surface =
-                                        this.theme_surface.read(cx).value().trim().to_owned();
-                                    let text = this.theme_text.read(cx).value().trim().to_owned();
-                                    this.send_appearance(
-                                        apply_origin.clone(),
-                                        AppearanceAction::SetTheme(ServerTheme {
-                                            accent,
-                                            background,
-                                            surface,
-                                            text,
-                                        }),
-                                        cx,
-                                    );
-                                }))
-                                .child("Apply theme"),
-                        )
-                        .child(
-                            div()
-                                .id("theme-clear")
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .rounded_md()
-                                .px_3()
-                                .py_1()
-                                .when(appearance_locked, |this| this.opacity(0.5))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.send_appearance(
-                                        clear_origin.clone(),
-                                        AppearanceAction::ClearTheme,
-                                        cx,
-                                    );
-                                }))
-                                .child("Clear theme"),
-                        ),
-                );
-                panel = panel
-                    .child(div().h(px(1.0)).w_full().bg(col(palette.outline())))
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("Attachment limits"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child("Limits are in MiB and apply to new uploads. ZIP archives are accepted; 0 storage disables uploads."),
-                    );
-                let limits_loaded = self.admin_attachment_limits_for.as_ref() == Some(&origin);
-                if let Some(error) = &self.admin_attachment_error {
-                    panel = panel.child(
-                        div()
-                            .id("attachment-limits-error")
-                            .debug_selector(|| "attachment-limits-error".into())
-                            .text_sm()
-                            .text_color(col(palette.danger()))
-                            .child(error.clone()),
-                    );
-                }
-                if let Some(notice) = &self.admin_attachment_notice {
-                    panel = panel.child(
-                        div()
-                            .id("attachment-limits-notice")
-                            .debug_selector(|| "attachment-limits-notice".into())
-                            .text_sm()
-                            .text_color(col(palette.success()))
-                            .child(notice.clone()),
-                    );
-                }
-                panel = panel
-                    .child(theme_field(
-                        "Per-file upload limit (MiB)",
-                        self.attachment_upload_limit.clone(),
-                    ))
-                    .child(theme_field(
-                        "Storage limit (MiB, 0 disables uploads)",
-                        self.attachment_storage_limit.clone(),
-                    ));
-                let limits_origin = origin.clone();
-                panel = panel.child(
-                    ui::button(
-                        palette,
-                        "attachment-limits-save",
-                        "Save limits",
-                        ui::ButtonKind::Secondary,
-                    )
-                    .when(!limits_loaded, |this| ui::disabled(this, palette))
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        this.submit_attachment_limits(limits_origin.clone(), cx);
-                    })),
-                );
-                panel = panel
-                    .child(div().h(px(1.0)).w_full().bg(col(palette.outline())))
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("Custom emotes"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child("Up to 64 active emotes. PNG, JPEG, or WebP at most 256 KiB and 256×256; names match [a-z][a-z0-9_]{1,31}."),
-                    );
-                let emote_busy = self.admin_emote_busy.is_some() || self.admin_emote_picking;
-                let mut emote_list = div()
-                    .id("admin-emote-list")
-                    .debug_selector(|| "admin-emote-list".into())
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full();
-                if selected_emotes.is_empty() {
-                    emote_list = emote_list.child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child("No active emotes yet."),
-                    );
-                }
-                for emote in &selected_emotes {
-                    let emote_id = emote.id.clone();
-                    let emote_name = emote.name.clone();
-                    let preview = if let Some(image) = self.thumbnails.get(&emote.url) {
-                        img(image.clone())
-                            .size(px(24.0))
-                            .object_fit(ObjectFit::Contain)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .size(px(24.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(col(palette.hairline()))
-                            .into_any_element()
-                    };
-                    let mut row = div()
-                        .id(format!("admin-emote-row-{emote_id}"))
-                        .debug_selector({
-                            let emote_id = emote_id.clone();
-                            move || format!("admin-emote-row-{emote_id}")
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .py_1()
-                        .w_full()
-                        .child(preview)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .child(format!(":{emote_name}:")),
-                        );
-                    if self.admin_emote_delete_confirm.as_deref() == Some(emote_id.as_str()) {
-                        row = row.child(
-                            div()
-                                .text_xs()
-                                .text_color(col(palette.muted()))
-                                .child("Delete this emote?"),
-                        );
-                        let confirm_origin = origin.clone();
-                        let confirm_id = emote_id.clone();
-                        row = row
+                            .gap_2()
                             .child(
-                                ui::button(
+                                ui::focusable_button(
                                     palette,
-                                    format!("emote-delete-confirm-{emote_id}"),
-                                    "Confirm delete",
+                                    "sign-out-confirm",
+                                    "Confirm sign out",
                                     ui::ButtonKind::Danger,
                                 )
-                                .when(emote_busy, |this| ui::disabled(this, palette))
                                 .on_click(cx.listener(
                                     move |this, _ev, _w, cx| {
-                                        this.submit_admin_emote_delete(
-                                            confirm_origin.clone(),
-                                            confirm_id.clone(),
-                                            cx,
-                                        );
+                                        this.submit_sign_out(confirm_origin.clone(), cx);
                                     },
                                 )),
                             )
                             .child(
-                                ui::button(
+                                ui::focusable_button(
                                     palette,
-                                    format!("emote-delete-cancel-{emote_id}"),
+                                    "sign-out-cancel",
                                     "Cancel",
                                     ui::ButtonKind::Secondary,
                                 )
                                 .on_click(cx.listener(
                                     |this, _ev, _w, cx| {
-                                        this.admin_emote_delete_confirm = None;
+                                        this.sign_out_confirm = None;
                                         cx.notify();
                                     },
                                 )),
-                            );
-                    } else {
-                        let delete_id = emote_id.clone();
-                        row = row.child(
-                            ui::button(
-                                palette,
-                                format!("emote-delete-{emote_id}"),
-                                "Delete",
-                                ui::ButtonKind::Secondary,
-                            )
-                            .when(emote_busy, |this| ui::disabled(this, palette))
-                            .on_click(cx.listener(
-                                move |this, _ev, _w, cx| {
-                                    this.admin_emote_delete_confirm = Some(delete_id.clone());
-                                    cx.notify();
-                                },
-                            )),
-                        );
-                    }
-                    emote_list = emote_list.child(row);
-                }
-                panel = panel.child(emote_list);
-                let file_label = self
-                    .admin_emote_file
-                    .as_ref()
-                    .map(|(name, bytes)| {
-                        format!("{name} · {}", media::format_size(bytes.len() as u64))
+                            ),
+                    );
+            } else {
+                let confirm_origin = origin.clone();
+                membership = membership.child(
+                    ui::focusable_button(
+                        palette,
+                        "sign-out",
+                        "Sign out",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.sign_out_confirm = Some(confirm_origin.clone());
+                        this.sign_out_error = None;
+                        cx.notify();
+                    })),
+                );
+            }
+            panel = panel.child(label("Membership")).child(membership);
+        }
+        panel.into_any_element()
+    }
+
+    fn server_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let appearance_locked = self.appearance_busy.is_some() || self.appearance_picking.is_some();
+        let selected = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .and_then(|server| {
+                server.membership.as_ref().and_then(|membership| {
+                    membership.is_admin.then(|| {
+                        (
+                            server.origin.clone(),
+                            server_display_label(server),
+                            server.emotes.clone(),
+                            server.tile_label(),
+                            server
+                                .server_icon
+                                .as_deref()
+                                .and_then(|url| self.thumbnails.get(url))
+                                .cloned(),
+                            server.channels.clone(),
+                        )
                     })
-                    .unwrap_or_else(|| "No image chosen".to_owned());
-                let pick_origin = origin.clone();
-                panel = panel
+                })
+            });
+        let Some((
+            origin,
+            server_label,
+            selected_emotes,
+            icon_label,
+            icon_image,
+            selected_channels,
+        )) = selected
+        else {
+            return div().into_any_element();
+        };
+        let label = |text: &'static str| ui::section_label(palette.muted(), text).px_0().pt_0();
+        let field = |label: &'static str, input: Entity<TextInput>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child(label),
+                )
+                .child(input)
+        };
+        let mut panel = div()
+            .id("settings-server")
+            .debug_selector(|| "settings-server".into())
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(label("Administrator"))
                     .child(
                         div()
                             .text_sm()
                             .text_color(col(palette.muted()))
-                            .child("Emote name"),
+                            .child(format!("Manage {server_label}.")),
+                    ),
+            );
+
+        let mut appearance = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Server appearance"));
+        let icon_preview = if let Some(icon) = icon_image.as_ref() {
+            img(icon.clone())
+                .size(px(48.0))
+                .rounded(px(12.0))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            div()
+                .size(px(48.0))
+                .rounded(px(12.0))
+                .bg(col(palette.surface))
+                .border_1()
+                .border_color(col(palette.outline()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_lg()
+                .text_color(col(palette.muted()))
+                .child(icon_label)
+                .into_any_element()
+        };
+        let icon_upload_origin = origin.clone();
+        let has_icon = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .is_some_and(|server| server.server_icon.is_some());
+        let mut icon_buttons = div().flex().flex_col().gap_1().child(
+            ui::focusable_button(
+                palette,
+                "server-icon-upload",
+                "Upload server icon",
+                ui::ButtonKind::Secondary,
+            )
+            .when(appearance_locked, |this| ui::disabled(this, palette))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.pick_appearance_file(
+                    icon_upload_origin.clone(),
+                    AppearanceKind::ServerIcon,
+                    cx,
+                );
+            })),
+        );
+        if has_icon {
+            let icon_remove_origin = origin.clone();
+            icon_buttons = icon_buttons.child(
+                ui::focusable_button(
+                    palette,
+                    "server-icon-remove",
+                    "Remove server icon",
+                    ui::ButtonKind::Secondary,
+                )
+                .when(appearance_locked, |this| ui::disabled(this, palette))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.send_appearance(
+                        icon_remove_origin.clone(),
+                        AppearanceAction::RemoveServerIcon,
+                        cx,
+                    );
+                })),
+            );
+        }
+        appearance = appearance.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(icon_preview)
+                .child(icon_buttons),
+        );
+        if let Some((error_origin, kind, error)) = &self.appearance_error
+            && error_origin == &origin
+            && *kind == AppearanceKind::ServerIcon
+        {
+            appearance = appearance.child(
+                div()
+                    .id("server-icon-error")
+                    .debug_selector(|| "server-icon-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        if let Some((notice_origin, kind, notice)) = &self.appearance_notice
+            && notice_origin == &origin
+            && *kind == AppearanceKind::ServerIcon
+        {
+            appearance = appearance.child(
+                div()
+                    .id("server-icon-notice")
+                    .debug_selector(|| "server-icon-notice".into())
+                    .text_sm()
+                    .text_color(col(palette.success()))
+                    .child(notice.clone()),
+            );
+        }
+        appearance = appearance
+            .child(label("Server theme"))
+            .child(field("Accent", self.theme_accent.clone()))
+            .child(field("Background", self.theme_background.clone()))
+            .child(field("Surface", self.theme_surface.clone()))
+            .child(field("Text", self.theme_text.clone()));
+        let apply_origin = origin.clone();
+        let clear_origin = origin.clone();
+        appearance = appearance.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(
+                    ui::focusable_button(
+                        palette,
+                        "theme-apply",
+                        "Apply theme",
+                        ui::ButtonKind::Secondary,
                     )
-                    .child(self.admin_emote_name.clone())
+                    .when(appearance_locked, |this| ui::disabled(this, palette))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        let accent = this.theme_accent.read(cx).value().trim().to_owned();
+                        let background = this.theme_background.read(cx).value().trim().to_owned();
+                        let surface = this.theme_surface.read(cx).value().trim().to_owned();
+                        let text = this.theme_text.read(cx).value().trim().to_owned();
+                        this.send_appearance(
+                            apply_origin.clone(),
+                            AppearanceAction::SetTheme(ServerTheme {
+                                accent,
+                                background,
+                                surface,
+                                text,
+                            }),
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    ui::focusable_button(
+                        palette,
+                        "theme-clear",
+                        "Clear theme",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .when(appearance_locked, |this| ui::disabled(this, palette))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.send_appearance(
+                            clear_origin.clone(),
+                            AppearanceAction::ClearTheme,
+                            cx,
+                        );
+                    })),
+                ),
+        );
+        if let Some((error_origin, kind, error)) = &self.appearance_error
+            && error_origin == &origin
+            && *kind == AppearanceKind::Theme
+        {
+            appearance = appearance.child(
+                div()
+                    .id("server-theme-error")
+                    .debug_selector(|| "server-theme-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        if let Some((notice_origin, kind, notice)) = &self.appearance_notice
+            && notice_origin == &origin
+            && *kind == AppearanceKind::Theme
+        {
+            appearance = appearance.child(
+                div()
+                    .id("server-theme-notice")
+                    .debug_selector(|| "server-theme-notice".into())
+                    .text_sm()
+                    .text_color(col(palette.success()))
+                    .child(notice.clone()),
+            );
+        }
+        panel = panel.child(appearance);
+
+        let limits_loaded = self.admin_attachment_limits_for.as_ref() == Some(&origin);
+        let limits_origin = origin.clone();
+        let mut limits = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Attachment limits"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Limits are in MiB and apply to new uploads. ZIP archives are accepted; 0 storage disables uploads."),
+            )
+            .child(field(
+                "Per-file upload limit (MiB)",
+                self.attachment_upload_limit.clone(),
+            ))
+            .child(field(
+                "Storage limit (MiB, 0 disables uploads)",
+                self.attachment_storage_limit.clone(),
+            ));
+        if let Some(error) = &self.admin_attachment_error {
+            limits = limits.child(
+                div()
+                    .id("attachment-limits-error")
+                    .debug_selector(|| "attachment-limits-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        if let Some(notice) = &self.admin_attachment_notice {
+            limits = limits.child(
+                div()
+                    .id("attachment-limits-notice")
+                    .debug_selector(|| "attachment-limits-notice".into())
+                    .text_sm()
+                    .text_color(col(palette.success()))
+                    .child(notice.clone()),
+            );
+        }
+        limits = limits.child(
+            ui::focusable_button(
+                palette,
+                "attachment-limits-save",
+                "Save limits",
+                ui::ButtonKind::Secondary,
+            )
+            .when(!limits_loaded, |this| ui::disabled(this, palette))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.submit_attachment_limits(limits_origin.clone(), cx);
+            })),
+        );
+        panel = panel.child(limits);
+
+        let mut channels_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Channels"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Channel management is currently available from the host CLI."),
+            );
+        if selected_channels.is_empty() {
+            channels_section = channels_section.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("No channels."),
+            );
+        }
+        for channel in &selected_channels {
+            let kind = match channel.kind {
+                ChannelKind::Text => "Text",
+                ChannelKind::Voice => "Voice",
+            };
+            channels_section = channels_section.child(
+                div()
+                    .id(format!("admin-channel-row-{}", channel.id))
+                    .debug_selector({
+                        let id = channel.id.clone();
+                        move || format!("admin-channel-row-{id}")
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().child(channel.name.clone()))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .w_full()
-                            .child(
-                                ui::button(
-                                    palette,
-                                    "emote-file-pick",
-                                    if self.admin_emote_file.is_some() {
-                                        "Change image"
-                                    } else {
-                                        "Choose image"
-                                    },
-                                    ui::ButtonKind::Secondary,
-                                )
-                                .when(emote_busy, |this| ui::disabled(this, palette))
-                                .on_click(cx.listener(
-                                    move |this, _ev, _w, cx| {
-                                        this.pick_admin_emote_file(pick_origin.clone(), cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .id("emote-file-selected")
-                                    .debug_selector(|| "emote-file-selected".into())
-                                    .min_w_0()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(col(palette.muted()))
-                                    .child(file_label),
-                            ),
+                            .text_xs()
+                            .text_color(col(palette.muted()))
+                            .child(format!(
+                                "{kind}{}",
+                                if channel.archived { " · Archived" } else { "" }
+                            )),
+                    ),
+            );
+        }
+        panel = panel.child(channels_section);
+
+        let emote_busy = self.admin_emote_busy.is_some() || self.admin_emote_picking;
+        let mut emotes_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Custom emotes"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Up to 64 active emotes. PNG, JPEG, or WebP at most 256 KiB and 256×256; names match [a-z][a-z0-9_]{1,31}."),
+            );
+        let mut emote_list = div()
+            .id("admin-emote-list")
+            .debug_selector(|| "admin-emote-list".into())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full();
+        if selected_emotes.is_empty() {
+            emote_list = emote_list.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("No active emotes yet."),
+            );
+        }
+        for emote in &selected_emotes {
+            let emote_id = emote.id.clone();
+            let emote_name = emote.name.clone();
+            let preview = if let Some(image) = self.thumbnails.get(&emote.url) {
+                img(image.clone())
+                    .size(px(24.0))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(24.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .into_any_element()
+            };
+            let mut row = div()
+                .id(format!("admin-emote-row-{emote_id}"))
+                .debug_selector({
+                    let emote_id = emote_id.clone();
+                    move || format!("admin-emote-row-{emote_id}")
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .py_1()
+                .w_full()
+                .child(preview)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(format!(":{emote_name}:")),
+                );
+            if self.admin_emote_delete_confirm.as_deref() == Some(emote_id.as_str()) {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(col(palette.muted()))
+                        .child("Delete this emote?"),
+                );
+                let confirm_origin = origin.clone();
+                let confirm_id = emote_id.clone();
+                row = row
+                    .child(
+                        ui::focusable_button(
+                            palette,
+                            format!("emote-delete-confirm-{emote_id}"),
+                            "Confirm delete",
+                            ui::ButtonKind::Danger,
+                        )
+                        .when(emote_busy, |this| ui::disabled(this, palette))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.submit_admin_emote_delete(
+                                confirm_origin.clone(),
+                                confirm_id.clone(),
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        ui::focusable_button(
+                            palette,
+                            format!("emote-delete-cancel-{emote_id}"),
+                            "Cancel",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.admin_emote_delete_confirm = None;
+                            cx.notify();
+                        })),
                     );
-                let upload_origin = origin.clone();
-                panel = panel.child(
-                    ui::button(
+            } else {
+                let delete_id = emote_id.clone();
+                row = row.child(
+                    ui::focusable_button(
                         palette,
-                        "emote-upload",
-                        "Upload emote",
-                        ui::ButtonKind::Primary,
+                        format!("emote-delete-{emote_id}"),
+                        "Delete",
+                        ui::ButtonKind::Secondary,
                     )
                     .when(emote_busy, |this| ui::disabled(this, palette))
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        this.submit_admin_emote(upload_origin.clone(), cx);
+                        this.admin_emote_delete_confirm = Some(delete_id.clone());
+                        cx.notify();
                     })),
                 );
-                if let Some(error) = &self.admin_emote_error {
-                    panel = panel.child(
+            }
+            emote_list = emote_list.child(row);
+        }
+        emotes_section = emotes_section.child(emote_list);
+        let file_label = self
+            .admin_emote_file
+            .as_ref()
+            .map(|(name, bytes)| format!("{name} · {}", media::format_size(bytes.len() as u64)))
+            .unwrap_or_else(|| "No image chosen".to_owned());
+        let pick_origin = origin.clone();
+        emotes_section = emotes_section
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Emote name"),
+            )
+            .child(self.admin_emote_name.clone())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(
+                        ui::focusable_button(
+                            palette,
+                            "emote-file-pick",
+                            if self.admin_emote_file.is_some() {
+                                "Change image"
+                            } else {
+                                "Choose image"
+                            },
+                            ui::ButtonKind::Secondary,
+                        )
+                        .when(emote_busy, |this| ui::disabled(this, palette))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.pick_admin_emote_file(pick_origin.clone(), cx);
+                        })),
+                    )
+                    .child(
                         div()
-                            .id("emote-admin-error")
-                            .debug_selector(|| "emote-admin-error".into())
-                            .text_sm()
-                            .text_color(col(palette.danger()))
-                            .child(error.clone()),
-                    );
-                }
-                if let Some(notice) = &self.admin_emote_notice {
-                    panel = panel.child(
+                            .id("emote-file-selected")
+                            .debug_selector(|| "emote-file-selected".into())
+                            .min_w_0()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(col(palette.muted()))
+                            .child(file_label),
+                    ),
+            );
+        let upload_origin = origin.clone();
+        emotes_section = emotes_section.child(
+            ui::focusable_button(
+                palette,
+                "emote-upload",
+                "Upload emote",
+                ui::ButtonKind::Primary,
+            )
+            .when(emote_busy, |this| ui::disabled(this, palette))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.submit_admin_emote(upload_origin.clone(), cx);
+            })),
+        );
+        if let Some(error) = &self.admin_emote_error {
+            emotes_section = emotes_section.child(
+                div()
+                    .id("emote-admin-error")
+                    .debug_selector(|| "emote-admin-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        if let Some(notice) = &self.admin_emote_notice {
+            emotes_section = emotes_section.child(
+                div()
+                    .id("emote-admin-notice")
+                    .debug_selector(|| "emote-admin-notice".into())
+                    .text_sm()
+                    .text_color(col(palette.success()))
+                    .child(notice.clone()),
+            );
+        }
+        panel = panel.child(emotes_section);
+
+        let own_id = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .map(|server| server.self_id.clone())
+            .unwrap_or_default();
+        let members: Vec<(String, String, Option<String>, bool)> = self
+            .admin_members
+            .iter()
+            .map(|member| {
+                (
+                    member.id.clone(),
+                    member.display_name.clone(),
+                    member.username.clone(),
+                    member.is_admin,
+                )
+            })
+            .collect();
+        let mut members_section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Members"));
+        if let Some(error) = &self.admin_error {
+            members_section = members_section.child(
+                div()
+                    .id("admin-error")
+                    .debug_selector(|| "admin-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        if let Some(token) = &self.admin_token {
+            members_section = members_section
+                .child(
+                    div()
+                        .text_sm()
+                        .child("Reset token — share it privately (valid 1 hour):"),
+                )
+                .child(div().font_family("Menlo").child(token.clone()))
+                .child(
+                    ui::focusable_button(
+                        palette,
+                        "admin-token-done",
+                        "Done",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.admin_token = None;
+                        cx.notify();
+                    })),
+                );
+        }
+        for (id, display_name, username, member_admin) in members {
+            let own = id == own_id;
+            let enabled = !own && username.is_some();
+            let mut row =
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
                         div()
-                            .id("emote-admin-notice")
-                            .debug_selector(|| "emote-admin-notice".into())
-                            .text_sm()
-                            .text_color(col(palette.success()))
-                            .child(notice.clone()),
-                    );
-                }
-                if let Some(token) = &self.admin_token {
-                    panel = panel
-                        .child(
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(display_name),
+                    )
+                    .child(div().text_sm().text_color(col(palette.muted())).child(
+                        match &username {
+                            Some(username) => format!("@{username}"),
+                            None => "no username".to_owned(),
+                        },
+                    ))
+                    .when(member_admin, |this| {
+                        this.child(
                             div()
                                 .text_sm()
-                                .child("Reset token — share it privately (valid 1 hour):"),
+                                .text_color(col(palette.muted()))
+                                .child("(administrator)"),
                         )
-                        .child(div().font_family("Menlo").child(token.clone()))
-                        .child(
-                            div()
-                                .id("admin-token-done")
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .rounded_md()
-                                .px_3()
-                                .py_1()
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                    this.admin_token = None;
-                                    cx.notify();
-                                }))
-                                .child("Done"),
-                        );
-                }
-                let own_id = member_id.clone();
-                let members: Vec<(String, String, Option<String>, bool)> = self
-                    .admin_members
-                    .iter()
-                    .map(|member| {
-                        (
-                            member.id.clone(),
-                            member.display_name.clone(),
-                            member.username.clone(),
-                            member.is_admin,
-                        )
-                    })
-                    .collect();
-                for (id, display_name, username, member_admin) in members {
-                    let own = id == own_id;
-                    let enabled = !own && username.is_some();
-                    let mut row = div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child(display_name),
-                        )
-                        .child(div().text_sm().text_color(col(palette.muted())).child(
-                            match &username {
-                                Some(username) => format!("@{username}"),
-                                None => "no username".to_owned(),
-                            },
-                        ))
-                        .when(member_admin, |this| {
-                            this.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(col(palette.muted()))
-                                    .child("(administrator)"),
-                            )
-                        });
-                    let reset_origin = origin.clone();
-                    let reset_id = id.clone();
-                    row = row.child(
+                    });
+            let reset_origin = origin.clone();
+            let reset_id = id.clone();
+            row = row.child(
+                ui::focusable_button(
+                    palette,
+                    format!("admin-reset-{reset_id}"),
+                    "Reset password",
+                    ui::ButtonKind::Secondary,
+                )
+                .when(!enabled, |this| ui::disabled(this, palette))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    if enabled && this.admin_origin.as_ref() == Some(&reset_origin) {
+                        let _ = this.commands.send(Command::Admin(
+                            reset_origin.clone(),
+                            AdminAction::ResetToken(reset_id.clone()),
+                        ));
+                        cx.notify();
+                    }
+                })),
+            );
+            let toggle_origin = origin.clone();
+            let toggle_id = id.clone();
+            row = row.child(
+                ui::focusable_button(
+                    palette,
+                    format!("admin-toggle-{toggle_id}"),
+                    if member_admin {
+                        "Revoke admin"
+                    } else {
+                        "Make admin"
+                    },
+                    ui::ButtonKind::Secondary,
+                )
+                .when(!enabled, |this| ui::disabled(this, palette))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    if enabled && this.admin_origin.as_ref() == Some(&toggle_origin) {
+                        let _ = this.commands.send(Command::Admin(
+                            toggle_origin.clone(),
+                            AdminAction::SetAdmin(toggle_id.clone(), !member_admin),
+                        ));
+                        cx.notify();
+                    }
+                })),
+            );
+            let removable = !own;
+            if self.admin_remove_confirm.as_deref() == Some(id.as_str()) {
+                let confirm_origin = origin.clone();
+                let confirm_id = id.clone();
+                row = row
+                    .child(
                         div()
-                            .id(format!("admin-reset-{reset_id}"))
-                            .when(!enabled, |this| this.opacity(0.4))
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .rounded_md()
-                            .px_2()
-                            .py_1()
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                if enabled && this.admin_origin.as_ref() == Some(&reset_origin) {
-                                    let _ = this.commands.send(Command::Admin(
-                                        reset_origin.clone(),
-                                        AdminAction::ResetToken(reset_id.clone()),
-                                    ));
-                                    cx.notify();
-                                }
-                            }))
-                            .child("Reset password"),
-                    );
-                    let toggle_origin = origin.clone();
-                    let toggle_id = id.clone();
-                    row = row.child(
-                        div()
-                            .id(format!("admin-toggle-{toggle_id}"))
-                            .when(!enabled, |this| this.opacity(0.4))
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .rounded_md()
-                            .px_2()
-                            .py_1()
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                if enabled && this.admin_origin.as_ref() == Some(&toggle_origin) {
-                                    let _ = this.commands.send(Command::Admin(
-                                        toggle_origin.clone(),
-                                        AdminAction::SetAdmin(toggle_id.clone(), !member_admin),
-                                    ));
-                                    cx.notify();
-                                }
-                            }))
-                            .child(if member_admin {
-                                "Revoke admin"
-                            } else {
-                                "Make admin"
-                            }),
-                    );
-                    let remove_origin = origin.clone();
-                    let remove_id = id.clone();
-                    let removable = !own;
-                    row = row.child(
-                        div()
-                            .id(format!("admin-remove-{remove_id}"))
-                            .when(!removable, |this| this.opacity(0.4))
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .rounded_md()
-                            .px_2()
-                            .py_1()
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                if removable && this.admin_origin.as_ref() == Some(&remove_origin) {
-                                    let _ = this.commands.send(Command::Admin(
-                                        remove_origin.clone(),
-                                        AdminAction::Remove(remove_id.clone()),
-                                    ));
-                                    cx.notify();
-                                }
-                            }))
-                            .child("Remove"),
-                    );
-                    panel = panel.child(row);
-                }
-                if self.admin_members.is_empty() && self.admin_error.is_none() {
-                    panel = panel.child(
-                        div()
-                            .text_sm()
+                            .text_xs()
                             .text_color(col(palette.muted()))
-                            .child("No members loaded."),
-                    );
-                }
-                panel = panel.child(
-                    div()
-                        .id("admin-refresh")
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(col(palette.outline()))
-                        .rounded_md()
-                        .px_3()
-                        .py_1()
+                            .child("Remove this member?"),
+                    )
+                    .child(
+                        ui::focusable_button(
+                            palette,
+                            format!("admin-remove-confirm-{id}"),
+                            "Confirm remove",
+                            ui::ButtonKind::Danger,
+                        )
+                        .when(!removable, |this| ui::disabled(this, palette))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if removable && this.admin_origin.as_ref() == Some(&confirm_origin) {
+                                let _ = this.commands.send(Command::Admin(
+                                    confirm_origin.clone(),
+                                    AdminAction::Remove(confirm_id.clone()),
+                                ));
+                                this.admin_remove_confirm = None;
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        ui::focusable_button(
+                            palette,
+                            format!("admin-remove-cancel-{id}"),
+                            "Cancel",
+                            ui::ButtonKind::Secondary,
+                        )
                         .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.admin_origin = None;
+                            this.admin_remove_confirm = None;
                             cx.notify();
-                        }))
-                        .child("Refresh members"),
+                        })),
+                    );
+            } else {
+                let remove_origin = origin.clone();
+                let remove_id = id.clone();
+                row = row.child(
+                    ui::focusable_button(
+                        palette,
+                        format!("admin-remove-{remove_id}"),
+                        "Remove",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .when(!removable, |this| ui::disabled(this, palette))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if removable && this.admin_origin.as_ref() == Some(&remove_origin) {
+                            this.admin_remove_confirm = Some(remove_id.clone());
+                            cx.notify();
+                        }
+                    })),
                 );
             }
+            members_section = members_section.child(row);
         }
+        if self.admin_members.is_empty() && self.admin_error.is_none() {
+            members_section = members_section.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("No members loaded."),
+            );
+        }
+        members_section = members_section.child(
+            ui::focusable_button(
+                palette,
+                "admin-refresh",
+                "Refresh members",
+                ui::ButtonKind::Secondary,
+            )
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                this.admin_origin = None;
+                cx.notify();
+            })),
+        );
+        panel = panel.child(members_section);
         panel.into_any_element()
     }
 
@@ -8012,7 +9150,7 @@ impl ShellState {
                         state.send_appearance(origin.clone(), action, cx);
                     }
                     Err(message) => {
-                        state.appearance_error = Some((origin.clone(), message));
+                        state.appearance_error = Some((origin.clone(), kind, message));
                         state.appearance_notice = None;
                         cx.notify();
                     }
@@ -8031,13 +9169,21 @@ impl ShellState {
         if self.appearance_busy.is_some() {
             return;
         }
-        let success_text = match &action {
-            AppearanceAction::UploadAvatar(_) => "Profile thumbnail updated.",
-            AppearanceAction::RemoveAvatar => "Profile thumbnail removed.",
-            AppearanceAction::UploadServerIcon(_) => "Server icon updated.",
-            AppearanceAction::RemoveServerIcon => "Server icon removed.",
-            AppearanceAction::SetTheme(_) => "Server theme applied.",
-            AppearanceAction::ClearTheme => "Server theme cleared.",
+        let (kind, success_text) = match &action {
+            AppearanceAction::UploadAvatar(_) => {
+                (AppearanceKind::Avatar, "Profile thumbnail updated.")
+            }
+            AppearanceAction::RemoveAvatar => {
+                (AppearanceKind::Avatar, "Profile thumbnail removed.")
+            }
+            AppearanceAction::UploadServerIcon(_) => {
+                (AppearanceKind::ServerIcon, "Server icon updated.")
+            }
+            AppearanceAction::RemoveServerIcon => {
+                (AppearanceKind::ServerIcon, "Server icon removed.")
+            }
+            AppearanceAction::SetTheme(_) => (AppearanceKind::Theme, "Server theme applied."),
+            AppearanceAction::ClearTheme => (AppearanceKind::Theme, "Server theme cleared."),
         };
         self.appearance_busy = Some(origin.clone());
         self.appearance_error = None;
@@ -8050,7 +9196,8 @@ impl ShellState {
         {
             self.appearance_busy = None;
             self.appearance_success = None;
-            self.appearance_error = Some((origin, "The background worker stopped.".to_owned()));
+            self.appearance_error =
+                Some((origin, kind, "The background worker stopped.".to_owned()));
         }
         cx.notify();
     }
@@ -8582,7 +9729,7 @@ impl ShellState {
             }
             Reply::Appearance {
                 origin,
-                action: _action,
+                action,
                 result,
             } => {
                 if self.appearance_busy.as_ref() == Some(&origin) {
@@ -8595,7 +9742,7 @@ impl ShellState {
                             .appearance_success
                             .take()
                             .unwrap_or_else(|| "Saved.".to_owned());
-                        self.appearance_notice = Some((origin.clone(), text));
+                        self.appearance_notice = Some((origin.clone(), action, text));
                         let mut theme_changed = false;
                         match outcome {
                             AppearanceResult::Done => {}
@@ -8626,7 +9773,7 @@ impl ShellState {
                     }
                     Err(error) => {
                         self.appearance_success = None;
-                        self.appearance_error = Some((origin, error.message().to_owned()));
+                        self.appearance_error = Some((origin, action, error.message().to_owned()));
                     }
                 }
             }
@@ -8663,6 +9810,77 @@ impl ShellState {
                 }
                 self.prune_thumbnails();
                 self.prune_media_state();
+            }
+            Reply::SignedOut { origin, cleared } => {
+                if cleared {
+                    self.voice.membership_ended(&origin);
+                    if let Some(server) = self
+                        .servers
+                        .iter_mut()
+                        .find(|server| server.origin == origin)
+                    {
+                        server.signed_out = true;
+                        server.removed = None;
+                        server.unavailable = None;
+                        server.membership = None;
+                        server.members.clear();
+                        server.name = None;
+                        server.theme = None;
+                        server.server_icon = None;
+                        server.emotes.clear();
+                        server.channels.clear();
+                        server.self_id.clear();
+                        server.generation = 0;
+                        server.upload_max_bytes = 0;
+                        server.chat = ChatData::default();
+                    }
+                    if self.admin_origin.as_ref() == Some(&origin) {
+                        self.admin_origin = None;
+                        self.admin_members.clear();
+                        self.admin_token = None;
+                    }
+                    if self.display_name_origin.as_ref() == Some(&origin) {
+                        self.display_name_origin = None;
+                        self.display_name_error = None;
+                    }
+                    if self.upgrade_origin.as_ref() == Some(&origin) {
+                        self.reset_upgrade_form(None, cx);
+                    }
+                    if self.appearance_busy.as_ref() == Some(&origin) {
+                        self.appearance_busy = None;
+                        self.appearance_success = None;
+                    }
+                    if self.appearance_picking.as_ref() == Some(&origin) {
+                        self.appearance_picking = None;
+                    }
+                    if self
+                        .appearance_error
+                        .as_ref()
+                        .is_some_and(|(notice_origin, _, _)| notice_origin == &origin)
+                    {
+                        self.appearance_error = None;
+                    }
+                    if self
+                        .appearance_notice
+                        .as_ref()
+                        .is_some_and(|(notice_origin, _, _)| notice_origin == &origin)
+                    {
+                        self.appearance_notice = None;
+                    }
+                    self.sign_out_confirm = None;
+                    self.sign_out_pending = None;
+                    self.sign_out_error = None;
+                    self.prune_thumbnails();
+                    self.prune_media_state();
+                } else {
+                    self.sign_out_confirm = None;
+                    self.sign_out_pending = None;
+                    self.sign_out_error = Some((
+                        origin,
+                        "Could not sign out of this server. Check the profile directory and permissions, then try again."
+                            .to_owned(),
+                    ));
+                }
             }
         }
         self.prune_message_actions();
@@ -11090,6 +12308,12 @@ fn composer_extras(
 
 impl Render for ShellState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_settings {
+            self.focus_settings = false;
+            if self.show_settings {
+                window.focus(&self.settings_focus, cx);
+            }
+        }
         if self.image_modal_focused {
             self.image_modal_focused = false;
             window.focus(&self.image_modal_focus, cx);
@@ -12747,411 +13971,6 @@ impl Render for ShellState {
         let normal = !self.worker_stopped && self.profile_error.is_none();
         let pane = if normal && self.show_join {
             self.render_join_pane(cx)
-        } else if normal && self.show_settings {
-            let in_call = self.voice.target().is_some();
-            let mut content = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .w_full()
-                .max_w(px(560.0))
-                .p_6();
-            content = content.child(div().text_xl().child("Settings"));
-            let tab = |label: &'static str, active: bool, cx: &mut Context<ShellState>| {
-                div()
-                    .id(format!("settings-tab-{label}"))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(col(palette.outline()))
-                    .rounded_md()
-                    .px_3()
-                    .py_1()
-                    .when(active, |this| this.bg(col(palette.selection_fill())))
-                    .text_color(col(palette.text))
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        let audio = label == "Audio";
-                        if this.settings_audio_tab != audio {
-                            this.settings_audio_tab = audio;
-                            this.stop_device_tests();
-                        }
-                        cx.notify();
-                    }))
-                    .child(label)
-            };
-            content = content.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(tab("Audio", self.settings_audio_tab, cx))
-                    .child(tab("Account", !self.settings_audio_tab, cx)),
-            );
-            if self.settings_audio_tab {
-                content = content
-                    .child(div().text_lg().child("Audio settings"))
-                    .child(div().text_sm().text_color(col(palette.muted())).child(
-                    "Device selections apply on the next call. Settings are saved on this device.",
-                ));
-                if self.audio_load_failed {
-                    content = content.child(
-                        div()
-                            .text_sm()
-                            .text_color(col((219, 105, 105)))
-                            .child("Saved audio settings could not be read; defaults are in use."),
-                    );
-                }
-                if self.audio_save_failed {
-                    content = content.child(
-                        div()
-                            .text_sm()
-                            .text_color(col((219, 105, 105)))
-                            .child("Could not save audio settings on this device."),
-                    );
-                }
-                let lists = self.device_lists.clone().unwrap_or(DeviceLists {
-                    inputs: Vec::new(),
-                    outputs: Vec::new(),
-                    default_input: None,
-                    default_output: None,
-                });
-                content = content
-                    .child(div().child("Microphone"))
-                    .children(device_rows(
-                        true,
-                        &self.audio_settings.input,
-                        &lists.inputs,
-                        palette,
-                        cx,
-                    ))
-                    .child(div().child("Playback device"))
-                    .children(device_rows(
-                        false,
-                        &self.audio_settings.output,
-                        &lists.outputs,
-                        palette,
-                        cx,
-                    ));
-                let noise_on = self.audio_settings.noise_suppression;
-                content = content.child(
-                    div()
-                        .id("noise-toggle")
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .size(px(18.0))
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .rounded_md()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(col(palette.accent))
-                                .when(noise_on, |this| this.child("✓")),
-                        )
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.audio_settings.noise_suppression =
-                                !this.audio_settings.noise_suppression;
-                            this.apply_audio_settings(cx);
-                        }))
-                        .child(div().child("Noise suppression")),
-                ).child(
-                    div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child("Reduce steady background noise in outgoing microphone audio. Applies immediately."),
-                );
-                content = content.child(div().h(px(1.0)).w_full().bg(col(palette.outline())));
-                content = content.child(div().child("Device tests"));
-                if in_call {
-                    content = content.child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child("Available outside a call."),
-                    );
-                }
-                let mic_on = self.mic_test.is_some();
-                content = content.child(
-                    div()
-                        .id("mic-test-toggle")
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(col(palette.outline()))
-                        .rounded_md()
-                        .px_3()
-                        .py_1()
-                        .when(in_call, |this| this.opacity(0.5))
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.toggle_mic_test(cx);
-                        }))
-                        .child(if mic_on {
-                            "Stop microphone test"
-                        } else {
-                            "Test microphone"
-                        }),
-                );
-                if self.mic_level_rx.is_some() {
-                    let level = self.mic_level.clamp(0.0, 1.0);
-                    content = content.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .relative()
-                                    .w(px(240.0))
-                                    .h(px(18.0))
-                                    .border_1()
-                                    .border_color(col(palette.outline()))
-                                    .rounded_md()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .h_full()
-                                            .w(px(240.0 * level))
-                                            .bg(col(palette.accent)),
-                                    ),
-                            )
-                            .child(div().text_sm().child(format!("{:.0}%", level * 100.0))),
-                    );
-                }
-                if let Some(error) = &self.mic_error {
-                    content = content.child(
-                        div()
-                            .text_sm()
-                            .text_color(col((219, 105, 105)))
-                            .child(error.clone()),
-                    );
-                }
-                if !in_call {
-                    if let Some(test_state) = self.mic_test.as_ref().map(|t| t.sample_state()) {
-                        let recording = test_state == SampleState::Recording;
-                        let playing = self.test_playback.is_some();
-                        content = content.child(
-                            div()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child("Compare the same 3-second sample. It stays on this device and is discarded when the test closes."),
-                        );
-                        content = content.child(
-                            div()
-                                .id("record-sample-btn")
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .rounded_md()
-                                .px_3()
-                                .py_1()
-                                .when(playing || recording, |this| this.opacity(0.5))
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                    if this.test_playback.is_none()
-                                        && this.mic_test.as_ref().is_some_and(|t| {
-                                            t.sample_state() != SampleState::Recording
-                                        })
-                                    {
-                                        if let Some(test) = &this.mic_test {
-                                            test.record();
-                                        }
-                                        cx.notify();
-                                    }
-                                }))
-                                .child("Record sample"),
-                        );
-                        if recording {
-                            content = content.child(div().child("Recording…"));
-                        } else if test_state == SampleState::Ready {
-                            content = content.child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id("play-raw-btn")
-                                            .cursor_pointer()
-                                            .border_1()
-                                            .border_color(col(palette.outline()))
-                                            .rounded_md()
-                                            .px_3()
-                                            .py_1()
-                                            .when(playing, |this| this.opacity(0.5))
-                                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                if this.test_playback.is_some() {
-                                                    return;
-                                                }
-                                                this.playback_error = None;
-                                                let result = this.mic_test.as_ref().map(|test| {
-                                                    test.play_sample(
-                                                        &this.audio_settings.output,
-                                                        false,
-                                                    )
-                                                });
-                                                match result {
-                                                    Some(Ok(handle)) => {
-                                                        this.test_playback = Some(handle)
-                                                    }
-                                                    Some(Err(error)) => {
-                                                        this.playback_error = Some(error)
-                                                    }
-                                                    None => {}
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child("Play without suppression"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("play-suppressed-btn")
-                                            .cursor_pointer()
-                                            .border_1()
-                                            .border_color(col(palette.outline()))
-                                            .rounded_md()
-                                            .px_3()
-                                            .py_1()
-                                            .when(playing, |this| this.opacity(0.5))
-                                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                if this.test_playback.is_some() {
-                                                    return;
-                                                }
-                                                this.playback_error = None;
-                                                let result = this.mic_test.as_ref().map(|test| {
-                                                    test.play_sample(
-                                                        &this.audio_settings.output,
-                                                        true,
-                                                    )
-                                                });
-                                                match result {
-                                                    Some(Ok(handle)) => {
-                                                        this.test_playback = Some(handle)
-                                                    }
-                                                    Some(Err(error)) => {
-                                                        this.playback_error = Some(error)
-                                                    }
-                                                    None => {}
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child("Play with suppression"),
-                                    ),
-                            );
-                        }
-                    }
-                    let playing = self.test_playback.is_some();
-                    let recording = self
-                        .mic_test
-                        .as_ref()
-                        .is_some_and(|t| t.sample_state() == SampleState::Recording);
-                    content = content.child(
-                        div()
-                            .id("test-speakers-btn")
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .rounded_md()
-                            .px_3()
-                            .py_1()
-                            .when(playing || recording, |this| this.opacity(0.5))
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                let recording = this
-                                    .mic_test
-                                    .as_ref()
-                                    .is_some_and(|t| t.sample_state() == SampleState::Recording);
-                                if this.test_playback.is_none() && !recording {
-                                    this.playback_error = None;
-                                    match audio::play_tone(&this.audio_settings.output) {
-                                        Ok(handle) => this.test_playback = Some(handle),
-                                        Err(error) => this.playback_error = Some(error),
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                            .child("Test speakers"),
-                    );
-                    if playing {
-                        content = content.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(div().child("Playing local audio…"))
-                                .child(
-                                    div()
-                                        .id("stop-playback-btn")
-                                        .cursor_pointer()
-                                        .border_1()
-                                        .border_color(col(palette.outline()))
-                                        .rounded_md()
-                                        .px_3()
-                                        .py_1()
-                                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                                            this.test_playback = None;
-                                            cx.notify();
-                                        }))
-                                        .child("Stop playback"),
-                                ),
-                        );
-                    }
-                    if let Some(error) = &self.playback_error {
-                        content = content.child(
-                            div()
-                                .text_sm()
-                                .text_color(col((219, 105, 105)))
-                                .child(error.clone()),
-                        );
-                    }
-                }
-                if in_call {
-                    content = content
-                        .child(div().h(px(1.0)).w_full().bg(col(palette.outline())))
-                        .child(div().child("In use now"));
-                    if let Some((input, output)) = &self.call_devices {
-                        content = content
-                            .child(format!("Microphone: {input}"))
-                            .child(format!("Playback: {output}"));
-                    }
-                }
-            } else {
-                content = content.child(self.account_panel(palette, cx));
-                content = content.child(self.update_panel(palette, cx));
-            }
-            content = content.child(
-                div()
-                    .id("settings-close")
-                    .cursor_pointer()
-                    .w(px(120.0))
-                    .border_1()
-                    .border_color(col(palette.outline()))
-                    .rounded_md()
-                    .px_3()
-                    .py_1()
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.toggle_settings(cx);
-                    }))
-                    .child("Close"),
-            );
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .bg(col(palette.surface))
-                .text_color(col(palette.text))
-                .child(
-                    div()
-                        .id("settings-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(div().flex().flex_col().items_center().child(content)),
-                )
         } else {
             pane
         };
@@ -13393,6 +14212,10 @@ impl Render for ShellState {
                 rail_children.push(
                     div()
                         .id("settings-open-rail")
+                        .debug_selector(|| "settings-open-rail".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Settings")
+                        .focusable()
                         .size(px(44.0))
                         .rounded(px(12.0))
                         .bg(col(if self.show_settings {
@@ -13422,8 +14245,12 @@ impl Render for ShellState {
                             default.secondary_text()
                         }))
                         .text_lg()
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.toggle_settings(cx);
+                        .focus(|this| {
+                            this.border_color(col(default.accent))
+                                .bg(col(default.hover()))
+                        })
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.toggle_settings(window, cx);
                         }))
                         .child("\u{2699}")
                         .into_any_element(),
@@ -14069,13 +14896,14 @@ impl Render for ShellState {
                             "Settings",
                             ui::ButtonKind::Secondary,
                         )
+                        .focusable()
                         .when(self.show_settings, |this| {
                             this.bg(col(default.selection_fill()))
                                 .border_color(col(default.accent))
                                 .text_color(col(default.text))
                         })
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.toggle_settings(cx);
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.toggle_settings(window, cx);
                         })),
                     );
                 let chip_rows: Vec<(String, String)> =
@@ -14558,10 +15386,18 @@ impl Render for ShellState {
             self.image_modal = None;
             self.focus_composer = true;
         }
+        if let Some(dialog) = self.render_settings_dialog(palette, !wide, cx) {
+            overlays.push(dialog);
+        }
 
         div()
             .track_focus(&self.image_modal_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.show_settings {
+                    this.close_settings(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && this.emote_picker_open {
                     this.emote_picker_open = false;
                     this.emote_search.update(cx, |input, cx| input.clear(cx));
@@ -14592,7 +15428,9 @@ impl Render for ShellState {
                     return;
                 }
                 if event.keystroke.key == "tab" {
-                    if event.keystroke.modifiers.shift {
+                    if this.show_settings {
+                        this.trap_settings_tab(event.keystroke.modifiers.shift, window, cx);
+                    } else if event.keystroke.modifiers.shift {
                         window.focus_prev(cx);
                     } else {
                         window.focus_next(cx);
@@ -15191,11 +16029,14 @@ mod appearance_tests {
             );
             assert!(state.appearance_busy.is_none());
             assert_eq!(
-                state
-                    .appearance_notice
-                    .as_ref()
-                    .map(|(o, notice)| (o == &origin, notice.as_str())),
-                Some((true, "Server theme applied."))
+                state.appearance_notice.as_ref().map(|(o, kind, notice)| {
+                    (
+                        o == &origin,
+                        *kind == AppearanceKind::Theme,
+                        notice.as_str(),
+                    )
+                }),
+                Some((true, true, "Server theme applied."))
             );
             state.send_appearance(origin.clone(), AppearanceAction::UploadAvatar(vec![1]), cx);
             state.apply(
@@ -15210,11 +16051,14 @@ mod appearance_tests {
             );
             assert!(state.appearance_busy.is_none());
             assert_eq!(
-                state
-                    .appearance_error
-                    .as_ref()
-                    .map(|(o, error)| (o == &origin, error.as_str())),
-                Some((true, "That image is too large (1024x1024 limit)."))
+                state.appearance_error.as_ref().map(|(o, kind, error)| {
+                    (
+                        o == &origin,
+                        *kind == AppearanceKind::Avatar,
+                        error.as_str(),
+                    )
+                }),
+                Some((true, true, "That image is too large (1024x1024 limit)."))
             );
         });
     }
@@ -15434,7 +16278,7 @@ mod appearance_tests {
                 cx,
             );
             state.show_settings = true;
-            state.settings_audio_tab = false;
+            state.settings_section = SettingsSection::Account;
             state.update_config = Some(update::UpdateConfig {
                 url: "https://example.com/update.json".to_owned(),
                 public_key: vec![0; 32],

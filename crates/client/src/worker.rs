@@ -94,6 +94,7 @@ pub enum Command {
     ChangeDisplayName(Origin, String),
     SetMemberGain(Origin, String, f32),
     FetchHome(Origin),
+    SignOut(Origin),
     Appearance(Origin, AppearanceAction),
     SetRememberMe(bool),
     SetAudioDevices(AudioSettings),
@@ -203,6 +204,10 @@ pub enum Reply {
         update: voice::Update,
     },
     MembershipLost {
+        origin: Origin,
+        cleared: bool,
+    },
+    SignedOut {
         origin: Origin,
         cleared: bool,
     },
@@ -714,6 +719,7 @@ impl State {
                 self.set_member_gain(origin, member_id, gain)
             }
             Command::FetchHome(origin) => self.fetch_home(origin),
+            Command::SignOut(origin) => self.sign_out(origin),
             Command::Appearance(origin, action) => self.appearance(origin, action),
             Command::SetRememberMe(remember) => self.set_remember_me(remember),
             Command::SetAudioDevices(settings) => {
@@ -961,6 +967,56 @@ impl State {
             task.abort.abort();
         }
         self.start_home(origin, Duration::ZERO);
+    }
+
+    fn sign_out(&mut self, origin: Origin) {
+        let Some(index) = self
+            .memberships
+            .iter()
+            .position(|saved| saved.origin == origin)
+        else {
+            self.reply(Reply::SignedOut {
+                origin,
+                cleared: true,
+            });
+            return;
+        };
+        let previous_token = self.memberships[index].token.take();
+        let previous_stored = self.stored_credentials.clone();
+        let previous_plaintext = self.plaintext_credentials.clone();
+        let previous_minted = self.minted_credentials.contains(&origin);
+        self.stored_credentials.remove(&origin);
+        self.minted_credentials.remove(&origin);
+        if self.persist().is_err() {
+            self.memberships[index].token = previous_token;
+            self.stored_credentials = previous_stored;
+            self.plaintext_credentials = previous_plaintext;
+            if previous_minted {
+                self.minted_credentials.insert(origin.clone());
+            }
+            self.reply(Reply::CredentialStorage {
+                remember_me: self.remember_me,
+                plaintext: self.plaintext_credentials.clone(),
+            });
+            self.reply(Reply::SignedOut {
+                origin,
+                cleared: false,
+            });
+            return;
+        }
+        if let Some(task) = self.homes.remove(&origin) {
+            task.abort.abort();
+        }
+        self.text.remove(&origin);
+        if let Some(voice) = self.voice.as_mut().filter(|voice| voice.origin == origin) {
+            voice.session.stop();
+        }
+        let account = crate::creds::account(self.profile.directory(), &origin);
+        self.store.delete(&account);
+        self.reply(Reply::SignedOut {
+            origin,
+            cleared: true,
+        });
     }
 
     fn appearance(&mut self, origin: Origin, action: AppearanceAction) {
@@ -1983,6 +2039,201 @@ mod tests {
         let end = corrupt.len().saturating_sub(16);
         corrupt[end..end + 8].fill(0xff);
         assert!(!validate_thumbnail(&corrupt));
+    }
+
+    struct TestStore {
+        values: Arc<Mutex<HashMap<String, String>>>,
+        deleted: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl CredentialStore for TestStore {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn get(&self, account: &str) -> Option<String> {
+            self.values.lock().unwrap().get(account).cloned()
+        }
+
+        fn set(&self, account: &str, token: &str) -> bool {
+            self.values
+                .lock()
+                .unwrap()
+                .insert(account.to_owned(), token.to_owned());
+            true
+        }
+
+        fn delete(&self, account: &str) {
+            self.values.lock().unwrap().remove(account);
+            self.deleted.lock().unwrap().push(account.to_owned());
+        }
+    }
+
+    #[test]
+    fn sign_out_clears_stored_credential_and_persists_signed_out_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(dir.path().to_path_buf());
+        if profile.load().is_err() {
+            panic!("profile should load");
+        }
+        let origin = Origin::parse("https://signout.example").unwrap();
+        profile
+            .save(
+                &[SavedMembership {
+                    origin: origin.clone(),
+                    token: None,
+                    joined: true,
+                }],
+                true,
+            )
+            .unwrap();
+        let account = crate::creds::account(dir.path(), &origin);
+        let values = Arc::new(Mutex::new(HashMap::from([(
+            account.clone(),
+            "stored-token".to_owned(),
+        )])));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let (text_events, _text_updates) = tokio::sync::mpsc::unbounded_channel();
+        let (responses, replies) = mpsc::channel();
+        let mut state = State {
+            profile,
+            store: Box::new(TestStore {
+                values: Arc::clone(&values),
+                deleted: Arc::clone(&deleted),
+            }),
+            remember_me: true,
+            plaintext_credentials: Vec::new(),
+            stored_credentials: HashSet::from([origin.clone()]),
+            minted_credentials: HashSet::new(),
+            noise_suppression: Arc::new(AtomicBool::new(false)),
+            audio: AudioSettings::default(),
+            member_gains: Arc::new(Mutex::new(HashMap::new())),
+            api: None,
+            memberships: vec![SavedMembership {
+                origin: origin.clone(),
+                token: Some("stored-token".to_owned()),
+                joined: true,
+            }],
+            network: JoinSet::new(),
+            homes: HashMap::new(),
+            join: None,
+            text: HashMap::new(),
+            text_events,
+            text_generation: 0,
+            voice: None,
+            responses,
+        };
+        state.handle(Command::SignOut(origin.clone()));
+        match replies.try_recv().unwrap() {
+            Reply::CredentialStorage {
+                remember_me,
+                plaintext,
+            } => {
+                assert!(remember_me);
+                assert!(plaintext.is_empty());
+            }
+            _ => panic!("expected credential storage reply"),
+        }
+        match replies.try_recv().unwrap() {
+            Reply::SignedOut {
+                origin: replied,
+                cleared,
+            } => {
+                assert!(replied == origin);
+                assert!(cleared);
+            }
+            _ => panic!("expected signed out reply"),
+        }
+        assert!(!values.lock().unwrap().contains_key(&account));
+        assert_eq!(deleted.lock().unwrap().as_slice(), [account]);
+        let loaded = match state.profile.load() {
+            Ok(loaded) => loaded,
+            Err(_) => panic!("profile should load after sign out"),
+        };
+        assert!(loaded.remember_me);
+        assert_eq!(loaded.memberships.len(), 1);
+        assert!(loaded.memberships[0].joined);
+        assert!(loaded.memberships[0].token.is_none());
+        assert!(state.stored_credentials.is_empty());
+    }
+
+    #[test]
+    fn failed_sign_out_rolls_back_token_and_reports_credential_storage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(dir.path().to_path_buf());
+        if profile.load().is_err() {
+            panic!("profile should load");
+        }
+        let origin = Origin::parse("https://signout-fail.example").unwrap();
+        profile
+            .save(
+                &[SavedMembership {
+                    origin: origin.clone(),
+                    token: Some("plain-token".to_owned()),
+                    joined: true,
+                }],
+                true,
+            )
+            .unwrap();
+        let values = Arc::new(Mutex::new(HashMap::new()));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let (text_events, _text_updates) = tokio::sync::mpsc::unbounded_channel();
+        let (responses, replies) = mpsc::channel();
+        let mut state = State {
+            profile,
+            store: Box::new(TestStore {
+                values: Arc::clone(&values),
+                deleted: Arc::clone(&deleted),
+            }),
+            remember_me: true,
+            plaintext_credentials: vec![origin.clone()],
+            stored_credentials: HashSet::new(),
+            minted_credentials: HashSet::new(),
+            noise_suppression: Arc::new(AtomicBool::new(false)),
+            audio: AudioSettings::default(),
+            member_gains: Arc::new(Mutex::new(HashMap::new())),
+            api: None,
+            memberships: vec![SavedMembership {
+                origin: origin.clone(),
+                token: Some("plain-token".to_owned()),
+                joined: true,
+            }],
+            network: JoinSet::new(),
+            homes: HashMap::new(),
+            join: None,
+            text: HashMap::new(),
+            text_events,
+            text_generation: 0,
+            voice: None,
+            responses,
+        };
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        state.handle(Command::SignOut(origin.clone()));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            replies.try_recv().unwrap(),
+            Reply::CredentialStorage { plaintext, .. } if plaintext.is_empty()
+        ));
+        assert!(matches!(
+            replies.try_recv().unwrap(),
+            Reply::CredentialStorage { plaintext, .. }
+                if plaintext.as_slice() == [origin.clone()]
+        ));
+        assert!(matches!(
+            replies.try_recv().unwrap(),
+            Reply::SignedOut { cleared: false, .. }
+        ));
+        assert!(state.memberships[0].token.as_deref() == Some("plain-token"));
+        assert!(state.plaintext_credentials.as_slice() == [origin.clone()]);
+        assert!(values.lock().unwrap().is_empty());
+        assert!(deleted.lock().unwrap().is_empty());
+        let loaded = match state.profile.load() {
+            Ok(loaded) => loaded,
+            Err(_) => panic!("profile should load after failed sign out"),
+        };
+        assert_eq!(loaded.memberships[0].token.as_deref(), Some("plain-token"));
     }
 
     #[test]
