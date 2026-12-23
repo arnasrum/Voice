@@ -42,6 +42,7 @@ struct MutationRequest {
 
 struct ActionMessage<'a> {
     body: &'a str,
+    author_name: &'a str,
     mentions: &'a [String],
     attachments: &'a [Attachment],
     reply: Option<&'a ReplyPreview>,
@@ -81,6 +82,7 @@ impl ShellState {
             let allowed = self.direct_available(index) && message.author_id == server.self_id;
             Some(ActionMessage {
                 body: &message.body,
+                author_name: &message.author_name,
                 mentions: &[],
                 attachments: &message.attachments,
                 reply: message.reply_to.as_ref(),
@@ -100,6 +102,7 @@ impl ShellState {
             let author = message.author_id == server.self_id;
             Some(ActionMessage {
                 body: &message.body,
+                author_name: &message.author_name,
                 mentions: &message.mentions,
                 attachments: &message.attachments,
                 reply: message.reply_to.as_ref(),
@@ -518,23 +521,12 @@ impl ShellState {
             cx.notify();
             return;
         }
-        let Some(message) = self.action_message(index, id) else {
+        if self.action_message(index, id).is_none() {
             self.message_menu = None;
             cx.notify();
             return;
-        };
-        let editable = message.can_edit
-            && self.editing.is_none()
-            && self
-                .deleting
-                .as_ref()
-                .is_none_or(|delete| delete.request.is_none());
-        let deletable = message.can_delete
-            && self
-                .deleting
-                .as_ref()
-                .is_none_or(|delete| delete.request.is_none());
-        self.message_menu = (editable || deletable).then_some(MessageMenu {
+        }
+        self.message_menu = Some(MessageMenu {
             index,
             id,
             position,
@@ -551,9 +543,7 @@ impl ShellState {
                 Some(Conn::Online(_))
             ) || self.editing.is_some()
                 || self.attachment_picking
-                || !self
-                    .action_message(menu.index, menu.id)
-                    .is_some_and(|message| message.can_edit || message.can_delete)
+                || self.action_message(menu.index, menu.id).is_none()
         }) {
             self.message_menu = None;
         }
@@ -606,6 +596,50 @@ impl ShellState {
         }
         changed
     }
+}
+
+fn menu_item(
+    palette: Palette,
+    id: impl Into<gpui::SharedString>,
+    label: &'static str,
+    icon: &'static [u8],
+    activate: impl Fn(&mut ShellState, &mut Context<ShellState>) + 'static,
+    cx: &mut Context<ShellState>,
+) -> gpui::Stateful<Div> {
+    let id = id.into();
+    div()
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .w_full()
+        .h(px(36.0))
+        .px_3()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .rounded(px(8.0))
+        .text_sm()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(col(palette.text))
+        .hover(|this| this.bg(col(palette.hover())))
+        .focus(|this| {
+            this.bg(col(palette.selection_fill()))
+                .text_color(col(palette.text))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| activate(this, cx)))
+        .child(
+            gpui::svg()
+                .data(icon)
+                .size(px(17.0))
+                .flex_none()
+                .text_color(col(palette.secondary_text())),
+        )
+        .child(label)
 }
 
 fn action_button(
@@ -661,16 +695,58 @@ impl ShellState {
         let Some(message) = self.action_message(index, id) else {
             return buttons;
         };
-        if message.can_edit
+        let body = message.body.to_owned();
+        let author_name = message.author_name.to_owned();
+        let can_edit = message.can_edit;
+        let can_delete = message.can_delete;
+        let can_reply = self.editing.is_none()
+            && match self.thread_at(index) {
+                Some((thread, true)) => {
+                    self.direct_available(index)
+                        && self.servers[index]
+                            .chat
+                            .direct
+                            .open
+                            .as_ref()
+                            .is_some_and(|open| open.conversation_id == thread)
+                }
+                Some((thread, false)) => self.servers[index]
+                    .channels
+                    .iter()
+                    .any(|channel| channel.id == thread && !channel.archived),
+                None => false,
+            };
+        if can_reply {
+            let reply_body = body.clone();
+            buttons.push(
+                menu_item(
+                    palette,
+                    format!("reply-menu-{index}-{id}"),
+                    "Reply",
+                    include_bytes!("../../assets/reply.svg"),
+                    move |this, cx| {
+                        this.message_menu = None;
+                        if this.start_reply(index, id, author_name.clone(), &reply_body) {
+                            this.focus_composer = true;
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        if can_edit
             && self.editing.is_none()
             && !self.attachment_picking
             && let Some(target) = self.current_message_target(index, id)
         {
             buttons.push(
-                action_button(
+                menu_item(
                     palette,
                     format!("edit-{index}-{id}"),
                     "Edit",
+                    include_bytes!("../../assets/pencil.svg"),
                     move |this, cx| {
                         this.start_message_edit(target.clone(), cx);
                     },
@@ -679,18 +755,47 @@ impl ShellState {
                 .into_any_element(),
             );
         }
-        if message.can_delete
+        if !body.is_empty() {
+            let clipboard_body = body.clone();
+            buttons.push(
+                menu_item(
+                    palette,
+                    format!("copy-{index}-{id}"),
+                    "Copy Text",
+                    include_bytes!("../../assets/copy.svg"),
+                    move |this, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(clipboard_body.clone()));
+                        this.message_menu = None;
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        if can_delete
             && self
                 .deleting
                 .as_ref()
                 .is_none_or(|delete| delete.request.is_none())
             && let Some(target) = self.current_message_target(index, id)
         {
+            if !buttons.is_empty() {
+                buttons.push(
+                    div()
+                        .mx_1()
+                        .my_1()
+                        .h(px(1.0))
+                        .bg(col(palette.hairline()))
+                        .into_any_element(),
+                );
+            }
             buttons.push(
-                action_button(
+                menu_item(
                     palette,
                     format!("delete-{index}-{id}"),
                     "Delete",
+                    include_bytes!("../../assets/trash-2.svg"),
                     move |this, cx| {
                         this.start_message_delete(target.clone());
                         cx.notify();

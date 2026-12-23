@@ -111,6 +111,11 @@ pub enum Command {
         kind: AttachmentKind,
         url: String,
     },
+    DownloadAttachment {
+        origin: Origin,
+        attachment_id: String,
+        url: String,
+    },
 }
 
 pub enum Reply {
@@ -208,6 +213,11 @@ pub enum Reply {
         origin: Origin,
         attachment_id: String,
         kind: AttachmentKind,
+        result: Result<Vec<u8>, AttachmentError>,
+    },
+    AttachmentDownloaded {
+        origin: Origin,
+        attachment_id: String,
         result: Result<Vec<u8>, AttachmentError>,
     },
 }
@@ -453,6 +463,23 @@ impl Worker {
                                             state.refresh_home_now(origin);
                                         }
                                     }
+                                    NetworkReply::AttachmentDownloaded {
+                                        origin,
+                                        attachment_id,
+                                        result,
+                                    } => {
+                                        let refresh = result
+                                            .as_ref()
+                                            .is_err_and(|error| error.needs_refresh());
+                                        state.reply(Reply::AttachmentDownloaded {
+                                            origin: origin.clone(),
+                                            attachment_id,
+                                            result,
+                                        });
+                                        if refresh {
+                                            state.refresh_home_now(origin);
+                                        }
+                                    }
                                 }
                             }
                             Some(event) = text_updates.recv() => state.text_update(event),
@@ -554,6 +581,11 @@ enum NetworkReply {
         kind: AttachmentKind,
         result: Result<Vec<u8>, AttachmentError>,
     },
+    AttachmentDownloaded {
+        origin: Origin,
+        attachment_id: String,
+        result: Result<Vec<u8>, AttachmentError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -646,6 +678,11 @@ impl State {
                 kind,
                 url,
             } => self.fetch_attachment(origin, attachment_id, kind, url),
+            Command::DownloadAttachment {
+                origin,
+                attachment_id,
+                url,
+            } => self.download_attachment(origin, attachment_id, url),
         }
     }
 
@@ -968,6 +1005,27 @@ impl State {
                 origin,
                 attachment_id,
                 kind,
+                result,
+            }
+        });
+    }
+
+    fn download_attachment(&mut self, origin: Origin, attachment_id: String, url: String) {
+        let (token, api) = match self.attachment_token_and_api(&origin) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return self.reply(Reply::AttachmentDownloaded {
+                    origin,
+                    attachment_id,
+                    result: Err(error),
+                });
+            }
+        };
+        self.network.spawn(async move {
+            let result = api.fetch_attachment(&origin, &token, &url).await;
+            NetworkReply::AttachmentDownloaded {
+                origin,
+                attachment_id,
                 result,
             }
         });
@@ -1786,6 +1844,40 @@ mod tests {
         let end = corrupt.len().saturating_sub(16);
         corrupt[end..end + 8].fill(0xff);
         assert!(!validate_thumbnail(&corrupt));
+    }
+
+    #[test]
+    fn download_command_plumbs_missing_membership_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Worker::start(
+            Profile::new(dir.path().to_path_buf()),
+            AudioSettings::default(),
+        )
+        .unwrap();
+        let origin = Origin::parse("https://download.example").unwrap();
+        worker
+            .commands
+            .send(Command::DownloadAttachment {
+                origin: origin.clone(),
+                attachment_id: "attachment-1".into(),
+                url: "/v1/attachments/attachment-1".into(),
+            })
+            .unwrap();
+        match worker.replies.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Reply::AttachmentDownloaded {
+                origin: replied_origin,
+                attachment_id,
+                result,
+            } => {
+                assert!(replied_origin == origin);
+                assert_eq!(attachment_id, "attachment-1");
+                assert!(matches!(
+                    result,
+                    Err(AttachmentError::Api(ApiError::MembershipUnknown))
+                ));
+            }
+            _ => panic!("expected attachment download reply"),
+        }
     }
 
     #[test]

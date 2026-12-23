@@ -47,12 +47,14 @@ use crate::{
 };
 
 mod markdown;
+mod media_viewer;
 mod message_actions;
 mod message_updates;
 mod profile;
 mod ui;
 
 use markdown::message_body_element;
+use media_viewer::{ImageModal, download_button, download_error_element};
 use message_actions::{MessageDelete, MessageEdit, MessageMenu, MessageThread};
 use profile::ProfilePopup;
 
@@ -836,6 +838,8 @@ enum ChannelMarker {
 struct AttachmentRow {
     attachment: Attachment,
     image: Option<Arc<Image>>,
+    download_pending: bool,
+    download_error: Option<String>,
     image_failed: bool,
     audio_busy: bool,
     audio_playing: bool,
@@ -1530,6 +1534,12 @@ struct ShellState {
     deleting: Option<MessageDelete>,
     message_menu: Option<MessageMenu>,
     profile_popup: Option<ProfilePopup>,
+    image_modal: Option<ImageModal>,
+    image_modal_focus: FocusHandle,
+    image_modal_focused: bool,
+    download_pending: HashSet<String>,
+    download_paths: HashMap<String, PathBuf>,
+    download_errors: HashMap<String, String>,
     drafts: HashMap<String, String>,
     focus_composer: bool,
     voice: VoiceBar,
@@ -1727,6 +1737,12 @@ impl ShellState {
             deleting: None,
             message_menu: None,
             profile_popup: None,
+            image_modal: None,
+            image_modal_focus: cx.focus_handle(),
+            image_modal_focused: false,
+            download_pending: HashSet::new(),
+            download_paths: HashMap::new(),
+            download_errors: HashMap::new(),
             drafts: HashMap::new(),
             focus_composer: false,
             voice: VoiceBar::default(),
@@ -2191,6 +2207,12 @@ impl ShellState {
         {
             self.audio_requested = None;
         }
+        if self.image_modal.as_ref().is_some_and(|modal| {
+            !live.contains(&attachment_media_key(&modal.origin, &modal.attachment.id))
+        }) {
+            self.image_modal = None;
+            self.focus_composer = true;
+        }
         self.video_playbacks.retain(|key, _| live.contains(key));
         if self
             .inline_video
@@ -2228,6 +2250,8 @@ impl ShellState {
                     attachment: attachment.clone(),
                     image: self.media_images.get(&key).cloned(),
                     image_failed: self.media_image_failed.contains(&key),
+                    download_pending: self.download_pending.contains(&key),
+                    download_error: self.download_errors.get(&key).cloned(),
                     audio_busy: busy && attachment.kind == AttachmentKind::Audio,
                     audio_playing,
                     audio_paused,
@@ -2526,6 +2550,7 @@ impl ShellState {
         self.deleting = None;
         self.message_menu = None;
         self.profile_popup = None;
+        self.image_modal = None;
         self.pending_reply = None;
         self.inline_video = None;
         self.video_requested = None;
@@ -6539,6 +6564,13 @@ impl ShellState {
             } => {
                 self.apply_attachment_fetched(origin, attachment_id, kind, result, cx);
             }
+            Reply::AttachmentDownloaded {
+                origin,
+                attachment_id,
+                result,
+            } => {
+                self.apply_attachment_downloaded(origin, attachment_id, result, cx);
+            }
             Reply::Voice { id, update } => {
                 self.voice.update(id, update);
             }
@@ -7913,34 +7945,76 @@ fn attachment_card(
     match attachment.kind {
         AttachmentKind::Image => {
             if let Some(image) = row.image {
-                return div()
-                    .id(format!("attachment-image-{position}-{suffix}"))
+                let image_id = format!("attachment-image-{position}-{suffix}");
+                let image_debug = image_id.clone();
+                let open_origin = origin.clone();
+                let open_attachment = attachment.clone();
+                let mut card = div()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(
-                        img(image)
-                            .max_w(px(360.0))
-                            .max_h(px(240.0))
+                        div()
+                            .id(image_id)
+                            .debug_selector(move || image_debug.clone())
+                            .cursor_pointer()
                             .rounded(px(10.0))
-                            .border_1()
-                            .border_color(col(palette.hairline()))
-                            .object_fit(ObjectFit::Contain),
+                            .overflow_hidden()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.open_image_modal(
+                                    open_origin.clone(),
+                                    open_attachment.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                img(image)
+                                    .max_w(px(360.0))
+                                    .max_h(px(240.0))
+                                    .rounded(px(10.0))
+                                    .border_1()
+                                    .border_color(col(palette.hairline()))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(col(palette.muted()))
-                            .child(format!("{} · {}", attachment.name, size)),
-                    )
-                    .into_any_element();
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(col(palette.muted()))
+                                    .child(format!("{} · {}", attachment.name, size)),
+                            )
+                            .child(download_button(
+                                palette,
+                                format!("image-download-{position}-{suffix}"),
+                                row.download_pending,
+                                origin,
+                                &attachment,
+                                cx,
+                            )),
+                    );
+                if let Some(error) = download_error_element(
+                    palette,
+                    format!("image-download-error-{position}-{suffix}"),
+                    row.download_error,
+                ) {
+                    card = card.child(error);
+                }
+                return card.into_any_element();
             }
             let label = if row.image_failed {
                 format!("{} · {} · image unavailable", attachment.name, size)
             } else {
                 format!("{} · {} · loading image…", attachment.name, size)
             };
-            div()
+            let mut placeholder = div()
                 .id(format!("attachment-placeholder-{position}-{suffix}"))
                 .rounded(px(10.0))
                 .border_1()
@@ -7948,10 +8022,37 @@ fn attachment_card(
                 .bg(col(palette.surface))
                 .px_3()
                 .py_2()
-                .text_xs()
-                .text_color(col(palette.muted()))
-                .child(label)
-                .into_any_element()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(col(palette.muted()))
+                                .child(label),
+                        )
+                        .child(download_button(
+                            palette,
+                            format!("image-download-{position}-{suffix}"),
+                            row.download_pending,
+                            origin,
+                            &attachment,
+                            cx,
+                        )),
+                );
+            if let Some(error) = download_error_element(
+                palette,
+                format!("image-download-error-{position}-{suffix}"),
+                row.download_error,
+            ) {
+                placeholder = placeholder.child(error);
+            }
+            placeholder.into_any_element()
         }
         AttachmentKind::Audio => {
             let button_label = if row.audio_busy {
@@ -8119,7 +8220,15 @@ fn attachment_card(
                         })),
                     )
                 })
-                .when_some(row.inline_video, |this, player| this.child(player));
+                .when_some(row.inline_video, |this, player| this.child(player))
+                .child(download_button(
+                    palette,
+                    format!("video-download-{position}-{suffix}"),
+                    row.download_pending,
+                    origin,
+                    &attachment,
+                    cx,
+                ));
             if let Some(error) = row.error {
                 card = card.child(
                     div()
@@ -8127,6 +8236,13 @@ fn attachment_card(
                         .text_color(col(palette.danger()))
                         .child(error),
                 );
+            }
+            if let Some(error) = download_error_element(
+                palette,
+                format!("video-download-error-{position}-{suffix}"),
+                row.download_error,
+            ) {
+                card = card.child(error);
             }
             card.into_any_element()
         }
@@ -8465,6 +8581,7 @@ fn composer_extras(
         extras.push(
             div()
                 .id("reply-preview")
+                .debug_selector(|| "reply-preview".into())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -8598,6 +8715,10 @@ fn composer_extras(
 
 impl Render for ShellState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.image_modal_focused {
+            self.image_modal_focused = false;
+            window.focus(&self.image_modal_focus, cx);
+        }
         if self.focus_composer {
             self.focus_composer = false;
             let archived = self
@@ -11830,12 +11951,12 @@ impl Render for ShellState {
                 let menu_view = div()
                     .id("message-menu")
                     .debug_selector(|| "message-menu".into())
+                    .aria_label("Message actions")
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .min_w(px(124.0))
+                    .min_w(px(216.0))
                     .p_1()
-                    .rounded(px(8.0))
+                    .rounded(px(12.0))
                     .border_1()
                     .border_color(col(palette.outline()))
                     .bg(col(palette.surface))
@@ -11881,13 +12002,27 @@ impl Render for ShellState {
             self.profile_popup = None;
         }
 
+        if let Some(modal) = self.render_image_modal(palette, cx) {
+            overlays.push(modal);
+        } else if self.image_modal.is_some() {
+            self.image_modal = None;
+            self.focus_composer = true;
+        }
+
         div()
+            .track_focus(&self.image_modal_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
-                    && (this.message_menu.is_some() || this.profile_popup.is_some())
+                    && (this.message_menu.is_some()
+                        || this.profile_popup.is_some()
+                        || this.image_modal.is_some())
                 {
+                    let had_modal = this.image_modal.take().is_some();
                     this.message_menu = None;
                     this.profile_popup = None;
+                    if had_modal {
+                        this.focus_composer = true;
+                    }
                     cx.notify();
                     cx.stop_propagation();
                     return;

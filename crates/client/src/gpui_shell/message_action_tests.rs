@@ -86,12 +86,32 @@ fn rendered_channel_actions_distinguish_author_admin_and_archived(
     right_click(&mut view, "message-0-1");
     expect_controls(
         &mut view,
-        &["message-menu", "edit-0-1", "delete-0-1"],
-        &["edit-0-2", "delete-0-2"],
+        &[
+            "message-menu",
+            "reply-menu-0-1",
+            "edit-0-1",
+            "copy-0-1",
+            "delete-0-1",
+        ],
+        &[
+            "edit-0-2",
+            "delete-0-2",
+            "reply-menu-0-2",
+            "copy-0-2",
+        ],
     );
     view.simulate_keystrokes("escape");
     view.run_until_parked();
-    expect_controls(&mut view, &["message-0-1"], &["message-menu", "edit-0-1"]);
+    expect_controls(
+        &mut view,
+        &["message-0-1"],
+        &[
+            "message-menu",
+            "reply-menu-0-1",
+            "edit-0-1",
+            "copy-0-1",
+        ],
+    );
 
     state.update(cx, |state, cx| {
         state.servers[0].membership.as_mut().unwrap().is_admin = true;
@@ -100,9 +120,22 @@ fn rendered_channel_actions_distinguish_author_admin_and_archived(
     right_click(&mut view, "message-0-2");
     expect_controls(
         &mut view,
-        &["message-menu", "delete-0-2"],
-        &["edit-0-2", "edit-0-1", "delete-0-1"],
+        &[
+            "message-menu",
+            "reply-menu-0-2",
+            "copy-0-2",
+            "delete-0-2",
+        ],
+        &[
+            "edit-0-2",
+            "edit-0-1",
+            "delete-0-1",
+            "reply-menu-0-1",
+            "copy-0-1",
+        ],
     );
+    view.simulate_click(gpui::point(px(2.0), px(2.0)), gpui::Modifiers::none());
+    view.run_until_parked();
 
     state.update(cx, |state, cx| {
         state.servers[0].channels[0].archived = true;
@@ -111,21 +144,41 @@ fn rendered_channel_actions_distinguish_author_admin_and_archived(
     right_click(&mut view, "message-0-1");
     expect_controls(
         &mut view,
-        &["delete-0-1"],
-        &["edit-0-1", "edit-0-2", "send-btn"],
+        &["message-menu", "delete-0-1", "copy-0-1"],
+        &["edit-0-1", "edit-0-2", "send-btn", "reply-menu-0-1"],
     );
+    view.simulate_click(gpui::point(px(2.0), px(2.0)), gpui::Modifiers::none());
+    view.run_until_parked();
 
     state.update(cx, |state, cx| {
         state.servers[0].membership.as_mut().unwrap().is_admin = false;
         cx.notify();
     });
     right_click(&mut view, "message-0-2");
-    expect_controls(&mut view, &["message-0-2"], &["message-menu", "delete-0-2"]);
+    expect_controls(
+        &mut view,
+        &["message-menu", "copy-0-2"],
+        &["delete-0-2", "edit-0-2", "reply-menu-0-2"],
+    );
+    // Heartbeat/direct refreshes prune message actions; a Copy-only menu
+    // must stay open on another member's non-editable message.
+    state.update(cx, |state, cx| {
+        state.prune_message_actions();
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["message-menu", "copy-0-2"],
+        &["delete-0-2", "edit-0-2", "reply-menu-0-2"],
+    );
+    view.simulate_click(gpui::point(px(2.0), px(2.0)), gpui::Modifiers::none());
+    view.run_until_parked();
     right_click(&mut view, "message-0-1");
     expect_controls(
         &mut view,
-        &["message-menu", "delete-0-1"],
-        &["edit-0-1", "edit-0-2", "delete-0-2"],
+        &["message-menu", "copy-0-1", "delete-0-1"],
+        &["edit-0-1", "edit-0-2", "delete-0-2", "reply-menu-0-1"],
     );
 
     state.update(cx, |state, cx| {
@@ -135,7 +188,14 @@ fn rendered_channel_actions_distinguish_author_admin_and_archived(
     expect_controls(
         &mut view,
         &["message-0-1", "message-0-2"],
-        &["message-menu", "edit-0-1", "delete-0-1", "delete-0-2"],
+        &[
+            "message-menu",
+            "edit-0-1",
+            "delete-0-1",
+            "delete-0-2",
+            "reply-menu-0-1",
+            "copy-0-1",
+        ],
     );
     state.update(cx, |state, cx| {
         state.servers[0].chat.connection = Conn::Online(7);
@@ -1493,4 +1553,364 @@ fn member_sidebar_omits_status_until_presence_is_known(cx: &mut gpui::TestAppCon
     });
     view.run_until_parked();
     assert!(view.debug_bounds("member-status-bob").is_some());
+}
+
+#[gpui::test]
+fn rendered_message_context_menu_has_icon_rows_copy_and_reply(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(
+                1,
+                channel_message(1, "general", "me", "Me", "Hello *menu*", None),
+            )]),
+            cx,
+        );
+    });
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    right_click(&mut view, "message-0-1");
+    expect_controls(
+        &mut view,
+        &[
+            "message-menu",
+            "reply-menu-0-1",
+            "edit-0-1",
+            "copy-0-1",
+            "delete-0-1",
+        ],
+        &[],
+    );
+    let menu = view.debug_bounds("message-menu").unwrap();
+    let reply = view.debug_bounds("reply-menu-0-1").unwrap();
+    let edit = view.debug_bounds("edit-0-1").unwrap();
+    let copy = view.debug_bounds("copy-0-1").unwrap();
+    let delete = view.debug_bounds("delete-0-1").unwrap();
+    assert!(menu.size.width >= px(216.0));
+    assert!(reply.size.height >= px(36.0));
+    assert_eq!(reply.size.height, edit.size.height);
+    assert_eq!(edit.size.height, copy.size.height);
+    assert_eq!(copy.size.height, delete.size.height);
+    assert!(reply.top() < edit.top());
+    assert!(edit.top() <= reply.bottom());
+    assert!(delete.top() - copy.bottom() >= px(8.0));
+
+    click(&mut view, "copy-0-1");
+    view.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+        Some("Hello *menu*")
+    );
+    expect_controls(&mut view, &[], &["message-menu"]);
+
+    right_click(&mut view, "message-0-1");
+    click(&mut view, "reply-menu-0-1");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        let reply = state.pending_reply.as_ref().expect("reply target");
+        assert_eq!(reply.id, 1);
+        assert_eq!(reply.author_name, "Me");
+        assert_eq!(reply.excerpt, "Hello *menu*");
+    });
+    expect_controls(&mut view, &["reply-preview"], &["message-menu"]);
+}
+
+#[gpui::test]
+fn rendered_image_modal_is_fullscreen_and_closes_with_button_escape_and_backdrop(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let attachment = test_attachment("attachment-pic", AttachmentKind::Image);
+    let png = tiny_attachment_png();
+    let image = media::decode_attachment_image(&png).unwrap();
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(
+                1,
+                attached_text_message(1, "general", "", vec![attachment.clone()], None),
+            )]),
+            cx,
+        );
+        state.media_images.insert(
+            attachment_media_key(&origin, &attachment.id),
+            image.clone(),
+        );
+        state.composer.update(cx, |input, cx| {
+            input.set_content("draft".into(), "Message".into(), cx)
+        });
+        cx.notify();
+    });
+    flush_commands(&mut commands);
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    let image_selector = "attachment-image-0-1-attachment-pic";
+    assert!(view.debug_bounds(image_selector).is_some());
+
+    click(&mut view, image_selector);
+    expect_controls(
+        &mut view,
+        &[
+            "image-modal",
+            "image-modal-content",
+            "image-modal-download",
+            "image-modal-close",
+        ],
+        &[],
+    );
+    view.simulate_keystrokes("x enter");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "draft");
+    });
+    assert!(
+        commands.try_recv().is_err(),
+        "typing or Enter while the image modal is open must not edit or send chat"
+    );
+    let modal = view.debug_bounds("image-modal").unwrap();
+    let viewport = view.update(|window, _| window.viewport_size());
+    assert!(modal.size.width >= viewport.width - px(1.0));
+    assert!(modal.size.height >= viewport.height - px(1.0));
+
+    // Clicking the image/content surface must not dismiss the modal.
+    let inside = view.debug_bounds("image-modal-content").unwrap().center();
+    view.simulate_mouse_move(inside, None, gpui::Modifiers::none());
+    view.simulate_click(inside, gpui::Modifiers::none());
+    view.run_until_parked();
+    assert!(view.debug_bounds("image-modal").is_some());
+
+    click(&mut view, "image-modal-close");
+    expect_controls(&mut view, &[], &["image-modal", "image-modal-content"]);
+
+    click(&mut view, image_selector);
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    expect_controls(&mut view, &[], &["image-modal"]);
+
+    click(&mut view, image_selector);
+    let modal = view.debug_bounds("image-modal").unwrap();
+    let backdrop = gpui::point(modal.left() + px(2.0), modal.top() + px(2.0));
+    view.simulate_mouse_move(backdrop, None, gpui::Modifiers::none());
+    view.simulate_click(backdrop, gpui::Modifiers::none());
+    view.run_until_parked();
+    expect_controls(&mut view, &[], &["image-modal"]);
+}
+
+#[gpui::test]
+fn rendered_image_download_saves_exact_bytes_and_reports_errors(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let save_dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let attachment = test_attachment("download-pic", AttachmentKind::Image);
+    let png = tiny_attachment_png();
+    let image = media::decode_attachment_image(&png).unwrap();
+    let key = attachment_media_key(&origin, &attachment.id);
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(
+                1,
+                attached_text_message(1, "general", "", vec![attachment.clone()], None),
+            )]),
+            cx,
+        );
+        state.media_images.insert(key.clone(), image);
+        cx.notify();
+    });
+    flush_commands(&mut commands);
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+
+    // Download directly from the image card.
+    let card_download = "image-download-0-1-download-pic";
+    click(&mut view, card_download);
+    view.run_until_parked();
+    assert!(cx.did_prompt_for_new_path());
+    state.read_with(cx, |state, _| {
+        assert!(state.download_pending.contains(&key));
+        assert!(state.download_paths.is_empty());
+    });
+    // Clicking while pending must not queue a second prompt or command.
+    click(&mut view, card_download);
+    let card_destination = save_dir.path().join("saved.png");
+    cx.simulate_new_path_selection(|_| Some(card_destination.clone()));
+    view.run_until_parked();
+    match commands.try_recv() {
+        Ok(Command::DownloadAttachment {
+            origin: command_origin,
+            attachment_id,
+            url,
+        }) => {
+            assert!(command_origin == origin);
+            assert_eq!(attachment_id, "download-pic");
+            assert_eq!(url, "/v1/attachments/download-pic");
+        }
+        _ => panic!("download must request exact attachment bytes"),
+    }
+    state.update(cx, |state, cx| {
+        assert!(state.download_paths.contains_key(&key));
+        state.apply(
+            Reply::AttachmentDownloaded {
+                origin: origin.clone(),
+                attachment_id: "download-pic".into(),
+                result: Ok(png.clone()),
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    assert_eq!(std::fs::read(&card_destination).unwrap(), png);
+    state.read_with(cx, |state, _| {
+        assert!(!state.download_pending.contains(&key));
+        assert!(!state.download_errors.contains_key(&key));
+        assert!(!state.download_paths.contains_key(&key));
+    });
+
+    // Open the image modal and exercise modal cancel, transport error,
+    // write failure, directory rejection and card error rendering.
+    click(&mut view, "attachment-image-0-1-download-pic");
+    view.run_until_parked();
+    assert!(view.debug_bounds("image-modal").is_some());
+
+    click(&mut view, "image-modal-download");
+    view.run_until_parked();
+    cx.simulate_new_path_selection(|_| None);
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(!state.download_pending.contains(&key));
+        assert!(state.download_paths.is_empty());
+    });
+    assert!(commands.try_recv().is_err());
+
+    click(&mut view, "image-modal-download");
+    cx.simulate_new_path_selection(|_| Some(save_dir.path().join("failed.png")));
+    view.run_until_parked();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::DownloadAttachment { .. })
+    ));
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AttachmentDownloaded {
+                origin: origin.clone(),
+                attachment_id: "download-pic".into(),
+                result: Err(AttachmentError::Rejected(
+                    "That attachment is no longer available.".into(),
+                )),
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.download_errors.get(&key).map(String::as_str),
+            Some("That attachment is no longer available.")
+        );
+    });
+    assert!(view.debug_bounds("image-modal-download-error").is_some());
+
+    let unwritable = save_dir.path().join("missing").join("failed.png");
+    click(&mut view, "image-modal-download");
+    cx.simulate_new_path_selection(|_| Some(unwritable.clone()));
+    view.run_until_parked();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::DownloadAttachment { .. })
+    ));
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AttachmentDownloaded {
+                origin: origin.clone(),
+                attachment_id: "download-pic".into(),
+                result: Ok(png.clone()),
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(
+            state
+                .download_errors
+                .get(&key)
+                .is_some_and(|error| error.starts_with("Could not save the file:"))
+        );
+    });
+    assert!(!unwritable.exists());
+    assert!(view.debug_bounds("image-modal-download-error").is_some());
+
+    click(&mut view, "image-modal-download");
+    cx.simulate_new_path_selection(|_| Some(save_dir.path().to_path_buf()));
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(
+            state
+                .download_errors
+                .get(&key)
+                .is_some_and(|error| error.contains("file path"))
+        );
+    });
+    assert!(commands.try_recv().is_err());
+
+    click(&mut view, "image-modal-close");
+    view.run_until_parked();
+    assert!(view.debug_bounds("image-modal").is_none());
+    assert!(
+        view.debug_bounds("image-download-error-0-1-download-pic")
+            .is_some(),
+        "card download errors must remain readable beside the image"
+    );
+}
+
+#[gpui::test]
+fn rendered_video_card_offers_download_and_keeps_play_controls(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let attachment = test_attachment("clip", AttachmentKind::Video);
+    let key = attachment_media_key(&origin, &attachment.id);
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(
+                1,
+                attached_text_message(1, "general", "", vec![attachment], None),
+            )]),
+            cx,
+        );
+    });
+    flush_commands(&mut commands);
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["video-play-0-1-clip", "video-download-0-1-clip"],
+        &[],
+    );
+    click(&mut view, "video-download-0-1-clip");
+    view.run_until_parked();
+    assert!(cx.did_prompt_for_new_path());
+    state.read_with(cx, |state, _| assert!(state.download_pending.contains(&key)));
+    cx.simulate_new_path_selection(|_| None);
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(!state.download_pending.contains(&key));
+    });
+    assert!(commands.try_recv().is_err());
 }
