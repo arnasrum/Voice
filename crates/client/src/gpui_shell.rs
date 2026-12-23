@@ -15,12 +15,12 @@ use std::{
 use futures_util::StreamExt as _;
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, Hsla, Image, ImageFormat, InteractiveText, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point,
-    QuitMode, RenderImage, ScrollAnchor, ScrollEvent, ScrollHandle, StyledImage, StyledText, Task,
-    TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowOptions, anchored, canvas,
-    deferred, div, img, point, px, quad, rgb, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths,
+    FileDropEvent, FocusHandle, Focusable, HighlightStyle, Hsla, Image, ImageFormat,
+    InteractiveText, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    PathPromptOptions, Pixels, Point, QuitMode, RenderImage, ScrollAnchor, ScrollEvent,
+    ScrollHandle, StyledImage, StyledText, Task, TitlebarOptions, UnderlineStyle, Window,
+    WindowBounds, WindowOptions, anchored, canvas, deferred, div, img, point, px, quad, rgb, size,
 };
 use gpui_platform::application;
 use time::{Date, OffsetDateTime, UtcOffset};
@@ -371,6 +371,10 @@ struct Edited;
 
 impl EventEmitter<Edited> for TextInput {}
 
+struct PasteFiles(ExternalPaths);
+
+impl EventEmitter<PasteFiles> for TextInput {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InlineAutocomplete {
     kind: InlineTriggerKind,
@@ -479,6 +483,7 @@ struct TextInput {
     metrics: Rc<RefCell<MultilineMetrics>>,
     multiline: bool,
     framed: bool,
+    accepts_file_paste: bool,
     element_id: &'static str,
 }
 
@@ -504,6 +509,7 @@ impl TextInput {
             metrics: Rc::new(RefCell::new(MultilineMetrics::default())),
             multiline: false,
             framed: true,
+            accepts_file_paste: false,
             element_id: "composer-input",
         }
     }
@@ -514,6 +520,10 @@ impl TextInput {
 
     fn set_multiline(&mut self) {
         self.multiline = true;
+    }
+
+    fn set_accepts_file_paste(&mut self) {
+        self.accepts_file_paste = true;
     }
 
     fn set_element_id(&mut self, id: &'static str) {
@@ -905,7 +915,20 @@ impl TextInput {
             }
             "v" if command => {
                 if let Some(item) = cx.read_from_clipboard() {
-                    if let Some(text) = item.text() {
+                    let pasted_files = if self.accepts_file_paste {
+                        item.entries().iter().find_map(|entry| {
+                            if let ClipboardEntry::ExternalPaths(paths) = entry {
+                                Some(paths.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(paths) = pasted_files {
+                        cx.emit(PasteFiles(paths));
+                    } else if let Some(text) = item.text() {
                         self.replace_selection(&text);
                     } else if let Some(image) = item.entries().iter().find_map(|entry| {
                         if let ClipboardEntry::Image(image) = entry {
@@ -1298,6 +1321,28 @@ impl PendingAttachment {
             .as_ref()
             .map_or(self.bytes.len() as u64, |draft| draft.size_bytes)
     }
+
+    fn display_state(&self) -> (String, bool) {
+        if let Some(error) = &self.failed {
+            (format!("Failed — {error}"), true)
+        } else if self.uploaded.is_some() {
+            ("Ready".to_owned(), false)
+        } else if self.uploading {
+            ("Uploading…".to_owned(), false)
+        } else {
+            ("Queued".to_owned(), false)
+        }
+    }
+}
+
+struct PendingAttachmentDisplay {
+    id: String,
+    name: String,
+    size: u64,
+    status: String,
+    failed: bool,
+    can_retry: bool,
+    can_cancel: bool,
 }
 
 enum SendStatus {
@@ -2376,6 +2421,8 @@ struct ShellState {
     attachment_error: Option<String>,
     attachment_picking: bool,
     attachment_pick_serial: u64,
+    attachment_ingest_serial: u64,
+    attachment_drop_hovered: bool,
     media_images: HashMap<String, Arc<Image>>,
     media_image_failed: HashSet<String>,
     media_audio_bytes: HashMap<String, Vec<u8>>,
@@ -2428,6 +2475,7 @@ impl ShellState {
             let mut input = TextInput::new(cx);
             input.set_frameless();
             input.set_multiline();
+            input.set_accepts_file_paste();
             input
         });
         cx.subscribe(&composer, |this, _input, _event: &Submit, cx| {
@@ -2446,6 +2494,10 @@ impl ShellState {
         .detach();
         cx.subscribe(&composer, |this, _input, event: &PasteImage, cx| {
             this.paste_image(event.0.clone(), cx);
+        })
+        .detach();
+        cx.subscribe(&composer, |this, _input, event: &PasteFiles, cx| {
+            this.ingest_attachment_paths(event.0.paths().to_vec(), cx);
         })
         .detach();
         cx.observe(&composer, |this, input, cx| {
@@ -2677,6 +2729,8 @@ impl ShellState {
             attachment_error: None,
             attachment_picking: false,
             attachment_pick_serial: 0,
+            attachment_ingest_serial: 0,
+            attachment_drop_hovered: false,
             media_images: HashMap::new(),
             media_image_failed: HashSet::new(),
             media_audio_bytes: HashMap::new(),
@@ -3593,19 +3647,23 @@ impl ShellState {
         ))
     }
 
+    fn attachment_unavailable_message(&self) -> &'static str {
+        if self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .is_some_and(|server| {
+                server.chat.direct.open.is_none() && server.selected_channel_archived()
+            })
+        {
+            "Archived channels are read-only."
+        } else {
+            "Attachments are unavailable here."
+        }
+    }
+
     fn stage_attachment(&mut self, name: String, bytes: Vec<u8>) -> bool {
         let Some((index, _, _)) = self.current_attachment_target() else {
-            let message = if self
-                .selected
-                .and_then(|index| self.servers.get(index))
-                .is_some_and(|server| {
-                    server.chat.direct.open.is_none() && server.selected_channel_archived()
-                }) {
-                "Archived channels are read-only."
-            } else {
-                "Attachments are unavailable here."
-            };
-            self.attachment_error = Some(message.to_owned());
+            self.attachment_error = Some(self.attachment_unavailable_message().to_owned());
             return false;
         };
         if self.staged_attachments.len() >= MAX_MESSAGE_ATTACHMENTS {
@@ -3662,6 +3720,310 @@ impl ShellState {
             }
         };
         self.stage_attachment(format!("pasted-image.{extension}"), image.bytes);
+        cx.notify();
+    }
+
+    fn ingest_attachment_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.editing.is_some() {
+            if self.reject_attachment_paste() {
+                cx.notify();
+            }
+            return;
+        }
+        let Some((index, origin, target)) = self.current_attachment_target() else {
+            self.attachment_error = Some(self.attachment_unavailable_message().to_owned());
+            cx.notify();
+            return;
+        };
+        if self.staged_attachments.len() >= MAX_MESSAGE_ATTACHMENTS {
+            self.attachment_error = Some("Attach at most four files per message.".to_owned());
+            cx.notify();
+            return;
+        }
+        let capacity = MAX_MESSAGE_ATTACHMENTS - self.staged_attachments.len();
+        let too_many = paths.len() > capacity;
+        let paths: Vec<PathBuf> = paths.into_iter().take(capacity).collect();
+        let max_bytes = self.servers[index].upload_max_bytes;
+        let serial = self.attachment_ingest_serial.wrapping_add(1);
+        self.attachment_ingest_serial = serial;
+        self.attachment_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcomes = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let name = media::attachment_file_name(&path);
+                            media::read_attachment_file(&path, max_bytes).map(|bytes| (name, bytes))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.attachment_ingest_serial != serial {
+                    return;
+                }
+                if state.current_attachment_target().is_none_or(
+                    |(_, current_origin, current_target)| {
+                        current_origin != origin || current_target != target
+                    },
+                ) {
+                    state.attachment_error =
+                        Some(state.attachment_unavailable_message().to_owned());
+                    cx.notify();
+                    return;
+                }
+                for outcome in outcomes {
+                    match outcome {
+                        Ok((name, bytes)) => {
+                            if !state.stage_attachment(name, bytes) {
+                                break;
+                            }
+                        }
+                        Err(message) => {
+                            state.attachment_error = Some(message);
+                            break;
+                        }
+                    }
+                }
+                if too_many && state.attachment_error.is_none() {
+                    state.attachment_error =
+                        Some("Attach at most four files per message.".to_owned());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_pending_attachment(
+        &mut self,
+        index: usize,
+        send_id: &str,
+        attachment_id: &str,
+        direct: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut dispatch = false;
+        let mut remove_item = false;
+        if direct {
+            let Some(position) = self.servers[index]
+                .chat
+                .direct
+                .pending
+                .iter()
+                .position(|item| item.id == send_id)
+            else {
+                return;
+            };
+            let item = &mut self.servers[index].chat.direct.pending[position];
+            item.attachments
+                .retain(|attachment| attachment.id != attachment_id);
+            if item.attachments.is_empty() {
+                if item.body.trim().is_empty() {
+                    remove_item = true;
+                } else if !matches!(
+                    item.status,
+                    SendStatus::Pending(_) | SendStatus::Unconfirmed
+                ) {
+                    item.status = SendStatus::Uploading;
+                    dispatch = true;
+                }
+            } else if item
+                .attachments
+                .iter()
+                .all(|attachment| attachment.uploaded.is_some())
+            {
+                if !matches!(
+                    item.status,
+                    SendStatus::Pending(_) | SendStatus::Unconfirmed
+                ) {
+                    dispatch = true;
+                }
+            } else if matches!(item.status, SendStatus::Failed(_))
+                && item
+                    .attachments
+                    .iter()
+                    .all(|attachment| attachment.failed.is_none())
+            {
+                item.status = SendStatus::Uploading;
+            }
+            if remove_item {
+                self.servers[index].chat.direct.pending.remove(position);
+            }
+        } else {
+            let Some(position) = self.servers[index]
+                .chat
+                .pending
+                .iter()
+                .position(|item| item.id == send_id)
+            else {
+                return;
+            };
+            let item = &mut self.servers[index].chat.pending[position];
+            item.attachments
+                .retain(|attachment| attachment.id != attachment_id);
+            if item.attachments.is_empty() {
+                if item.body.trim().is_empty() {
+                    remove_item = true;
+                } else if !matches!(
+                    item.status,
+                    SendStatus::Pending(_) | SendStatus::Unconfirmed
+                ) {
+                    item.status = SendStatus::Uploading;
+                    dispatch = true;
+                }
+            } else if item
+                .attachments
+                .iter()
+                .all(|attachment| attachment.uploaded.is_some())
+            {
+                if !matches!(
+                    item.status,
+                    SendStatus::Pending(_) | SendStatus::Unconfirmed
+                ) {
+                    dispatch = true;
+                }
+            } else if matches!(item.status, SendStatus::Failed(_))
+                && item
+                    .attachments
+                    .iter()
+                    .all(|attachment| attachment.failed.is_none())
+            {
+                item.status = SendStatus::Uploading;
+            }
+            if remove_item {
+                self.servers[index].chat.pending.remove(position);
+            }
+        }
+        if dispatch {
+            self.dispatch_pending(index, send_id, direct);
+        }
+        cx.notify();
+    }
+
+    fn retry_pending_attachment(
+        &mut self,
+        index: usize,
+        send_id: &str,
+        attachment_id: &str,
+        direct: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target_available = if direct {
+            self.servers[index]
+                .chat
+                .direct
+                .pending
+                .iter()
+                .find(|item| item.id == send_id)
+                .is_some_and(|item| self.pending_direct_available(index, &item.conversation_id))
+        } else {
+            self.servers[index]
+                .chat
+                .pending
+                .iter()
+                .find(|item| item.id == send_id)
+                .is_some_and(|item| self.pending_channel_available(index, &item.channel_id))
+        };
+        if !target_available {
+            return;
+        }
+        let origin = self.servers[index].origin.clone();
+        let target = if direct {
+            let Some(item) = self.servers[index]
+                .chat
+                .direct
+                .pending
+                .iter_mut()
+                .find(|item| item.id == send_id)
+            else {
+                return;
+            };
+            let Some(attachment) = item
+                .attachments
+                .iter_mut()
+                .find(|attachment| attachment.id == attachment_id)
+            else {
+                return;
+            };
+            if attachment.failed.is_none() || attachment.uploaded.is_some() || attachment.uploading
+            {
+                return;
+            }
+            attachment.failed = None;
+            attachment.uploading = true;
+            item.status = SendStatus::Uploading;
+            (
+                UploadTarget::Direct(item.conversation_id.clone()),
+                (
+                    attachment.id.clone(),
+                    attachment.name.clone(),
+                    attachment.content_type.clone(),
+                    attachment.bytes.clone(),
+                ),
+            )
+        } else {
+            let Some(item) = self.servers[index]
+                .chat
+                .pending
+                .iter_mut()
+                .find(|item| item.id == send_id)
+            else {
+                return;
+            };
+            let Some(attachment) = item
+                .attachments
+                .iter_mut()
+                .find(|attachment| attachment.id == attachment_id)
+            else {
+                return;
+            };
+            if attachment.failed.is_none() || attachment.uploaded.is_some() || attachment.uploading
+            {
+                return;
+            }
+            attachment.failed = None;
+            attachment.uploading = true;
+            item.status = SendStatus::Uploading;
+            (
+                UploadTarget::Channel(item.channel_id.clone()),
+                (
+                    attachment.id.clone(),
+                    attachment.name.clone(),
+                    attachment.content_type.clone(),
+                    attachment.bytes.clone(),
+                ),
+            )
+        };
+        let (target, (client_id, name, content_type, bytes)) = target;
+        if self
+            .commands
+            .send(Command::UploadAttachment {
+                origin,
+                client_id: client_id.clone(),
+                target,
+                name,
+                content_type,
+                bytes,
+            })
+            .is_err()
+        {
+            if let Some((attachments, status)) =
+                self.pending_attachments_mut(index, send_id, direct)
+            {
+                if let Some(attachment) = attachments.iter_mut().find(|item| item.id == client_id) {
+                    attachment.uploading = false;
+                    attachment.failed = Some("The background worker stopped.".to_owned());
+                }
+                *status = SendStatus::Failed("The background worker stopped.".to_owned());
+            }
+        }
         cx.notify();
     }
 
@@ -4324,6 +4686,8 @@ impl ShellState {
         self.attachment_error = None;
         self.attachment_picking = false;
         self.attachment_pick_serial = self.attachment_pick_serial.wrapping_add(1);
+        self.attachment_ingest_serial = self.attachment_ingest_serial.wrapping_add(1);
+        self.attachment_drop_hovered = false;
         self.highlight_message = None;
         self.focused_message = None;
         self.focus_message_row = false;
@@ -5401,6 +5765,16 @@ impl ShellState {
     }
 
     fn retry_direct_pending(&mut self, index: usize, send_id: &str) {
+        let available = self.servers[index]
+            .chat
+            .direct
+            .pending
+            .iter()
+            .find(|item| item.id == send_id)
+            .is_some_and(|item| self.pending_direct_available(index, &item.conversation_id));
+        if !available {
+            return;
+        }
         if let Some((conversation_id, body)) = self.servers[index]
             .chat
             .direct
@@ -5900,6 +6274,33 @@ impl ShellState {
         }
     }
 
+    fn pending_channel_available(&self, index: usize, channel_id: &str) -> bool {
+        let Some(server) = self.servers.get(index) else {
+            return false;
+        };
+        server
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .map_or(server.channels.is_empty(), |channel| !channel.archived)
+    }
+
+    fn pending_direct_available(&self, index: usize, conversation_id: &str) -> bool {
+        let Some(server) = self.servers.get(index) else {
+            return false;
+        };
+        if !server.chat.direct.list_loaded {
+            return true;
+        }
+        server
+            .chat
+            .direct
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+            .is_some_and(|conversation| conversation.available)
+    }
+
     fn pending_attachments_mut(
         &mut self,
         index: usize,
@@ -5931,6 +6332,40 @@ impl ShellState {
             }
             return;
         };
+        let (target_available, blocked_message) = if direct {
+            let Some(item) = self.servers[index]
+                .chat
+                .direct
+                .pending
+                .iter()
+                .find(|item| item.id == send_id)
+            else {
+                return;
+            };
+            (
+                self.pending_direct_available(index, &item.conversation_id),
+                "This direct conversation is no longer available.",
+            )
+        } else {
+            let Some(item) = self.servers[index]
+                .chat
+                .pending
+                .iter()
+                .find(|item| item.id == send_id)
+            else {
+                return;
+            };
+            (
+                self.pending_channel_available(index, &item.channel_id),
+                "This channel is archived and cannot receive messages.",
+            )
+        };
+        if !target_available {
+            if let Some((_, status)) = self.pending_attachments_mut(index, send_id, direct) {
+                *status = SendStatus::Failed(blocked_message.to_owned());
+            }
+            return;
+        }
         let origin = self.servers[index].origin.clone();
         let generation = self.servers[index].generation;
         let request = if direct {
@@ -6036,9 +6471,17 @@ impl ShellState {
                     return false;
                 }
             }
-            attachments
+            let ready = attachments
                 .iter()
-                .all(|attachment| attachment.uploaded.is_some())
+                .all(|attachment| attachment.uploaded.is_some());
+            if !ready
+                && let Some(error) = attachments
+                    .iter()
+                    .find_map(|attachment| attachment.failed.clone())
+            {
+                *status = SendStatus::Failed(error);
+            }
+            ready
         };
         let channel_pos = self.servers[index].chat.pending.iter().position(|item| {
             item.attachments
@@ -6430,6 +6873,15 @@ impl ShellState {
     }
 
     fn retry_pending(&mut self, index: usize, send_id: &str) {
+        let available = self.servers[index]
+            .chat
+            .pending
+            .iter()
+            .find(|item| item.id == send_id)
+            .is_some_and(|item| self.pending_channel_available(index, &item.channel_id));
+        if !available {
+            return;
+        }
         if let Some((channel_id, body)) = self.servers[index]
             .chat
             .pending
@@ -8167,6 +8619,7 @@ impl ShellState {
         self.leave_dm_view(cx);
         self.message_menu = None;
         self.profile_popup = None;
+        self.attachment_drop_hovered = false;
         self.show_settings = true;
         self.settings_section = SettingsSection::Audio;
         self.settings_scroll
@@ -13434,11 +13887,96 @@ fn message_row(
         .into_any_element()
 }
 
+fn pending_attachment_list(
+    palette: Palette,
+    index: usize,
+    send_id: &str,
+    files: &[PendingAttachmentDisplay],
+    direct: bool,
+    cx: &mut Context<ShellState>,
+) -> Div {
+    let mut list = div().flex().flex_col().gap_1();
+    for file in files {
+        let debug_send = send_id.to_owned();
+        let debug_attachment = file.id.clone();
+        let mut item = div()
+            .id(format!("pending-attachment-{send_id}-{}", file.id))
+            .debug_selector(move || format!("pending-attachment-{debug_send}-{debug_attachment}"))
+            .aria_label(format!(
+                "{} · {} · {}",
+                file.name,
+                media::format_size(file.size),
+                file.status
+            ))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(col(if file.failed {
+                palette.danger()
+            } else {
+                palette.muted()
+            }))
+            .child(format!(
+                "{} · {} · {}",
+                file.name,
+                media::format_size(file.size),
+                file.status
+            ));
+        if file.can_retry {
+            let retry_send = send_id.to_owned();
+            let retry_attachment = file.id.clone();
+            item = item.child(
+                ui::button(
+                    palette,
+                    format!("pending-attachment-retry-{send_id}-{}", file.id),
+                    "Retry file",
+                    ui::ButtonKind::Secondary,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.retry_pending_attachment(
+                        index,
+                        &retry_send,
+                        &retry_attachment,
+                        direct,
+                        cx,
+                    );
+                })),
+            );
+        }
+        if file.can_cancel {
+            let cancel_send = send_id.to_owned();
+            let cancel_attachment = file.id.clone();
+            item = item.child(
+                ui::button(
+                    palette,
+                    format!("pending-attachment-cancel-{send_id}-{}", file.id),
+                    "Cancel file",
+                    ui::ButtonKind::Secondary,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.cancel_pending_attachment(
+                        index,
+                        &cancel_send,
+                        &cancel_attachment,
+                        direct,
+                        cx,
+                    );
+                })),
+            );
+        }
+        list = list.child(item);
+    }
+    list
+}
+
 fn attachment_extras(
     palette: Palette,
     staged: &[StagedAttachment],
     error: Option<&str>,
     picking: bool,
+    drop_hovered: bool,
     cx: &mut Context<ShellState>,
 ) -> Vec<gpui::AnyElement> {
     let mut extras = Vec::new();
@@ -13455,6 +13993,11 @@ fn attachment_extras(
             chips = chips.child(
                 div()
                     .id(format!("staged-attachment-{}", attachment.id))
+                    .aria_label(format!(
+                        "{} · {} · Queued",
+                        attachment.name,
+                        media::format_size(attachment.bytes.len() as u64)
+                    ))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -13468,13 +14011,14 @@ fn attachment_extras(
                     .text_xs()
                     .text_color(col(palette.text))
                     .child(format!(
-                        "{} · {}",
+                        "{} · {} · Queued",
                         attachment.name,
                         media::format_size(attachment.bytes.len() as u64)
                     ))
                     .child(
                         div()
                             .id(format!("attachment-remove-{}", attachment.id))
+                            .aria_label(format!("Remove {}", attachment.name))
                             .cursor_pointer()
                             .text_color(col(palette.muted()))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -13503,6 +14047,24 @@ fn attachment_extras(
                 .text_xs()
                 .text_color(col(palette.muted()))
                 .child("Choosing files…")
+                .into_any_element(),
+        );
+    }
+    if drop_hovered {
+        extras.push(
+            div()
+                .id("attachment-drop-target")
+                .debug_selector(|| "attachment-drop-target".into())
+                .aria_label("Drop files to attach")
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(col(palette.accent))
+                .bg(col(palette.selection_fill()))
+                .px_3()
+                .py_2()
+                .text_xs()
+                .text_color(col(palette.text))
+                .child("Drop files to attach")
                 .into_any_element(),
         );
     }
@@ -14307,43 +14869,63 @@ impl Render for ShellState {
                             .map(|id| (*id, ScrollAnchor::for_handle(open.scroll.clone())))
                             .collect(),
                     );
-                    let pending_rows: Vec<(String, String, Vec<(String, u64)>, String, bool)> =
-                        server
-                            .chat
-                            .direct
-                            .pending
-                            .iter()
-                            .filter(|item| item.conversation_id == conversation_id)
-                            .map(|item| {
-                                let (text, retryable) = match &item.status {
-                                    SendStatus::Uploading => {
-                                        ("Uploading attachments…".to_owned(), false)
-                                    }
-                                    SendStatus::Pending(_) => {
-                                        ("Pending — waiting for confirmation".to_owned(), false)
-                                    }
-                                    SendStatus::Unconfirmed => {
-                                        ("Unconfirmed — not yet confirmed".to_owned(), true)
-                                    }
-                                    SendStatus::Failed(message) => {
-                                        (format!("Failed — {message}"), true)
-                                    }
-                                };
-                                (
-                                    item.id.clone(),
-                                    item.body.clone(),
-                                    item.attachments
-                                        .iter()
-                                        .map(|attachment| {
-                                            (attachment.name.clone(), attachment.size_bytes())
-                                        })
-                                        .collect(),
-                                    text,
-                                    retryable && available,
-                                )
-                            })
-                            .collect();
                     let online = matches!(server.chat.connection, Conn::Online(_));
+                    let pending_rows: Vec<(
+                        String,
+                        String,
+                        Vec<PendingAttachmentDisplay>,
+                        String,
+                        bool,
+                    )> = server
+                        .chat
+                        .direct
+                        .pending
+                        .iter()
+                        .filter(|item| item.conversation_id == conversation_id)
+                        .map(|item| {
+                            let (text, retryable) = match &item.status {
+                                SendStatus::Uploading => {
+                                    ("Uploading attachments…".to_owned(), false)
+                                }
+                                SendStatus::Pending(_) => {
+                                    ("Pending — waiting for confirmation".to_owned(), false)
+                                }
+                                SendStatus::Unconfirmed => {
+                                    ("Unconfirmed — not yet confirmed".to_owned(), true)
+                                }
+                                SendStatus::Failed(message) => {
+                                    (format!("Failed — {message}"), true)
+                                }
+                            };
+                            (
+                                item.id.clone(),
+                                item.body.clone(),
+                                item.attachments
+                                    .iter()
+                                    .map(|attachment| {
+                                        let (status, failed) = attachment.display_state();
+                                        PendingAttachmentDisplay {
+                                            id: attachment.id.clone(),
+                                            name: attachment.name.clone(),
+                                            size: attachment.size_bytes(),
+                                            status,
+                                            failed,
+                                            can_retry: online
+                                                && available
+                                                && attachment.failed.is_some()
+                                                && !attachment.uploading
+                                                && attachment.uploaded.is_none(),
+                                            can_cancel: online
+                                                && available
+                                                && attachment.uploaded.is_none(),
+                                        }
+                                    })
+                                    .collect(),
+                                text,
+                                retryable && available,
+                            )
+                        })
+                        .collect();
                     let timeline = open.viewport.render(
                         &open.scroll,
                         open.messages.keys().copied(),
@@ -14479,18 +15061,9 @@ impl Render for ShellState {
                             ));
                         }
                         if !files.is_empty() {
-                            let mut list = div().flex().flex_col().gap_1();
-                            for (name, size) in files {
-                                list = list.child(
-                                    div().text_xs().text_color(col(palette.muted())).child(
-                                        format!(
-                                            "Attachment: {name} · {}",
-                                            media::format_size(size)
-                                        ),
-                                    ),
-                                );
-                            }
-                            row = row.child(list);
+                            row = row.child(pending_attachment_list(
+                                palette, index, &send_id, &files, true, cx,
+                            ));
                         }
                         row = row.child(
                             div()
@@ -14599,6 +15172,7 @@ impl Render for ShellState {
                             &self.staged_attachments,
                             self.attachment_error.as_deref(),
                             self.attachment_picking,
+                            self.attachment_drop_hovered,
                             cx,
                         ) {
                             composer_block = composer_block.child(extra);
@@ -14902,42 +15476,62 @@ impl Render for ShellState {
                             .map(|id| (*id, ScrollAnchor::for_handle(server.chat.scroll.clone())))
                             .collect(),
                     );
-                    let pending_rows: Vec<(String, String, Vec<(String, u64)>, String, bool)> =
-                        server
-                            .chat
-                            .pending
-                            .iter()
-                            .filter(|item| item.channel_id == channel_id)
-                            .map(|item| {
-                                let (text, retryable) = match &item.status {
-                                    SendStatus::Uploading => {
-                                        ("Uploading attachments…".to_owned(), false)
-                                    }
-                                    SendStatus::Pending(_) => {
-                                        ("Pending — waiting for confirmation".to_owned(), false)
-                                    }
-                                    SendStatus::Unconfirmed => {
-                                        ("Unconfirmed — not yet confirmed".to_owned(), true)
-                                    }
-                                    SendStatus::Failed(message) => {
-                                        (format!("Failed — {message}"), true)
-                                    }
-                                };
-                                (
-                                    item.id.clone(),
-                                    item.body.clone(),
-                                    item.attachments
-                                        .iter()
-                                        .map(|attachment| {
-                                            (attachment.name.clone(), attachment.size_bytes())
-                                        })
-                                        .collect(),
-                                    text,
-                                    retryable && !archived,
-                                )
-                            })
-                            .collect();
                     let online = matches!(server.chat.connection, Conn::Online(_));
+                    let pending_rows: Vec<(
+                        String,
+                        String,
+                        Vec<PendingAttachmentDisplay>,
+                        String,
+                        bool,
+                    )> = server
+                        .chat
+                        .pending
+                        .iter()
+                        .filter(|item| item.channel_id == channel_id)
+                        .map(|item| {
+                            let (text, retryable) = match &item.status {
+                                SendStatus::Uploading => {
+                                    ("Uploading attachments…".to_owned(), false)
+                                }
+                                SendStatus::Pending(_) => {
+                                    ("Pending — waiting for confirmation".to_owned(), false)
+                                }
+                                SendStatus::Unconfirmed => {
+                                    ("Unconfirmed — not yet confirmed".to_owned(), true)
+                                }
+                                SendStatus::Failed(message) => {
+                                    (format!("Failed — {message}"), true)
+                                }
+                            };
+                            (
+                                item.id.clone(),
+                                item.body.clone(),
+                                item.attachments
+                                    .iter()
+                                    .map(|attachment| {
+                                        let (status, failed) = attachment.display_state();
+                                        PendingAttachmentDisplay {
+                                            id: attachment.id.clone(),
+                                            name: attachment.name.clone(),
+                                            size: attachment.size_bytes(),
+                                            status,
+                                            failed,
+                                            can_retry: online
+                                                && !archived
+                                                && attachment.failed.is_some()
+                                                && !attachment.uploading
+                                                && attachment.uploaded.is_none(),
+                                            can_cancel: online
+                                                && !archived
+                                                && attachment.uploaded.is_none(),
+                                        }
+                                    })
+                                    .collect(),
+                                text,
+                                retryable && !archived,
+                            )
+                        })
+                        .collect();
                     let timeline = server.chat.viewport.render(
                         &server.chat.scroll,
                         conversation.messages.keys().copied(),
@@ -15075,18 +15669,9 @@ impl Render for ShellState {
                             ));
                         }
                         if !files.is_empty() {
-                            let mut list = div().flex().flex_col().gap_1();
-                            for (name, size) in files {
-                                list = list.child(
-                                    div().text_xs().text_color(col(palette.muted())).child(
-                                        format!(
-                                            "Attachment: {name} · {}",
-                                            media::format_size(size)
-                                        ),
-                                    ),
-                                );
-                            }
-                            row = row.child(list);
+                            row = row.child(pending_attachment_list(
+                                palette, index, &send_id, &files, false, cx,
+                            ));
                         }
                         row = row.child(
                             div()
@@ -15207,6 +15792,7 @@ impl Render for ShellState {
                             &self.staged_attachments,
                             self.attachment_error.as_deref(),
                             self.attachment_picking,
+                            self.attachment_drop_hovered,
                             cx,
                         ) {
                             composer_block = composer_block.child(extra);
@@ -15405,6 +15991,49 @@ impl Render for ShellState {
                         .child("Loading memberships…"),
                 );
             }
+            if self.editing.is_none()
+                && self.current_attachment_target().is_none()
+                && let Some(error) = self.attachment_error.as_deref()
+            {
+                column = column.child(
+                    div()
+                        .id("attachment-error")
+                        .debug_selector(|| "attachment-error".into())
+                        .px_4()
+                        .py_2()
+                        .text_xs()
+                        .text_color(col(palette.danger()))
+                        .child(error.to_owned()),
+                );
+            }
+            column = column
+                .on_drag_move(cx.listener(
+                    |this, event: &gpui::DragMoveEvent<ExternalPaths>, _window, cx| {
+                        let overlay_open = this.show_settings
+                            || this.show_join
+                            || this.image_modal.is_some()
+                            || this.profile_popup.is_some()
+                            || this.message_menu.is_some()
+                            || this.editing.is_some();
+                        let hovered = !overlay_open
+                            && event.bounds.contains(&event.event.position)
+                            && this.current_attachment_target().is_some();
+                        if this.attachment_drop_hovered != hovered {
+                            this.attachment_drop_hovered = hovered;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_file_drop_exit(cx.listener(|this, _event: &FileDropEvent, _window, cx| {
+                    if this.attachment_drop_hovered {
+                        this.attachment_drop_hovered = false;
+                        cx.notify();
+                    }
+                }))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                    this.attachment_drop_hovered = false;
+                    this.ingest_attachment_paths(paths.paths().to_vec(), cx);
+                }));
             column
         };
 
@@ -16892,6 +17521,15 @@ impl Render for ShellState {
                     cx.stop_propagation();
                 }
             }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event: &gpui::MouseUpEvent, _window, cx| {
+                    if this.attachment_drop_hovered {
+                        this.attachment_drop_hovered = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .font_family("Helvetica")
             .size_full()
             .flex()

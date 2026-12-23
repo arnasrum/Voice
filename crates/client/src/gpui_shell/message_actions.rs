@@ -144,7 +144,7 @@ impl ShellState {
         let Some(edit) = self.editing.as_mut().filter(|edit| edit.request.is_none()) else {
             return false;
         };
-        edit.error = Some("Save or cancel the edit before attaching images.".to_owned());
+        edit.error = Some("Save or cancel the edit before attaching files.".to_owned());
         true
     }
 
@@ -210,6 +210,7 @@ impl ShellState {
             let mut input = TextInput::new(cx);
             input.apply_palette(palette);
             input.set_multiline();
+            input.set_accepts_file_paste();
             input.set_content(body, "Edit message".into(), cx);
             input
         });
@@ -224,6 +225,12 @@ impl ShellState {
             this.paste_image(event.0.clone(), cx);
         })
         .detach();
+        cx.subscribe(&input, |this, _input, event: &PasteFiles, cx| {
+            this.ingest_attachment_paths(event.0.paths().to_vec(), cx);
+        })
+        .detach();
+        self.attachment_ingest_serial = self.attachment_ingest_serial.wrapping_add(1);
+        self.attachment_drop_hovered = false;
         self.editing = Some(MessageEdit {
             target,
             input,
