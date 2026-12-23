@@ -29,6 +29,8 @@ services:
 
   caddy:
     image: caddy:2-alpine
+    # Caddy is PID 1 in this container; tini reaps healthcheck wget/ssl_client children.
+    init: true
     environment:
       VOICE_HOSTNAME: localhost
     ports:
