@@ -315,6 +315,9 @@ pub enum TextEvent {
     VoicePresence {
         rooms: Vec<VoiceRoomPresence>,
     },
+    OnlinePresence {
+        members: Vec<String>,
+    },
     DirectConversation {
         conversation: DirectConversation,
     },

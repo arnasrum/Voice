@@ -1,4 +1,8 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     extract::{
@@ -32,6 +36,8 @@ pub(super) struct TextState {
     retention_days: Option<i32>,
     live: broadcast::Sender<LiveEvent>,
     presence: broadcast::Sender<()>,
+    online: broadcast::Sender<()>,
+    online_sessions: Mutex<HashMap<Uuid, usize>>,
 }
 
 impl TextState {
@@ -40,7 +46,46 @@ impl TextState {
             retention_days,
             live: broadcast::channel(LIVE_BUFFER).0,
             presence,
+            online: broadcast::channel(LIVE_BUFFER).0,
+            online_sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn connect_member(&self, member_id: Uuid) {
+        {
+            let mut sessions = self
+                .online_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *sessions.entry(member_id).or_default() += 1;
+        }
+        let _ = self.online.send(());
+    }
+
+    fn disconnect_member(&self, member_id: Uuid) {
+        {
+            let mut sessions = self
+                .online_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(count) = sessions.get_mut(&member_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    sessions.remove(&member_id);
+                }
+            }
+        }
+        let _ = self.online.send(());
+    }
+
+    fn online_members(&self) -> Vec<String> {
+        let sessions = self
+            .online_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut members: Vec<String> = sessions.keys().map(Uuid::to_string).collect();
+        members.sort();
+        members
     }
 
     pub(super) fn retention_days(&self) -> Option<i32> {
@@ -211,7 +256,10 @@ async fn session(
     member_id: Uuid,
     digest: crate::secret::Digest,
 ) {
-    match session_events(&mut socket, &state, member_id, &digest).await {
+    state.text.connect_member(member_id);
+    let result = session_events(&mut socket, &state, member_id, &digest).await;
+    state.text.disconnect_member(member_id);
+    match result {
         Ok(()) | Err(SessionEnd::Disconnected) => {}
         Err(SessionEnd::MembershipRemoved) => {
             let _ = write_event(&mut socket, &TextEvent::MembershipRemoved).await;
@@ -229,6 +277,7 @@ async fn session_events(
 ) -> Result<(), SessionEnd> {
     let mut live = state.text.live.subscribe();
     let mut presence = state.text.presence.subscribe();
+    let mut online = state.text.online.subscribe();
     let mut selection = None;
     let mut published_channels = None;
     refresh_channels(socket, state, member_id, &mut published_channels).await?;
@@ -238,6 +287,13 @@ async fn session_events(
         .map(|voice| voice.rooms.presence_snapshot())
         .unwrap_or_default();
     write_event(socket, &TextEvent::VoicePresence { rooms }).await?;
+    write_event(
+        socket,
+        &TextEvent::OnlinePresence {
+            members: state.text.online_members(),
+        },
+    )
+    .await?;
 
     let mut poll = time::interval(CHANNEL_POLL_INTERVAL);
     poll.reset();
@@ -370,6 +426,18 @@ async fn session_events(
                     .map(|voice| voice.rooms.presence_snapshot())
                     .unwrap_or_default();
                 write_event(socket, &TextEvent::VoicePresence { rooms }).await?;
+            }
+            changed = online.recv() => {
+                if matches!(changed, Err(broadcast::error::RecvError::Closed)) {
+                    return Ok(());
+                }
+                write_event(
+                    socket,
+                    &TextEvent::OnlinePresence {
+                        members: state.text.online_members(),
+                    },
+                )
+                .await?;
             }
         }
     }
@@ -860,6 +928,129 @@ mod tests {
     use voice_protocol::LinkPreview;
 
     type TestSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+    #[test]
+    fn online_members_reference_count_sessions() {
+        let state = TextState::new(None, broadcast::channel(8).0);
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut changes = state.online.subscribe();
+        assert!(state.online_members().is_empty());
+
+        state.connect_member(a);
+        assert_eq!(state.online_members(), vec![a.to_string()]);
+        assert!(changes.try_recv().is_ok());
+        while changes.try_recv().is_ok() {}
+
+        state.connect_member(a);
+        assert_eq!(state.online_members(), vec![a.to_string()]);
+        state.disconnect_member(a);
+        assert_eq!(state.online_members(), vec![a.to_string()]);
+        state.disconnect_member(a);
+        assert!(state.online_members().is_empty());
+
+        state.connect_member(b);
+        assert_eq!(state.online_members(), vec![b.to_string()]);
+        state.disconnect_member(b);
+        assert!(state.online_members().is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_online_presence_snapshots_and_broadcasts_sessions() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let Ok(store) = crate::store::Store::connect(&url).await else {
+            return;
+        };
+        let state = Arc::new(crate::http::AppState {
+            store,
+            server_name: "test".to_owned(),
+            text: TextState::new(None, broadcast::channel(64).0),
+            voice: None,
+            attachments: crate::http::AttachmentLimits::default(),
+            previews: PreviewConfig::network(false),
+            hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            dummy_hash: crate::http::hash_password("voice-dummy-password-for-timing")
+                .map(|_| String::new())
+                .unwrap_or_default(),
+        });
+        let app = axum::Router::new()
+            .route("/v1/text", axum::routing::get(upgrade))
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (a, a_token) = member_with_token(&state, "ona").await;
+        let (b, b_token) = member_with_token(&state, "onb").await;
+
+        let mut a_socket = ws_connect(addr, &a_token).await;
+        wait_ws_event(&mut a_socket, |event| {
+            matches!(
+                event,
+                TextEvent::OnlinePresence { members }
+                    if members.iter().any(|member| member == &a.to_string())
+            )
+        })
+        .await;
+
+        let mut b_socket = ws_connect(addr, &b_token).await;
+        wait_ws_event(&mut b_socket, |event| {
+            matches!(
+                event,
+                TextEvent::OnlinePresence { members }
+                    if members.iter().any(|member| member == &a.to_string())
+                        && members.iter().any(|member| member == &b.to_string())
+            )
+        })
+        .await;
+        wait_ws_event(&mut a_socket, |event| {
+            matches!(
+                event,
+                TextEvent::OnlinePresence { members }
+                    if members.iter().any(|member| member == &b.to_string())
+            )
+        })
+        .await;
+
+        drop(b_socket);
+        wait_ws_event(&mut a_socket, |event| {
+            matches!(
+                event,
+                TextEvent::OnlinePresence { members }
+                    if members.iter().any(|member| member == &a.to_string())
+                        && !members.iter().any(|member| member == &b.to_string())
+            )
+        })
+        .await;
+
+        let mut b_socket = ws_connect(addr, &b_token).await;
+        wait_ws_event(&mut a_socket, |event| {
+            matches!(
+                event,
+                TextEvent::OnlinePresence { members }
+                    if members.iter().any(|member| member == &b.to_string())
+            )
+        })
+        .await;
+        wait_ws_event(&mut b_socket, |event| {
+            matches!(
+                event,
+                TextEvent::OnlinePresence { members }
+                    if members.iter().any(|member| member == &a.to_string())
+                        && members.iter().any(|member| member == &b.to_string())
+            )
+        })
+        .await;
+
+        drop(a_socket);
+        drop(b_socket);
+        server.abort();
+    }
 
     async fn ws_connect(addr: std::net::SocketAddr, token: &str) -> TestSocket {
         let url = format!("ws://{addr}/v1/text");

@@ -168,6 +168,7 @@ impl ShellState {
             return;
         }
         self.message_menu = None;
+        self.profile_popup = None;
         let Some(index) = self.target_index(&target) else {
             return;
         };
@@ -325,6 +326,7 @@ impl ShellState {
             return;
         }
         self.message_menu = None;
+        self.profile_popup = None;
         let Some(index) = self.target_index(&target) else {
             return;
         };
@@ -507,6 +509,7 @@ impl ShellState {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.profile_popup = None;
         if !matches!(self.servers[index].chat.connection, Conn::Online(_))
             || self.editing.is_some()
             || self.attachment_picking

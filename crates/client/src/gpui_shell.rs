@@ -49,10 +49,12 @@ use crate::{
 mod markdown;
 mod message_actions;
 mod message_updates;
+mod profile;
 mod ui;
 
 use markdown::message_body_element;
 use message_actions::{MessageDelete, MessageEdit, MessageMenu, MessageThread};
+use profile::ProfilePopup;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JoinMode {
@@ -1010,6 +1012,7 @@ struct ChatData {
     conversation: Option<Conversation>,
     channel_summaries: HashMap<String, ChannelSummary>,
     voice_presence: Option<HashMap<String, Vec<VoiceParticipant>>>,
+    online_members: Option<HashSet<String>>,
     direct: DirectData,
 }
 
@@ -1033,6 +1036,7 @@ impl Default for ChatData {
             conversation: None,
             channel_summaries: HashMap::new(),
             voice_presence: None,
+            online_members: None,
             direct: DirectData::default(),
         }
     }
@@ -1525,6 +1529,7 @@ struct ShellState {
     editing: Option<MessageEdit>,
     deleting: Option<MessageDelete>,
     message_menu: Option<MessageMenu>,
+    profile_popup: Option<ProfilePopup>,
     drafts: HashMap<String, String>,
     focus_composer: bool,
     voice: VoiceBar,
@@ -1721,6 +1726,7 @@ impl ShellState {
             editing: None,
             deleting: None,
             message_menu: None,
+            profile_popup: None,
             drafts: HashMap::new(),
             focus_composer: false,
             voice: VoiceBar::default(),
@@ -2519,6 +2525,7 @@ impl ShellState {
         self.editing = None;
         self.deleting = None;
         self.message_menu = None;
+        self.profile_popup = None;
         self.pending_reply = None;
         self.inline_video = None;
         self.video_requested = None;
@@ -4002,10 +4009,12 @@ impl ShellState {
         match update {
             text::Update::Connected { epoch, channels } => {
                 self.message_menu = None;
+                self.profile_popup = None;
                 let server = &mut self.servers[index];
                 server.chat.connection = Conn::Online(epoch);
                 server.chat.warning = None;
                 server.chat.voice_presence = None;
+                server.chat.online_members = None;
                 if let Some(conversation) = &mut server.chat.conversation {
                     let channel_id = std::mem::take(&mut conversation.channel_id);
                     *conversation = Conversation {
@@ -4040,10 +4049,12 @@ impl ShellState {
             }
             text::Update::Disconnected(message) => {
                 self.message_menu = None;
+                self.profile_popup = None;
                 self.fail_unconfirmed_mutations(Some(index), Instant::now());
                 let server = &mut self.servers[index];
                 server.chat.connection = Conn::Offline(message.to_owned());
                 server.chat.voice_presence = None;
+                server.chat.online_members = None;
                 server.chat.expected.clear();
                 if let Some(conversation) = &mut server.chat.conversation {
                     conversation.awaiting = None;
@@ -4312,6 +4323,9 @@ impl ShellState {
                         .map(|room| (room.channel_id, room.participants))
                         .collect(),
                 );
+            }
+            TextEvent::OnlinePresence { members } => {
+                self.servers[index].chat.online_members = Some(members.into_iter().collect());
             }
             TextEvent::DirectConversation { conversation } => {
                 if matches!(
@@ -6834,6 +6848,7 @@ struct MemberListRow {
     display_name: String,
     avatar: Option<Arc<Image>>,
     is_self: bool,
+    online: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -8149,6 +8164,8 @@ fn message_row(
     } else {
         palette.muted()
     };
+    let header_origin = origin.clone();
+    let header_member = author_id.clone();
     let mut header = div()
         .flex()
         .flex_row()
@@ -8157,11 +8174,25 @@ fn message_row(
         .gap_2()
         .child(
             div()
+                .id(format!("message-author-{index}-{id}"))
+                .debug_selector(move || format!("message-author-{index}-{id}"))
                 .min_w_0()
                 .truncate()
+                .cursor_pointer()
                 .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(col(palette.text))
+                .hover(|style| style.text_color(col(palette.accent_text())))
+                .on_click(
+                    cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
+                        this.open_profile_popup(
+                            header_origin.clone(),
+                            header_member.clone(),
+                            event.position(),
+                            cx,
+                        );
+                    }),
+                )
                 .child(author_name.clone()),
         )
         .when(is_you, |this| {
@@ -8289,6 +8320,8 @@ fn message_row(
         }
         inner = inner.child(cards);
     }
+    let avatar_origin = origin.clone();
+    let avatar_member = author_id.clone();
     div()
         .id(format!("message-{index}-{id}"))
         .debug_selector(|| format!("message-{index}-{id}"))
@@ -8314,13 +8347,30 @@ fn message_row(
                 this.open_message_menu(index, id, event.position, cx);
             }),
         )
-        .child(avatar_element(
-            avatar.as_ref(),
-            &author_id,
-            &author_name,
-            28.0,
-            false,
-        ))
+        .child(
+            div()
+                .id(format!("message-avatar-{index}-{id}"))
+                .debug_selector(move || format!("message-avatar-{index}-{id}"))
+                .cursor_pointer()
+                .rounded_full()
+                .on_click(
+                    cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
+                        this.open_profile_popup(
+                            avatar_origin.clone(),
+                            avatar_member.clone(),
+                            event.position(),
+                            cx,
+                        );
+                    }),
+                )
+                .child(avatar_element(
+                    avatar.as_ref(),
+                    &author_id,
+                    &author_name,
+                    28.0,
+                    false,
+                )),
+        )
         .child(inner)
         .into_any_element()
 }
@@ -8924,6 +8974,10 @@ impl Render for ShellState {
                         .and_then(|conversation| conversation.member.avatar.as_deref())
                         .and_then(|url| self.thumbnails.get(url))
                         .cloned();
+                    let avatar_profile_origin = origin.clone();
+                    let avatar_profile_member = other_id.clone();
+                    let name_profile_origin = origin.clone();
+                    let name_profile_member = other_id.clone();
                     column = column.child(
                         div()
                             .flex()
@@ -8936,20 +8990,51 @@ impl Render for ShellState {
                             .bg(col(palette.surface))
                             .border_b_1()
                             .border_color(col(palette.hairline()))
-                            .child(avatar_element(
-                                other_avatar.as_ref(),
-                                &other_id,
-                                &other_name,
-                                28.0,
-                                true,
-                            ))
                             .child(
                                 div()
+                                    .id(format!("dm-author-avatar-{index}"))
+                                    .debug_selector(move || format!("dm-author-avatar-{index}"))
+                                    .cursor_pointer()
+                                    .rounded_full()
+                                    .on_click(cx.listener(
+                                        move |this, event: &gpui::ClickEvent, _window, cx| {
+                                            this.open_profile_popup(
+                                                avatar_profile_origin.clone(),
+                                                avatar_profile_member.clone(),
+                                                event.position(),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(avatar_element(
+                                        other_avatar.as_ref(),
+                                        &other_id,
+                                        &other_name,
+                                        28.0,
+                                        true,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("dm-author-name-{index}"))
+                                    .debug_selector(move || format!("dm-author-name-{index}"))
                                     .min_w_0()
                                     .truncate()
+                                    .cursor_pointer()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(col(palette.text))
+                                    .hover(|style| style.text_color(col(palette.accent_text())))
+                                    .on_click(cx.listener(
+                                        move |this, event: &gpui::ClickEvent, _window, cx| {
+                                            this.open_profile_popup(
+                                                name_profile_origin.clone(),
+                                                name_profile_member.clone(),
+                                                event.position(),
+                                                cx,
+                                            );
+                                        },
+                                    ))
                                     .child(other_name.clone()),
                             )
                             .child(div().flex_1())
@@ -10487,6 +10572,11 @@ impl Render for ShellState {
                                 .and_then(|url| self.thumbnails.get(url))
                                 .cloned(),
                             is_self: member.id == server.self_id,
+                            online: server
+                                .chat
+                                .online_members
+                                .as_ref()
+                                .map(|online| online.contains(&member.id)),
                         })
                         .collect();
                     (
@@ -11111,11 +11201,18 @@ impl Render for ShellState {
                             .child("No members."),
                     );
                 }
+                let member_origin = self
+                    .servers
+                    .get(selected_index)
+                    .map(|server| server.origin.clone());
                 for member in &member_rows {
                     let member_id = member.id.clone();
+                    let member_debug = member_id.clone();
                     let is_self = member.is_self;
+                    let online = member.online;
                     let mut row = div()
                         .id(format!("member-{member_id}"))
+                        .debug_selector(move || format!("member-{member_debug}"))
                         .w_full()
                         .px_2()
                         .py_1()
@@ -11150,6 +11247,29 @@ impl Render for ShellState {
                                 }))
                                 .child(member.display_name.clone()),
                         );
+                    if let Some(online) = online {
+                        let status_id = member_id.clone();
+                        row = row.child(
+                            div()
+                                .id(format!("member-status-{member_id}"))
+                                .debug_selector(move || format!("member-status-{status_id}"))
+                                .role(gpui::Role::Label)
+                                .aria_label(if online { "Online" } else { "Offline" })
+                                .size(px(8.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(col(if online {
+                                    palette.success()
+                                } else {
+                                    palette.outline()
+                                }))
+                                .bg(col(if online {
+                                    palette.success()
+                                } else {
+                                    palette.input_bg()
+                                })),
+                        );
+                    }
                     if is_self {
                         row = row.child(
                             div()
@@ -11160,15 +11280,24 @@ impl Render for ShellState {
                                 .text_color(col(palette.muted()))
                                 .child("(You)"),
                         );
-                    } else {
+                    }
+                    if let Some(origin) = member_origin.clone() {
+                        let click_id = member_id.clone();
                         row = row
                             .cursor_pointer()
                             .hover(|style| {
                                 style.bg(col(palette.hover())).text_color(col(palette.text))
                             })
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.open_member_dm(selected_index, member_id.clone(), cx);
-                            }));
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, _window, cx| {
+                                    this.open_profile_popup(
+                                        origin.clone(),
+                                        click_id.clone(),
+                                        event.position(),
+                                        cx,
+                                    );
+                                },
+                            ));
                     }
                     members_sidebar = members_sidebar.child(row);
                 }
@@ -11711,6 +11840,7 @@ impl Render for ShellState {
                     .border_color(col(palette.outline()))
                     .bg(col(palette.surface))
                     .shadow_lg()
+                    .occlude()
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.message_menu = None;
                         cx.notify();
@@ -11729,10 +11859,35 @@ impl Render for ShellState {
             }
         }
 
+        if let Some(popup) = self.render_profile_popup(palette, cx) {
+            let backdrop = div()
+                .id("profile-backdrop")
+                .debug_selector(|| "profile-backdrop".into())
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
+                        this.profile_popup = None;
+                        cx.notify();
+                    }),
+                );
+            overlays.push(deferred(backdrop).with_priority(20).into_any_element());
+            overlays.push(popup);
+        } else if self.profile_popup.is_some() {
+            self.profile_popup = None;
+        }
+
         div()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && (this.message_menu.is_some()) {
+                if event.keystroke.key == "escape"
+                    && (this.message_menu.is_some() || this.profile_popup.is_some())
+                {
                     this.message_menu = None;
+                    this.profile_popup = None;
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -16783,6 +16938,49 @@ mod dm_tests {
             cx.opened_url().as_deref(),
             Some("https://card.example/page")
         );
+    }
+
+    #[gpui::test]
+    fn online_presence_updates_and_clears_on_disconnect(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::OnlinePresence {
+                    members: vec!["bob".into(), "carol".into()],
+                },
+                cx,
+            );
+            let online = state.servers[0].chat.online_members.as_ref().unwrap();
+            assert!(online.contains("bob"));
+            assert!(online.contains("carol"));
+            assert!(!online.contains("me"));
+
+            state.apply_text_update(0, text::Update::Disconnected("Offline".into()), cx);
+            assert!(state.servers[0].chat.online_members.is_none());
+
+            state.apply_text_event(
+                0,
+                TextEvent::OnlinePresence {
+                    members: vec!["me".into()],
+                },
+                cx,
+            );
+            let online = state.servers[0].chat.online_members.as_ref().unwrap();
+            assert!(online.contains("me"));
+            assert!(!online.contains("bob"));
+
+            state.apply_text_update(
+                0,
+                text::Update::Connected {
+                    epoch: 9,
+                    channels: Vec::new(),
+                },
+                cx,
+            );
+            assert!(state.servers[0].chat.online_members.is_none());
+        });
     }
 
     #[gpui::test]

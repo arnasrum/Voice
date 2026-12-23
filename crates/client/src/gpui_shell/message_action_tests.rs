@@ -1385,3 +1385,112 @@ fn up_in_empty_composer_edits_latest_own_message(cx: &mut gpui::TestAppContext) 
         assert_eq!(state.composer_input().read(app).content, "Latest DM");
     });
 }
+
+#[gpui::test]
+fn rendered_member_status_and_profile_popup_actions(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.servers[0].members[1].username = Some("bob".into());
+        state.servers[0].members[1].is_admin = true;
+        state.servers[0].chat.online_members =
+            Some(["bob".to_string()].into_iter().collect());
+        state.servers[0].chat.direct.conversations = vec![conversation(
+            "c-bob",
+            member("bob", "Bob"),
+            true,
+            None,
+        )];
+        show_channel(
+            state,
+            BTreeMap::from([(1, channel_message(
+                1, "general", "bob", "Bob", "Hello", None,
+            ))]),
+            cx,
+        );
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    assert!(view.debug_bounds("members-sidebar").is_some());
+    assert!(view.debug_bounds("member-status-bob").is_some());
+    assert!(view.debug_bounds("member-status-me").is_some());
+
+    click(&mut view, "member-bob");
+    expect_controls(
+        &mut view,
+        &["profile-popup", "profile-status", "profile-dm-btn"],
+        &[],
+    );
+    state.read_with(cx, |state, _| assert!(!state.dm_view));
+
+    click(&mut view, "member-bob");
+    expect_controls(&mut view, &["member-bob"], &["profile-popup"]);
+    click(&mut view, "member-bob");
+    assert!(view.debug_bounds("profile-popup").is_some());
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    expect_controls(&mut view, &["member-bob"], &["profile-popup"]);
+
+    click(&mut view, "member-me");
+    expect_controls(
+        &mut view,
+        &["profile-popup", "profile-status"],
+        &["profile-dm-btn"],
+    );
+    view.simulate_click(gpui::point(px(2.0), px(2.0)), gpui::Modifiers::none());
+    view.run_until_parked();
+    assert!(view.debug_bounds("profile-popup").is_none());
+
+    click(&mut view, "message-author-0-1");
+    expect_controls(
+        &mut view,
+        &["profile-popup", "profile-status", "profile-dm-btn"],
+        &[],
+    );
+    click(&mut view, "profile-dm-btn");
+    view.run_until_parked();
+    expect_controls(&mut view, &["composer-input"], &["profile-popup"]);
+    state.read_with(cx, |state, _| {
+        assert!(state.dm_view);
+        assert_eq!(
+            state.servers[0]
+                .chat
+                .direct
+                .open
+                .as_ref()
+                .map(|open| open.conversation_id.as_str()),
+            Some("c-bob")
+        );
+    });
+}
+
+#[gpui::test]
+fn member_sidebar_omits_status_until_presence_is_known(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    assert!(view.debug_bounds("member-bob").is_some());
+    assert!(view.debug_bounds("member-status-bob").is_none());
+    state.update(cx, |state, cx| {
+        state.apply_text_event(
+            0,
+            TextEvent::OnlinePresence {
+                members: vec!["bob".into()],
+            },
+            cx,
+        );
+        cx.notify();
+    });
+    view.run_until_parked();
+    assert!(view.debug_bounds("member-status-bob").is_some());
+}
