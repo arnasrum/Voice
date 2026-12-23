@@ -75,6 +75,34 @@ impl Store {
         Ok(is_active(&mut connection, member_id).await?)
     }
 
+    pub(crate) async fn typing_channel_access(
+        &self,
+        member_id: Uuid,
+        channel_id: &str,
+    ) -> Result<(Uuid, String), TextError> {
+        let mut connection = self.0.acquire().await?;
+        let display_name: Option<String> = sqlx::query_scalar(
+            "SELECT display_name FROM memberships WHERE id = $1 AND removed_at IS NULL",
+        )
+        .bind(member_id)
+        .fetch_optional(&mut *connection)
+        .await?;
+        let Some(display_name) = display_name else {
+            return Err(TextError::MembershipRemoved);
+        };
+        let channel_id = parse_channel_id(channel_id)?;
+        let archived: Option<bool> =
+            sqlx::query_scalar("SELECT archived FROM channels WHERE id = $1 AND kind = 'text'")
+                .bind(channel_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+        match archived {
+            Some(false) => Ok((channel_id, display_name)),
+            Some(true) => Err(TextError::Rejected("Archived channels cannot show typing.")),
+            None => Err(TextError::Rejected("No text channel has that ID.")),
+        }
+    }
+
     pub(crate) async fn channel_summaries(
         &self,
         member_id: Uuid,

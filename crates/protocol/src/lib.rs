@@ -310,9 +310,17 @@ pub enum TextRequest {
         #[serde(default)]
         message_id: Option<i64>,
     },
+    Typing {
+        channel_id: String,
+        typing: bool,
+    },
     MarkUnread {
         channel_id: String,
         message_id: i64,
+    },
+    DirectTyping {
+        conversation_id: String,
+        typing: bool,
     },
     DirectMarkRead {
         conversation_id: String,
@@ -369,6 +377,19 @@ pub enum TextEvent {
         #[serde(default)]
         mention_count: u32,
     },
+    Typing {
+        channel_id: String,
+        member_id: String,
+        member_name: String,
+        typing: bool,
+    },
+    DirectTyping {
+        conversation_id: String,
+        member_id: String,
+        member_name: String,
+        typing: bool,
+    },
+    TypingAccepted,
     VoicePresence {
         rooms: Vec<VoiceRoomPresence>,
     },

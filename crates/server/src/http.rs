@@ -240,11 +240,13 @@ pub(crate) async fn serve(
     let pruning =
         retention_days.map(|days| tokio::spawn(text::prune_periodically(Arc::clone(&state), days)));
     let attachment_cleanup = tokio::spawn(attachments::prune_periodically(Arc::clone(&state)));
+    let typing_expiry = tokio::spawn(text::expire_typing_periodically(Arc::clone(&state)));
     let result = axum::serve(listener, app)
         .await
         .context("HTTP server stopped");
     forwarding.abort();
     attachment_cleanup.abort();
+    typing_expiry.abort();
     if let Some(task) = pruning {
         task.abort();
     }
@@ -808,6 +810,7 @@ async fn admin_remove(
             "No active membership has that ID.",
         ));
     }
+    state.text.clear_member_typing(id);
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -1173,6 +1173,21 @@ impl Conversation {
     }
 }
 
+const TYPING_SEND_INTERVAL: Duration = Duration::from_secs(2);
+const TYPING_PEER_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TypingContext {
+    Channel(String),
+    Direct(String),
+}
+
+#[derive(Clone, Debug)]
+struct TypingPeer {
+    display_name: String,
+    expires_at: Instant,
+}
+
 struct ChatData {
     connection: Conn,
     scroll: ScrollHandle,
@@ -1186,6 +1201,8 @@ struct ChatData {
     channel_summaries: HashMap<String, ChannelSummary>,
     voice_presence: Option<HashMap<String, Vec<VoiceParticipant>>>,
     online_members: Option<HashSet<String>>,
+    typing_peers: HashMap<String, TypingPeer>,
+    typing_sent: Option<(TypingContext, Instant)>,
     direct: DirectData,
 }
 
@@ -1210,6 +1227,8 @@ impl Default for ChatData {
             channel_summaries: HashMap::new(),
             voice_presence: None,
             online_members: None,
+            typing_peers: HashMap::new(),
+            typing_sent: None,
             direct: DirectData::default(),
         }
     }
@@ -1853,6 +1872,7 @@ struct ShellState {
     update_status: UpdateUi,
     update_auto_checked: bool,
     update_serial: u64,
+    composer_non_empty: bool,
 }
 
 impl ShellState {
@@ -1894,7 +1914,9 @@ impl ShellState {
             this.paste_image(event.0.clone(), cx);
         })
         .detach();
-        cx.observe(&composer, |_this, _input, cx| {
+        cx.observe(&composer, |this, input, cx| {
+            this.composer_non_empty = !input.read(cx).content.trim().is_empty();
+            this.refresh_typing();
             cx.notify();
         })
         .detach();
@@ -2126,6 +2148,7 @@ impl ShellState {
             update_status,
             update_auto_checked: false,
             update_serial: 0,
+            composer_non_empty: false,
         };
         state.sync_theme_form(cx);
         state
@@ -3406,7 +3429,127 @@ impl ShellState {
         cx.notify();
     }
 
+    fn active_typing_context(&self, index: usize) -> Option<TypingContext> {
+        if self.selected != Some(index) || self.editing.is_some() {
+            return None;
+        }
+        let server = self.servers.get(index)?;
+        if server.signed_out || server.removed.is_some() || server.membership.is_none() {
+            return None;
+        }
+        if let Some(open) = server.chat.direct.open.as_ref() {
+            if self.dm_view && self.direct_available(index) {
+                Some(TypingContext::Direct(open.conversation_id.clone()))
+            } else {
+                None
+            }
+        } else if !self.dm_view
+            && server.chat.conversation.is_some()
+            && !server.selected_channel_archived()
+        {
+            server
+                .chat
+                .conversation
+                .as_ref()
+                .map(|conversation| TypingContext::Channel(conversation.channel_id.clone()))
+        } else {
+            None
+        }
+    }
+
+    fn send_typing_request(&mut self, index: usize, target: &TypingContext, typing: bool) {
+        let (origin, generation, epoch) = {
+            let server = &self.servers[index];
+            let Conn::Online(epoch) = server.chat.connection else {
+                return;
+            };
+            (server.origin.clone(), server.generation, epoch)
+        };
+        let request = match target {
+            TypingContext::Channel(channel_id) => TextRequest::Typing {
+                channel_id: channel_id.clone(),
+                typing,
+            },
+            TypingContext::Direct(conversation_id) => TextRequest::DirectTyping {
+                conversation_id: conversation_id.clone(),
+                typing,
+            },
+        };
+        let _ = self.commands.send(Command::Text(
+            origin,
+            generation,
+            text::Command::Request { epoch, request },
+        ));
+    }
+
+    fn stop_typing_for_selected(&mut self) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        if let Some((target, _)) = self.servers[index].chat.typing_sent.take() {
+            self.send_typing_request(index, &target, false);
+        }
+    }
+
+    fn refresh_typing(&mut self) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let target = self.active_typing_context(index);
+        let now = Instant::now();
+        if let Some((sent_target, sent_at)) = self.servers[index].chat.typing_sent.clone() {
+            let same_target = target.as_ref() == Some(&sent_target);
+            if !self.composer_non_empty || !same_target {
+                self.servers[index].chat.typing_sent = None;
+                self.send_typing_request(index, &sent_target, false);
+            } else if matches!(self.servers[index].chat.connection, Conn::Online(_))
+                && now.duration_since(sent_at) >= TYPING_SEND_INTERVAL
+            {
+                self.send_typing_request(index, &sent_target, true);
+                self.servers[index].chat.typing_sent = Some((sent_target, now));
+            }
+        } else if self.composer_non_empty
+            && let Some(target) = target
+            && matches!(self.servers[index].chat.connection, Conn::Online(_))
+        {
+            self.send_typing_request(index, &target, true);
+            self.servers[index].chat.typing_sent = Some((target, now));
+        }
+    }
+
+    fn set_typing_peer(
+        &mut self,
+        index: usize,
+        member_id: String,
+        member_name: String,
+        typing: bool,
+    ) {
+        let now = Instant::now();
+        let peers = &mut self.servers[index].chat.typing_peers;
+        peers.retain(|_, peer| peer.expires_at > now);
+        if typing {
+            peers.insert(
+                member_id,
+                TypingPeer {
+                    display_name: if member_name.is_empty() {
+                        "Someone".to_owned()
+                    } else {
+                        member_name
+                    },
+                    expires_at: now + TYPING_PEER_TTL,
+                },
+            );
+        } else {
+            peers.remove(&member_id);
+        }
+    }
+
     fn clear_composer_context(&mut self) {
+        self.stop_typing_for_selected();
+        self.composer_non_empty = false;
+        for server in &mut self.servers {
+            server.chat.typing_peers.clear();
+        }
         self.editing = None;
         self.deleting = None;
         self.message_menu = None;
@@ -5040,6 +5183,7 @@ impl ShellState {
 
     fn insert_message(&mut self, index: usize, message: TextMessage) {
         let was_bottom = self.at_bottom(index);
+        let author_id = message.author_id.clone();
         let own = self.servers[index].self_id == message.author_id;
         let channel_visible =
             self.selected == Some(index) && self.servers[index].chat.direct.open.is_none();
@@ -5058,6 +5202,9 @@ impl ShellState {
                 }
             })
             .is_some();
+        if inserted {
+            self.servers[index].chat.typing_peers.remove(&author_id);
+        }
         if inserted && (own || was_bottom) {
             self.servers[index].chat.scroll.scroll_to_bottom();
         }
@@ -5073,6 +5220,8 @@ impl ShellState {
                 server.chat.warning = None;
                 server.chat.voice_presence = None;
                 server.chat.online_members = None;
+                server.chat.typing_peers.clear();
+                server.chat.typing_sent = None;
                 let channel_read_marker = server.chat.conversation.as_ref().and_then(|c| {
                     server
                         .chat
@@ -5145,6 +5294,8 @@ impl ShellState {
                 server.chat.voice_presence = None;
                 server.chat.online_members = None;
                 server.chat.expected.clear();
+                server.chat.typing_peers.clear();
+                server.chat.typing_sent = None;
                 if let Some(conversation) = &mut server.chat.conversation {
                     conversation.awaiting = None;
                 }
@@ -5171,7 +5322,52 @@ impl ShellState {
 
     fn apply_text_event(&mut self, index: usize, event: TextEvent, cx: &mut Context<Self>) {
         match event {
-            TextEvent::SelectionCleared => {}
+            TextEvent::SelectionCleared | TextEvent::TypingAccepted => {}
+            TextEvent::Typing {
+                channel_id,
+                member_id,
+                member_name,
+                typing,
+            } => {
+                if member_id == self.servers[index].self_id {
+                    return;
+                }
+                let selected = self.selected == Some(index)
+                    && !self.dm_view
+                    && self.servers[index].chat.direct.open.is_none()
+                    && self.servers[index]
+                        .chat
+                        .conversation
+                        .as_ref()
+                        .is_some_and(|conversation| conversation.channel_id == channel_id);
+                if selected {
+                    self.set_typing_peer(index, member_id, member_name, typing);
+                    cx.notify();
+                }
+            }
+            TextEvent::DirectTyping {
+                conversation_id,
+                member_id,
+                member_name,
+                typing,
+            } => {
+                if member_id == self.servers[index].self_id {
+                    return;
+                }
+                let selected = self.selected == Some(index)
+                    && self.dm_view
+                    && self.direct_available(index)
+                    && self.servers[index]
+                        .chat
+                        .direct
+                        .open
+                        .as_ref()
+                        .is_some_and(|open| open.conversation_id == conversation_id);
+                if selected {
+                    self.set_typing_peer(index, member_id, member_name, typing);
+                    cx.notify();
+                }
+            }
             TextEvent::PreviewUpdated {
                 channel_id,
                 message_id,
@@ -5702,6 +5898,7 @@ impl ShellState {
                     self.refresh_direct_last_deadlines(index, Instant::now());
                     let self_id = self.servers[index].self_id.clone();
                     let visible = self.selected == Some(index);
+                    let author_id = message.author_id.clone();
                     let mut inserted = false;
                     if let Some(open) = self.servers[index]
                         .chat
@@ -5722,6 +5919,9 @@ impl ShellState {
                             open.unseen_count += 1;
                         }
                         inserted = true;
+                    }
+                    if inserted {
+                        self.servers[index].chat.typing_peers.remove(&author_id);
                     }
                     if inserted && self.selected == Some(index) {
                         self.mark_dm_read(index, &conversation_id, Some(message_id));
@@ -6583,6 +6783,18 @@ impl ShellState {
                 self.read_direct(index, None);
             }
         }
+        let now = Instant::now();
+        for server in &mut self.servers {
+            let before = server.chat.typing_peers.len();
+            server
+                .chat
+                .typing_peers
+                .retain(|_, peer| peer.expires_at > now);
+            if server.chat.typing_peers.len() != before {
+                changed = true;
+            }
+        }
+        self.refresh_typing();
         changed
     }
 
@@ -10111,6 +10323,36 @@ fn jump_present_label(unseen: usize) -> String {
     }
 }
 
+fn typing_status(peers: &HashMap<String, TypingPeer>) -> Option<String> {
+    let now = Instant::now();
+    let mut names: Vec<&str> = peers
+        .values()
+        .filter(|peer| peer.expires_at > now)
+        .map(|peer| peer.display_name.as_str())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    match names.as_slice() {
+        [] => None,
+        [name] => Some(format!("{name} is typing…")),
+        _ => Some("Several people are typing…".to_owned()),
+    }
+}
+
+fn typing_indicator_element(palette: Palette, label: String) -> gpui::AnyElement {
+    div()
+        .id("typing-indicator")
+        .debug_selector(|| "typing-indicator".into())
+        .role(gpui::Role::Status)
+        .aria_label(label.clone())
+        .px_4()
+        .pb_1()
+        .text_xs()
+        .text_color(col(palette.muted()))
+        .child(label)
+        .into_any_element()
+}
+
 fn conversation_state(
     palette: Palette,
     id: &'static str,
@@ -11703,6 +11945,9 @@ impl Render for ShellState {
                             ),
                         );
                     }
+                    if let Some(label) = typing_status(&server.chat.typing_peers) {
+                        column = column.child(typing_indicator_element(palette, label));
+                    }
                     if available && let Some(editor) = self.edit_composer(index, palette, cx) {
                         column = column.child(editor);
                     } else if available {
@@ -12272,6 +12517,9 @@ impl Render for ShellState {
                                 )),
                             ),
                         );
+                    }
+                    if let Some(label) = typing_status(&server.chat.typing_peers) {
+                        column = column.child(typing_indicator_element(palette, label));
                     }
 
                     if !archived && let Some(editor) = self.edit_composer(index, palette, cx) {

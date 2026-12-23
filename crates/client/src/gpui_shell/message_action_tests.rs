@@ -3134,3 +3134,319 @@ fn rendered_message_rows_use_roving_focus_and_keyboard_context_menu(
     });
     expect_controls(&mut view, &[], &["reply-0-2", "more-0-2"]);
 }
+
+#[test]
+fn typing_status_uses_names_and_filters_expired_peers() {
+    let mut peers = HashMap::new();
+    assert_eq!(typing_status(&peers), None);
+    peers.insert(
+        "a".to_owned(),
+        TypingPeer {
+            display_name: "Alice".to_owned(),
+            expires_at: Instant::now() + Duration::from_secs(2),
+        },
+    );
+    assert_eq!(typing_status(&peers).as_deref(), Some("Alice is typing…"));
+    peers.insert(
+        "b".to_owned(),
+        TypingPeer {
+            display_name: "Bob".to_owned(),
+            expires_at: Instant::now() + Duration::from_secs(2),
+        },
+    );
+    assert_eq!(
+        typing_status(&peers).as_deref(),
+        Some("Several people are typing…")
+    );
+    peers.get_mut("a").unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+    assert_eq!(typing_status(&peers).as_deref(), Some("Bob is typing…"));
+    peers.get_mut("b").unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+    assert_eq!(typing_status(&peers), None);
+}
+
+#[gpui::test]
+fn client_typing_updates_throttle_and_clear_on_changes(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        state.servers[0].channels = vec![
+            text_channel("general", "General", false),
+            text_channel("random", "Random", false),
+        ];
+    });
+    while commands.try_recv().is_ok() {}
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("hello".into(), String::new(), cx);
+        });
+    });
+    let mut initial = Vec::new();
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
+        commands.try_recv()
+    {
+        if let TextRequest::Typing { channel_id, typing } = request {
+            initial.push((channel_id, typing));
+        }
+    }
+    assert_eq!(initial, vec![("general".to_string(), true)]);
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("hello again".into(), String::new(), cx);
+        });
+    });
+    let mut throttled = Vec::new();
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
+        commands.try_recv()
+    {
+        if let TextRequest::Typing { .. } = request {
+            throttled.push(request);
+        }
+    }
+    assert!(throttled.is_empty());
+
+    state.update(cx, |state, _cx| {
+        let (target, _) = state.servers[0].chat.typing_sent.clone().unwrap();
+        state.servers[0].chat.typing_sent =
+            Some((target, Instant::now() - Duration::from_secs(3)));
+        state.periodic_tick();
+    });
+    let mut refreshed = Vec::new();
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
+        commands.try_recv()
+    {
+        if let TextRequest::Typing { channel_id, typing } = request {
+            refreshed.push((channel_id, typing));
+        }
+    }
+    assert_eq!(refreshed, vec![("general".to_string(), true)]);
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content(String::new(), String::new(), cx);
+        });
+    });
+    let mut cleared = Vec::new();
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
+        commands.try_recv()
+    {
+        if let TextRequest::Typing { channel_id, typing } = request {
+            cleared.push((channel_id, typing));
+        }
+    }
+    assert_eq!(cleared, vec![("general".to_string(), false)]);
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("move".into(), String::new(), cx);
+        });
+    });
+    while commands.try_recv().is_ok() {}
+    state.update(cx, |state, cx| {
+        state.select_channel("random".into(), cx);
+    });
+    let mut switched = Vec::new();
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
+        commands.try_recv()
+    {
+        if let TextRequest::Typing { channel_id, typing } = request {
+            switched.push((channel_id, typing));
+        }
+    }
+    assert_eq!(switched, vec![("general".to_string(), false)]);
+
+    state.update(cx, |state, cx| {
+        state.dm_view = true;
+        state.servers[0].chat.direct.conversations = vec![conversation(
+            "c-bob",
+            member("bob", "Bob"),
+            true,
+            None,
+        )];
+        state.select_dm(0, "c-bob".into(), cx);
+        state.composer.update(cx, |input, cx| {
+            input.set_content("dm typing".into(), String::new(), cx);
+        });
+    });
+    let mut direct_started = Vec::new();
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
+        commands.try_recv()
+    {
+        if let TextRequest::DirectTyping {
+            conversation_id,
+            typing,
+        } = request
+        {
+            direct_started.push((conversation_id, typing));
+        }
+    }
+    assert_eq!(direct_started, vec![("c-bob".to_string(), true)]);
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content(String::new(), String::new(), cx);
+        });
+    });
+    let mut direct_stopped = Vec::new();
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
+        commands.try_recv()
+    {
+        if let TextRequest::DirectTyping {
+            conversation_id,
+            typing,
+        } = request
+        {
+            direct_stopped.push((conversation_id, typing));
+        }
+    }
+    assert_eq!(direct_stopped, vec![("c-bob".to_string(), false)]);
+}
+
+#[gpui::test]
+fn client_typing_peers_show_for_selected_channel_and_clear(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(
+                1,
+                channel_message(1, "general", "me", "Me", "Mine", None),
+            )]),
+            cx,
+        );
+        let self_id = state.servers[0].self_id.clone();
+        state.apply_text_event(
+            0,
+            TextEvent::Typing {
+                channel_id: "general".into(),
+                member_id: self_id,
+                member_name: "Me".into(),
+                typing: true,
+            },
+            cx,
+        );
+        assert!(state.servers[0].chat.typing_peers.is_empty());
+        state.apply_text_event(
+            0,
+            TextEvent::Typing {
+                channel_id: "general".into(),
+                member_id: "bob".into(),
+                member_name: "Bob".into(),
+                typing: true,
+            },
+            cx,
+        );
+        assert_eq!(
+            typing_status(&state.servers[0].chat.typing_peers).as_deref(),
+            Some("Bob is typing…")
+        );
+        state
+            .servers[0]
+            .chat
+            .typing_peers
+            .get_mut("bob")
+            .unwrap()
+            .expires_at = Instant::now() - Duration::from_secs(1);
+        state.periodic_tick();
+        assert!(state.servers[0].chat.typing_peers.is_empty());
+
+        state.apply_text_event(
+            0,
+            TextEvent::Typing {
+                channel_id: "general".into(),
+                member_id: "bob".into(),
+                member_name: "Bob".into(),
+                typing: true,
+            },
+            cx,
+        );
+        let message = channel_message(2, "general", "bob", "Bob", "Done", None);
+        state.apply_text_event(0, TextEvent::Message { message: message.message }, cx);
+        assert!(state.servers[0].chat.typing_peers.is_empty());
+
+        state.apply_text_event(
+            0,
+            TextEvent::Typing {
+                channel_id: "general".into(),
+                member_id: "bob".into(),
+                member_name: "Bob".into(),
+                typing: true,
+            },
+            cx,
+        );
+        state.apply_text_update(0, text::Update::Disconnected("offline"), cx);
+        assert!(state.servers[0].chat.typing_peers.is_empty());
+        assert!(state.servers[0].chat.typing_sent.is_none());
+    });
+
+    state.update(cx, |state, cx| {
+        state.servers[0].chat.connection = Conn::Online(8);
+        state.dm_view = true;
+        state.servers[0].chat.direct.conversations = vec![conversation(
+            "c-bob",
+            member("bob", "Bob"),
+            true,
+            None,
+        )];
+        state.select_dm(0, "c-bob".into(), cx);
+        state.apply_text_event(
+            0,
+            TextEvent::DirectTyping {
+                conversation_id: "c-bob".into(),
+                member_id: "bob".into(),
+                member_name: "Bob".into(),
+                typing: true,
+            },
+            cx,
+        );
+        assert_eq!(
+            typing_status(&state.servers[0].chat.typing_peers).as_deref(),
+            Some("Bob is typing…")
+        );
+        state.select_channel("general".into(), cx);
+        assert!(state.servers[0].chat.typing_peers.is_empty());
+    });
+}
+
+#[gpui::test]
+fn rendered_typing_indicator_shows_and_clears(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+    });
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(&mut view, &[], &["typing-indicator"]);
+    state.update(cx, |state, cx| {
+        state.apply_text_event(
+            0,
+            TextEvent::Typing {
+                channel_id: "general".into(),
+                member_id: "bob".into(),
+                member_name: "Bob".into(),
+                typing: true,
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    expect_controls(&mut view, &["typing-indicator"], &[]);
+    state.update(cx, |state, cx| {
+        state.apply_text_event(
+            0,
+            TextEvent::Typing {
+                channel_id: "general".into(),
+                member_id: "bob".into(),
+                member_name: "Bob".into(),
+                typing: false,
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    expect_controls(&mut view, &[], &["typing-indicator"]);
+}

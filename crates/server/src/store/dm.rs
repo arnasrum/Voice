@@ -96,6 +96,52 @@ impl Store {
         Ok(conversations)
     }
 
+    pub(crate) async fn typing_direct_access(
+        &self,
+        member_id: Uuid,
+        conversation_id: &str,
+    ) -> Result<(Uuid, String), TextError> {
+        let mut connection = self.0.acquire().await?;
+        let unavailable =
+            || TextError::Rejected("This direct-message conversation is unavailable.");
+        let conversation_id = Uuid::parse_str(conversation_id).map_err(|_| unavailable())?;
+        let Some(other_id) = participant_other(&mut connection, conversation_id, member_id).await?
+        else {
+            if !is_active(&mut connection, member_id).await? {
+                return Err(TextError::MembershipRemoved);
+            }
+            return Err(unavailable());
+        };
+        let rows = sqlx::query_as::<_, (Uuid, String, bool)>(
+            "SELECT id, display_name, removed_at IS NULL
+             FROM memberships WHERE id IN ($1, $2) ORDER BY id",
+        )
+        .bind(member_id)
+        .bind(other_id)
+        .fetch_all(&mut *connection)
+        .await?;
+        let mut sender_name = None;
+        let mut other_active = false;
+        for (id, name, active) in rows {
+            if id == member_id {
+                if active {
+                    sender_name = Some(name);
+                } else {
+                    return Err(TextError::MembershipRemoved);
+                }
+            } else {
+                other_active = active;
+            }
+        }
+        let sender_name = sender_name.ok_or(TextError::MembershipRemoved)?;
+        if !other_active {
+            return Err(TextError::Rejected(
+                "This member is no longer available for direct messages.",
+            ));
+        }
+        Ok((conversation_id, sender_name))
+    }
+
     pub(crate) async fn direct_conversation(
         &self,
         member_id: Uuid,
