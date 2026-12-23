@@ -39,7 +39,7 @@ use crate::{
     call::{VoiceBar, VoiceChannel},
     media,
     profile::{Profile, ProfileError},
-    text, video, voice,
+    text, update, video, voice,
     worker::{
         AdminAction, AdminData, AppearanceAction, AppearanceKind, AppearanceResult, Command,
         JoinFailure, ReadyServer, Reply, ResetPasswordFailure, SignInFailure, Worker,
@@ -1547,6 +1547,20 @@ impl ShellServer {
 
 const MAX_THUMBNAIL_INFLIGHT: usize = 4;
 
+enum UpdateUi {
+    Disabled,
+    Idle,
+    Checking,
+    Downloading(update::AvailableUpdate),
+    Ready {
+        update: update::AvailableUpdate,
+        staged: PathBuf,
+    },
+    UpToDate,
+    Restarting,
+    Failed(String),
+}
+
 struct ShellState {
     servers: Vec<ShellServer>,
     selected: Option<usize>,
@@ -1671,6 +1685,10 @@ struct ShellState {
     member_gains: HashMap<String, f32>,
     gain_open: Option<(Origin, String)>,
     gain_error: Option<Origin>,
+    update_config: Option<update::UpdateConfig>,
+    update_status: UpdateUi,
+    update_auto_checked: bool,
+    update_serial: u64,
 }
 
 impl ShellState {
@@ -1688,6 +1706,11 @@ impl ShellState {
         let member_gains = Profile::new(profile_dir.clone())
             .load_member_gains()
             .unwrap_or_default();
+        let (update_config, update_status) = match update::config() {
+            Ok(Some(config)) => (Some(config), UpdateUi::Idle),
+            Ok(None) => (None, UpdateUi::Disabled),
+            Err(error) => (None, UpdateUi::Failed(error)),
+        };
         let composer = cx.new(|cx| {
             let mut input = TextInput::new(cx);
             input.set_frameless();
@@ -1927,9 +1950,289 @@ impl ShellState {
             member_gains,
             gain_open: None,
             gain_error: None,
+            update_config,
+            update_status,
+            update_auto_checked: false,
+            update_serial: 0,
         };
         state.sync_theme_form(cx);
         state
+    }
+
+    fn maybe_auto_check_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_auto_checked {
+            return;
+        }
+        self.update_auto_checked = true;
+        if matches!(self.update_status, UpdateUi::Idle) {
+            self.start_update_check(cx);
+        }
+    }
+
+    fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        let Some(config) = self.update_config.clone() else {
+            return;
+        };
+        if matches!(
+            self.update_status,
+            UpdateUi::Checking
+                | UpdateUi::Downloading(_)
+                | UpdateUi::Ready { .. }
+                | UpdateUi::Restarting
+        ) {
+            return;
+        }
+        self.update_serial += 1;
+        let serial = self.update_serial;
+        self.update_status = UpdateUi::Checking;
+        cx.notify();
+        let current = update::current_version().to_owned();
+        let (sender, receiver) = futures_channel::oneshot::channel();
+        let _ = std::thread::Builder::new()
+            .name("voice-update-check".into())
+            .spawn(move || {
+                let _ = sender.send(update::check_for_update(&config, &current));
+            });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("The update check stopped.".to_owned()));
+            let _ = this.update(cx, |state, cx| {
+                if state.update_serial != serial {
+                    return;
+                }
+                match result {
+                    Ok(None) => {
+                        state.update_status = UpdateUi::UpToDate;
+                        cx.notify();
+                    }
+                    Ok(Some(available)) => {
+                        state.update_status = UpdateUi::Downloading(available.clone());
+                        state.start_update_download(available, serial, cx);
+                    }
+                    Err(error) => {
+                        state.update_status = UpdateUi::Failed(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_update_download(
+        &mut self,
+        available: update::AvailableUpdate,
+        serial: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let staging_dir = self.profile_dir.join("updates");
+        let download = available.clone();
+        let (sender, receiver) = futures_channel::oneshot::channel();
+        let _ = std::thread::Builder::new()
+            .name("voice-update-download".into())
+            .spawn(move || {
+                let _ = sender.send(update::download_update(&download, &staging_dir));
+            });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("The update download stopped.".to_owned()));
+            let _ = this.update(cx, |state, cx| {
+                if state.update_serial != serial {
+                    return;
+                }
+                match result {
+                    Ok(staged) => {
+                        state.update_status = UpdateUi::Ready {
+                            update: available,
+                            staged,
+                        };
+                    }
+                    Err(error) => state.update_status = UpdateUi::Failed(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_update_and_restart(
+        &mut self,
+        available: update::AvailableUpdate,
+        staged: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if self.voice.target().is_some() {
+            return;
+        }
+        let Ok(executable) = std::env::current_exe() else {
+            self.update_status =
+                UpdateUi::Failed("Could not locate the running client to update it.".to_owned());
+            cx.notify();
+            return;
+        };
+        let target = update::detect_target(&executable);
+        let serial = self.update_serial;
+        let asset = available.asset.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let installed = update::install_staged(&target, &asset, &staged)?;
+                    update::schedule_relaunch(&installed)?;
+                    Ok::<(), String>(())
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.update_serial != serial {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        state.update_status = UpdateUi::Restarting;
+                        cx.notify();
+                        cx.quit();
+                    }
+                    Err(error) => {
+                        state.update_status = UpdateUi::Failed(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn update_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let version = update::current_version();
+        let in_call = self.voice.target().is_some();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .pt_3()
+            .border_t_1()
+            .border_color(col(palette.outline()))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Application updates"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child(format!("Voice {version}")),
+            );
+        let check_button = |label: &'static str, cx: &mut Context<ShellState>| {
+            ui::button(palette, "update-check", label, ui::ButtonKind::Secondary).on_click(
+                cx.listener(|this, _ev, _w, cx| {
+                    this.start_update_check(cx);
+                }),
+            )
+        };
+        match &self.update_status {
+            UpdateUi::Disabled => {
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("Automatic updates are not configured for this build."),
+                );
+            }
+            UpdateUi::Idle => {
+                if self.update_config.is_some() {
+                    panel = panel.child(check_button("Check for updates", cx));
+                }
+            }
+            UpdateUi::UpToDate => {
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child(format!("Voice {version} is up to date.")),
+                );
+                if self.update_config.is_some() {
+                    panel = panel.child(check_button("Check for updates", cx));
+                }
+            }
+            UpdateUi::Checking => {
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("Checking for updates…"),
+                );
+            }
+            UpdateUi::Downloading(available) => {
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child(format!("Downloading Voice {}…", available.version)),
+                );
+            }
+            UpdateUi::Ready { update, staged } => {
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .child(format!("Voice {} is ready to install.", update.version)),
+                );
+                if !update.notes.trim().is_empty() {
+                    let notes: String = update.notes.trim().chars().take(400).collect();
+                    panel = panel.child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child(notes),
+                    );
+                }
+                if in_call {
+                    panel = panel.child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("Leave your voice call before restarting."),
+                    );
+                }
+                let update = update.clone();
+                let staged = staged.clone();
+                panel = panel.child(
+                    ui::button(
+                        palette,
+                        "update-restart",
+                        "Restart to update",
+                        ui::ButtonKind::Primary,
+                    )
+                    .when(in_call, |this| ui::disabled(this, palette))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.apply_update_and_restart(update.clone(), staged.clone(), cx);
+                    })),
+                );
+            }
+            UpdateUi::Restarting => {
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("Restarting Voice…"),
+                );
+            }
+            UpdateUi::Failed(error) => {
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .text_color(col((219, 105, 105)))
+                        .child(error.clone()),
+                );
+                if self.update_config.is_some() {
+                    panel = panel.child(check_button("Try again", cx));
+                }
+            }
+        }
+        panel.into_any_element()
     }
 
     fn draft_key(origin: &Origin, channel_id: &str) -> String {
@@ -11796,6 +12099,7 @@ impl Render for ShellState {
                 }
             } else {
                 content = content.child(self.account_panel(palette, cx));
+                content = content.child(self.update_panel(palette, cx));
             }
             content = content.child(
                 div()
@@ -13302,6 +13606,9 @@ pub fn run(profile: Profile) -> Result<(), String> {
     // sensitive headers; keep trace logging off if a logger is connected.
     log::set_max_level(log::max_level().min(log::LevelFilter::Debug));
     let profile_dir = profile.directory().to_path_buf();
+    if let Ok(executable) = std::env::current_exe() {
+        update::cleanup_stale_artifacts(&executable);
+    }
     let dm_reads = load_dm_reads(&profile_dir);
     let (audio_settings, audio_load_failed) = match profile.load_audio_settings() {
         Ok(settings) => (settings, false),
@@ -13393,7 +13700,9 @@ pub fn run(profile: Profile) -> Result<(), String> {
                                 .update(
                                     cx,
                                     |view: &mut ShellState, cx: &mut Context<ShellState>| {
-                                        if view.periodic_tick() {
+                                        let changed = view.periodic_tick();
+                                        view.maybe_auto_check_update(cx);
+                                        if changed {
                                             cx.notify();
                                         }
                                     },
@@ -14073,6 +14382,58 @@ mod appearance_tests {
                 .unwrap_err()
                 .contains("2 MiB limit")
         );
+    }
+
+    #[gpui::test]
+    fn rendered_settings_update_panel_offers_check_and_restart(cx: &mut gpui::TestAppContext) {
+        struct View(Entity<ShellState>);
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.clone()
+            }
+        }
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let state = cx.new(|cx| {
+            let mut state = ShellState::new(
+                sender,
+                AudioSettings::default(),
+                false,
+                PathBuf::new(),
+                HashMap::new(),
+                cx,
+            );
+            state.show_settings = true;
+            state.settings_audio_tab = false;
+            state.update_config = Some(update::UpdateConfig {
+                url: "https://example.com/update.json".to_owned(),
+                public_key: vec![0; 32],
+            });
+            state.update_status = UpdateUi::Ready {
+                update: update::AvailableUpdate {
+                    version: "0.2.0".to_owned(),
+                    notes: "Test notes".to_owned(),
+                    asset: update::UpdateAsset {
+                        url: "https://example.com/voice-client".to_owned(),
+                        sha256: "00".repeat(32),
+                        format: update::AssetFormat::Binary,
+                    },
+                },
+                staged: PathBuf::from("/tmp/voice-client-update"),
+            };
+            state
+        });
+        let window = cx.add_window(|_, _| View(state.clone()));
+        let mut view = gpui::VisualTestContext::from_window(*window, cx);
+        view.run_until_parked();
+        assert!(view.debug_bounds("update-restart").is_some());
+        assert!(view.debug_bounds("update-check").is_none());
+        state.update(cx, |state, cx| {
+            state.update_status = UpdateUi::Idle;
+            cx.notify();
+        });
+        view.run_until_parked();
+        assert!(view.debug_bounds("update-check").is_some());
+        assert!(view.debug_bounds("update-restart").is_none());
     }
 }
 

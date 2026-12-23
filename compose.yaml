@@ -1,6 +1,15 @@
 services:
   server:
+    # Local development builds and tags this image; production deployments set
+    # VOICE_SERVER_IMAGE to the published release image.
+    image: ${VOICE_SERVER_IMAGE:-voice-server:stable}
     build: .
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
       VOICE_SERVER_NAME: ${VOICE_SERVER_NAME:-Voice}

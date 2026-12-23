@@ -8,6 +8,7 @@ mod gpui_shell;
 mod media;
 mod profile;
 mod text;
+mod update;
 mod video;
 mod voice;
 mod worker;

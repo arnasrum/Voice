@@ -16,6 +16,7 @@ From the repository root, create a private `.env` file with your connection stri
 VOICE_HOSTNAME=voice.example.com
 VOICE_SERVER_NAME=Friday Games
 VOICE_MEDIA_IP=203.0.113.4
+VOICE_SERVER_IMAGE=ghcr.io/owner/voice-server:stable
 DATABASE_URL='postgresql://voice:your-password@db.example.com/voice?sslmode=verify-full'
 ```
 
@@ -29,10 +30,41 @@ services:
 ```
 
 ```sh
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
 
+Set `VOICE_SERVER_IMAGE` to the published server image. Use `:stable` to track releases or pin an exact version such as `:0.7.0`. To run a local build instead, omit `VOICE_SERVER_IMAGE` and run `docker compose up -d --build`; the local image is tagged `voice-server:stable`.
+
 The Rust server applies its database migrations on startup. Caddy obtains and renews a publicly trusted TLS certificate automatically. Keep the `caddy-data` volume across restarts so Caddy can retain its certificate state. If HTTPS does not become available, inspect `docker compose logs caddy server` and check DNS and port reachability.
+
+## Update the server
+
+Run the updater from the deployment directory:
+
+```sh
+./scripts/update-server
+./scripts/update-server --to 0.7.1
+```
+
+The updater records the running image, dumps PostgreSQL (`pg_dump --format=custom` using `DATABASE_URL`) into `backups/` before changing anything, pulls the target image, restarts only the `server` service and waits for `/healthz`. If the new container exits or reports unhealthy, it restores the previous image and restarts it. It never edits `.env` or Caddy volumes.
+
+- `--to TAG` updates within the same image repository (`0.7.1`); `--to IMAGE` uses a full image reference.
+- `--backup-dir DIR` changes the backup location; `--timeout SEC` changes the health wait (default 90).
+- `--no-backup` skips the dump (not recommended).
+- If `pg_dump` is unavailable on the host, set `VOICE_BACKUP_COMMAND` in `.env` to a command that accepts the backup file path as its argument.
+
+Rollback restores the previous container image only. Database migrations are forward-only, so if a new release migrated the schema and the old image is incompatible, stop the server and restore the pre-update dump with the existing `pg_restore` procedure before restarting. Read release notes for migration warnings before updating production servers. Health status from Docker is visible with `docker compose ps` and `/healthz` is served by the server.
+
+### Automatic updates (opt-in)
+
+To let Docker pull the server's moving tag automatically, start the deployment with the auto-update override:
+
+```sh
+docker compose -f compose.yaml -f compose.auto-update.yaml up -d
+```
+
+This runs a pinned Watchtower container (with Docker socket access) that checks every `VOICE_AUTO_UPDATE_INTERVAL` seconds (default 86400) and restarts only the labeled `server` service. It requires `VOICE_SERVER_IMAGE` to point at a published image; keep external PostgreSQL backups because this path does not run `scripts/update-server`'s backup or health rollback. Pin an exact version in `VOICE_SERVER_IMAGE` to freeze updates, or prefer scheduling `scripts/update-server` from cron/systemd if you want backups and rollback on every update.
 
 ## Manage access
 
@@ -83,13 +115,15 @@ From a machine that can reach PostgreSQL, use a `pg_dump` client at least as new
 (umask 077; pg_dump --format=custom --dbname=service=voice --file=voice.dump)
 ```
 
-To verify or recover a backup, point a separate libpq service called `voice-restore` at an empty database, restore into it, and only then point the app at it:
+To verify or recover a backup, point a separate libpq service called `voice-restore` at an empty database, restore into it, and only then point the app at it. The manual backups made by `scripts/update-server` live under `backups/` and are `pg_dump --format=custom` archives:
 
 ```sh
 pg_restore --exit-on-error --no-owner --no-acl --dbname=service=voice-restore voice.dump
 ```
 
 ## Join from the desktop client
+
+Packaged builds can update themselves from a signed release feed; build settings and the feed format are documented in [release updates](release-updates.md). The update feed is not configured in the default source build.
 
 Build on Apple Silicon macOS or x86-64 Linux with a current Rust toolchain and the platform's native build tools. See the [local development guide](local-development.md) for audio and MP4 playback dependencies. On Linux the desktop also needs its normal X11 or Wayland, OpenGL, and keyboard libraries.
 

@@ -210,6 +210,7 @@ pub(crate) async fn serve(
         )
         .route("/v1/admin/emotes/{id}", delete(emotes::delete_emote))
         .route("/v1/emotes/{id}", get(emotes::get_emote))
+        .route("/healthz", get(health))
         .route("/v1/home", get(home))
         .route(
             "/v1/channels/{id}/attachments",
@@ -248,6 +249,11 @@ pub(crate) async fn serve(
         task.abort();
     }
     result
+}
+
+// Unauthenticated liveness endpoint for container and updater health checks.
+async fn health() -> &'static str {
+    "ok"
 }
 
 async fn signup(

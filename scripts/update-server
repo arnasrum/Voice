@@ -1,0 +1,229 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/update-server [--to VERSION_OR_IMAGE] [--no-backup] [--backup-dir DIR] [--timeout SECONDS]
+
+Updates the server service in the current deployment (or the repository root)
+to VOICE_SERVER_IMAGE (default stable tag), backing up PostgreSQL first and
+rolling back the image if the new container does not become healthy.
+
+  --to TAG|IMAGE   Update to TAG within the current image repository (for
+                   example 0.7.1), or to a full image reference.
+  --no-backup      Skip the pre-update PostgreSQL backup (not recommended).
+  --backup-dir DIR Directory for backups (default: backups).
+  --timeout SEC    Seconds to wait for the new container to become healthy
+                   (default: 90).
+
+Backup uses VOICE_BACKUP_COMMAND <file> when set; otherwise pg_dump with
+DATABASE_URL from the environment or .env. Set VOICE_SERVER_IMAGE in .env to
+your published image, for example ghcr.io/owner/voice-server:stable.
+EOF
+}
+
+to=
+backup=1
+backup_dir=backups
+health_timeout=90
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --to)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            to=$2
+            shift 2
+            ;;
+        --no-backup)
+            backup=0
+            shift
+            ;;
+        --backup-dir)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            backup_dir=$2
+            shift 2
+            ;;
+        --timeout)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            health_timeout=$2
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$health_timeout" in
+    ''|*[!0-9]*) printf 'Timeout must be a whole number of seconds.\n' >&2; exit 2 ;;
+esac
+
+if [ -f compose.yaml ]; then
+    root=$(pwd)
+else
+    root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+fi
+cd "$root"
+if [ ! -f compose.yaml ]; then
+    printf 'Could not find compose.yaml in %s.\n' "$root" >&2
+    exit 1
+fi
+
+if docker compose version >/dev/null 2>&1; then
+    compose() { docker compose "$@"; }
+elif command -v docker-compose >/dev/null 2>&1; then
+    compose() { docker-compose "$@"; }
+else
+    printf 'Docker Compose is required (docker compose or docker-compose).\n' >&2
+    exit 1
+fi
+
+dotenv_get() {
+    key=$1
+    eval "is_set=\${$key+x}"
+    if [ -n "${is_set-}" ]; then
+        eval "printf '%s\n' \"\${$key}\""
+        return 0
+    fi
+    [ -f .env ] || return 0
+    sed -n "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*//p" .env |
+        tail -n 1 |
+        tr -d '\r' |
+        sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
+}
+
+image_without_tag() {
+    ref=$1
+    case "$ref" in
+        *@*) printf '%s\n' "${ref%@*}"; return 0 ;;
+    esac
+    last=${ref##*/}
+    case "$last" in
+        *:*) printf '%s\n' "${ref%:*}" ;;
+        *) printf '%s\n' "$ref" ;;
+    esac
+}
+
+container=$(compose ps -aq server 2>/dev/null | head -n 1 || true)
+if [ -z "$container" ]; then
+    printf 'No server container found. Start the deployment once before updating.\n' >&2
+    exit 1
+fi
+current_image=$(docker inspect --format '{{.Config.Image}}' "$container")
+current_id=$(docker inspect --format '{{.Image}}' "$container")
+if [ -z "$current_image" ] || [ -z "$current_id" ]; then
+    printf 'Could not inspect the running server container.\n' >&2
+    exit 1
+fi
+
+configured=$(dotenv_get VOICE_SERVER_IMAGE)
+base_image=${configured:-$current_image}
+if [ -n "$to" ]; then
+    case "$to" in
+        */*|*@*) target=$to ;;
+        *) target="$(image_without_tag "$base_image"):$to" ;;
+    esac
+elif [ -n "$configured" ]; then
+    target=$configured
+else
+    target="$(image_without_tag "$base_image"):stable"
+fi
+
+backup_file=
+if [ "$backup" -eq 1 ]; then
+    mkdir -p "$backup_dir"
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    backup_file="$backup_dir/voice-$stamp.dump"
+    backup_command=$(dotenv_get VOICE_BACKUP_COMMAND)
+    if [ -n "$backup_command" ]; then
+        printf 'Backing up PostgreSQL to %s...\n' "$backup_file"
+        if ! sh -c "$backup_command" sh "$backup_file"; then
+            printf 'Backup failed; the server was not changed.\n' >&2
+            exit 1
+        fi
+    else
+        database_url=$(dotenv_get DATABASE_URL)
+        if [ -z "$database_url" ]; then
+            printf 'Set DATABASE_URL or VOICE_BACKUP_COMMAND, or pass --no-backup.\n' >&2
+            exit 1
+        fi
+        if ! command -v pg_dump >/dev/null 2>&1; then
+            printf 'pg_dump was not found. Install the PostgreSQL client, set VOICE_BACKUP_COMMAND, or pass --no-backup.\n' >&2
+            exit 1
+        fi
+        printf 'Backing up PostgreSQL to %s...\n' "$backup_file"
+        if ! (umask 077 && pg_dump --format=custom --dbname="$database_url" --file="$backup_file"); then
+            printf 'Backup failed; the server was not changed.\n' >&2
+            exit 1
+        fi
+    fi
+fi
+
+rollback() {
+    reason=$1
+    printf 'Update failed: %s\n' "$reason" >&2
+    printf 'Rolling back to %s...\n' "$current_image" >&2
+    restore_image=$current_image
+    if ! docker tag "$current_id" "$current_image" >/dev/null 2>&1; then
+        restore_image=$current_id
+    fi
+    if VOICE_SERVER_IMAGE="$restore_image" compose up -d --no-deps server >&2; then
+        printf 'Restored the previous server image (%s). Database migrations are not undone automatically%s.\n' \
+            "$current_image" "${backup_file:+; backup: $backup_file}" >&2
+    else
+        printf 'Could not restart the previous image. Restore %s manually%s.\n' \
+            "$current_image" "${backup_file:+ and restore $backup_file}" >&2
+    fi
+    exit 1
+}
+
+printf 'Pulling %s...\n' "$target"
+if ! VOICE_SERVER_IMAGE="$target" compose pull server; then
+    printf 'Pull failed; the server was not changed.\n' >&2
+    exit 1
+fi
+
+printf 'Starting %s...\n' "$target"
+if ! VOICE_SERVER_IMAGE="$target" compose up -d --no-deps server; then
+    rollback 'the new server container could not start'
+fi
+
+elapsed=0
+healthy=0
+while [ "$elapsed" -lt "$health_timeout" ]; do
+    cid=$(compose ps -q server 2>/dev/null | head -n 1 || true)
+    if [ -n "$cid" ]; then
+        status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || printf 'unknown')
+        case "$status" in
+            healthy)
+                healthy=1
+                break
+                ;;
+            unhealthy|exited|dead)
+                rollback "the new server container reported $status"
+                ;;
+            running|starting)
+                if compose exec -T server curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+                    healthy=1
+                    break
+                fi
+                ;;
+        esac
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+done
+
+if [ "$healthy" -ne 1 ]; then
+    rollback "the new server did not become healthy within ${health_timeout}s"
+fi
+
+printf 'Server updated to %s.\n' "$target"
+if [ -n "$backup_file" ]; then
+    printf 'Backup: %s\n' "$backup_file"
+fi

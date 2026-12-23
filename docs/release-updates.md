@@ -1,0 +1,91 @@
+# Release updates
+
+Server updates are described in [self-hosting](self-hosting.md#update-the-server).
+This page covers the desktop client update feed and how to publish a release
+that clients can install.
+
+## Enabling client updates
+
+Release builds read `VOICE_UPDATE_URL` and `VOICE_UPDATE_PUBLIC_KEY` at compile
+time. Debug builds also accept those variables at runtime so the check can be
+exercised locally:
+
+```sh
+VOICE_UPDATE_URL='https://github.com/owner/voice/releases/latest/download/voice-update.json' \
+VOICE_UPDATE_PUBLIC_KEY='<64 hex characters>' \
+cargo build --locked --release -p voice-client
+```
+
+- `VOICE_UPDATE_URL` must be an HTTPS URL without credentials.
+- `VOICE_UPDATE_PUBLIC_KEY` is the 32-byte Ed25519 public key as 64 hex
+  characters. The matching private key signs the feed and belongs only in CI
+  secrets or a release key kept offline.
+- Without both values the client shows the version and says updates are not
+  configured for that build; it never contacts an update URL.
+
+The client checks on startup and offers **Check for updates** in Settings →
+Account → Application updates. When a newer version is available it downloads
+the platform asset in the background, verifies its SHA-256 checksum, and shows
+**Restart to update**. The restart button is disabled during a voice call;
+after a restart the previous executable or app bundle is left beside the new
+one until the next launch cleans it up. The profile, memberships, drafts and
+history are not touched.
+
+## Feed format
+
+The feed is a JSON envelope whose payload is base64-encoded UTF-8 JSON and
+whose signature is a base64 Ed25519 signature over the decoded payload bytes:
+
+```json
+{
+  "payload": "<base64 of the payload below>",
+  "signature": "<base64 Ed25519 signature of payload bytes>"
+}
+```
+
+The payload:
+
+```json
+{
+  "client": {
+    "version": "0.7.1",
+    "notes": "What changed in this release.",
+    "assets": {
+      "aarch64-apple-darwin": {
+        "url": "https://github.com/owner/voice/releases/download/v0.7.1/voice-client-aarch64-apple-darwin",
+        "sha256": "<64 hex characters>",
+        "format": "binary"
+      }
+    }
+  }
+}
+```
+
+- Asset keys are Rust target triples: `aarch64-apple-darwin`,
+  `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-gnu`.
+- `format` is `binary` for a standalone executable (replaces the running
+  executable) or `app-tar-gz` for a macOS `.app` archive (the archive must
+  contain exactly one `.app` directory with `Contents/MacOS/<executable>`; the
+  whole bundle is replaced on restart).
+- `url` must be HTTPS without credentials; `sha256` is checked on download and
+  again before install.
+- Versions are stable `MAJOR.MINOR.PATCH`; prereleases and versions not newer
+  than the running client are ignored.
+- The feed URL may be a GitHub release asset such as
+  `releases/latest/download/voice-update.json`; it is fetched once per check
+  and the signature is verified before any version content is trusted.
+
+To publish a feed, build the client with the update variables, hash the binary
+or `.app` archive, write the payload, sign the exact payload bytes with the
+Ed25519 release key, and upload the envelope plus the asset to the release.
+Keep the private key out of the repository and CI logs.
+
+## Current limits
+
+- macOS is the verified update path; Linux/Windows GUI verification is
+  deferred.
+- The updater verifies the Ed25519 feed signature and the asset SHA-256 but
+  does not replace an operating-system code-signing/notarization identity.
+  Sign and notarize the packaged app in the release pipeline before shipping
+  broader builds.

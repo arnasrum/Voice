@@ -1,0 +1,180 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+script="$root/scripts/update-server"
+work=$(mktemp -d "${TMPDIR:-/tmp}/voice-update-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    failures=$((failures + 1))
+}
+
+pass() {
+    printf 'ok: %s\n' "$1"
+}
+
+make_stubs() {
+    dir=$1
+    mkdir -p "$dir"
+    cat > "$dir/docker" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$STUB_LOG"
+cmd=$1
+shift
+case "$cmd" in
+    compose)
+        sub=$1
+        shift
+        case "$sub" in
+            version) exit 0 ;;
+            ps) printf '%s\n' cid-123 ;;
+            pull) exit "${STUB_PULL_EXIT:-0}" ;;
+            up) printf 'UP %s\n' "${VOICE_SERVER_IMAGE:-}" >> "$STUB_LOG" ;;
+            exec) exit 1 ;;
+        esac
+        ;;
+    inspect)
+        format=$2
+        case "$format" in
+            *Config.Image*) printf '%s\n' ghcr.io/example/voice-server:0.6.0 ;;
+            *.Image*) printf '%s\n' sha256:old ;;
+            *Health*) printf '%s\n' "${STUB_HEALTH:-healthy}" ;;
+        esac
+        ;;
+    tag) exit 0 ;;
+esac
+EOF
+    cat > "$dir/pg_dump" <<'EOF'
+#!/bin/sh
+printf 'pg_dump %s\n' "$*" >> "$STUB_LOG"
+if [ "${STUB_BACKUP_FAIL:-0}" = 1 ]; then
+    exit 1
+fi
+previous=
+for arg in "$@"; do
+    case "$arg" in
+        --file=*) : > "${arg#--file=}"; break ;;
+    esac
+    if [ "$previous" = --file ]; then
+        : > "$arg"
+        break
+    fi
+    previous=$arg
+done
+EOF
+    chmod +x "$dir/docker" "$dir/pg_dump"
+}
+
+reset_case() {
+    case_dir=$work/$1
+    rm -rf "$case_dir"
+    mkdir -p "$case_dir"
+    : > "$case_dir/compose.yaml"
+    printf 'DATABASE_URL=postgresql://voice:pass@db/voice\n' > "$case_dir/.env"
+    STUB_LOG="$case_dir/log"
+    export STUB_LOG
+    PATH="$case_dir/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    export PATH
+    make_stubs "$case_dir/bin"
+}
+
+run_update() {
+    case_dir=$1
+    shift
+    (cd "$case_dir" && "$script" "$@") > "$case_dir/out" 2> "$case_dir/err"
+}
+
+# Successful stable update with backup.
+reset_case success
+if run_update "$case_dir"; then
+    if grep -q 'compose pull server' "$case_dir/log" &&
+        grep -q 'UP ghcr.io/example/voice-server:stable' "$case_dir/log" &&
+        grep -q '^pg_dump .*--file[ =]backups/voice-' "$case_dir/log" &&
+        ls "$case_dir"/backups/voice-*.dump >/dev/null 2>&1 &&
+        grep -q 'Server updated to ghcr.io/example/voice-server:stable' "$case_dir/out"; then
+        pass 'stable update backs up and starts the new image'
+    else
+        fail 'stable update did not backup/pull/start as expected'
+        cat "$case_dir/log" "$case_dir/out" "$case_dir/err" >&2
+    fi
+else
+    fail 'stable update exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+# Explicit version pin.
+reset_case pin
+if run_update "$case_dir" --to 0.6.1; then
+    if grep -q 'UP ghcr.io/example/voice-server:0.6.1' "$case_dir/log"; then
+        pass 'explicit version pin updates to that tag'
+    else
+        fail 'explicit version pin did not use the requested tag'
+        cat "$case_dir/log" >&2
+    fi
+else
+    fail 'pinned update exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+# Failed health check restores the previous image.
+reset_case unhealthy
+STUB_HEALTH=unhealthy
+export STUB_HEALTH
+if run_update "$case_dir"; then
+    fail 'unhealthy update should fail'
+else
+    if grep -q 'tag sha256:old ghcr.io/example/voice-server:0.6.0' "$case_dir/log" &&
+        grep -q 'UP ghcr.io/example/voice-server:0.6.0' "$case_dir/log" &&
+        grep -q 'Rolling back' "$case_dir/err"
+    then
+        pass 'failed health check rolls back to the previous image'
+    else
+        fail 'rollback did not retag/restart the previous image'
+        cat "$case_dir/log" "$case_dir/err" >&2
+    fi
+fi
+unset STUB_HEALTH
+
+# Backup failure aborts before touching the server.
+reset_case backupfail
+STUB_BACKUP_FAIL=1
+export STUB_BACKUP_FAIL
+if run_update "$case_dir"; then
+    fail 'backup failure should abort'
+else
+    if ! grep -q 'compose pull server' "$case_dir/log" &&
+        ! grep -q 'UP ' "$case_dir/log" &&
+        grep -q 'Backup failed' "$case_dir/err"
+    then
+        pass 'backup failure leaves the server untouched'
+    else
+        fail 'backup failure still changed the server'
+        cat "$case_dir/log" "$case_dir/err" >&2
+    fi
+fi
+unset STUB_BACKUP_FAIL
+
+# --no-backup skips PostgreSQL and still updates.
+reset_case nobackup
+if run_update "$case_dir" --no-backup; then
+    if ! grep -q 'pg_dump' "$case_dir/log" &&
+        grep -q 'UP ghcr.io/example/voice-server:stable' "$case_dir/log"
+    then
+        pass '--no-backup skips the dump and updates'
+    else
+        fail '--no-backup did not skip the backup'
+        cat "$case_dir/log" >&2
+    fi
+else
+    fail '--no-backup update exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+if [ "$failures" -ne 0 ]; then
+    printf '%s update-server test(s) failed\n' "$failures" >&2
+    exit 1
+fi
+printf 'all update-server tests passed\n'

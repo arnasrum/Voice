@@ -1,0 +1,20 @@
+# Opt-in automatic server image updates.
+# Start with: docker compose -f compose.yaml -f compose.auto-update.yaml up -d
+# Watchtower pulls the MOVING tag in VOICE_SERVER_IMAGE (usually :stable) and
+# restarts the labeled server service without running scripts/update-server's
+# pre-update backup or health rollback. Pin an exact VOICE_SERVER_IMAGE version
+# to freeze it, and keep external PostgreSQL backups.
+services:
+  server:
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+
+  auto-update:
+    image: containrrr/watchtower:1.7.1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_POLL_INTERVAL: ${VOICE_AUTO_UPDATE_INTERVAL:-86400}
+    restart: unless-stopped
