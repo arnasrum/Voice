@@ -1192,6 +1192,7 @@ fn rendered_wide_composer_controls_share_height(cx: &mut gpui::TestAppContext) {
     assert!(view.debug_bounds("sidebar-scroll").is_some());
     assert!(view.debug_bounds("members-sidebar").is_some());
     assert!(view.debug_bounds("settings-open-narrow").is_none());
+    assert!(view.debug_bounds("composer-hint").is_some());
     let frame = view.debug_bounds("composer-frame").unwrap();
     let attach = view.debug_bounds("attach-btn").unwrap();
     let mention = view.debug_bounds("mention-btn").unwrap();
@@ -1227,6 +1228,7 @@ fn rendered_compact_shell_chips_and_composer_controls_share_height(
     assert!(view.debug_bounds("sidebar-scroll").is_none());
     assert!(view.debug_bounds("members-sidebar").is_none());
     assert!(view.debug_bounds("settings-open-narrow").is_some());
+    assert!(view.debug_bounds("composer-hint").is_none());
     let frame = view.debug_bounds("composer-frame").unwrap();
     let attach = view.debug_bounds("attach-btn").unwrap();
     let mention = view.debug_bounds("mention-btn").unwrap();
@@ -1241,6 +1243,452 @@ fn rendered_compact_shell_chips_and_composer_controls_share_height(
         assert!(control.bottom() <= frame.bottom());
     }
     assert!(send.left() >= frame.right());
+}
+
+#[gpui::test]
+fn rendered_multiline_composer_grows_wraps_caps_and_scrolls(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(&mut view, &["composer-input", "composer-hint"], &[]);
+    let initial_input = view.debug_bounds("composer-input").unwrap();
+    let initial_frame = view.debug_bounds("composer-frame").unwrap();
+    assert_eq!(initial_input.size.height, px(20.0));
+
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("h e l l o shift-enter w o r l d");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "hello\nworld");
+    });
+    let two_line_input = view.debug_bounds("composer-input").unwrap();
+    let two_line_frame = view.debug_bounds("composer-frame").unwrap();
+    assert_eq!(two_line_input.size.height, px(40.0));
+    assert!(two_line_frame.size.height > initial_frame.size.height);
+    let attach = view.debug_bounds("attach-btn").unwrap();
+    let mention = view.debug_bounds("mention-btn").unwrap();
+    let emote = view.debug_bounds("emote-btn").unwrap();
+    let send = view.debug_bounds("send-btn").unwrap();
+    assert_eq!(attach.top(), mention.top());
+    assert_eq!(attach.top(), emote.top());
+    for control in [attach, mention, emote] {
+        assert!((control.center().y - two_line_frame.center().y).abs() <= px(1.0));
+        assert!(control.left() >= two_line_frame.left());
+        assert!(control.right() <= two_line_frame.right());
+        assert!(control.top() >= two_line_frame.top());
+        assert!(control.bottom() <= two_line_frame.bottom());
+    }
+    assert!(send.left() >= two_line_frame.right());
+    assert!((send.center().y - two_line_frame.center().y).abs() <= px(1.0));
+    let hint = view.debug_bounds("composer-hint").unwrap();
+    assert!(hint.top() >= two_line_frame.bottom() - px(1.0));
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("hello\n".into(), "Message #General".into(), cx);
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    assert_eq!(
+        view.debug_bounds("composer-input").unwrap().size.height,
+        px(40.0)
+    );
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("word ".repeat(22), "Message #General".into(), cx);
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    let wrapped_height = view.debug_bounds("composer-input").unwrap().size.height;
+    assert!(wrapped_height > px(20.0));
+    assert!(wrapped_height < px(120.0));
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("word ".repeat(120), "Message #General".into(), cx);
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    let capped_input = view.debug_bounds("composer-input").unwrap();
+    let capped_frame = view.debug_bounds("composer-frame").unwrap();
+    assert_eq!(capped_input.size.height, px(120.0));
+    assert!(capped_frame.size.height >= px(120.0));
+    assert!(capped_frame.size.height <= px(132.0));
+    let scrollbar = view.debug_bounds("composer-input-scrollbar").unwrap();
+    assert_eq!(scrollbar.size, size(px(3.0), px(120.0)));
+    state.read_with(cx, |state, app| {
+        let input = state.composer.read(app);
+        assert!(input.vscroll.offset().y < px(0.0));
+        input
+            .vscroll
+            .set_offset(gpui::point(Pixels::ZERO, Pixels::ZERO));
+    });
+    state.update(cx, |_state, cx| cx.notify());
+    view.run_until_parked();
+
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("x");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        let input = state.composer.read(app);
+        assert!(input.vscroll.max_offset().y > px(0.0));
+        assert!(input.vscroll.offset().y < px(0.0));
+    });
+    assert_eq!(
+        view.debug_bounds("composer-input").unwrap().size.height,
+        px(120.0)
+    );
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("short".into(), "Message #General".into(), cx);
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    assert_eq!(
+        view.debug_bounds("composer-input").unwrap().size.height,
+        px(20.0)
+    );
+
+    state.update(cx, |state, cx| {
+        state.servers[0].chat.connection = Conn::Offline("Offline".into());
+        state.composer.update(cx, |input, cx| {
+            input.set_content("offline one\noffline two".into(), "Message #General".into(), cx);
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["composer-input", "composer-hint", "send-btn"],
+        &[],
+    );
+    assert_eq!(
+        view.debug_bounds("composer-input").unwrap().size.height,
+        px(40.0)
+    );
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(
+            state.composer.read(app).content,
+            "offline one\noffline two"
+        );
+        assert!(state.servers[0].chat.pending.is_empty());
+    });
+}
+
+#[gpui::test]
+fn rendered_multiline_composer_edits_across_lines_and_limits_chars(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    let copy_key = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let paste_key = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("h e l l o shift-enter w o r l d");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        let input = state.composer.read(app);
+        assert_eq!(input.content, "hello\nworld");
+        assert_eq!(input.cursor, "hello\nworld".len());
+    });
+
+    view.simulate_keystrokes("up");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).cursor, "hello".len());
+    });
+    view.simulate_keystrokes("down");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).cursor, "hello\nworld".len());
+    });
+    view.simulate_keystrokes("up shift-down");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        let input = state.composer.read(app);
+        assert_eq!(input.cursor, "hello\nworld".len());
+        assert_eq!(input.anchor, Some("hello".len()));
+    });
+    view.simulate_keystrokes(copy_key);
+    view.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("\nworld".to_owned())
+    );
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content(String::new(), "Message #General".into(), cx);
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    cx.write_to_clipboard(ClipboardItem::new_string("first\r\nsecond".into()));
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes(paste_key);
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "first\nsecond");
+    });
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("word ".repeat(120), "Message #General".into(), cx);
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("home");
+    view.run_until_parked();
+    let last_line_start = state.read_with(cx, |state, app| state.composer.read(app).cursor);
+    assert!(last_line_start > 0);
+    view.simulate_keystrokes("up");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert!(state.composer.read(app).cursor < last_line_start);
+    });
+    view.simulate_keystrokes("shift-down");
+    view.run_until_parked();
+    view.simulate_keystrokes(copy_key);
+    view.run_until_parked();
+    assert!(cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .is_some_and(|text| !text.is_empty() && text.starts_with("word")));
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("x".repeat(8191), "Message #General".into(), cx);
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("shift-enter a");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        let input = state.composer.read(app);
+        assert_eq!(input.content.chars().count(), 8192);
+        assert!(input.content.ends_with('\n'));
+    });
+}
+
+#[gpui::test]
+fn rendered_multiline_composer_scrolls_caret_into_view(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        state.composer.update(cx, |input, cx| {
+            input.set_content(
+                "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8".into(),
+                "Message #General".into(),
+                cx,
+            );
+        });
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(
+            state.composer.read(app).vscroll.offset().y,
+            px(-40.0)
+        );
+    });
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("up up up up up up");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        let input = state.composer.read(app);
+        assert_eq!(input.cursor, "l1\nl2".len());
+        assert_eq!(input.vscroll.offset().y, px(-20.0));
+    });
+    let home = if cfg!(target_os = "macos") {
+        "cmd-home"
+    } else {
+        "ctrl-home"
+    };
+    let end = if cfg!(target_os = "macos") {
+        "cmd-end"
+    } else {
+        "ctrl-end"
+    };
+    view.simulate_keystrokes(home);
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        let input = state.composer.read(app);
+        assert_eq!(input.cursor, 0);
+        assert_eq!(input.vscroll.offset().y, px(0.0));
+    });
+    view.simulate_keystrokes(end);
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        let input = state.composer.read(app);
+        assert_eq!(input.cursor, input.content.len());
+        assert_eq!(input.vscroll.offset().y, px(-40.0));
+    });
+}
+
+#[gpui::test]
+fn rendered_multiline_edit_composer_and_enter_to_send(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(1, channel_message(1, "general", "me", "Me", "Original", None))]),
+            cx,
+        );
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    flush_commands(&mut commands);
+
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("o n e shift-enter t w o");
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "");
+        assert_eq!(state.servers[0].chat.pending.len(), 1);
+        assert_eq!(state.servers[0].chat.pending[0].body, "one\ntwo");
+    });
+    while commands.try_recv().is_ok() {}
+
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("up");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert!(state.editing.is_some());
+        assert_eq!(state.composer_input().read(app).content, "Original");
+    });
+    click(&mut view, "composer-input");
+    view.simulate_keystrokes("shift-enter s e c o n d");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        let input = state.composer_input().read(app);
+        assert_eq!(input.content, "Original\nsecond");
+    });
+    let input_height = view.debug_bounds("composer-input").unwrap().size.height;
+    assert_eq!(input_height, px(58.0));
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    expect_controls(&mut view, &["edit-pending"], &["edit-save"]);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Text(
+            _,
+            _,
+            text::Command::Request {
+                request: TextRequest::Edit { .. },
+                ..
+            }
+        ))
+    ));
+}
+
+#[gpui::test]
+fn single_line_inputs_stay_single_line_and_newline_hint_hides_when_compact(
+    cx: &mut gpui::TestAppContext,
+) {
+    let info = cx.new(|cx| TextInput::new(cx));
+    let submitted = Rc::new(RefCell::new(0));
+    let subscription = cx.update(|cx| {
+        let submitted = submitted.clone();
+        cx.subscribe(&info, move |_, _: &Submit, _| {
+            *submitted.borrow_mut() += 1;
+        })
+    });
+    info.update(cx, |input, cx| {
+        input.insert_text("a\r\nb", cx);
+        assert_eq!(input.content, "a b");
+        input.set_content("unchanged".into(), String::new(), cx);
+        input.handle_key(
+            &KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    modifiers: gpui::Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                    key: "enter".into(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            },
+            None,
+            cx,
+        );
+        assert_eq!(input.content, "unchanged");
+        input.handle_key(
+            &KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    modifiers: gpui::Modifiers::default(),
+                    key: "enter".into(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            },
+            None,
+            cx,
+        );
+        assert_eq!(input.content, "unchanged");
+    });
+    assert_eq!(*submitted.borrow(), 2);
+    drop(subscription);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+    });
+    let window = cx.open_window(size(px(700.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(&mut view, &["composer-input"], &["composer-hint"]);
 }
 
 #[gpui::test]

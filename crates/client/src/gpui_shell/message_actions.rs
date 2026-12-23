@@ -209,6 +209,7 @@ impl ShellState {
         let input = cx.new(|cx| {
             let mut input = TextInput::new(cx);
             input.apply_palette(palette);
+            input.set_multiline();
             input.set_content(body, "Edit message".into(), cx);
             input
         });

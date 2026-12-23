@@ -20,7 +20,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point,
     QuitMode, RenderImage, ScrollAnchor, ScrollEvent, ScrollHandle, StyledImage, StyledText, Task,
     TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowOptions, anchored, canvas,
-    deferred, div, img, px, quad, rgb, size,
+    deferred, div, img, point, px, quad, rgb, size,
 };
 use gpui_platform::application;
 use time::{Date, OffsetDateTime, UtcOffset};
@@ -361,8 +361,74 @@ struct PasteImage(Image);
 
 impl EventEmitter<PasteImage> for TextInput {}
 
-/// Single-line composer input (GPUI port of the egui TextEdit usage:
-/// typing, selection, Enter-to-send via [`Submit`], 8192-char limit).
+#[derive(Clone, Default)]
+struct MultilineMetrics {
+    width: Pixels,
+    style: Option<gpui::TextStyle>,
+    content_height: Pixels,
+}
+
+struct MultilineCaretPaint {
+    caret: Point<Pixels>,
+    line_height: Pixels,
+    visible: bool,
+}
+
+fn multiline_line_ranges(shaped: &[gpui::WrappedLine]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut hard_start = 0usize;
+    for line in shaped {
+        let hard_len = line.text.len();
+        let mut starts = vec![0usize];
+        for boundary in line.wrap_boundaries() {
+            if let Some(glyph) = line
+                .runs()
+                .get(boundary.run_ix)
+                .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+            {
+                let within = glyph.index.min(hard_len);
+                if within > *starts.last().unwrap_or(&0) {
+                    starts.push(within);
+                }
+            }
+        }
+        for (index, start) in starts.iter().enumerate() {
+            let end = starts.get(index + 1).copied().unwrap_or(hard_len);
+            ranges.push((hard_start + *start, hard_start + end));
+        }
+        hard_start += hard_len + 1;
+    }
+    if ranges.is_empty() {
+        ranges.push((0, 0));
+    }
+    ranges
+}
+
+fn multiline_caret_point(
+    shaped: &[gpui::WrappedLine],
+    index: usize,
+    line_height: Pixels,
+) -> Point<Pixels> {
+    let mut hard_start = 0usize;
+    let mut y = Pixels::ZERO;
+    for line in shaped {
+        let hard_len = line.text.len();
+        let hard_end = hard_start + hard_len;
+        if index <= hard_end {
+            let within = index.saturating_sub(hard_start).min(hard_len);
+            if let Some(position) = line.position_for_index(within, line_height) {
+                return point(position.x, y + position.y);
+            }
+        }
+        y += line.size(line_height).height;
+        hard_start = hard_end + 1;
+    }
+    point(Pixels::ZERO, y)
+}
+
+/// Composer input (GPUI port of the egui TextEdit usage): typing,
+/// selection, Enter-to-send via [`Submit`], 8192-char limit, and optional
+/// wrapping multiline composer support.
 struct TextInput {
     focus: FocusHandle,
     content: String,
@@ -378,6 +444,9 @@ struct TextInput {
     outline: Rgb,
     undo_stack: Vec<(String, usize)>,
     hscroll: ScrollHandle,
+    vscroll: ScrollHandle,
+    metrics: Rc<RefCell<MultilineMetrics>>,
+    multiline: bool,
     framed: bool,
     element_id: &'static str,
 }
@@ -400,6 +469,9 @@ impl TextInput {
             outline: default.outline(),
             undo_stack: Vec::new(),
             hscroll: ScrollHandle::new(),
+            vscroll: ScrollHandle::new(),
+            metrics: Rc::new(RefCell::new(MultilineMetrics::default())),
+            multiline: false,
             framed: true,
             element_id: "composer-input",
         }
@@ -407,6 +479,10 @@ impl TextInput {
 
     fn set_frameless(&mut self) {
         self.framed = false;
+    }
+
+    fn set_multiline(&mut self) {
+        self.multiline = true;
     }
 
     fn set_element_id(&mut self, id: &'static str) {
@@ -435,6 +511,7 @@ impl TextInput {
         self.content.clear();
         self.cursor = 0;
         self.anchor = None;
+        self.vscroll.set_offset(point(Pixels::ZERO, Pixels::ZERO));
         cx.notify();
     }
 
@@ -444,11 +521,14 @@ impl TextInput {
         self.cursor = self.content.len();
         self.anchor = None;
         self.placeholder = placeholder;
+        self.vscroll.set_offset(point(Pixels::ZERO, Pixels::ZERO));
+        self.keep_caret_visible(None);
         cx.notify();
     }
 
     fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.replace_selection(text);
+        self.keep_caret_visible(None);
         cx.notify();
     }
 
@@ -488,10 +568,53 @@ impl TextInput {
         let room = 8192usize
             .saturating_sub(self.content.chars().count())
             .saturating_add(self.content[start..end].chars().count());
+        let normalized: String;
+        let text = if self.multiline {
+            if text.contains('\r') {
+                normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                &normalized
+            } else {
+                text
+            }
+        } else if text.contains('\n') || text.contains('\r') {
+            normalized = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            &normalized
+        } else {
+            text
+        };
         let text: String = text.chars().take(room).collect();
         self.content.replace_range(start..end, &text);
         self.cursor = start + text.len();
         self.anchor = None;
+    }
+
+    fn keep_caret_visible(&mut self, window: Option<&Window>) {
+        if !self.multiline {
+            return;
+        }
+        if let Some(window) = window
+            && let Some((caret_y, line_height, content_height)) = self.caret_extent(window)
+        {
+            let viewport = content_height.min(px(120.0));
+            let scroll_max = (content_height - viewport).max(px(0.0));
+            let current = self.vscroll.offset();
+            let visible_top = -current.y;
+            let visible_bottom = visible_top + viewport;
+            let mut offset_y = current.y;
+            if caret_y < visible_top {
+                offset_y = -caret_y;
+            } else if caret_y + line_height > visible_bottom {
+                offset_y = -(caret_y + line_height - viewport);
+            }
+            offset_y = offset_y.clamp(-scroll_max, px(0.0));
+            if offset_y != current.y {
+                self.vscroll.set_offset(point(current.x, offset_y));
+            }
+            return;
+        }
+        if self.cursor == self.content.len() {
+            self.vscroll.scroll_to_bottom();
+        }
     }
 
     fn move_cursor(&mut self, offset: usize, extend: bool) {
@@ -506,13 +629,155 @@ impl TextInput {
         self.cursor = offset;
     }
 
-    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn hard_line_ranges(&self) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        for line in self.content.split('\n') {
+            let end = start + line.len();
+            ranges.push((start, end));
+            start = end + 1;
+        }
+        if ranges.is_empty() {
+            ranges.push((0, 0));
+        }
+        ranges
+    }
+
+    fn visual_line_ranges(&self, window: Option<&Window>) -> Vec<(usize, usize)> {
+        if self.content.is_empty() {
+            return vec![(0, 0)];
+        }
+        if let Some(window) = window
+            && let Some(ranges) = self.shape_visual_lines(window)
+        {
+            return ranges;
+        }
+        self.hard_line_ranges()
+    }
+
+    fn shaped_content(&self, window: &Window) -> Option<(Vec<gpui::WrappedLine>, Pixels)> {
+        let (style, width) = {
+            let metrics = self.metrics.borrow();
+            (metrics.style.clone()?, metrics.width)
+        };
+        if width <= px(0.0) {
+            return None;
+        }
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let line_height = window.pixel_snap(
+            style
+                .line_height
+                .to_pixels(font_size.into(), window.rem_size()),
+        );
+        if self.content.is_empty() {
+            return Some((Vec::new(), line_height));
+        }
+        let runs = vec![style.to_run(self.content.len())];
+        let shaped = window
+            .text_system()
+            .shape_text(
+                self.content.clone().into(),
+                font_size,
+                &runs,
+                Some(width),
+                None,
+            )
+            .ok()?;
+        Some((shaped.into_iter().collect(), line_height))
+    }
+
+    fn shape_visual_lines(&self, window: &Window) -> Option<Vec<(usize, usize)>> {
+        let (shaped, _) = self.shaped_content(window)?;
+        Some(multiline_line_ranges(&shaped))
+    }
+
+    fn caret_extent(&self, window: &Window) -> Option<(Pixels, Pixels, Pixels)> {
+        let (shaped, line_height) = self.shaped_content(window)?;
+        let caret_y = if self.content.is_empty() {
+            Pixels::ZERO
+        } else {
+            multiline_caret_point(&shaped, self.cursor, line_height).y
+        };
+        let mut content_height = Pixels::ZERO;
+        for line in &shaped {
+            content_height += line.size(line_height).height;
+        }
+        if content_height < line_height {
+            content_height = line_height;
+        }
+        Some((caret_y, line_height, content_height))
+    }
+
+    fn move_vertical(&mut self, window: Option<&Window>, delta: isize, extend: bool) {
+        let ranges = self.visual_line_ranges(window);
+        let cursor = self.cursor;
+        let current = ranges
+            .iter()
+            .position(|&(start, end)| cursor >= start && cursor <= end)
+            .unwrap_or_else(|| {
+                if cursor <= ranges.first().map_or(0, |range| range.0) {
+                    0
+                } else {
+                    ranges.len().saturating_sub(1)
+                }
+            });
+        let target = current as isize + delta;
+        if target < 0 || target >= ranges.len() as isize {
+            return;
+        }
+        let (start, end) = ranges[current];
+        let column = self.content[start..cursor.clamp(start, end)]
+            .chars()
+            .count();
+        let (target_start, target_end) = ranges[target as usize];
+        let line = &self.content[target_start..target_end];
+        let byte = line
+            .char_indices()
+            .nth(column)
+            .map(|(index, _)| index)
+            .unwrap_or(line.len());
+        self.move_cursor(target_start + byte, extend);
+    }
+
+    fn move_line_edge(&mut self, window: Option<&Window>, end: bool, extend: bool) {
+        if !self.multiline {
+            self.move_cursor(if end { self.content.len() } else { 0 }, extend);
+            return;
+        }
+        let ranges = self.visual_line_ranges(window);
+        let cursor = self.cursor;
+        let current = ranges
+            .iter()
+            .position(|&(start, stop)| cursor >= start && cursor <= stop)
+            .unwrap_or_else(|| {
+                if cursor <= ranges.first().map_or(0, |range| range.0) {
+                    0
+                } else {
+                    ranges.len().saturating_sub(1)
+                }
+            });
+        let (start, stop) = ranges[current];
+        self.move_cursor(if end { stop } else { start }, extend);
+    }
+
+    fn handle_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
         let command = keystroke.modifiers.control || keystroke.modifiers.platform;
         let shift = keystroke.modifiers.shift;
         match key {
-            "enter" => cx.emit(Submit),
+            "enter" => {
+                if self.multiline && shift {
+                    self.replace_selection("\n");
+                } else {
+                    cx.emit(Submit);
+                }
+            }
             "escape" => cx.emit(Dismiss),
             "backspace" => {
                 let (start, end) = self.selected_range();
@@ -559,8 +824,20 @@ impl TextInput {
                 self.move_cursor(target, shift);
             }
             "up" if !command && !shift && self.content.is_empty() => cx.emit(EditLast),
-            "home" => self.move_cursor(0, shift),
-            "end" => self.move_cursor(self.content.len(), shift),
+            "up" if !command && self.multiline && !self.content.is_empty() => {
+                self.move_vertical(window, -1, shift);
+            }
+            "down" if !command && self.multiline && !self.content.is_empty() => {
+                self.move_vertical(window, 1, shift);
+            }
+            "up" if command && self.multiline => self.move_cursor(0, shift),
+            "down" if command && self.multiline => {
+                self.move_cursor(self.content.len(), shift);
+            }
+            "home" if command => self.move_cursor(0, shift),
+            "end" if command => self.move_cursor(self.content.len(), shift),
+            "home" => self.move_line_edge(window, false, shift),
+            "end" => self.move_line_edge(window, true, shift),
             "a" if command => {
                 self.anchor = Some(0);
                 self.cursor = self.content.len();
@@ -617,6 +894,7 @@ impl TextInput {
                 }
             }
         }
+        self.keep_caret_visible(window);
         cx.notify();
     }
 }
@@ -630,31 +908,212 @@ impl Focusable for TextInput {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let (sel_start, sel_end) = self.selected_range();
-        let mut segments: Vec<gpui::AnyElement> = Vec::new();
-        if self.content.is_empty() {
-            if focused {
-                segments.push(
-                    div()
-                        .w(px(1.0))
-                        .h(px(18.0))
-                        .bg(col(self.accent))
-                        .into_any_element(),
-                );
+        let framed = self.framed;
+        let element_id = self.element_id;
+        let mut input = div()
+            .id(element_id)
+            .debug_selector(move || element_id.into())
+            .track_focus(&self.focus)
+            .tab_stop(true)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key(event, Some(window), cx)
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .w_full()
+            .text_size(px(15.0));
+        if self.multiline {
+            let line_height = px(20.0);
+            let max_height = px(120.0);
+            let (sel_start, sel_end) = self.selected_range();
+            let mut highlights = Vec::new();
+            if focused && sel_start < sel_end {
+                highlights.push((
+                    sel_start..sel_end,
+                    HighlightStyle {
+                        background_color: Some(col(self.selection)),
+                        ..Default::default()
+                    },
+                ));
             }
-            segments.push(
+            let display = if self.content.is_empty() {
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_color(col(self.muted))
                     .child(self.placeholder.clone())
-                    .into_any_element(),
-            );
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_color(col(self.text_rgb))
+                    .child(StyledText::new(self.content.clone()).with_highlights(highlights))
+                    .into_any_element()
+            };
+            let text_for_layout = self.content.clone();
+            let cursor_for_layout = self.cursor;
+            let metrics = self.metrics.clone();
+            let caret_accent = self.accent;
+            let caret_visible = focused;
+            let caret_canvas = canvas(
+                move |bounds, window, _cx| {
+                    let style = window.text_style().clone();
+                    let font_size = style.font_size.to_pixels(window.rem_size());
+                    let line_height = window.pixel_snap(
+                        style
+                            .line_height
+                            .to_pixels(font_size.into(), window.rem_size()),
+                    );
+                    let mut content_height = line_height;
+                    let mut caret = point(Pixels::ZERO, Pixels::ZERO);
+                    if !text_for_layout.is_empty() {
+                        let runs = vec![style.to_run(text_for_layout.len())];
+                        if let Ok(shaped) = window.text_system().shape_text(
+                            text_for_layout.clone().into(),
+                            font_size,
+                            &runs,
+                            Some(bounds.size.width),
+                            None,
+                        ) {
+                            let shaped: Vec<_> = shaped.into_iter().collect();
+                            let mut height = Pixels::ZERO;
+                            for line in &shaped {
+                                height += line.size(line_height).height;
+                            }
+                            if height > Pixels::ZERO {
+                                content_height = height;
+                            }
+                            caret = multiline_caret_point(&shaped, cursor_for_layout, line_height);
+                        }
+                    }
+                    {
+                        let mut state = metrics.borrow_mut();
+                        state.width = bounds.size.width;
+                        state.style = Some(style);
+                        state.content_height = content_height;
+                    }
+                    MultilineCaretPaint {
+                        caret,
+                        line_height,
+                        visible: caret_visible,
+                    }
+                },
+                move |bounds, paint, window, _cx| {
+                    if paint.visible {
+                        let height = (paint.line_height - px(2.0)).max(px(12.0));
+                        let origin = point(
+                            bounds.origin.x + paint.caret.x,
+                            bounds.origin.y + paint.caret.y + px(1.0),
+                        );
+                        window.paint_quad(quad(
+                            Bounds {
+                                origin,
+                                size: size(px(1.5), height),
+                            },
+                            px(0.0),
+                            col(caret_accent),
+                            px(0.0),
+                            gpui::transparent_black(),
+                            Default::default(),
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full();
+            let text_area = div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .child(display)
+                .child(caret_canvas);
+            let viewport = div()
+                .id(format!("{element_id}-viewport"))
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .max_h(max_height)
+                .track_scroll(&self.vscroll)
+                .overflow_y_scroll()
+                .child(text_area);
+            let metrics_for_scroll = self.metrics.clone();
+            let vscroll = self.vscroll.clone();
+            let scrollbar_accent = self.accent;
+            let scrollbar_canvas = canvas(
+                move |_bounds, _window, _cx| {},
+                move |bounds, (), window, _cx| {
+                    let state = metrics_for_scroll.borrow();
+                    if state.content_height <= max_height || bounds.size.height <= px(0.0) {
+                        return;
+                    }
+                    let track = f32::from(bounds.size.height);
+                    let content = f32::from(state.content_height);
+                    if content <= track {
+                        return;
+                    }
+                    let thumb_height = (track * (track / content)).clamp(18.0, track);
+                    let max_scroll = (content - track).max(0.0);
+                    let offset = (-f32::from(vscroll.offset().y)).clamp(0.0, max_scroll);
+                    let fraction = if max_scroll > 0.0 {
+                        offset / max_scroll
+                    } else {
+                        0.0
+                    };
+                    let y = bounds.origin.y + px((track - thumb_height) * fraction);
+                    window.paint_quad(quad(
+                        Bounds {
+                            origin: point(bounds.origin.x, y),
+                            size: size(px(3.0), px(thumb_height)),
+                        },
+                        px(1.5),
+                        col(scrollbar_accent),
+                        px(0.0),
+                        gpui::transparent_black(),
+                        Default::default(),
+                    ));
+                },
+            )
+            .size_full();
+            let scrollbar = div()
+                .id(format!("{element_id}-scrollbar"))
+                .debug_selector(move || format!("{element_id}-scrollbar"))
+                .absolute()
+                .top_0()
+                .right(px(2.0))
+                .w(px(3.0))
+                .h_full()
+                .child(scrollbar_canvas);
+            let viewport_wrap = div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .child(viewport)
+                .child(scrollbar);
+            input = input.flex().flex_col().min_w_0().line_height(line_height);
+            if framed {
+                input = input
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(col(if focused { self.accent } else { self.outline }))
+                    .bg(col(self.surface))
+                    .px_3()
+                    .py_2();
+            }
+            input.child(viewport_wrap)
         } else {
-            let mut points = vec![0, self.content.len(), sel_start, sel_end, self.cursor];
-            points.sort_unstable();
-            points.dedup();
-            for window in points.windows(2) {
-                let (a, b) = (window[0], window[1]);
-                if focused && a == self.cursor {
+            let (sel_start, sel_end) = self.selected_range();
+            let mut segments: Vec<gpui::AnyElement> = Vec::new();
+            if self.content.is_empty() {
+                if focused {
                     segments.push(
                         div()
                             .w(px(1.0))
@@ -663,67 +1122,71 @@ impl Render for TextInput {
                             .into_any_element(),
                     );
                 }
-                if a < b {
-                    let selected = focused && a >= sel_start && a < sel_end;
-                    let text = if self.masked {
-                        "\u{2022}".repeat(self.content[a..b].chars().count())
-                    } else {
-                        self.content[a..b].to_owned()
-                    };
-                    let run = div().text_color(col(self.text_rgb)).child(text);
-                    segments.push(if selected {
-                        run.bg(col(self.selection)).into_any_element()
-                    } else {
-                        run.into_any_element()
-                    });
-                }
-            }
-            if focused && self.cursor == self.content.len() {
                 segments.push(
                     div()
-                        .w(px(1.0))
-                        .h(px(18.0))
-                        .bg(col(self.accent))
+                        .text_color(col(self.muted))
+                        .child(self.placeholder.clone())
                         .into_any_element(),
                 );
+            } else {
+                let mut points = vec![0, self.content.len(), sel_start, sel_end, self.cursor];
+                points.sort_unstable();
+                points.dedup();
+                for window in points.windows(2) {
+                    let (a, b) = (window[0], window[1]);
+                    if focused && a == self.cursor {
+                        segments.push(
+                            div()
+                                .w(px(1.0))
+                                .h(px(18.0))
+                                .bg(col(self.accent))
+                                .into_any_element(),
+                        );
+                    }
+                    if a < b {
+                        let selected = focused && a >= sel_start && a < sel_end;
+                        let text = if self.masked {
+                            "\u{2022}".repeat(self.content[a..b].chars().count())
+                        } else {
+                            self.content[a..b].to_owned()
+                        };
+                        let run = div().text_color(col(self.text_rgb)).child(text);
+                        segments.push(if selected {
+                            run.bg(col(self.selection)).into_any_element()
+                        } else {
+                            run.into_any_element()
+                        });
+                    }
+                }
+                if focused && self.cursor == self.content.len() {
+                    segments.push(
+                        div()
+                            .w(px(1.0))
+                            .h(px(18.0))
+                            .bg(col(self.accent))
+                            .into_any_element(),
+                    );
+                }
             }
-        }
-        let framed = self.framed;
-        let element_id = self.element_id;
-        let mut input = div()
-            .id(element_id)
-            .debug_selector(move || element_id.into())
-            .track_focus(&self.focus)
-            .tab_stop(true)
-            .on_key_down(
-                cx.listener(|this, event: &KeyDownEvent, _window, cx| this.handle_key(event, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus, cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .flex()
-            .flex_row()
-            .items_center()
-            .w_full()
-            .track_scroll(&self.hscroll)
-            .overflow_x_scroll()
-            .text_size(px(15.0));
-        if framed {
             input = input
-                .rounded(px(9.0))
-                .border_1()
-                .border_color(col(if focused { self.accent } else { self.outline }))
-                .bg(col(self.surface))
-                .px_3()
-                .py_2();
-        } else {
-            input = input.h(px(20.0));
+                .flex()
+                .flex_row()
+                .items_center()
+                .track_scroll(&self.hscroll)
+                .overflow_x_scroll();
+            if framed {
+                input = input
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(col(if focused { self.accent } else { self.outline }))
+                    .bg(col(self.surface))
+                    .px_3()
+                    .py_2();
+            } else {
+                input = input.h(px(20.0));
+            }
+            input.child(div().flex().flex_row().items_center().children(segments))
         }
-        input.child(div().flex().flex_row().items_center().children(segments))
     }
 }
 
@@ -1914,6 +2377,7 @@ impl ShellState {
         let composer = cx.new(|cx| {
             let mut input = TextInput::new(cx);
             input.set_frameless();
+            input.set_multiline();
             input
         });
         cx.subscribe(&composer, |this, _input, _event: &Submit, cx| {
@@ -12438,6 +12902,7 @@ impl Render for ShellState {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
                 .bg(col(palette.canvas()))
                 .text_color(col(palette.text));
             if self.worker_stopped {
@@ -13292,6 +13757,16 @@ impl Render for ShellState {
                                     )),
                                 ),
                         );
+                        if wide {
+                            composer_block = composer_block.child(
+                                div()
+                                    .id("composer-hint")
+                                    .debug_selector(|| "composer-hint".into())
+                                    .text_xs()
+                                    .text_color(col(palette.muted()))
+                                    .child("Shift+Enter for a new line"),
+                            );
+                        }
                         column = column.child(composer_block);
                     }
                 } else if self.dm_view {
@@ -13888,6 +14363,16 @@ impl Render for ShellState {
                                     )),
                                 ),
                         );
+                        if wide {
+                            composer_block = composer_block.child(
+                                div()
+                                    .id("composer-hint")
+                                    .debug_selector(|| "composer-hint".into())
+                                    .text_xs()
+                                    .text_color(col(palette.muted()))
+                                    .child("Shift+Enter for a new line"),
+                            );
+                        }
                         column = column.child(composer_block);
                     }
                 } else if server.text_channels().next().is_none()
@@ -14807,6 +15292,7 @@ impl Render for ShellState {
                             .flex_1()
                             .h_full()
                             .min_h_0()
+                            .min_w_0()
                             .child(pane),
                     )
                     .when(!self.show_join && !self.dm_view, |this| {
@@ -15694,9 +16180,9 @@ mod tests {
     fn typing_inserts_key_characters(cx: &mut gpui::TestAppContext) {
         let input = cx.new(|cx| TextInput::new(cx));
         input.update(cx, |input, cx| {
-            input.handle_key(&key_event("a", Some("a"), false, false), cx);
-            input.handle_key(&key_event("space", Some(" "), false, false), cx);
-            input.handle_key(&key_event("a", Some("A"), false, true), cx);
+            input.handle_key(&key_event("a", Some("a"), false, false), None, cx);
+            input.handle_key(&key_event("space", Some(" "), false, false), None, cx);
+            input.handle_key(&key_event("a", Some("A"), false, true), None, cx);
             assert_eq!(input.content, "a A");
         });
     }
@@ -15706,12 +16192,12 @@ mod tests {
         let input = cx.new(|cx| TextInput::new(cx));
         input.update(cx, |input, cx| {
             input.set_content("hello".into(), String::new(), cx);
-            input.handle_key(&key_event("backspace", None, false, false), cx);
+            input.handle_key(&key_event("backspace", None, false, false), None, cx);
             assert_eq!(input.content, "hell");
-            input.handle_key(&key_event("a", None, true, false), cx);
-            input.handle_key(&key_event("x", Some("x"), false, false), cx);
+            input.handle_key(&key_event("a", None, true, false), None, cx);
+            input.handle_key(&key_event("x", Some("x"), false, false), None, cx);
             assert_eq!(input.content, "x");
-            input.handle_key(&key_event("z", None, true, false), cx);
+            input.handle_key(&key_event("z", None, true, false), None, cx);
             assert_eq!(input.content, "hell");
         });
     }
