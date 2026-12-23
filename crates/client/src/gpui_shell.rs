@@ -28,9 +28,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 use voice_protocol::{
     Attachment, AttachmentDraft, AttachmentKind, AttachmentSettings, Channel, ChannelKind,
-    ChannelSummary, DirectConversation, DirectMessage, Home, JoinRequest, LinkPreview, Membership,
-    ReplyPreview, ResetPasswordRequest, ServerTheme, SignInRequest, TextEvent, TextMessage,
-    TextRequest, UpgradeRequest, VoiceParticipant,
+    ChannelSummary, DirectConversation, DirectMessage, Emote, Home, JoinRequest, LinkPreview,
+    Membership, ReplyPreview, ResetPasswordRequest, ServerTheme, SignInRequest, TextEvent,
+    TextMessage, TextRequest, UpgradeRequest, VoiceParticipant,
 };
 
 use crate::{
@@ -46,6 +46,7 @@ use crate::{
     },
 };
 
+mod emotes;
 mod markdown;
 mod media_viewer;
 mod message_actions;
@@ -53,6 +54,10 @@ mod message_updates;
 mod profile;
 mod ui;
 
+use emotes::{
+    emote_picker_element, filter_builtin_emoji, filter_custom_emotes, valid_emote_asset_url,
+    valid_emote_name,
+};
 use markdown::message_body_element;
 use media_viewer::{ImageModal, download_error_element};
 use message_actions::{MessageDelete, MessageEdit, MessageMenu, MessageThread};
@@ -340,6 +345,10 @@ struct EditLast;
 
 impl EventEmitter<EditLast> for TextInput {}
 
+struct Dismiss;
+
+impl EventEmitter<Dismiss> for TextInput {}
+
 struct PasteImage(Image);
 
 impl EventEmitter<PasteImage> for TextInput {}
@@ -362,6 +371,7 @@ struct TextInput {
     undo_stack: Vec<(String, usize)>,
     hscroll: ScrollHandle,
     framed: bool,
+    element_id: &'static str,
 }
 
 impl TextInput {
@@ -383,11 +393,16 @@ impl TextInput {
             undo_stack: Vec::new(),
             hscroll: ScrollHandle::new(),
             framed: true,
+            element_id: "composer-input",
         }
     }
 
     fn set_frameless(&mut self) {
         self.framed = false;
+    }
+
+    fn set_element_id(&mut self, id: &'static str) {
+        self.element_id = id;
     }
 
     fn is_focused(&self, window: &Window) -> bool {
@@ -490,6 +505,7 @@ impl TextInput {
         let shift = keystroke.modifiers.shift;
         match key {
             "enter" => cx.emit(Submit),
+            "escape" => cx.emit(Dismiss),
             "backspace" => {
                 let (start, end) = self.selected_range();
                 if start == end {
@@ -665,9 +681,10 @@ impl Render for TextInput {
             }
         }
         let framed = self.framed;
+        let element_id = self.element_id;
         let mut input = div()
-            .id("composer-input")
-            .debug_selector(|| "composer-input".into())
+            .id(element_id)
+            .debug_selector(move || element_id.into())
             .track_focus(&self.focus)
             .tab_stop(true)
             .on_key_down(
@@ -1437,6 +1454,7 @@ struct ShellServer {
     name: Option<String>,
     theme: Option<ServerTheme>,
     server_icon: Option<String>,
+    emotes: Vec<Emote>,
     channels: Vec<Channel>,
     members: Vec<Membership>,
     membership: Option<Membership>,
@@ -1565,6 +1583,13 @@ struct ShellState {
     admin_attachment_saved_request: bool,
     attachment_upload_limit: Entity<TextInput>,
     attachment_storage_limit: Entity<TextInput>,
+    admin_emote_name: Entity<TextInput>,
+    admin_emote_file: Option<(String, Vec<u8>)>,
+    admin_emote_picking: bool,
+    admin_emote_busy: Option<Origin>,
+    admin_emote_error: Option<String>,
+    admin_emote_notice: Option<String>,
+    admin_emote_delete_confirm: Option<String>,
     admin_denied_origin: Option<Origin>,
     form_palette: Palette,
     commands: UnboundedSender<Command>,
@@ -1615,6 +1640,9 @@ struct ShellState {
     pending_reply: Option<PendingReply>,
     pending_mentions: Vec<MentionChip>,
     mention_picker_open: bool,
+    emote_picker_open: bool,
+    emote_search: Entity<TextInput>,
+    focus_emote_search: bool,
     staged_attachments: Vec<StagedAttachment>,
     attachment_error: Option<String>,
     attachment_picking: bool,
@@ -1702,6 +1730,17 @@ impl ShellState {
         let theme_text = input(cx, false, "#rrggbb");
         let attachment_upload_limit = input(cx, false, "Upload limit (MiB)");
         let attachment_storage_limit = input(cx, false, "Storage limit (MiB)");
+        let admin_emote_name = input(cx, false, "e.g. party");
+        admin_emote_name.update(cx, |input, _cx| {
+            input.set_element_id("admin-emote-name-input")
+        });
+        let emote_search = cx.new(|cx| {
+            let mut input = TextInput::new(cx);
+            input.set_frameless();
+            input.set_element_id("emote-search-input");
+            input.placeholder = "Search emotes".into();
+            input
+        });
         for entity in [
             &join_origin,
             &join_invite,
@@ -1734,6 +1773,22 @@ impl ShellState {
         })
         .detach();
         cx.observe(&display_name_input, |_this, _input, cx| {
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&admin_emote_name, |_this, _input, cx| {
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&emote_search, |this, _input, _event: &Submit, cx| {
+            this.choose_first_emote_match(cx);
+        })
+        .detach();
+        cx.subscribe(&emote_search, |this, _input, _event: &Dismiss, cx| {
+            this.close_emote_picker(cx);
+        })
+        .detach();
+        cx.observe(&emote_search, |_this, _input, cx| {
             cx.notify();
         })
         .detach();
@@ -1776,6 +1831,13 @@ impl ShellState {
             admin_attachment_saved_request: false,
             attachment_upload_limit,
             attachment_storage_limit,
+            admin_emote_name,
+            admin_emote_file: None,
+            admin_emote_picking: false,
+            admin_emote_busy: None,
+            admin_emote_error: None,
+            admin_emote_notice: None,
+            admin_emote_delete_confirm: None,
             admin_denied_origin: None,
             form_palette: Palette::DEFAULT,
             commands,
@@ -1833,6 +1895,9 @@ impl ShellState {
             pending_reply: None,
             pending_mentions: Vec::new(),
             mention_picker_open: false,
+            emote_picker_open: false,
+            emote_search,
+            focus_emote_search: false,
             staged_attachments: Vec::new(),
             attachment_error: None,
             attachment_picking: false,
@@ -2602,6 +2667,7 @@ impl ShellState {
         self.video_requested = None;
         self.pending_mentions.clear();
         self.mention_picker_open = false;
+        self.emote_picker_open = false;
         self.staged_attachments.clear();
         self.attachment_error = None;
         self.attachment_picking = false;
@@ -2639,6 +2705,7 @@ impl ShellState {
             excerpt: reply_excerpt(body),
         });
         self.mention_picker_open = false;
+        self.emote_picker_open = false;
         true
     }
 
@@ -2665,6 +2732,81 @@ impl ShellState {
             return;
         }
         self.mention_picker_open = !self.mention_picker_open;
+        if self.mention_picker_open {
+            self.emote_picker_open = false;
+        }
+    }
+
+    fn composer_supports_emotes(&self, index: usize) -> bool {
+        let Some(server) = self.servers.get(index) else {
+            return false;
+        };
+        if server.chat.direct.open.is_some() {
+            return true;
+        }
+        !server.selected_channel_archived() && server.chat.conversation.is_some()
+    }
+
+    fn toggle_emote_picker(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.composer_supports_emotes(index) {
+            return;
+        }
+        self.emote_picker_open = !self.emote_picker_open;
+        self.mention_picker_open = false;
+        if self.emote_picker_open {
+            self.emote_search.update(cx, |input, cx| input.clear(cx));
+            self.focus_emote_search = true;
+        } else {
+            self.focus_composer = true;
+        }
+        cx.notify();
+    }
+
+    fn close_emote_picker(&mut self, cx: &mut Context<Self>) {
+        if self.emote_picker_open {
+            self.emote_picker_open = false;
+            self.emote_search.update(cx, |input, cx| input.clear(cx));
+            self.focus_composer = true;
+            cx.notify();
+        }
+    }
+
+    fn insert_emote_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.composer_input()
+            .update(cx, |input, cx| input.insert_text(text, cx));
+        self.emote_picker_open = false;
+        self.emote_search.update(cx, |input, cx| input.clear(cx));
+        self.focus_composer = true;
+        cx.notify();
+    }
+
+    fn choose_builtin_emoji(&mut self, glyph: &str, cx: &mut Context<Self>) {
+        self.insert_emote_text(glyph, cx);
+    }
+
+    fn choose_custom_emote(&mut self, name: String, cx: &mut Context<Self>) {
+        self.insert_emote_text(&format!(":{name}: "), cx);
+    }
+
+    fn choose_first_emote_match(&mut self, cx: &mut Context<Self>) {
+        if !self.emote_picker_open {
+            return;
+        }
+        let Some(index) = self.selected else {
+            return;
+        };
+        let query = self.emote_search.read(cx).value().to_owned();
+        if let Some(emoji) = filter_builtin_emoji(&query).first() {
+            self.choose_builtin_emoji(emoji.glyph, cx);
+            return;
+        }
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        if let Some(emote) = filter_custom_emotes(&server.emotes, &query).first() {
+            let name = emote.name.clone();
+            self.choose_custom_emote(name, cx);
+        }
     }
 
     fn add_mention(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
@@ -3880,6 +4022,7 @@ impl ShellState {
             let reply_to_id = self.pending_reply.take().map(|reply| reply.id);
             self.pending_mentions.clear();
             self.mention_picker_open = false;
+            self.emote_picker_open = false;
             let staged = std::mem::take(&mut self.staged_attachments);
             let attachments: Vec<PendingAttachment> = staged
                 .into_iter()
@@ -3958,6 +4101,7 @@ impl ShellState {
             .map(|chip| chip.id)
             .collect();
         self.mention_picker_open = false;
+        self.emote_picker_open = false;
         let staged = std::mem::take(&mut self.staged_attachments);
         let attachments: Vec<PendingAttachment> = staged
             .into_iter()
@@ -4668,7 +4812,7 @@ impl ShellState {
             server_icon,
             theme,
             upload_max_bytes,
-            emotes: _,
+            emotes,
         } = ready.home;
         let self_id = membership.id.clone();
         // A refresh proves the server is reachable again; allow one retry
@@ -4678,6 +4822,7 @@ impl ShellState {
             .into_iter()
             .chain(members.iter().filter_map(|member| member.avatar.clone()))
             .chain(membership.avatar.clone())
+            .chain(emotes.iter().map(|emote| emote.url.clone()))
             .collect();
         self.thumbnail_failed.retain(|url| !reachable.contains(url));
         let previous_theme = self
@@ -4690,6 +4835,7 @@ impl ShellState {
             name: Some(server_name),
             theme,
             server_icon,
+            emotes,
             channels,
             members,
             membership: Some(membership),
@@ -4940,6 +5086,152 @@ impl ShellState {
         cx.notify();
     }
 
+    fn pick_admin_emote_file(&mut self, origin: Origin, cx: &mut Context<Self>) {
+        if self.admin_emote_busy.is_some() || self.admin_emote_picking {
+            return;
+        }
+        if !self
+            .servers
+            .iter()
+            .find(|server| server.origin == origin)
+            .and_then(|server| server.membership.as_ref())
+            .is_some_and(|membership| membership.is_admin)
+        {
+            return;
+        }
+        self.admin_emote_picking = true;
+        self.admin_emote_error = None;
+        cx.notify();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose an emote image".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(mut paths))) => paths.pop(),
+                _ => None,
+            };
+            let Some(path) = path else {
+                let _ = this.update(cx, |state, cx| {
+                    state.admin_emote_picking = false;
+                    cx.notify();
+                });
+                return;
+            };
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("emote")
+                .to_owned();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { emotes::read_emote_file(&path) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.admin_emote_picking = false;
+                if state.admin_origin.as_ref() != Some(&origin) {
+                    cx.notify();
+                    return;
+                }
+                match outcome {
+                    Ok(bytes) => {
+                        state.admin_emote_file = Some((file_name, bytes));
+                        state.admin_emote_error = None;
+                    }
+                    Err(message) => {
+                        state.admin_emote_file = None;
+                        state.admin_emote_error = Some(message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_admin_emote(&mut self, origin: Origin, cx: &mut Context<Self>) {
+        if self.admin_emote_busy.is_some() || self.admin_emote_picking {
+            return;
+        }
+        let is_admin = self
+            .servers
+            .iter()
+            .find(|server| server.origin == origin)
+            .and_then(|server| server.membership.as_ref())
+            .is_some_and(|membership| membership.is_admin);
+        if !is_admin || self.admin_origin.as_ref() != Some(&origin) {
+            return;
+        }
+        let name = self.admin_emote_name.read(cx).value().trim().to_owned();
+        if !valid_emote_name(&name) {
+            self.admin_emote_error =
+                Some("Emote names must match [a-z][a-z0-9_]{1,31} (2–32 characters).".to_owned());
+            self.admin_emote_notice = None;
+            cx.notify();
+            return;
+        }
+        let Some((_, bytes)) = self.admin_emote_file.clone() else {
+            self.admin_emote_error = Some("Choose an emote image file.".to_owned());
+            self.admin_emote_notice = None;
+            cx.notify();
+            return;
+        };
+        if let Err(message) = emotes::validate_emote_bytes(&bytes) {
+            self.admin_emote_error = Some(message);
+            self.admin_emote_notice = None;
+            cx.notify();
+            return;
+        }
+        self.admin_emote_error = None;
+        self.admin_emote_notice = None;
+        self.admin_emote_busy = Some(origin.clone());
+        if self
+            .commands
+            .send(Command::UploadEmote {
+                origin: origin.clone(),
+                name,
+                bytes,
+            })
+            .is_err()
+        {
+            self.admin_emote_busy = None;
+            self.admin_emote_error = Some("The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn submit_admin_emote_delete(&mut self, origin: Origin, id: String, cx: &mut Context<Self>) {
+        if self.admin_emote_busy.is_some() || self.admin_emote_picking {
+            return;
+        }
+        let is_admin = self
+            .servers
+            .iter()
+            .find(|server| server.origin == origin)
+            .and_then(|server| server.membership.as_ref())
+            .is_some_and(|membership| membership.is_admin);
+        if !is_admin || self.admin_origin.as_ref() != Some(&origin) {
+            return;
+        }
+        self.admin_emote_error = None;
+        self.admin_emote_notice = None;
+        self.admin_emote_busy = Some(origin.clone());
+        if self
+            .commands
+            .send(Command::DeleteEmote {
+                origin: origin.clone(),
+                id,
+            })
+            .is_err()
+        {
+            self.admin_emote_busy = None;
+            self.admin_emote_error = Some("The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
     fn account_ensure(&mut self, cx: &mut Context<Self>) {
         let selected = self
             .selected
@@ -4969,6 +5261,12 @@ impl ShellState {
                 self.admin_attachment_notice = None;
                 self.admin_attachment_limits_for = None;
                 self.admin_attachment_saved_request = false;
+                self.admin_emote_file = None;
+                self.admin_emote_picking = false;
+                self.admin_emote_busy = None;
+                self.admin_emote_error = None;
+                self.admin_emote_notice = None;
+                self.admin_emote_delete_confirm = None;
             }
             self.display_name_origin = None;
             self.display_name_error = None;
@@ -5003,6 +5301,14 @@ impl ShellState {
                 .update(cx, |input, cx| input.clear(cx));
             self.attachment_storage_limit
                 .update(cx, |input, cx| input.clear(cx));
+            self.admin_emote_name
+                .update(cx, |input, cx| input.clear(cx));
+            self.admin_emote_file = None;
+            self.admin_emote_picking = false;
+            self.admin_emote_busy = None;
+            self.admin_emote_error = None;
+            self.admin_emote_notice = None;
+            self.admin_emote_delete_confirm = None;
             if admin_should.is_some() {
                 let _ = self
                     .commands
@@ -5046,6 +5352,8 @@ impl ShellState {
             &self.theme_background,
             &self.theme_surface,
             &self.theme_text,
+            &self.admin_emote_name,
+            &self.emote_search,
         ] {
             entity.update(cx, |input, _cx| input.apply_palette(palette));
         }
@@ -5580,6 +5888,11 @@ impl ShellState {
             panel = panel.child(entry);
         }
 
+        let selected_emotes: Vec<Emote> = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .map(|server| server.emotes.clone())
+            .unwrap_or_default();
         let selected_info = self
             .selected
             .and_then(|index| self.servers.get(index))
@@ -6034,6 +6347,220 @@ impl ShellState {
                         this.submit_attachment_limits(limits_origin.clone(), cx);
                     })),
                 );
+                panel = panel
+                    .child(div().h(px(1.0)).w_full().bg(col(palette.outline())))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Custom emotes"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("Up to 64 active emotes. PNG, JPEG, or WebP at most 256 KiB and 256×256; names match [a-z][a-z0-9_]{1,31}."),
+                    );
+                let emote_busy = self.admin_emote_busy.is_some() || self.admin_emote_picking;
+                let mut emote_list = div()
+                    .id("admin-emote-list")
+                    .debug_selector(|| "admin-emote-list".into())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full();
+                if selected_emotes.is_empty() {
+                    emote_list = emote_list.child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("No active emotes yet."),
+                    );
+                }
+                for emote in &selected_emotes {
+                    let emote_id = emote.id.clone();
+                    let emote_name = emote.name.clone();
+                    let preview = if let Some(image) = self.thumbnails.get(&emote.url) {
+                        img(image.clone())
+                            .size(px(24.0))
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size(px(24.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(col(palette.hairline()))
+                            .into_any_element()
+                    };
+                    let mut row = div()
+                        .id(format!("admin-emote-row-{emote_id}"))
+                        .debug_selector({
+                            let emote_id = emote_id.clone();
+                            move || format!("admin-emote-row-{emote_id}")
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .py_1()
+                        .w_full()
+                        .child(preview)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .child(format!(":{emote_name}:")),
+                        );
+                    if self.admin_emote_delete_confirm.as_deref() == Some(emote_id.as_str()) {
+                        row = row.child(
+                            div()
+                                .text_xs()
+                                .text_color(col(palette.muted()))
+                                .child("Delete this emote?"),
+                        );
+                        let confirm_origin = origin.clone();
+                        let confirm_id = emote_id.clone();
+                        row = row
+                            .child(
+                                ui::button(
+                                    palette,
+                                    format!("emote-delete-confirm-{emote_id}"),
+                                    "Confirm delete",
+                                    ui::ButtonKind::Danger,
+                                )
+                                .when(emote_busy, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
+                                        this.submit_admin_emote_delete(
+                                            confirm_origin.clone(),
+                                            confirm_id.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::button(
+                                    palette,
+                                    format!("emote-delete-cancel-{emote_id}"),
+                                    "Cancel",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _ev, _w, cx| {
+                                        this.admin_emote_delete_confirm = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                    } else {
+                        let delete_id = emote_id.clone();
+                        row = row.child(
+                            ui::button(
+                                palette,
+                                format!("emote-delete-{emote_id}"),
+                                "Delete",
+                                ui::ButtonKind::Secondary,
+                            )
+                            .when(emote_busy, |this| ui::disabled(this, palette))
+                            .on_click(cx.listener(
+                                move |this, _ev, _w, cx| {
+                                    this.admin_emote_delete_confirm = Some(delete_id.clone());
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    }
+                    emote_list = emote_list.child(row);
+                }
+                panel = panel.child(emote_list);
+                let file_label = self
+                    .admin_emote_file
+                    .as_ref()
+                    .map(|(name, bytes)| {
+                        format!("{name} · {}", media::format_size(bytes.len() as u64))
+                    })
+                    .unwrap_or_else(|| "No image chosen".to_owned());
+                let pick_origin = origin.clone();
+                panel = panel
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("Emote name"),
+                    )
+                    .child(self.admin_emote_name.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                ui::button(
+                                    palette,
+                                    "emote-file-pick",
+                                    if self.admin_emote_file.is_some() {
+                                        "Change image"
+                                    } else {
+                                        "Choose image"
+                                    },
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .when(emote_busy, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
+                                        this.pick_admin_emote_file(pick_origin.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .id("emote-file-selected")
+                                    .debug_selector(|| "emote-file-selected".into())
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(col(palette.muted()))
+                                    .child(file_label),
+                            ),
+                    );
+                let upload_origin = origin.clone();
+                panel = panel.child(
+                    ui::button(
+                        palette,
+                        "emote-upload",
+                        "Upload emote",
+                        ui::ButtonKind::Primary,
+                    )
+                    .when(emote_busy, |this| ui::disabled(this, palette))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.submit_admin_emote(upload_origin.clone(), cx);
+                    })),
+                );
+                if let Some(error) = &self.admin_emote_error {
+                    panel = panel.child(
+                        div()
+                            .id("emote-admin-error")
+                            .debug_selector(|| "emote-admin-error".into())
+                            .text_sm()
+                            .text_color(col(palette.danger()))
+                            .child(error.clone()),
+                    );
+                }
+                if let Some(notice) = &self.admin_emote_notice {
+                    panel = panel.child(
+                        div()
+                            .id("emote-admin-notice")
+                            .debug_selector(|| "emote-admin-notice".into())
+                            .text_sm()
+                            .text_color(col(palette.success()))
+                            .child(notice.clone()),
+                    );
+                }
                 if let Some(token) = &self.admin_token {
                     panel = panel
                         .child(
@@ -6330,6 +6857,11 @@ impl ShellState {
             if let Some(url) = &server.server_icon {
                 wanted.push((server.origin.clone(), url.clone()));
             }
+            for emote in &server.emotes {
+                if valid_emote_asset_url(&emote.url) {
+                    wanted.push((server.origin.clone(), emote.url.clone()));
+                }
+            }
         }
         if let Some(server) = self.selected.and_then(|index| self.servers.get(index)) {
             if let Some(conversation) = &server.chat.conversation {
@@ -6420,6 +6952,9 @@ impl ShellState {
             if let Some(url) = &server.server_icon {
                 live.insert(url.clone());
             }
+            for emote in &server.emotes {
+                live.insert(emote.url.clone());
+            }
             for member in &server.members {
                 if let Some(url) = &member.avatar {
                     live.insert(url.clone());
@@ -6456,6 +6991,7 @@ impl ShellState {
                             name: None,
                             theme: None,
                             server_icon: None,
+                            emotes: Vec::new(),
                             channels: Vec::new(),
                             members: Vec::new(),
                             membership: None,
@@ -6737,6 +7273,7 @@ impl ShellState {
                                 origin: origin.clone(),
                                 name: None,
                                 theme: None,
+                                emotes: Vec::new(),
                                 server_icon: None,
                                 channels: Vec::new(),
                                 members: Vec::new(),
@@ -6790,6 +7327,51 @@ impl ShellState {
                 result,
             } => {
                 self.apply_attachment_downloaded(origin, attachment_id, result, cx);
+            }
+            Reply::EmoteUploaded {
+                origin,
+                name,
+                result,
+            } => {
+                if self.admin_origin.as_ref() == Some(&origin) {
+                    self.admin_emote_busy = None;
+                    match result {
+                        Ok(_) => {
+                            self.admin_emote_error = None;
+                            self.admin_emote_notice = Some("Custom emote added.".to_owned());
+                            self.admin_emote_file = None;
+                            self.admin_emote_name
+                                .update(cx, |input, cx| input.clear(cx));
+                            let _ = self.commands.send(Command::FetchHome(origin));
+                        }
+                        Err(error) => {
+                            self.admin_emote_error = Some(error.message().to_owned());
+                            self.admin_emote_notice = None;
+                        }
+                    }
+                    cx.notify();
+                }
+
+                let _ = name;
+            }
+            Reply::EmoteDeleted { origin, id, result } => {
+                if self.admin_origin.as_ref() == Some(&origin) {
+                    self.admin_emote_busy = None;
+                    match result {
+                        Ok(()) => {
+                            self.admin_emote_delete_confirm = None;
+                            self.admin_emote_error = None;
+                            self.admin_emote_notice = Some("Custom emote deleted.".to_owned());
+                            let _ = self.commands.send(Command::FetchHome(origin));
+                        }
+                        Err(error) => {
+                            self.admin_emote_error = Some(error.message().to_owned());
+                            self.admin_emote_notice = None;
+                        }
+                    }
+                    cx.notify();
+                }
+                let _ = id;
             }
             Reply::Voice { id, update } => {
                 self.voice.update(id, update);
@@ -8642,6 +9224,8 @@ fn message_row(
             palette,
             format!("message-body-{index}-{id}"),
             body,
+            &state.servers[index].emotes,
+            &state.thumbnails,
         ));
     }
     if let Some(preview) = preview
@@ -8806,6 +9390,10 @@ fn composer_extras(
     mention_picker_open: bool,
     mention_members: &[MentionChip],
     can_mention: bool,
+    emote_picker_open: bool,
+    emote_search: Entity<TextInput>,
+    emotes: &[Emote],
+    thumbnails: &HashMap<String, Arc<Image>>,
     cx: &mut Context<ShellState>,
 ) -> Vec<gpui::AnyElement> {
     let mut extras = Vec::new();
@@ -8942,6 +9530,18 @@ fn composer_extras(
         }
         extras.push(picker.into_any_element());
     }
+    if emote_picker_open {
+        let query = emote_search.read(cx).value().to_owned();
+        extras.push(emote_picker_element(
+            palette,
+            index,
+            emote_search,
+            query,
+            emotes,
+            thumbnails,
+            cx,
+        ));
+    }
     extras
 }
 
@@ -8950,6 +9550,12 @@ impl Render for ShellState {
         if self.image_modal_focused {
             self.image_modal_focused = false;
             window.focus(&self.image_modal_focus, cx);
+        }
+        if self.focus_emote_search {
+            self.focus_emote_search = false;
+            if self.emote_picker_open {
+                window.focus(&self.emote_search.read(cx).focus_handle(cx), cx);
+            }
         }
         if self.focus_composer {
             self.focus_composer = false;
@@ -9679,6 +10285,8 @@ impl Render for ShellState {
                                 palette,
                                 format!("pending-body-{index}-{send_id}"),
                                 body,
+                                &server.emotes,
+                                &self.thumbnails,
                             ));
                         }
                         if !files.is_empty() {
@@ -9750,6 +10358,10 @@ impl Render for ShellState {
                             false,
                             &[],
                             false,
+                            self.emote_picker_open,
+                            self.emote_search.clone(),
+                            &server.emotes,
+                            &self.thumbnails,
                             cx,
                         );
                         let mut composer_block = div()
@@ -9785,6 +10397,17 @@ impl Render for ShellState {
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.pick_attachments(cx);
                         }));
+                        let dm_emote_button = ui::icon_button(
+                            palette,
+                            "dm-emote-btn",
+                            include_bytes!("../assets/smile.svg"),
+                            "Emoji and server emotes",
+                            self.emote_picker_open,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.toggle_emote_picker(index, cx);
+                        }));
                         let composer_frame = div()
                             .id("composer-frame")
                             .debug_selector(|| "composer-frame".into())
@@ -9806,7 +10429,8 @@ impl Render for ShellState {
                             .pr_1()
                             .py_1()
                             .child(div().flex_1().min_w_0().child(self.composer.clone()))
-                            .child(dm_attach_button);
+                            .child(dm_attach_button)
+                            .child(dm_emote_button);
                         composer_block = composer_block.child(
                             div()
                                 .flex()
@@ -10171,6 +10795,8 @@ impl Render for ShellState {
                                 palette,
                                 format!("pending-body-{index}-{send_id}"),
                                 body,
+                                &server.emotes,
+                                &self.thumbnails,
                             ));
                         }
                         if !files.is_empty() {
@@ -10254,6 +10880,10 @@ impl Render for ShellState {
                             self.mention_picker_open,
                             &mention_members,
                             true,
+                            self.emote_picker_open,
+                            self.emote_search.clone(),
+                            &server.emotes,
+                            &self.thumbnails,
                             cx,
                         );
                         let mut composer_block = div()
@@ -10301,6 +10931,17 @@ impl Render for ShellState {
                             this.toggle_mention_picker(index);
                             cx.notify();
                         }));
+                        let emote_button = ui::icon_button(
+                            palette,
+                            "emote-btn",
+                            include_bytes!("../assets/smile.svg"),
+                            "Emoji and server emotes",
+                            self.emote_picker_open,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.toggle_emote_picker(index, cx);
+                        }));
                         let composer_frame = div()
                             .id("composer-frame")
                             .debug_selector(|| "composer-frame".into())
@@ -10323,7 +10964,8 @@ impl Render for ShellState {
                             .py_1()
                             .child(div().flex_1().min_w_0().child(self.composer.clone()))
                             .child(attach_button)
-                            .child(mention_button);
+                            .child(mention_button)
+                            .child(emote_button);
                         composer_block = composer_block.child(
                             div()
                                 .flex()
@@ -12244,6 +12886,14 @@ impl Render for ShellState {
         div()
             .track_focus(&self.image_modal_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.emote_picker_open {
+                    this.emote_picker_open = false;
+                    this.emote_search.update(cx, |input, cx| input.clear(cx));
+                    this.focus_composer = true;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape"
                     && (this.message_menu.is_some()
                         || this.profile_popup.is_some()
@@ -12655,6 +13305,7 @@ mod tests {
         let mut server = ShellServer {
             origin,
             name: None,
+            emotes: Vec::new(),
             theme: None,
             server_icon: None,
             channels: Vec::new(),
@@ -12898,6 +13549,7 @@ mod appearance_tests {
         state.update(cx, |state, cx| {
             state.servers.push(ShellServer {
                 origin: origin.clone(),
+                emotes: Vec::new(),
                 name: Some("Server".into()),
                 theme: None,
                 server_icon: None,
@@ -13003,6 +13655,7 @@ mod appearance_tests {
         };
         state.update(cx, |state, cx| {
             state.servers.push(ShellServer {
+                emotes: Vec::new(),
                 origin: origin.clone(),
                 name: Some("Server".into()),
                 theme: None,
@@ -13171,6 +13824,7 @@ mod dm_tests {
             name: Some("Server".into()),
             theme: None,
             server_icon: None,
+            emotes: Vec::new(),
             channels: Vec::new(),
             members: vec![
                 member("me", "Me"),
@@ -17347,7 +18001,15 @@ mod dm_tests {
             );
             state.select_channel("general".into(), cx);
             let palette = state.palette();
-            let _body = message_body_element(palette, "direct-body".into(), direct.body.clone());
+            let emotes: Vec<Emote> = Vec::new();
+            let images: HashMap<String, Arc<Image>> = HashMap::new();
+            let _body = message_body_element(
+                palette,
+                "direct-body".into(),
+                direct.body.clone(),
+                &emotes,
+                &images,
+            );
             let card = preview_card_data(&preview).unwrap();
             let _card = preview_card_element(palette, "direct-card".into(), card);
         });
@@ -17380,6 +18042,8 @@ mod dm_tests {
                     palette,
                     "rendered-body-link".into(),
                     "https://body.example/path".into(),
+                    &[],
+                    &HashMap::new(),
                 ))
                 .child(preview_card_element(
                     palette,

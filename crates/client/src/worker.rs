@@ -23,12 +23,12 @@ use tokio::{
 use uuid::Uuid;
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AttachmentDraft, AttachmentKind, AttachmentSettings,
-    ChangeDisplayNameRequest, Home, JoinRequest, Membership, ResetPasswordRequest, ServerTheme,
-    SignInRequest, UpgradeRequest,
+    ChangeDisplayNameRequest, Emote, Home, JoinRequest, Membership, ResetPasswordRequest,
+    ServerTheme, SignInRequest, UpgradeRequest,
 };
 
 use crate::{
-    api::{Api, ApiError, AppearanceError, AttachmentError, Origin, UploadTarget},
+    api::{Api, ApiError, AppearanceError, AttachmentError, EmoteError, Origin, UploadTarget},
     audio::{self, AudioSettings},
     creds::{CredentialStore, KeyringStore},
     profile::{Profile, ProfileError, SavedMembership},
@@ -118,6 +118,15 @@ pub enum Command {
         origin: Origin,
         attachment_id: String,
         url: String,
+    },
+    UploadEmote {
+        origin: Origin,
+        name: String,
+        bytes: Vec<u8>,
+    },
+    DeleteEmote {
+        origin: Origin,
+        id: String,
     },
 }
 
@@ -226,6 +235,16 @@ pub enum Reply {
         origin: Origin,
         attachment_id: String,
         result: Result<Vec<u8>, AttachmentError>,
+    },
+    EmoteUploaded {
+        origin: Origin,
+        name: String,
+        result: Result<Emote, EmoteError>,
+    },
+    EmoteDeleted {
+        origin: Origin,
+        id: String,
+        result: Result<(), EmoteError>,
     },
 }
 
@@ -497,6 +516,32 @@ impl Worker {
                                             state.refresh_home_now(origin);
                                         }
                                     }
+                                    NetworkReply::EmoteUploaded { origin, name, result } => {
+                                        let refresh = result
+                                            .as_ref()
+                                            .is_err_and(|error| error.needs_refresh());
+                                        state.reply(Reply::EmoteUploaded {
+                                            origin: origin.clone(),
+                                            name,
+                                            result,
+                                        });
+                                        if refresh {
+                                            state.refresh_home_now(origin);
+                                        }
+                                    }
+                                    NetworkReply::EmoteDeleted { origin, id, result } => {
+                                        let refresh = result
+                                            .as_ref()
+                                            .is_err_and(|error| error.needs_refresh());
+                                        state.reply(Reply::EmoteDeleted {
+                                            origin: origin.clone(),
+                                            id,
+                                            result,
+                                        });
+                                        if refresh {
+                                            state.refresh_home_now(origin);
+                                        }
+                                    }
                                 }
                             }
                             Some(event) = text_updates.recv() => state.text_update(event),
@@ -604,6 +649,16 @@ enum NetworkReply {
         attachment_id: String,
         result: Result<Vec<u8>, AttachmentError>,
     },
+    EmoteUploaded {
+        origin: Origin,
+        name: String,
+        result: Result<Emote, EmoteError>,
+    },
+    EmoteDeleted {
+        origin: Origin,
+        id: String,
+        result: Result<(), EmoteError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -701,6 +756,12 @@ impl State {
                 attachment_id,
                 url,
             } => self.download_attachment(origin, attachment_id, url),
+            Command::UploadEmote {
+                origin,
+                name,
+                bytes,
+            } => self.upload_emote(origin, name, bytes),
+            Command::DeleteEmote { origin, id } => self.delete_emote(origin, id),
         }
     }
 
@@ -1046,6 +1107,53 @@ impl State {
                 attachment_id,
                 result,
             }
+        });
+    }
+
+    fn emote_token_and_api(&mut self, origin: &Origin) -> Result<(String, Arc<Api>), EmoteError> {
+        let token = self
+            .membership(origin)
+            .and_then(|saved| saved.token.clone())
+            .ok_or(EmoteError::Api(ApiError::MembershipUnknown))?;
+        let api = self.api().map_err(EmoteError::Api)?;
+        Ok((token, api))
+    }
+
+    fn upload_emote(&mut self, origin: Origin, name: String, bytes: Vec<u8>) {
+        let (token, api) = match self.emote_token_and_api(&origin) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return self.reply(Reply::EmoteUploaded {
+                    origin,
+                    name,
+                    result: Err(error),
+                });
+            }
+        };
+        self.network.spawn(async move {
+            let result = api.upload_emote(&origin, &token, &name, bytes).await;
+            NetworkReply::EmoteUploaded {
+                origin,
+                name,
+                result,
+            }
+        });
+    }
+
+    fn delete_emote(&mut self, origin: Origin, id: String) {
+        let (token, api) = match self.emote_token_and_api(&origin) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return self.reply(Reply::EmoteDeleted {
+                    origin,
+                    id,
+                    result: Err(error),
+                });
+            }
+        };
+        self.network.spawn(async move {
+            let result = api.delete_emote(&origin, &token, &id).await;
+            NetworkReply::EmoteDeleted { origin, id, result }
         });
     }
 

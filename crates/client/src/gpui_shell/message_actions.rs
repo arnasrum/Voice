@@ -1018,6 +1018,10 @@ impl ShellState {
             self.mention_picker_open,
             &members,
             channel,
+            false,
+            self.emote_search.clone(),
+            &[],
+            &self.thumbnails,
             cx,
         ));
         let mut input = div()

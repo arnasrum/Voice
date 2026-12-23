@@ -1,3 +1,4 @@
+use super::emotes::{EmotePiece, split_emote_pieces};
 use super::*;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -412,7 +413,17 @@ fn autolink_block(block: &mut Block) {
     block.spans = spans;
 }
 
-fn inline_element(palette: Palette, element_id: String, spans: &[InlineSpan]) -> gpui::AnyElement {
+#[derive(Clone, Copy)]
+pub(super) struct EmoteRender<'a> {
+    pub(super) emotes: &'a [Emote],
+    pub(super) images: &'a HashMap<String, Arc<Image>>,
+}
+
+fn styled_text_element(
+    palette: Palette,
+    element_id: String,
+    spans: &[InlineSpan],
+) -> gpui::AnyElement {
     let mut text = String::new();
     let mut highlights = Vec::new();
     let mut clickable_ranges = Vec::new();
@@ -472,11 +483,116 @@ fn inline_element(palette: Palette, element_id: String, spans: &[InlineSpan]) ->
     base.min_w_0().child(interactive).into_any_element()
 }
 
+pub(super) fn emote_accessible_label(name: &str) -> String {
+    format!(":{name}:")
+}
+
+fn emote_element(element_id: String, name: &str, image: Arc<Image>, size: f32) -> gpui::AnyElement {
+    let label = emote_accessible_label(name);
+    let debug_name = name.to_owned();
+    div()
+        .id(element_id)
+        .debug_selector(move || format!("emote-{debug_name}"))
+        .aria_label(label)
+        .role(gpui::Role::Image)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .mx(px(1.0))
+        .child(img(image).size(px(size)).object_fit(ObjectFit::Contain))
+        .into_any_element()
+}
+
+enum InlinePiece {
+    Text(Vec<InlineSpan>),
+    Emote { name: String, image: Arc<Image> },
+}
+
+fn inline_element(
+    palette: Palette,
+    element_id: String,
+    spans: &[InlineSpan],
+    emote_px: f32,
+    emote: EmoteRender,
+) -> gpui::AnyElement {
+    let mut pieces: Vec<InlinePiece> = Vec::new();
+    let mut current: Vec<InlineSpan> = Vec::new();
+    let mut has_emote = false;
+    for span in spans {
+        if span.code || span.link.is_some() {
+            current.push(span.clone());
+            continue;
+        }
+        let split = split_emote_pieces(&span.text, emote.emotes, emote.images);
+        if split.len() == 1 && matches!(split[0], EmotePiece::Text(_)) {
+            current.push(span.clone());
+            continue;
+        }
+        for piece in split {
+            match piece {
+                EmotePiece::Text(text) => {
+                    let mut chunk = span.clone();
+                    chunk.text = text.to_owned();
+                    current.push(chunk);
+                }
+                EmotePiece::Emote { name, url } => {
+                    has_emote = true;
+                    if !current.is_empty() {
+                        pieces.push(InlinePiece::Text(std::mem::take(&mut current)));
+                    }
+                    if let Some(image) = emote.images.get(url) {
+                        pieces.push(InlinePiece::Emote {
+                            name: name.to_owned(),
+                            image: image.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        pieces.push(InlinePiece::Text(current));
+    }
+    if !has_emote {
+        return styled_text_element(palette, element_id, spans);
+    }
+    let mut row = div().flex().flex_row().flex_wrap().items_center().min_w_0();
+    let mut part = 0usize;
+    for piece in pieces {
+        match piece {
+            InlinePiece::Text(spans) => {
+                if spans.iter().all(|span| span.text.is_empty()) {
+                    continue;
+                }
+                row = row.child(div().min_w_0().flex().child(styled_text_element(
+                    palette,
+                    format!("{element_id}-part-{part}"),
+                    &spans,
+                )));
+                part += 1;
+            }
+            InlinePiece::Emote { name, image } => {
+                row = row.child(emote_element(
+                    format!("{element_id}-emote-{part}"),
+                    &name,
+                    image,
+                    emote_px,
+                ));
+                part += 1;
+            }
+        }
+    }
+    row.into_any_element()
+}
+
 fn render_block(
     palette: Palette,
     element_id: String,
     block: Block,
     index: usize,
+    emote: EmoteRender,
 ) -> gpui::AnyElement {
     let block_id = format!("{element_id}-markdown-{index}");
     let prefix = block.prefix.clone();
@@ -493,10 +609,17 @@ fn render_block(
                 2 => heading.text_base(),
                 _ => heading.text_sm(),
             };
+            let emote_px = match level {
+                1 => 28.0,
+                2 => 24.0,
+                _ => 20.0,
+            };
             heading.child(inline_element(
                 palette,
                 format!("{block_id}-inline"),
                 &block.spans,
+                emote_px,
+                emote,
             ))
         }
         BlockKind::Code => {
@@ -525,11 +648,15 @@ fn render_block(
             palette,
             format!("{block_id}-inline"),
             &block.spans,
+            20.0,
+            emote,
         )),
         BlockKind::Paragraph => div().min_w_0().text_sm().child(inline_element(
             palette,
             format!("{block_id}-inline"),
             &block.spans,
+            20.0,
+            emote,
         )),
         BlockKind::Rule => div().w_full().h(px(1.0)).my_1().bg(col(palette.hairline())),
     };
@@ -567,7 +694,13 @@ pub(super) fn message_body_element(
     palette: Palette,
     element_id: String,
     body: String,
+    emotes: &[Emote],
+    emote_images: &HashMap<String, Arc<Image>>,
 ) -> gpui::AnyElement {
+    let emote = EmoteRender {
+        emotes,
+        images: emote_images,
+    };
     let blocks = parse_markdown(&body);
     if blocks.len() == 1
         && matches!(blocks[0].kind, BlockKind::Paragraph)
@@ -580,12 +713,15 @@ pub(super) fn message_body_element(
         && !blocks[0].spans[0].code
     {
         let text = blocks[0].spans[0].text.clone();
-        return div()
-            .min_w_0()
-            .text_sm()
-            .text_color(col(palette.text))
-            .child(text)
-            .into_any_element();
+        let pieces = split_emote_pieces(&text, emotes, emote_images);
+        if pieces.len() == 1 && matches!(pieces[0], EmotePiece::Text(_)) {
+            return div()
+                .min_w_0()
+                .text_sm()
+                .text_color(col(palette.text))
+                .child(text)
+                .into_any_element();
+        }
     }
     div()
         .flex()
@@ -593,10 +729,9 @@ pub(super) fn message_body_element(
         .gap_1()
         .min_w_0()
         .children(
-            blocks
-                .into_iter()
-                .enumerate()
-                .map(|(index, block)| render_block(palette, element_id.clone(), block, index)),
+            blocks.into_iter().enumerate().map(|(index, block)| {
+                render_block(palette, element_id.clone(), block, index, emote)
+            }),
         )
         .into_any_element()
 }
@@ -604,6 +739,12 @@ pub(super) fn message_body_element(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emote_accessible_label_is_the_token_name() {
+        assert_eq!(emote_accessible_label("party"), ":party:");
+        assert_eq!(emote_accessible_label("wave_hi"), ":wave_hi:");
+    }
 
     fn text_of(spans: &[InlineSpan]) -> String {
         spans.iter().map(|span| span.text.as_str()).collect()
@@ -780,6 +921,8 @@ mod tests {
                 Palette::DEFAULT,
                 "markdown-body-link".into(),
                 "[site](https://example.com/full)".into(),
+                &[],
+                &HashMap::new(),
             ))
         }
     }

@@ -5,8 +5,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, AttachmentDraft,
-    AttachmentSettings, ChangeDisplayNameRequest, ErrorResponse, Home, JoinRequest, Membership,
-    ResetPasswordRequest, ServerTheme, SignInRequest, UpgradeRequest,
+    AttachmentSettings, ChangeDisplayNameRequest, Emote, ErrorResponse, Home, JoinRequest,
+    Membership, ResetPasswordRequest, ServerTheme, SignInRequest, UpgradeRequest,
 };
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
@@ -109,6 +109,29 @@ impl<'de> Deserialize<'de> for Origin {
 pub enum AppearanceError {
     Api(ApiError),
     Rejected(String),
+}
+
+pub enum EmoteError {
+    Api(ApiError),
+    Rejected(String),
+}
+
+impl EmoteError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Api(error) => error.message(),
+            Self::Rejected(message) => message,
+        }
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        matches!(
+            self,
+            Self::Api(
+                ApiError::MembershipUnknown | ApiError::MembershipLost | ApiError::AdminRequired
+            )
+        )
+    }
 }
 
 impl AppearanceError {
@@ -408,6 +431,77 @@ impl Api {
             StatusCode::UNAUTHORIZED => ApiError::MembershipUnknown,
             StatusCode::GONE => ApiError::MembershipLost,
             _ => ApiError::UnexpectedResponse,
+        })
+    }
+
+    pub async fn upload_emote(
+        &self,
+        origin: &Origin,
+        token: &str,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Emote, EmoteError> {
+        let response = self
+            .0
+            .post(origin.endpoint("/v1/admin/emotes"))
+            .query(&[("name", name)])
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await;
+        let response = response.map_err(|error| EmoteError::Api(ApiError::transport(error)))?;
+        let status = response.status();
+        if status == StatusCode::CREATED {
+            return response
+                .json::<Emote>()
+                .await
+                .map_err(|_| EmoteError::Api(ApiError::UnexpectedResponse));
+        }
+        let message = response
+            .json::<ErrorResponse>()
+            .await
+            .ok()
+            .map(|error| error.message)
+            .unwrap_or_default();
+        Err(match status {
+            StatusCode::UNAUTHORIZED => EmoteError::Api(ApiError::MembershipUnknown),
+            StatusCode::FORBIDDEN => EmoteError::Api(ApiError::AdminRequired),
+            StatusCode::GONE => EmoteError::Api(ApiError::MembershipLost),
+            _ if !message.is_empty() => EmoteError::Rejected(message),
+            _ => EmoteError::Api(ApiError::UnexpectedResponse),
+        })
+    }
+
+    pub async fn delete_emote(
+        &self,
+        origin: &Origin,
+        token: &str,
+        id: &str,
+    ) -> Result<(), EmoteError> {
+        let response = self
+            .0
+            .delete(origin.endpoint(&format!("/v1/admin/emotes/{id}")))
+            .bearer_auth(token)
+            .send()
+            .await;
+        let response = response.map_err(|error| EmoteError::Api(ApiError::transport(error)))?;
+        let status = response.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        let message = response
+            .json::<ErrorResponse>()
+            .await
+            .ok()
+            .map(|error| error.message)
+            .unwrap_or_default();
+        Err(match status {
+            StatusCode::UNAUTHORIZED => EmoteError::Api(ApiError::MembershipUnknown),
+            StatusCode::FORBIDDEN => EmoteError::Api(ApiError::AdminRequired),
+            StatusCode::GONE => EmoteError::Api(ApiError::MembershipLost),
+            _ if !message.is_empty() => EmoteError::Rejected(message),
+            _ => EmoteError::Api(ApiError::UnexpectedResponse),
         })
     }
 
