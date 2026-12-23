@@ -601,19 +601,20 @@ impl ShellState {
 fn menu_item(
     palette: Palette,
     id: impl Into<gpui::SharedString>,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     icon: &'static [u8],
     activate: impl Fn(&mut ShellState, &mut Context<ShellState>) + 'static,
     cx: &mut Context<ShellState>,
 ) -> gpui::Stateful<Div> {
     let id = id.into();
+    let label = label.into();
     div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
         .focusable()
         .tab_stop(true)
         .role(gpui::Role::Button)
-        .aria_label(label)
+        .aria_label(label.clone())
         .cursor_pointer()
         .w_full()
         .h(px(36.0))
@@ -697,6 +698,7 @@ impl ShellState {
         };
         let body = message.body.to_owned();
         let author_name = message.author_name.to_owned();
+        let attachments = message.attachments.to_vec();
         let can_edit = message.can_edit;
         let can_delete = message.can_delete;
         let can_reply = self.editing.is_none()
@@ -729,6 +731,37 @@ impl ShellState {
                         if this.start_reply(index, id, author_name.clone(), &reply_body) {
                             this.focus_composer = true;
                         }
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        for attachment in attachments {
+            let key = attachment_media_key(&self.servers[index].origin, &attachment.id);
+            let pending =
+                self.download_pending.contains(&key) || self.download_paths.contains_key(&key);
+            let label = if pending {
+                format!("Downloading {}…", attachment.name)
+            } else {
+                format!("Download {}", attachment.name)
+            };
+            let download_origin = self.servers[index].origin.clone();
+            let download_attachment = attachment.clone();
+            buttons.push(
+                menu_item(
+                    palette,
+                    format!("download-{index}-{id}-{}", attachment.id),
+                    label,
+                    include_bytes!("../../assets/download.svg"),
+                    move |this, cx| {
+                        this.message_menu = None;
+                        this.download_attachment(
+                            download_origin.clone(),
+                            download_attachment.clone(),
+                            cx,
+                        );
                         cx.notify();
                     },
                     cx,

@@ -1658,13 +1658,8 @@ fn rendered_image_modal_is_fullscreen_and_closes_with_button_escape_and_backdrop
     click(&mut view, image_selector);
     expect_controls(
         &mut view,
-        &[
-            "image-modal",
-            "image-modal-content",
-            "image-modal-download",
-            "image-modal-close",
-        ],
-        &[],
+        &["image-modal", "image-modal-content", "image-modal-close"],
+        &["image-modal-download"],
     );
     view.simulate_keystrokes("x enter");
     view.run_until_parked();
@@ -1732,18 +1727,31 @@ fn rendered_image_download_saves_exact_bytes_and_reports_errors(
     let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
     let mut view = VisualTestContext::from_window(*window, cx);
     view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["attachment-image-0-1-download-pic"],
+        &["image-download-0-1-download-pic"],
+    );
 
-    // Download directly from the image card.
-    let card_download = "image-download-0-1-download-pic";
-    click(&mut view, card_download);
-    view.run_until_parked();
+    let start_download = |view: &mut VisualTestContext| {
+        right_click(view, "message-0-1");
+        expect_controls(
+            view,
+            &["message-menu", "download-0-1-download-pic"],
+            &["image-download-0-1-download-pic"],
+        );
+        click(view, "download-0-1-download-pic");
+        view.run_until_parked();
+    };
+
+    start_download(&mut view);
     assert!(cx.did_prompt_for_new_path());
     state.read_with(cx, |state, _| {
         assert!(state.download_pending.contains(&key));
         assert!(state.download_paths.is_empty());
     });
     // Clicking while pending must not queue a second prompt or command.
-    click(&mut view, card_download);
+    start_download(&mut view);
     let card_destination = save_dir.path().join("saved.png");
     cx.simulate_new_path_selection(|_| Some(card_destination.clone()));
     view.run_until_parked();
@@ -1778,14 +1786,8 @@ fn rendered_image_download_saves_exact_bytes_and_reports_errors(
         assert!(!state.download_paths.contains_key(&key));
     });
 
-    // Open the image modal and exercise modal cancel, transport error,
-    // write failure, directory rejection and card error rendering.
-    click(&mut view, "attachment-image-0-1-download-pic");
-    view.run_until_parked();
-    assert!(view.debug_bounds("image-modal").is_some());
-
-    click(&mut view, "image-modal-download");
-    view.run_until_parked();
+    // Cancel leaves state usable and sends no download.
+    start_download(&mut view);
     cx.simulate_new_path_selection(|_| None);
     view.run_until_parked();
     state.read_with(cx, |state, _| {
@@ -1794,7 +1796,8 @@ fn rendered_image_download_saves_exact_bytes_and_reports_errors(
     });
     assert!(commands.try_recv().is_err());
 
-    click(&mut view, "image-modal-download");
+    // Transport failure.
+    start_download(&mut view);
     cx.simulate_new_path_selection(|_| Some(save_dir.path().join("failed.png")));
     view.run_until_parked();
     assert!(matches!(
@@ -1820,10 +1823,11 @@ fn rendered_image_download_saves_exact_bytes_and_reports_errors(
             Some("That attachment is no longer available.")
         );
     });
-    assert!(view.debug_bounds("image-modal-download-error").is_some());
+    assert!(view.debug_bounds("image-download-error-0-1-download-pic").is_some());
 
+    // File write failure.
     let unwritable = save_dir.path().join("missing").join("failed.png");
-    click(&mut view, "image-modal-download");
+    start_download(&mut view);
     cx.simulate_new_path_selection(|_| Some(unwritable.clone()));
     view.run_until_parked();
     assert!(matches!(
@@ -1850,9 +1854,10 @@ fn rendered_image_download_saves_exact_bytes_and_reports_errors(
         );
     });
     assert!(!unwritable.exists());
-    assert!(view.debug_bounds("image-modal-download-error").is_some());
+    assert!(view.debug_bounds("image-download-error-0-1-download-pic").is_some());
 
-    click(&mut view, "image-modal-download");
+    // Directory selection is rejected before a fetch starts.
+    start_download(&mut view);
     cx.simulate_new_path_selection(|_| Some(save_dir.path().to_path_buf()));
     view.run_until_parked();
     state.read_with(cx, |state, _| {
@@ -1864,15 +1869,7 @@ fn rendered_image_download_saves_exact_bytes_and_reports_errors(
         );
     });
     assert!(commands.try_recv().is_err());
-
-    click(&mut view, "image-modal-close");
-    view.run_until_parked();
-    assert!(view.debug_bounds("image-modal").is_none());
-    assert!(
-        view.debug_bounds("image-download-error-0-1-download-pic")
-            .is_some(),
-        "card download errors must remain readable beside the image"
-    );
+    assert!(view.debug_bounds("image-download-error-0-1-download-pic").is_some());
 }
 
 #[gpui::test]
@@ -1900,10 +1897,16 @@ fn rendered_zip_card_offers_download_of_exact_bytes(cx: &mut gpui::TestAppContex
     view.run_until_parked();
     expect_controls(
         &mut view,
-        &["file-card-0-1-archive", "file-download-0-1-archive"],
-        &[],
+        &["file-card-0-1-archive"],
+        &["file-download-0-1-archive"],
     );
-    click(&mut view, "file-download-0-1-archive");
+    right_click(&mut view, "message-0-1");
+    expect_controls(
+        &mut view,
+        &["message-menu", "download-0-1-archive"],
+        &["file-download-0-1-archive"],
+    );
+    click(&mut view, "download-0-1-archive");
     view.run_until_parked();
     assert!(cx.did_prompt_for_new_path());
     state.read_with(cx, |state, _| assert!(state.download_pending.contains(&key)));
@@ -1965,10 +1968,16 @@ fn rendered_video_card_offers_download_and_keeps_play_controls(
     view.run_until_parked();
     expect_controls(
         &mut view,
-        &["video-play-0-1-clip", "video-download-0-1-clip"],
-        &[],
+        &["video-play-0-1-clip"],
+        &["video-download-0-1-clip"],
     );
-    click(&mut view, "video-download-0-1-clip");
+    right_click(&mut view, "message-0-1");
+    expect_controls(
+        &mut view,
+        &["message-menu", "download-0-1-clip"],
+        &["video-download-0-1-clip"],
+    );
+    click(&mut view, "download-0-1-clip");
     view.run_until_parked();
     assert!(cx.did_prompt_for_new_path());
     state.read_with(cx, |state, _| assert!(state.download_pending.contains(&key)));

@@ -1,4 +1,4 @@
-Lucide icons "mic-off" (mic-off.png), "settings" (settings.png), "paperclip" (paperclip.svg), "at-sign" (at-sign.svg), "reply" (reply.svg), "pencil" (pencil.svg), "copy" (copy.svg) and "trash-2" (trash-2.svg), from lucide-static v1.94.0.
+Lucide icons "mic-off" (mic-off.png), "settings" (settings.png), "paperclip" (paperclip.svg), "at-sign" (at-sign.svg), "reply" (reply.svg), "pencil" (pencil.svg), "copy" (copy.svg), "trash-2" (trash-2.svg) and "download" (download.svg), from lucide-static v1.94.0.
 
 ISC License
 

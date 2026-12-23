@@ -54,7 +54,7 @@ mod profile;
 mod ui;
 
 use markdown::message_body_element;
-use media_viewer::{ImageModal, download_button, download_error_element};
+use media_viewer::{ImageModal, download_error_element};
 use message_actions::{MessageDelete, MessageEdit, MessageMenu, MessageThread};
 use profile::ProfilePopup;
 
@@ -838,7 +838,6 @@ enum ChannelMarker {
 struct AttachmentRow {
     attachment: Attachment,
     image: Option<Arc<Image>>,
-    download_pending: bool,
     download_error: Option<String>,
     image_failed: bool,
     audio_busy: bool,
@@ -1348,7 +1347,7 @@ fn direct_list_preview(last: Option<&DirectMessage>) -> String {
 const MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 const MIN_ADMIN_UPLOAD_BYTES: u64 = 1024;
-const MAX_ADMIN_UPLOAD_BYTES: u64 = 64 * MIB;
+const MAX_ADMIN_UPLOAD_BYTES: u64 = 256 * MIB;
 const MAX_ADMIN_STORAGE_BYTES: u64 = 1024 * 1024 * MIB;
 
 fn parse_limit_mib(raw: &str) -> Result<u64, String> {
@@ -2298,7 +2297,6 @@ impl ShellState {
                     attachment: attachment.clone(),
                     image: self.media_images.get(&key).cloned(),
                     image_failed: self.media_image_failed.contains(&key),
-                    download_pending: self.download_pending.contains(&key),
                     download_error: self.download_errors.get(&key).cloned(),
                     audio_busy: busy && attachment.kind == AttachmentKind::Audio,
                     audio_playing,
@@ -4904,7 +4902,7 @@ impl ShellState {
             }
             Ok(_) | Err(_) => {
                 self.admin_attachment_error =
-                    Some("Upload limit must be between 1024 bytes and 64 MiB.".to_owned());
+                    Some("Upload limit must be between 1024 bytes and 256 MiB.".to_owned());
                 self.admin_attachment_notice = None;
                 self.admin_attachment_saved_request = false;
                 cx.notify();
@@ -8199,27 +8197,14 @@ fn attachment_card(
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(col(palette.muted()))
-                                    .child(format!("{} · {}", attachment.name, size)),
-                            )
-                            .child(download_button(
-                                palette,
-                                format!("image-download-{position}-{suffix}"),
-                                row.download_pending,
-                                origin,
-                                &attachment,
-                                cx,
-                            )),
+                        div().flex().flex_row().items_center().gap_2().child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(col(palette.muted()))
+                                .child(format!("{} · {}", attachment.name, size)),
+                        ),
                     );
                 if let Some(error) = download_error_element(
                     palette,
@@ -8244,27 +8229,14 @@ fn attachment_card(
                 .px_3()
                 .py_2()
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(col(palette.muted()))
-                                .child(label),
-                        )
-                        .child(download_button(
-                            palette,
-                            format!("image-download-{position}-{suffix}"),
-                            row.download_pending,
-                            origin,
-                            &attachment,
-                            cx,
-                        )),
+                    div().flex().flex_row().items_center().gap_2().child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(col(palette.muted()))
+                            .child(label),
+                    ),
                 );
             if let Some(error) = download_error_element(
                 palette,
@@ -8441,15 +8413,7 @@ fn attachment_card(
                         })),
                     )
                 })
-                .when_some(row.inline_video, |this, player| this.child(player))
-                .child(download_button(
-                    palette,
-                    format!("video-download-{position}-{suffix}"),
-                    row.download_pending,
-                    origin,
-                    &attachment,
-                    cx,
-                ));
+                .when_some(row.inline_video, |this, player| this.child(player));
             if let Some(error) = row.error {
                 card = card.child(
                     div()
@@ -8503,15 +8467,7 @@ fn attachment_card(
                                 .text_color(col(palette.muted()))
                                 .child("ZIP archive"),
                         ),
-                )
-                .child(download_button(
-                    palette,
-                    format!("file-download-{position}-{suffix}"),
-                    row.download_pending,
-                    origin,
-                    &attachment,
-                    cx,
-                ));
+                );
             if let Some(error) = download_error_element(
                 palette,
                 format!("file-download-error-{position}-{suffix}"),
@@ -13018,7 +12974,7 @@ mod appearance_tests {
             state.submit_attachment_limits(origin, cx);
             assert_eq!(
                 state.admin_attachment_error.as_deref(),
-                Some("Upload limit must be between 1024 bytes and 64 MiB.")
+                Some("Upload limit must be between 1024 bytes and 256 MiB.")
             );
         });
         assert!(receiver.try_recv().is_err());
@@ -13055,7 +13011,7 @@ mod appearance_tests {
                 membership: None,
                 self_id: String::new(),
                 generation: 0,
-                upload_max_bytes: 8 * 1024 * 1024,
+                upload_max_bytes: 100 * 1024 * 1024,
                 signed_out: false,
                 removed: None,
                 unavailable: None,
@@ -13224,7 +13180,7 @@ mod dm_tests {
             membership: Some(member("me", "Me")),
             self_id: "me".into(),
             generation: 3,
-            upload_max_bytes: 8 * 1024 * 1024,
+            upload_max_bytes: 100 * 1024 * 1024,
             signed_out: false,
             removed: None,
             unavailable: None,
@@ -14120,7 +14076,7 @@ mod dm_tests {
                 channels: Vec::new(),
                 server_icon: None,
                 theme: None,
-                upload_max_bytes: 8 * 1024 * 1024,
+                upload_max_bytes: 100 * 1024 * 1024,
             };
             state.apply(
                 Reply::DisplayNameChanged {
@@ -14291,7 +14247,7 @@ mod dm_tests {
                 channels: Vec::new(),
                 server_icon: None,
                 theme: None,
-                upload_max_bytes: 8 * 1024 * 1024,
+                upload_max_bytes: 100 * 1024 * 1024,
             };
             state.apply(
                 Reply::DisplayNameChanged {

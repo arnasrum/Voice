@@ -46,8 +46,6 @@ impl ShellState {
         let image = self.media_images.get(&key)?.clone();
         let attachment = modal.attachment.clone();
         let size = media::format_size(attachment.size_bytes);
-        let pending = self.download_pending.contains(&key);
-        let error = self.download_errors.get(&key).cloned();
 
         let close = ui::button(
             palette,
@@ -58,14 +56,6 @@ impl ShellState {
         .on_click(cx.listener(|this, _event, _window, cx| {
             this.close_image_modal(cx);
         }));
-        let download = download_button(
-            palette,
-            "image-modal-download".into(),
-            pending,
-            &modal.origin,
-            &attachment,
-            cx,
-        );
 
         let mut content = div()
             .id("image-modal-content")
@@ -107,23 +97,8 @@ impl ShellState {
                             .text_color(col(palette.text))
                             .child(format!("{} · {}", attachment.name, size)),
                     )
-                    .child(download)
                     .child(close),
             );
-        if let Some(error) = error {
-            content = content.child(
-                div()
-                    .id("image-modal-download-error")
-                    .debug_selector(|| "image-modal-download-error".into())
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(col(palette.hairline()))
-                    .text_xs()
-                    .text_color(col(palette.danger()))
-                    .child(error),
-            );
-        }
         content = content.child(
             div()
                 .flex_1()
@@ -287,32 +262,6 @@ impl ShellState {
             }
         }
     }
-}
-
-pub(super) fn download_button(
-    palette: Palette,
-    id: String,
-    pending: bool,
-    origin: &Origin,
-    attachment: &Attachment,
-    cx: &mut Context<ShellState>,
-) -> gpui::Stateful<Div> {
-    let origin = origin.clone();
-    let attachment = attachment.clone();
-    ui::button(
-        palette,
-        id,
-        if pending {
-            "Downloading…"
-        } else {
-            "Download"
-        },
-        ui::ButtonKind::Secondary,
-    )
-    .when(pending, |button| ui::disabled(button, palette))
-    .on_click(cx.listener(move |this, _event, _window, cx| {
-        this.download_attachment(origin.clone(), attachment.clone(), cx);
-    }))
 }
 
 pub(super) fn download_error_element(

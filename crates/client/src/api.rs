@@ -19,8 +19,8 @@ pub const ORIGIN_ERROR: &str =
 /// Cap for thumbnail responses; server re-encodes uploads to PNG and the
 /// largest legitimate icon/avatar fits comfortably below this.
 const MAX_THUMBNAIL_BYTES: usize = 8 * 1024 * 1024;
-/// Server upload limit caps at 64 MiB and image re-encoding can grow a file.
-const MAX_ATTACHMENT_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024 + 1024 * 1024;
+/// Server upload limit caps at 256 MiB and image re-encoding can grow a file.
+const MAX_ATTACHMENT_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024 + 1024 * 1024;
 const ATTACHMENT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 
 impl Origin {

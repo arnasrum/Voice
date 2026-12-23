@@ -36,7 +36,7 @@ use crate::{
 
 const MAX_JOIN_BODY: usize = 4096;
 pub(crate) const MIN_UPLOAD_MAX_BYTES: u64 = 1024;
-pub(crate) const MAX_UPLOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_STORAGE_MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
 struct AppState {
@@ -59,7 +59,7 @@ pub(crate) struct AttachmentLimits {
 impl Default for AttachmentLimits {
     fn default() -> Self {
         Self {
-            upload_max_bytes: 8 * 1024 * 1024,
+            upload_max_bytes: 100 * 1024 * 1024,
             storage_max_bytes: 1024 * 1024 * 1024,
         }
     }

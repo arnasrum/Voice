@@ -474,7 +474,7 @@ fn validate_attachment_settings(
     if !(MIN_UPLOAD_MAX_BYTES..=MAX_UPLOAD_MAX_BYTES).contains(&settings.upload_max_bytes) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "The per-file upload limit must be between 1024 and 67108864 bytes.",
+            "The per-file upload limit must be between 1024 and 268435456 bytes.",
         ));
     }
     if settings.storage_max_bytes > MAX_STORAGE_MAX_BYTES {
@@ -772,7 +772,7 @@ mod tests {
         );
 
         let valid = AttachmentSettings {
-            upload_max_bytes: 64 * 1024 * 1024,
+            upload_max_bytes: 256 * 1024 * 1024,
             storage_max_bytes: 1024 * 1024 * 1024 * 1024,
         };
         assert_eq!(validate_attachment_settings(valid).unwrap(), valid);
@@ -782,7 +782,7 @@ mod tests {
                 storage_max_bytes: 0,
             },
             AttachmentSettings {
-                upload_max_bytes: 64 * 1024 * 1024 + 1,
+                upload_max_bytes: 256 * 1024 * 1024 + 1,
                 storage_max_bytes: 0,
             },
             AttachmentSettings {

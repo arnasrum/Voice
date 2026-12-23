@@ -22,7 +22,7 @@ pub struct ResetPasswordRequest {
 }
 
 fn default_upload_max_bytes() -> u64 {
-    8 * 1024 * 1024
+    100 * 1024 * 1024
 }
 
 #[derive(Debug, Serialize, Deserialize)]
