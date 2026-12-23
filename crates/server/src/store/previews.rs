@@ -1,70 +1,9 @@
-use std::collections::HashMap;
-
-use sqlx::PgConnection;
 use uuid::Uuid;
 use voice_protocol::LinkPreview;
 
 use super::dm::notify_direct_mutation;
 use super::text::TEXT_EVENTS;
 use super::{DatabaseError, Store, TextError};
-
-pub(super) async fn load_text_previews(
-    connection: &mut PgConnection,
-    message_ids: &[i64],
-) -> Result<HashMap<i64, LinkPreview>, sqlx::Error> {
-    let mut previews = HashMap::new();
-    if message_ids.is_empty() {
-        return Ok(previews);
-    }
-    let rows = sqlx::query_as::<_, (i64, String, String, String)>(
-        "SELECT text_message_id, source_url, domain, title
-         FROM link_previews
-         WHERE text_message_id = ANY($1::bigint[])",
-    )
-    .bind(message_ids.to_vec())
-    .fetch_all(connection)
-    .await?;
-    for (message_id, source_url, domain, title) in rows {
-        previews.insert(
-            message_id,
-            LinkPreview {
-                url: source_url,
-                domain,
-                title,
-            },
-        );
-    }
-    Ok(previews)
-}
-
-pub(super) async fn load_direct_previews(
-    connection: &mut PgConnection,
-    message_ids: &[i64],
-) -> Result<HashMap<i64, LinkPreview>, sqlx::Error> {
-    let mut previews = HashMap::new();
-    if message_ids.is_empty() {
-        return Ok(previews);
-    }
-    let rows = sqlx::query_as::<_, (i64, String, String, String)>(
-        "SELECT direct_message_id, source_url, domain, title
-         FROM link_previews
-         WHERE direct_message_id = ANY($1::bigint[])",
-    )
-    .bind(message_ids.to_vec())
-    .fetch_all(connection)
-    .await?;
-    for (message_id, source_url, domain, title) in rows {
-        previews.insert(
-            message_id,
-            LinkPreview {
-                url: source_url,
-                domain,
-                title,
-            },
-        );
-    }
-    Ok(previews)
-}
 
 impl Store {
     pub(crate) async fn claim_text_preview_attempt(

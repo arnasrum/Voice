@@ -38,6 +38,9 @@ A membership's active participation in a voice channel.
 **Pending send**:
 A message submitted from the composer whose acceptance the client has not confirmed. It may still be uploading attachments or need a retry.
 
+**Retained message**:
+A message that is still readable under its server’s history retention policy. A retained reply can outlive the message it quotes.
+
 **Archived channel**:
 A channel removed from active use without being deleted. An archived text channel remains readable while its messages are retained; an archived voice channel cannot be joined.
 

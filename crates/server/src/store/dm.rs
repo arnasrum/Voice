@@ -3,13 +3,12 @@ use uuid::Uuid;
 use voice_protocol::{Attachment, DirectConversation, DirectMessage, LinkPreview};
 
 use super::attachments::{
-    attach_direct_attachments, load_direct_attachments, parse_attachment_ids,
-    validate_body_with_attachments,
+    attach_direct_attachments, parse_attachment_ids, validate_body_with_attachments,
 };
-use super::previews::load_direct_previews;
+use super::retained::{MessageMedia, MessageTable, ReplyRow, RetainedRow, retained_sql};
 use super::text::{
     PAGE_SIZE, TEXT_EVENTS, is_active, lock_active_member, lock_active_member_for_update,
-    parse_send_id, reply_preview,
+    parse_send_id,
 };
 use super::{Store, TextError, avatar_url, membership};
 
@@ -377,23 +376,14 @@ impl Store {
         {
             return Err(parse());
         }
-        let mut rows = sqlx::query_as::<_, DirectMessageRow>(
-            "SELECT dm.id, dm.conversation_id, dm.author_id, dm.author_name, dm.body, dm.edited_at_unix_ms,
-                    floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
-                    (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms,
-                    r.id AS reply_id,
-                    r.author_id AS reply_author_id,
-                    r.author_name AS reply_author_name,
-                    r.body AS reply_body,
-                    floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
-             FROM direct_messages dm
-             LEFT JOIN direct_messages r ON r.id = dm.reply_to_id
-               AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)
-             WHERE dm.conversation_id = $1 AND ($2::bigint IS NULL OR dm.id < $2)
-               AND dm.created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
-                                         '-infinity'::timestamptz)
-             ORDER BY dm.id DESC LIMIT $4",
-        )
+        let mut rows = sqlx::query_as::<_, RetainedRow>(concat!(
+            "SELECT msg.conversation_id AS scope_id, ",
+            retained_sql!(columns, "$3"),
+            retained_sql!(from, "direct_messages", "$3"),
+            " WHERE msg.conversation_id = $1 AND ($2::bigint IS NULL OR msg.id < $2) AND ",
+            retained_sql!(unexpired, "msg", "$3"),
+            " ORDER BY msg.id DESC LIMIT $4",
+        ))
         .bind(conversation_id)
         .bind(before)
         .bind(retention_days)
@@ -405,18 +395,11 @@ impl Store {
             rows.pop();
         }
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
-        let mut attachments = load_direct_attachments(&mut transaction, &ids).await?;
-        let mut previews = load_direct_previews(&mut transaction, &ids).await?;
+        let mut media = MessageMedia::load(&mut transaction, MessageTable::Direct, &ids).await?;
         let messages = rows
             .into_iter()
             .rev()
-            .map(|row| {
-                let id = row.id;
-                row.into_message(
-                    attachments.remove(&id).unwrap_or_default(),
-                    previews.remove(&id),
-                )
-            })
+            .map(|row| row.into_direct(&mut media))
             .collect();
         transaction.commit().await?;
         Ok(DirectHistoryPage {
@@ -698,7 +681,7 @@ fn direct_conversation_query(
     retention_days: Option<i32>,
     conversation_id: Option<Uuid>,
 ) -> sqlx::query::QueryAs<'static, sqlx::Postgres, ConversationRow, sqlx::postgres::PgArguments> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "SELECT c.id AS conversation_id,
                 m.id AS other_id,
                 m.display_name AS other_display_name,
@@ -727,20 +710,12 @@ fn direct_conversation_query(
          LEFT JOIN direct_read_markers rm
            ON rm.membership_id = $1 AND rm.conversation_id = c.id
          LEFT JOIN LATERAL (
-             SELECT dm.id, dm.author_id, dm.author_name, dm.body, dm.edited_at_unix_ms,
-                    floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
-                    (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms,
-                    r.id AS reply_id,
-                    r.author_id AS reply_author_id,
-                    r.author_name AS reply_author_name,
-                    r.body AS reply_body,
-                    floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
-             FROM direct_messages dm
-             LEFT JOIN direct_messages r ON r.id = dm.reply_to_id
-               AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
-             WHERE dm.conversation_id = c.id
-               AND dm.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
-             ORDER BY dm.id DESC
+             SELECT ",
+        retained_sql!(columns, "$2"),
+        retained_sql!(from, "direct_messages", "$2"),
+        " WHERE msg.conversation_id = c.id AND ",
+        retained_sql!(unexpired, "msg", "$2"),
+        " ORDER BY msg.id DESC
              LIMIT 1
          ) lm ON true
          LEFT JOIN LATERAL (
@@ -755,7 +730,7 @@ fn direct_conversation_query(
          WHERE (c.member_low = $1 OR c.member_high = $1)
            AND ($3::uuid IS NULL OR c.id = $3)
          ORDER BY COALESCE(lm.id, 0) DESC, m.display_name_key, c.id",
-    )
+    ))
     .bind(member_id)
     .bind(retention_days)
     .bind(conversation_id)
@@ -771,16 +746,11 @@ async fn query_direct_conversations(
         .fetch_all(&mut *connection)
         .await?;
     let message_ids: Vec<i64> = rows.iter().filter_map(|row| row.message_id).collect();
-    let mut attachments = load_direct_attachments(connection, &message_ids).await?;
-    let mut previews = load_direct_previews(connection, &message_ids).await?;
+    let mut media = MessageMedia::load(connection, MessageTable::Direct, &message_ids).await?;
     Ok(rows
         .into_iter()
         .map(|row| {
-            let message_id = row.message_id;
-            let attachments = message_id
-                .and_then(|id| attachments.remove(&id))
-                .unwrap_or_default();
-            let preview = message_id.and_then(|id| previews.remove(&id));
+            let (attachments, preview) = row.message_id.map(|id| media.take(id)).unwrap_or_default();
             row.into_conversation(attachments, preview)
         })
         .collect())
@@ -875,23 +845,14 @@ async fn last_direct_message(
     conversation_id: Uuid,
     retention_days: Option<i32>,
 ) -> Result<Option<DirectMessage>, sqlx::Error> {
-    let row = sqlx::query_as::<_, DirectMessageRow>(
-        "SELECT dm.id, dm.conversation_id, dm.author_id, dm.author_name, dm.body, dm.edited_at_unix_ms,
-                floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
-                (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms,
-                r.id AS reply_id,
-                r.author_id AS reply_author_id,
-                r.author_name AS reply_author_name,
-                r.body AS reply_body,
-                floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
-         FROM direct_messages dm
-         LEFT JOIN direct_messages r ON r.id = dm.reply_to_id
-           AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
-         WHERE dm.conversation_id = $1
-           AND dm.created_at > COALESCE(statement_timestamp() - make_interval(days => $2),
-                                     '-infinity'::timestamptz)
-         ORDER BY dm.id DESC LIMIT 1",
-    )
+    let row = sqlx::query_as::<_, RetainedRow>(concat!(
+        "SELECT msg.conversation_id AS scope_id, ",
+        retained_sql!(columns, "$2"),
+        retained_sql!(from, "direct_messages", "$2"),
+        " WHERE msg.conversation_id = $1 AND ",
+        retained_sql!(unexpired, "msg", "$2"),
+        " ORDER BY msg.id DESC LIMIT 1",
+    ))
     .bind(conversation_id)
     .bind(retention_days)
     .fetch_optional(&mut *connection)
@@ -899,13 +860,8 @@ async fn last_direct_message(
     let Some(row) = row else {
         return Ok(None);
     };
-    let id = row.id;
-    let mut attachments = load_direct_attachments(&mut *connection, &[id]).await?;
-    let mut previews = load_direct_previews(&mut *connection, &[id]).await?;
-    Ok(Some(row.into_message(
-        attachments.remove(&id).unwrap_or_default(),
-        previews.remove(&id),
-    )))
+    let mut media = MessageMedia::load(connection, MessageTable::Direct, &[row.id]).await?;
+    Ok(Some(row.into_direct(&mut media)))
 }
 
 async fn retained_direct_message(
@@ -914,22 +870,13 @@ async fn retained_direct_message(
     conversation_id: Option<Uuid>,
     retention_days: Option<i32>,
 ) -> Result<Option<DirectMessage>, sqlx::Error> {
-    let row = sqlx::query_as::<_, DirectMessageRow>(
-        "SELECT dm.id, dm.conversation_id, dm.author_id, dm.author_name, dm.body, dm.edited_at_unix_ms,
-                floor(extract(epoch FROM dm.created_at) * 1000)::bigint AS sent_at_unix_ms,
-                (extract(epoch FROM (dm.created_at - (statement_timestamp() - make_interval(days => $2)))) * 1000)::bigint AS expires_in_ms,
-                r.id AS reply_id,
-                r.author_id AS reply_author_id,
-                r.author_name AS reply_author_name,
-                r.body AS reply_body,
-                floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
-         FROM direct_messages dm
-         LEFT JOIN direct_messages r ON r.id = dm.reply_to_id
-           AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
-         WHERE dm.id = $1 AND ($3::uuid IS NULL OR dm.conversation_id = $3)
-           AND dm.created_at > COALESCE(statement_timestamp() - make_interval(days => $2),
-                                     '-infinity'::timestamptz)",
-    )
+    let row = sqlx::query_as::<_, RetainedRow>(concat!(
+        "SELECT msg.conversation_id AS scope_id, ",
+        retained_sql!(columns, "$2"),
+        retained_sql!(from, "direct_messages", "$2"),
+        " WHERE msg.id = $1 AND ($3::uuid IS NULL OR msg.conversation_id = $3) AND ",
+        retained_sql!(unexpired, "msg", "$2"),
+    ))
     .bind(id)
     .bind(retention_days)
     .bind(conversation_id)
@@ -938,13 +885,8 @@ async fn retained_direct_message(
     let Some(row) = row else {
         return Ok(None);
     };
-    let id = row.id;
-    let mut attachments = load_direct_attachments(&mut *connection, &[id]).await?;
-    let mut previews = load_direct_previews(&mut *connection, &[id]).await?;
-    Ok(Some(row.into_message(
-        attachments.remove(&id).unwrap_or_default(),
-        previews.remove(&id),
-    )))
+    let mut media = MessageMedia::load(connection, MessageTable::Direct, &[row.id]).await?;
+    Ok(Some(row.into_direct(&mut media)))
 }
 
 /// The other participant's id, but only when `member_id` is a participant.
@@ -969,52 +911,6 @@ async fn participant_other(
 }
 
 #[derive(sqlx::FromRow)]
-struct DirectMessageRow {
-    id: i64,
-    conversation_id: Uuid,
-    author_id: Uuid,
-    author_name: String,
-    body: String,
-    sent_at_unix_ms: i64,
-    edited_at_unix_ms: Option<i64>,
-    expires_in_ms: Option<i64>,
-    reply_id: Option<i64>,
-    reply_author_id: Option<Uuid>,
-    reply_author_name: Option<String>,
-    reply_body: Option<String>,
-    reply_sent_at_unix_ms: Option<i64>,
-}
-
-impl DirectMessageRow {
-    fn into_message(
-        self,
-        attachments: Vec<Attachment>,
-        preview: Option<LinkPreview>,
-    ) -> DirectMessage {
-        let reply_to = reply_preview(
-            self.reply_id,
-            self.reply_author_id,
-            self.reply_author_name,
-            self.reply_body,
-            self.reply_sent_at_unix_ms,
-        );
-        DirectMessage {
-            id: self.id,
-            conversation_id: self.conversation_id.to_string(),
-            author_id: self.author_id.to_string(),
-            author_name: self.author_name,
-            body: self.body,
-            sent_at_unix_ms: Some(self.sent_at_unix_ms),
-            edited_at_unix_ms: self.edited_at_unix_ms,
-            expires_in_ms: self.expires_in_ms,
-            reply_to,
-            attachments,
-            preview,
-        }
-    }
-}
-
-#[derive(sqlx::FromRow)]
 struct ConversationRow {
     conversation_id: Uuid,
     other_id: Uuid,
@@ -1033,11 +929,8 @@ struct ConversationRow {
     sent_at_unix_ms: Option<i64>,
     edited_at_unix_ms: Option<i64>,
     expires_in_ms: Option<i64>,
-    reply_id: Option<i64>,
-    reply_author_id: Option<Uuid>,
-    reply_author_name: Option<String>,
-    reply_body: Option<String>,
-    reply_sent_at_unix_ms: Option<i64>,
+    #[sqlx(flatten)]
+    reply: ReplyRow,
 }
 
 impl ConversationRow {
@@ -1059,13 +952,7 @@ impl ConversationRow {
             sent_at_unix_ms: self.sent_at_unix_ms,
             edited_at_unix_ms: self.edited_at_unix_ms,
             expires_in_ms: self.expires_in_ms,
-            reply_to: reply_preview(
-                self.reply_id,
-                self.reply_author_id,
-                self.reply_author_name,
-                self.reply_body,
-                self.reply_sent_at_unix_ms,
-            ),
+            reply_to: self.reply.into_preview(),
             attachments,
             preview,
         });

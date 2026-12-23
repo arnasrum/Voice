@@ -2,13 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use sqlx::{PgConnection, postgres::PgListener};
 use uuid::Uuid;
-use voice_protocol::{Attachment, Channel, ChannelSummary, LinkPreview, ReplyPreview, TextMessage};
+use voice_protocol::{Channel, ChannelSummary, TextMessage};
 
 use super::attachments::{
-    attach_text_attachments, load_text_attachments, parse_attachment_ids,
-    validate_body_with_attachments,
+    attach_text_attachments, parse_attachment_ids, validate_body_with_attachments,
 };
-use super::previews::load_text_previews;
+use super::retained::{MessageMedia, MessageTable, RetainedRow, retained_sql};
 use super::{ChannelRow, DatabaseError, Store};
 
 pub(super) const PAGE_SIZE: usize = 50;
@@ -170,23 +169,14 @@ impl Store {
             return Err(TextError::Rejected("No text channel has that ID."));
         }
 
-        let mut rows = sqlx::query_as::<_, MessageRow>(
-            "SELECT m.id, m.channel_id, m.author_id, m.author_name, m.body, m.edited_at_unix_ms,
-                    floor(extract(epoch FROM m.created_at) * 1000)::bigint AS sent_at_unix_ms,
-                    (extract(epoch FROM (m.created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms,
-                    r.id AS reply_id,
-                    r.author_id AS reply_author_id,
-                    r.author_name AS reply_author_name,
-                    r.body AS reply_body,
-                    floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
-             FROM text_messages m
-             LEFT JOIN text_messages r ON r.id = m.reply_to_id
-               AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)
-             WHERE m.channel_id = $1 AND ($2::bigint IS NULL OR m.id < $2)
-               AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
-                                         '-infinity'::timestamptz)
-             ORDER BY m.id DESC LIMIT $4",
-        )
+        let mut rows = sqlx::query_as::<_, RetainedRow>(concat!(
+            "SELECT msg.channel_id AS scope_id, ",
+            retained_sql!(columns, "$3"),
+            retained_sql!(from, "text_messages", "$3"),
+            " WHERE msg.channel_id = $1 AND ($2::bigint IS NULL OR msg.id < $2) AND ",
+            retained_sql!(unexpired, "msg", "$3"),
+            " ORDER BY msg.id DESC LIMIT $4",
+        ))
         .bind(channel_id)
         .bind(before)
         .bind(retention_days)
@@ -200,18 +190,13 @@ impl Store {
         }
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         let mut mentions = text_mentions(&mut transaction, &ids).await?;
-        let mut attachments = load_text_attachments(&mut transaction, &ids).await?;
-        let mut previews = load_text_previews(&mut transaction, &ids).await?;
+        let mut media = MessageMedia::load(&mut transaction, MessageTable::Text, &ids).await?;
         let messages = rows
             .into_iter()
             .rev()
             .map(|row| {
-                let id = row.id;
-                row.into_message(
-                    mentions.remove(&id).unwrap_or_default(),
-                    attachments.remove(&id).unwrap_or_default(),
-                    previews.remove(&id),
-                )
+                let mentions = mentions.remove(&row.id).unwrap_or_default();
+                row.into_text(mentions, &mut media)
             })
             .collect();
         transaction.commit().await?;
@@ -1072,22 +1057,13 @@ async fn retained_message(
     id: i64,
     retention_days: Option<i32>,
 ) -> Result<Option<TextMessage>, sqlx::Error> {
-    let row = sqlx::query_as::<_, MessageRow>(
-        "SELECT m.id, m.channel_id, m.author_id, m.author_name, m.body, m.edited_at_unix_ms,
-                floor(extract(epoch FROM m.created_at) * 1000)::bigint AS sent_at_unix_ms,
-                (extract(epoch FROM (m.created_at - (statement_timestamp() - make_interval(days => $3)))) * 1000)::bigint AS expires_in_ms,
-                r.id AS reply_id,
-                r.author_id AS reply_author_id,
-                r.author_name AS reply_author_name,
-                r.body AS reply_body,
-                floor(extract(epoch FROM r.created_at) * 1000)::bigint AS reply_sent_at_unix_ms
-         FROM text_messages m
-         LEFT JOIN text_messages r ON r.id = m.reply_to_id
-           AND r.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)
-         WHERE m.id = $1 AND EXISTS (SELECT 1 FROM memberships WHERE id = $2 AND removed_at IS NULL)
-           AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
-                                     '-infinity'::timestamptz)",
-    )
+    let row = sqlx::query_as::<_, RetainedRow>(concat!(
+        "SELECT msg.channel_id AS scope_id, ",
+        retained_sql!(columns, "$3"),
+        retained_sql!(from, "text_messages", "$3"),
+        " WHERE msg.id = $1 AND EXISTS (SELECT 1 FROM memberships WHERE id = $2 AND removed_at IS NULL) AND ",
+        retained_sql!(unexpired, "msg", "$3"),
+    ))
     .bind(id)
     .bind(member_id)
     .bind(retention_days)
@@ -1096,15 +1072,10 @@ async fn retained_message(
     let Some(row) = row else {
         return Ok(None);
     };
-    let id = row.id;
-    let mut mentions = text_mentions(&mut *connection, &[id]).await?;
-    let mut attachments = load_text_attachments(&mut *connection, &[id]).await?;
-    let mut previews = load_text_previews(&mut *connection, &[id]).await?;
-    Ok(Some(row.into_message(
-        mentions.remove(&id).unwrap_or_default(),
-        attachments.remove(&id).unwrap_or_default(),
-        previews.remove(&id),
-    )))
+    let mut mentions = text_mentions(connection, &[row.id]).await?;
+    let mut media = MessageMedia::load(connection, MessageTable::Text, &[row.id]).await?;
+    let mentions = mentions.remove(&row.id).unwrap_or_default();
+    Ok(Some(row.into_text(mentions, &mut media)))
 }
 
 async fn filter_mentions(
@@ -1162,76 +1133,6 @@ async fn text_mentions(
             .push(membership_id.to_string());
     }
     Ok(mentions)
-}
-
-pub(super) fn reply_preview(
-    id: Option<i64>,
-    author_id: Option<Uuid>,
-    author_name: Option<String>,
-    body: Option<String>,
-    sent_at_unix_ms: Option<i64>,
-) -> Option<ReplyPreview> {
-    Some(ReplyPreview {
-        id: id?,
-        author_id: author_id?.to_string(),
-        author_name: author_name?,
-        excerpt: body?
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(160)
-            .collect(),
-        sent_at_unix_ms,
-    })
-}
-
-#[derive(sqlx::FromRow)]
-struct MessageRow {
-    id: i64,
-    channel_id: Uuid,
-    author_id: Uuid,
-    author_name: String,
-    body: String,
-    sent_at_unix_ms: i64,
-    edited_at_unix_ms: Option<i64>,
-    expires_in_ms: Option<i64>,
-    reply_id: Option<i64>,
-    reply_author_id: Option<Uuid>,
-    reply_author_name: Option<String>,
-    reply_body: Option<String>,
-    reply_sent_at_unix_ms: Option<i64>,
-}
-
-impl MessageRow {
-    fn into_message(
-        self,
-        mentions: Vec<String>,
-        attachments: Vec<Attachment>,
-        preview: Option<LinkPreview>,
-    ) -> TextMessage {
-        let reply_to = reply_preview(
-            self.reply_id,
-            self.reply_author_id,
-            self.reply_author_name,
-            self.reply_body,
-            self.reply_sent_at_unix_ms,
-        );
-        TextMessage {
-            id: self.id,
-            channel_id: self.channel_id.to_string(),
-            author_id: self.author_id.to_string(),
-            author_name: self.author_name,
-            body: self.body,
-            sent_at_unix_ms: Some(self.sent_at_unix_ms),
-            edited_at_unix_ms: self.edited_at_unix_ms,
-            expires_in_ms: self.expires_in_ms,
-            reply_to,
-            mentions,
-            attachments,
-            preview,
-        }
-    }
 }
 
 #[derive(sqlx::FromRow)]

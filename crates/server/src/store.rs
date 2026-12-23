@@ -1,6 +1,7 @@
 mod attachments;
 mod dm;
 mod previews;
+mod retained;
 mod text;
 
 pub(crate) use attachments::{AttachmentFile, AttachmentTarget, UploadError};
@@ -2307,6 +2308,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn text_history_paginates_only_retained_messages() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let store = Store::connect(&url).await.expect("connect test database");
+        let author = direct_member(&store, "history-pages").await;
+        let channel = store
+            .create_channel(
+                &unique_name("history-pages"),
+                voice_protocol::ChannelKind::Text,
+            )
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for page in 0..52 {
+            let message = store
+                .send_text(
+                    author,
+                    &channel.id,
+                    &Uuid::new_v4().to_string(),
+                    format!("page {page}"),
+                    None,
+                    &[],
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            ids.push(message.id);
+        }
+        let expired = ids.pop().unwrap();
+        sqlx::query(
+            "UPDATE text_messages SET created_at = statement_timestamp() - interval '10 days'
+             WHERE id = $1",
+        )
+        .bind(expired)
+        .execute(&store.0)
+        .await
+        .unwrap();
+
+        let latest = store
+            .text_history(author, &channel.id, None, Some(7))
+            .await
+            .unwrap();
+        assert!(latest.has_more);
+        assert_eq!(
+            latest
+                .messages
+                .iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>(),
+            ids[1..]
+        );
+        assert!(
+            latest
+                .messages
+                .iter()
+                .all(|m| m.expires_in_ms.is_some_and(|ms| ms > 0))
+        );
+        let older = store
+            .text_history(author, &channel.id, Some(latest.messages[0].id), Some(7))
+            .await
+            .unwrap();
+        assert!(!older.has_more);
+        assert_eq!(
+            older.messages.iter().map(|message| message.id).collect::<Vec<_>>(),
+            ids[..1]
+        );
+    }
+
+    #[tokio::test]
     async fn removed_members_lose_access_but_remaining_history_stays_readable() {
         let Some(store) = test_store().await else {
             return;
@@ -3066,6 +3139,24 @@ mod tests {
             .find(|message| message.id == reply.id)
             .expect("reply remains");
         assert!(reply_cutoff.reply_to.is_none());
+        let conversation_id = ab.id.parse().unwrap();
+        for live in [
+            store
+                .live_direct_message(a, conversation_id, reply.id, Some(7))
+                .await
+                .unwrap()
+                .expect("retained live reply"),
+            store
+                .live_direct_last_message(a, conversation_id, Some(7))
+                .await
+                .unwrap()
+                .expect("participant can read latest live message")
+                .expect("latest live reply"),
+        ] {
+            assert_eq!(live.id, reply.id);
+            assert!(live.reply_to.is_none());
+            assert!(live.expires_in_ms.is_some_and(|ms| ms > 0));
+        }
         let cutoff_list = store.direct_conversations(a, Some(7)).await.unwrap();
         let conversation_cutoff = cutoff_list
             .iter()
