@@ -3420,29 +3420,6 @@ fn message_timestamps_and_day_labels_use_local_time() {
     );
 }
 
-#[test]
-fn unread_divider_uses_the_server_marker_and_skips_own_messages() {
-    let messages: [(i64, &str); 5] = [
-        (1, "bob"),
-        (2, "me"),
-        (3, "bob"),
-        (4, "carol"),
-        (5, "bob"),
-    ];
-    assert_eq!(
-        capture_unread_divider(messages.into_iter(), "me", Some(1)),
-        Some(3)
-    );
-    assert_eq!(
-        capture_unread_divider(messages.into_iter(), "me", Some(5)),
-        None
-    );
-    assert_eq!(
-        capture_unread_divider(messages.into_iter(), "me", None),
-        Some(1)
-    );
-}
-
 #[gpui::test]
 fn rendered_history_groups_messages_and_marks_days_and_unread(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -3485,8 +3462,14 @@ fn rendered_history_groups_messages_and_marks_days_and_unread(cx: &mut gpui::Tes
             cx,
         );
         let conversation = state.servers[0].chat.conversation.as_mut().unwrap();
-        conversation.unread_divider = Some(3);
-        conversation.visit_unread_captured = true;
+        conversation.visit.refresh_marker(|| Some(2));
+        conversation.visit.observe_history(
+            None,
+            conversation.messages.values().map(|row| {
+                (row.message.id, row.message.author_id.as_str())
+            }),
+            "me",
+        );
     });
     let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
     let mut view = VisualTestContext::from_window(*window, cx);
@@ -3530,7 +3513,7 @@ fn history_captures_unread_divider_once_for_the_visit(cx: &mut gpui::TestAppCont
         state.servers[0].chat.conversation = Some(Conversation {
             channel_id: "general".into(),
             awaiting: Some(1),
-            visit_read_marker: Some(1),
+            visit: ConversationVisit::new(Some(1)),
             ..Conversation::default()
         });
         state.apply_text_event(
@@ -3548,7 +3531,7 @@ fn history_captures_unread_divider_once_for_the_visit(cx: &mut gpui::TestAppCont
             cx,
         );
         let conversation = state.servers[0].chat.conversation.as_ref().unwrap();
-        assert_eq!(conversation.unread_divider, Some(2));
+        assert_eq!(conversation.visit.unread_divider(), Some(2));
         state.apply_text_event(
             0,
             TextEvent::ChannelSummaryUpdated {
@@ -3569,7 +3552,8 @@ fn history_captures_unread_divider_once_for_the_visit(cx: &mut gpui::TestAppCont
                 .conversation
                 .as_ref()
                 .unwrap()
-                .unread_divider,
+                .visit
+                .unread_divider(),
             Some(2)
         );
 
@@ -3577,7 +3561,7 @@ fn history_captures_unread_divider_once_for_the_visit(cx: &mut gpui::TestAppCont
         state.servers[0].chat.conversation = Some(Conversation {
             channel_id: "general".into(),
             awaiting: Some(2),
-            visit_read_marker: Some(3),
+            visit: ConversationVisit::new(Some(3)),
             ..Conversation::default()
         });
         state.apply_text_event(
@@ -3600,7 +3584,8 @@ fn history_captures_unread_divider_once_for_the_visit(cx: &mut gpui::TestAppCont
                 .conversation
                 .as_ref()
                 .unwrap()
-                .unread_divider,
+                .visit
+                .unread_divider(),
             None
         );
     });
@@ -3644,8 +3629,12 @@ fn rendered_direct_history_groups_messages_and_marks_days_and_unread(
                 base + day,
             )),
         );
-        open.unread_divider = Some(2);
-        open.visit_unread_captured = true;
+        open.visit.refresh_marker(|| Some(1));
+        open.visit.observe_history(
+            None,
+            open.messages.values().map(|row| (row.message.id, row.message.author_id.as_str())),
+            "me",
+        );
         state.servers[0].chat.direct.open = Some(open);
         cx.notify();
     });
@@ -3692,16 +3681,6 @@ fn refreshed_direct_list_marker_prevents_false_unread_divider(cx: &mut gpui::Tes
             },
             cx,
         );
-        assert_eq!(
-            state.servers[0]
-                .chat
-                .direct
-                .open
-                .as_ref()
-                .unwrap()
-                .visit_read_marker,
-            Some(3)
-        );
         state.servers[0]
             .chat
             .expected
@@ -3730,9 +3709,55 @@ fn refreshed_direct_list_marker_prevents_false_unread_divider(cx: &mut gpui::Tes
                 .open
                 .as_ref()
                 .unwrap()
-                .unread_divider,
+                .visit
+                .unread_divider(),
             None
         );
+    });
+}
+
+#[gpui::test]
+fn direct_read_ack_before_history_keeps_the_visit_divider(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.servers[0].chat.connection = Conn::Online(1);
+        let mut listed = conversation(
+            "c-bob",
+            member("bob", "Bob"),
+            true,
+            Some(message(3, "c-bob", "bob", "Bob", "Latest", 3)),
+        );
+        listed.last_read_message_id = Some(1);
+        state.servers[0].chat.direct.conversations = vec![listed.clone()];
+        state.select_dm(0, "c-bob".into(), cx);
+        assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
+            command,
+            Command::Text(_, _, text::Command::Request {
+                request: TextRequest::DirectMarkRead { conversation_id, message_id: Some(3) },
+                ..
+            }) if conversation_id == "c-bob"
+        )));
+
+        listed.last_read_message_id = Some(3);
+        listed.unread_count = 0;
+        state.apply_text_event(0, TextEvent::DirectConversationUpdated { conversation: listed }, cx);
+        state.apply_text_event(
+            0,
+            TextEvent::DirectHistory {
+                conversation_id: "c-bob".into(),
+                before: None,
+                messages: vec![
+                    message(1, "c-bob", "bob", "Bob", "Read", 1),
+                    message(2, "c-bob", "bob", "Bob", "First unread", 2),
+                    message(3, "c-bob", "bob", "Bob", "Latest", 3),
+                ],
+                has_more: false,
+            },
+            cx,
+        );
+        let visit = &state.servers[0].chat.direct.open.as_ref().unwrap().visit;
+        assert_eq!(visit.unread_divider(), Some(2));
     });
 }
 
@@ -3786,7 +3811,8 @@ fn rendered_jump_to_present_tracks_new_messages_while_scrolled_away(
                 .conversation
                 .as_ref()
                 .unwrap()
-                .unseen_count,
+                .visit
+                .unseen_count(),
             1
         );
         assert_eq!(state.servers[0].chat.scroll.offset(), away_offset);
@@ -3796,7 +3822,7 @@ fn rendered_jump_to_present_tracks_new_messages_while_scrolled_away(
     view.run_until_parked();
     state.read_with(cx, |state, _| {
         let conversation = state.servers[0].chat.conversation.as_ref().unwrap();
-        assert_eq!(conversation.unseen_count, 0);
+        assert_eq!(conversation.visit.unseen_count(), 0);
         let scroll = &state.servers[0].chat.scroll;
         assert!(scroll.offset().y <= -scroll.max_offset().y + px(2.0));
     });
@@ -3809,7 +3835,7 @@ fn rendered_jump_to_present_tracks_new_messages_while_scrolled_away(
     view.run_until_parked();
     state.read_with(cx, |state, _| {
         let conversation = state.servers[0].chat.conversation.as_ref().unwrap();
-        assert_eq!(conversation.unseen_count, 0);
+        assert_eq!(conversation.visit.unseen_count(), 0);
         let scroll = &state.servers[0].chat.scroll;
         assert!(scroll.offset().y <= -scroll.max_offset().y + px(2.0));
     });

@@ -26,6 +26,9 @@ The name shown for a membership. It is distinct from the author's identity, so r
 **Text channel**:
 A named conversation on a server. Unlike a voice channel, it has no live join step before a member can send a message.
 
+**Conversation visit**:
+A period of reading one text channel or direct conversation. The unread divider stays fixed during that visit even as the server read marker advances.
+
 **Voice channel**:
 A named live conversation on a server that members explicitly join and leave. Participating does not change which text channel a member can use.
 

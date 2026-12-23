@@ -53,6 +53,7 @@ use crate::{
 };
 
 mod composer;
+mod conversation_visit;
 mod emotes;
 mod markdown;
 mod media_viewer;
@@ -69,6 +70,7 @@ use composer::{
     detect_inline_trigger, inline_emote_options, load_drafts, mention_options, parse_draft_key,
     save_drafts,
 };
+use conversation_visit::{ConversationVisit, VisitTarget};
 use emotes::{
     emote_picker_element, filter_builtin_emoji, filter_custom_emotes, valid_emote_asset_url,
     valid_emote_name,
@@ -1578,17 +1580,6 @@ fn row_presentations(
     presentations
 }
 
-fn capture_unread_divider<'a>(
-    messages: impl Iterator<Item = (i64, &'a str)>,
-    self_id: &str,
-    marker: Option<i64>,
-) -> Option<i64> {
-    messages
-        .filter(|(id, author_id)| *author_id != self_id && marker.is_none_or(|read| *id > read))
-        .map(|(id, _)| id)
-        .min()
-}
-
 fn reply_excerpt(body: &str) -> String {
     body.split_whitespace()
         .collect::<Vec<_>>()
@@ -1626,10 +1617,7 @@ struct DirectChat {
     timeline: u64,
     scroll: ScrollHandle,
     viewport: message_updates::TimelineViewport,
-    visit_read_marker: Option<i64>,
-    visit_unread_captured: bool,
-    unread_divider: Option<i64>,
-    unseen_count: usize,
+    visit: ConversationVisit,
 }
 
 impl DirectChat {
@@ -1644,18 +1632,8 @@ impl DirectChat {
             timeline: 1,
             scroll: ScrollHandle::new(),
             viewport: Default::default(),
-            visit_read_marker: None,
-            visit_unread_captured: false,
-            unread_divider: None,
-            unseen_count: 0,
+            visit: ConversationVisit::default(),
         }
-    }
-
-    fn begin_visit(&mut self, read_marker: Option<i64>) {
-        self.visit_read_marker = read_marker;
-        self.visit_unread_captured = false;
-        self.unread_divider = None;
-        self.unseen_count = 0;
     }
 }
 
@@ -1713,19 +1691,7 @@ struct Conversation {
     awaiting: Option<u64>,
     loaded: bool,
     timeline: u64,
-    visit_read_marker: Option<i64>,
-    visit_unread_captured: bool,
-    unread_divider: Option<i64>,
-    unseen_count: usize,
-}
-
-impl Conversation {
-    fn begin_visit(&mut self, read_marker: Option<i64>) {
-        self.visit_read_marker = read_marker;
-        self.visit_unread_captured = false;
-        self.unread_divider = None;
-        self.unseen_count = 0;
-    }
+    visit: ConversationVisit,
 }
 
 const TYPING_SEND_INTERVAL: Duration = Duration::from_secs(2);
@@ -3669,43 +3635,6 @@ impl ShellState {
         true
     }
 
-    fn mark_dm_read(&mut self, index: usize, conversation_id: &str, message_id: Option<i64>) {
-        let Some(message_id) = message_id else {
-            return;
-        };
-        if self.selected != Some(index) {
-            return;
-        }
-        if !self.servers[index]
-            .chat
-            .direct
-            .open
-            .as_ref()
-            .is_some_and(|open| open.conversation_id == conversation_id)
-        {
-            return;
-        }
-        self.send_direct_mark_read(index, conversation_id, Some(message_id));
-    }
-
-    fn mark_channel_read(&mut self, index: usize, channel_id: &str, message_id: Option<i64>) {
-        let Some(message_id) = message_id else {
-            return;
-        };
-        if self.selected != Some(index) || self.dm_view {
-            return;
-        }
-        let selected_here = self.servers[index].chat.direct.open.is_none()
-            && self.servers[index]
-                .chat
-                .conversation
-                .as_ref()
-                .is_some_and(|conversation| conversation.channel_id == channel_id);
-        if selected_here {
-            self.send_channel_mark_read(index, channel_id, Some(message_id));
-        }
-    }
-
     fn migrate_channel_reads(&mut self, index: usize) {
         let Some(server) = self.servers.get(index) else {
             return;
@@ -3915,21 +3844,6 @@ impl ShellState {
             Some(ChannelMarker::Unread)
         } else {
             None
-        }
-    }
-
-    fn note_selected_channel_message(&mut self, index: usize, channel_id: &str, message_id: i64) {
-        if self.selected != Some(index) || self.dm_view {
-            return;
-        }
-        if self.servers[index].chat.direct.open.is_none()
-            && self.servers[index]
-                .chat
-                .conversation
-                .as_ref()
-                .is_some_and(|conversation| conversation.channel_id == channel_id)
-        {
-            self.mark_channel_read(index, channel_id, Some(message_id));
         }
     }
 
@@ -5596,7 +5510,7 @@ impl ShellState {
         }
         Self::sort_direct_conversations(list);
         self.refresh_direct_last_deadlines(index, Instant::now());
-        self.refresh_open_visit_markers(index);
+        self.refresh_channel_visit_marker(index);
     }
 
     fn start_direct(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
@@ -5682,19 +5596,19 @@ impl ShellState {
             .unwrap_or_default();
         let name = conversation.member.display_name.clone();
         let read_marker = conversation.last_read_message_id;
-        let mut open = DirectChat::new(conversation_id.clone());
-        open.begin_visit(read_marker);
-        self.servers[index].chat.direct.open = Some(open);
+        self.servers[index].chat.direct.open = Some(DirectChat {
+            visit: ConversationVisit::new(read_marker),
+            ..DirectChat::new(conversation_id.clone())
+        });
         self.dm_picker_open = false;
         self.servers[index].chat.direct.warning = None;
         self.prune_media_state();
-        if self.selected == Some(index)
-            && let Some(last) = conversation.last_message.as_ref()
+        if let Some(last) = conversation.last_message.as_ref()
             && conversation
                 .last_read_message_id
                 .is_none_or(|read| last.id > read)
         {
-            self.mark_dm_read(index, &conversation_id, Some(last.id));
+            self.advance_visit_read(index, VisitTarget::Direct(&conversation_id), Some(last.id));
         }
         self.composer.update(cx, |input, cx| {
             input.set_content(draft, format!("Message to {name}"), cx)
@@ -6495,12 +6409,11 @@ impl ShellState {
             .channel_summaries
             .get(&channel_id)
             .and_then(|summary| summary.last_read_message_id);
-        let mut conversation = Conversation {
+        self.servers[index].chat.conversation = Some(Conversation {
             channel_id,
+            visit: ConversationVisit::new(read_marker),
             ..Conversation::default()
-        };
-        conversation.begin_visit(read_marker);
-        self.servers[index].chat.conversation = Some(conversation);
+        });
         self.prune_media_state();
         if restore_channel {
             self.composer.update(cx, |input, cx| {
@@ -6566,12 +6479,11 @@ impl ShellState {
             .channel_summaries
             .get(&channel_id)
             .and_then(|summary| summary.last_read_message_id);
-        let mut conversation = Conversation {
+        self.servers[index].chat.conversation = Some(Conversation {
             channel_id: channel_id.clone(),
+            visit: ConversationVisit::new(read_marker),
             ..Conversation::default()
-        };
-        conversation.begin_visit(read_marker);
-        self.servers[index].chat.conversation = Some(conversation);
+        });
         self.prune_media_state();
         self.servers[index].chat.warning = None;
         self.servers[index].chat.notice = None;
@@ -6929,27 +6841,14 @@ impl ShellState {
         scroll.offset().y <= -scroll.max_offset().y + px(2.0)
     }
 
-    fn refresh_open_visit_markers(&mut self, index: usize) {
-        let channel_id = self.servers[index]
-            .chat
-            .conversation
-            .as_ref()
-            .filter(|conversation| !conversation.visit_unread_captured)
-            .map(|conversation| conversation.channel_id.clone());
-        if let Some(channel_id) = channel_id {
-            let marker = self.servers[index]
-                .chat
-                .channel_summaries
-                .get(&channel_id)
-                .and_then(|summary| summary.last_read_message_id);
-            if let Some(conversation) = self.servers[index]
-                .chat
-                .conversation
-                .as_mut()
-                .filter(|conversation| conversation.channel_id == channel_id)
-            {
-                conversation.visit_read_marker = marker;
-            }
+    fn refresh_channel_visit_marker(&mut self, index: usize) {
+        let chat = &mut self.servers[index].chat;
+        if let Some(conversation) = &mut chat.conversation {
+            conversation.visit.refresh_marker(|| {
+                chat.channel_summaries
+                    .get(&conversation.channel_id)
+                    .and_then(|summary| summary.last_read_message_id)
+            });
         }
     }
 
@@ -6960,13 +6859,13 @@ impl ShellState {
         if let Some(open) = self.servers[index].chat.direct.open.as_mut() {
             let at_bottom = open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
             if at_bottom {
-                open.unseen_count = 0;
+                open.visit.clear_unseen();
             }
             return;
         }
         let at_bottom = self.at_bottom(index);
         if at_bottom && let Some(conversation) = self.servers[index].chat.conversation.as_mut() {
-            conversation.unseen_count = 0;
+            conversation.visit.clear_unseen();
         }
     }
 
@@ -6980,9 +6879,9 @@ impl ShellState {
         scroll.set_offset(gpui::point(px(0.0), -max.y));
         scroll.scroll_to_bottom();
         if let Some(open) = self.servers[index].chat.direct.open.as_mut() {
-            open.unseen_count = 0;
+            open.visit.clear_unseen();
         } else if let Some(conversation) = self.servers[index].chat.conversation.as_mut() {
-            conversation.unseen_count = 0;
+            conversation.visit.clear_unseen();
         }
     }
 
@@ -7000,11 +6899,7 @@ impl ShellState {
             .filter(|c| c.channel_id == message.channel_id && c.loaded)
             .map(|c| {
                 c.messages.insert(message.id, message.into());
-                if own || was_bottom {
-                    c.unseen_count = 0;
-                } else if channel_visible {
-                    c.unseen_count += 1;
-                }
+                c.visit.note_live_message(own || was_bottom, channel_visible);
             })
             .is_some();
         if inserted {
@@ -7037,12 +6932,11 @@ impl ShellState {
                 });
                 if let Some(conversation) = &mut server.chat.conversation {
                     let channel_id = std::mem::take(&mut conversation.channel_id);
-                    let mut next = Conversation {
+                    *conversation = Conversation {
                         channel_id,
+                        visit: ConversationVisit::new(channel_read_marker),
                         ..Conversation::default()
                     };
-                    next.begin_visit(channel_read_marker);
-                    *conversation = next;
                 }
                 server.chat.direct.list_awaiting = false;
                 server.chat.direct.opening = None;
@@ -7063,9 +6957,10 @@ impl ShellState {
                     .and_then(|conversation| conversation.last_read_message_id);
                 if let Some(open) = &mut server.chat.direct.open {
                     // A missed delete may be outside the latest page. Don't merge cached history across connections.
-                    let mut next = DirectChat::new(std::mem::take(&mut open.conversation_id));
-                    next.begin_visit(direct_read_marker);
-                    *open = next;
+                    *open = DirectChat {
+                        visit: ConversationVisit::new(direct_read_marker),
+                        ..DirectChat::new(std::mem::take(&mut open.conversation_id))
+                    };
                 }
                 if self.selected == Some(index) {
                     self.pending_reply = None;
@@ -7206,16 +7101,13 @@ impl ShellState {
                         conversation
                             .messages
                             .extend(messages.into_iter().map(|m| (m.id, m.into())));
-                        if !reveal_older && !conversation.visit_unread_captured {
-                            conversation.unread_divider = capture_unread_divider(
-                                conversation.messages.values().map(|visible| {
-                                    (visible.message.id, visible.message.author_id.as_str())
-                                }),
-                                &self_id,
-                                conversation.visit_read_marker,
-                            );
-                            conversation.visit_unread_captured = true;
-                        }
+                        conversation.visit.observe_history(
+                            before,
+                            conversation.messages.values().map(|visible| {
+                                (visible.message.id, visible.message.author_id.as_str())
+                            }),
+                            &self_id,
+                        );
                         true
                     } else {
                         false
@@ -7233,7 +7125,7 @@ impl ShellState {
                             .get(&channel_id)
                             .and_then(|summary| summary.latest_message_id)
                     });
-                    self.mark_channel_read(index, &channel_id, read_id);
+                    self.advance_visit_read(index, VisitTarget::Channel(&channel_id), read_id);
                 }
             }
             TextEvent::Message { message } => {
@@ -7241,7 +7133,7 @@ impl ShellState {
                 let message_id = message.id;
                 self.notify_channel_message(index, &message, cx);
                 self.insert_message(index, message);
-                self.note_selected_channel_message(index, &channel_id, message_id);
+                self.advance_visit_read(index, VisitTarget::Channel(&channel_id), Some(message_id));
             }
             TextEvent::Accepted { send_id, message } => {
                 if let Some(item) = self.acknowledge_pending(index, &send_id, cx)
@@ -7259,7 +7151,11 @@ impl ShellState {
                     let channel_id = message.channel_id.clone();
                     let message_id = message.id;
                     self.insert_message(index, message);
-                    self.note_selected_channel_message(index, &channel_id, message_id);
+                    self.advance_visit_read(
+                        index,
+                        VisitTarget::Channel(&channel_id),
+                        Some(message_id),
+                    );
                 }
             }
             TextEvent::Reconciled { confirmed } => {
@@ -7356,7 +7252,7 @@ impl ShellState {
                     .into_iter()
                     .map(|summary| (summary.channel_id.clone(), summary))
                     .collect();
-                self.refresh_open_visit_markers(index);
+                self.refresh_channel_visit_marker(index);
                 self.migrate_channel_reads(index);
             }
             TextEvent::ChannelSummaryUpdated { summary } => {
@@ -7379,7 +7275,7 @@ impl ShellState {
                     .chat
                     .channel_summaries
                     .insert(summary.channel_id.clone(), summary);
-                self.refresh_open_visit_markers(index);
+                self.refresh_channel_visit_marker(index);
             }
             TextEvent::ChannelActivity {
                 channel_id,
@@ -7421,7 +7317,7 @@ impl ShellState {
                     summary.unread_count = unread_count;
                     summary.mention_count = mention_count;
                 }
-                self.note_selected_channel_message(index, &channel_id, message_id);
+                self.advance_visit_read(index, VisitTarget::Channel(&channel_id), Some(message_id));
                 self.notify_channel_activity(
                     index,
                     &channel_id,
@@ -7482,58 +7378,28 @@ impl ShellState {
                     server.chat.direct.list_error = None;
                     server.chat.direct.conversations = conversations;
                     Self::sort_direct_conversations(&mut server.chat.direct.conversations);
-                    server
-                        .chat
-                        .direct
-                        .open
-                        .as_ref()
-                        .and_then(|open| {
-                            server
-                                .chat
-                                .direct
-                                .conversations
-                                .iter()
-                                .find(|conversation| conversation.id == open.conversation_id)
-                        })
-                        .and_then(|conversation| {
-                            (conversation.unread_count > 0)
-                                .then(|| conversation.last_message.as_ref())
-                                .flatten()
-                                .map(|message| (conversation.id.clone(), message.id))
-                        })
+                    let direct = &mut server.chat.direct;
+                    direct.open.as_mut().and_then(|open| {
+                        let listed = direct
+                            .conversations
+                            .iter()
+                            .find(|c| c.id == open.conversation_id);
+                        // Use the list snapshot, not individual read acknowledgements.
+                        open.visit.refresh_marker(|| listed.and_then(|c| c.last_read_message_id));
+                        let conversation = listed.filter(|c| c.unread_count > 0)?;
+                        let message = conversation.last_message.as_ref()?;
+                        Some((conversation.id.clone(), message.id))
+                    })
                 };
                 self.refresh_direct_last_deadlines(index, Instant::now());
-                self.refresh_open_visit_markers(index);
-                let open_conversation = self.servers[index]
-                    .chat
-                    .direct
-                    .open
-                    .as_ref()
-                    .filter(|open| !open.visit_unread_captured)
-                    .map(|open| open.conversation_id.clone());
-                if let Some(conversation_id) = open_conversation {
-                    let marker = self.servers[index]
-                        .chat
-                        .direct
-                        .conversations
-                        .iter()
-                        .find(|conversation| conversation.id == conversation_id)
-                        .and_then(|conversation| conversation.last_read_message_id);
-                    if let Some(open) = self.servers[index]
-                        .chat
-                        .direct
-                        .open
-                        .as_mut()
-                        .filter(|open| open.conversation_id == conversation_id)
-                    {
-                        open.visit_read_marker = marker;
-                    }
-                }
+                self.refresh_channel_visit_marker(index);
                 self.prune_message_actions();
-                if self.selected == Some(index)
-                    && let Some((conversation_id, message_id)) = read_target
-                {
-                    self.mark_dm_read(index, &conversation_id, Some(message_id));
+                if let Some((conversation_id, message_id)) = read_target {
+                    self.advance_visit_read(
+                        index,
+                        VisitTarget::Direct(&conversation_id),
+                        Some(message_id),
+                    );
                 }
                 self.migrate_dm_reads(index);
                 for conversation in notify_conversations {
@@ -7648,16 +7514,13 @@ impl ShellState {
                             .insert(message.id, DirectVisible::from(message));
                     }
                     open.awaiting = None;
-                    if latest && !open.visit_unread_captured {
-                        open.unread_divider = capture_unread_divider(
-                            open.messages.values().map(|visible| {
-                                (visible.message.id, visible.message.author_id.as_str())
-                            }),
-                            &self_id,
-                            open.visit_read_marker,
-                        );
-                        open.visit_unread_captured = true;
-                    }
+                    open.visit.observe_history(
+                        before,
+                        open.messages.values().map(|visible| {
+                            (visible.message.id, visible.message.author_id.as_str())
+                        }),
+                        &self_id,
+                    );
                     if latest {
                         if let Some((id, author_id, _)) = newest {
                             if id > before_max && (author_id == self_id || was_bottom) {
@@ -7672,7 +7535,11 @@ impl ShellState {
                     self.prune_message_actions();
                     self.servers[index].chat.direct.warning = None;
                     if self.selected == Some(index) && before.is_none() {
-                        self.mark_dm_read(index, &conversation_id, latest_message_id);
+                        self.advance_visit_read(
+                            index,
+                            VisitTarget::Direct(&conversation_id),
+                            latest_message_id,
+                        );
                         self.migrate_dm_from_open_history(index, &conversation_id);
                     }
                     self.prune_media_state();
@@ -7729,17 +7596,17 @@ impl ShellState {
                             .insert(message.id, DirectVisible::from(message));
                         if own || was_bottom {
                             open.scroll.scroll_to_bottom();
-                            open.unseen_count = 0;
-                        } else if visible {
-                            open.unseen_count += 1;
                         }
+                        open.visit.note_live_message(own || was_bottom, visible);
                         inserted = true;
                     }
                     if inserted {
                         self.servers[index].chat.typing_peers.remove(&author_id);
-                    }
-                    if inserted && self.selected == Some(index) {
-                        self.mark_dm_read(index, &conversation_id, Some(message_id));
+                        self.advance_visit_read(
+                            index,
+                            VisitTarget::Direct(&conversation_id),
+                            Some(message_id),
+                        );
                     }
                 }
             }
@@ -16914,7 +16781,8 @@ impl Render for ShellState {
                         })
                         .collect();
                     let today = local_today();
-                    let presentations = row_presentations(&visible, open.unread_divider, today);
+                    let presentations =
+                        row_presentations(&visible, open.visit.unread_divider(), today);
                     let at_bottom = open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
                     let anchors: Rc<HashMap<i64, ScrollAnchor>> = Rc::new(
                         open.messages
@@ -17170,7 +17038,7 @@ impl Render for ShellState {
                                 ui::button(
                                     palette,
                                     "jump-present-btn",
-                                    jump_present_label(open.unseen_count),
+                                    jump_present_label(open.visit.unseen_count()),
                                     ui::ButtonKind::Secondary,
                                 )
                                 .on_click(cx.listener(
@@ -17518,7 +17386,7 @@ impl Render for ShellState {
                         .collect();
                     let today = local_today();
                     let presentations =
-                        row_presentations(&visible, conversation.unread_divider, today);
+                        row_presentations(&visible, conversation.visit.unread_divider(), today);
                     let at_bottom = server.chat.scroll.offset().y
                         <= -server.chat.scroll.max_offset().y + px(2.0);
                     let anchors: Rc<HashMap<i64, ScrollAnchor>> = Rc::new(
@@ -17780,7 +17648,7 @@ impl Render for ShellState {
                                 ui::button(
                                     palette,
                                     "jump-present-btn",
-                                    jump_present_label(conversation.unseen_count),
+                                    jump_present_label(conversation.visit.unseen_count()),
                                     ui::ButtonKind::Secondary,
                                 )
                                 .on_click(cx.listener(
@@ -23483,9 +23351,9 @@ mod dm_tests {
                 cx,
             );
             state.servers[0].chat.connection = Conn::Offline("offline".into());
-            state.mark_channel_read(0, "general", Some(12));
+            state.advance_visit_read(0, VisitTarget::Channel("general"), Some(12));
             state.servers[0].chat.direct.open = Some(DirectChat::new("c-bob".into()));
-            state.mark_dm_read(0, "c-bob", Some(3));
+            state.advance_visit_read(0, VisitTarget::Direct("c-bob"), Some(3));
         });
         let mut read_ids = Vec::new();
         let mut direct_read = false;
@@ -23885,7 +23753,7 @@ mod dm_tests {
         }
         assert!(
             !marked,
-            "a history response for a closed DM must not mark read"
+            "late channel history must not mark read while a DM is open"
         );
     }
 
