@@ -515,17 +515,23 @@ fn action_button(
         .role(gpui::Role::Button)
         .aria_label(label)
         .cursor_pointer()
-        .rounded_md()
+        .rounded(px(6.0))
         .border_1()
         .border_color(col(palette.outline()))
         .px_2()
         .py_1()
         .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(col(palette.text))
-        .hover(|this| this.bg(col(palette.selection_fill())))
+        .hover(|this| {
+            this.bg(col(palette.hover()))
+                .border_color(col(palette.outline()))
+                .text_color(col(palette.text))
+        })
         .focus(|this| {
             this.border_color(col(palette.accent))
                 .bg(col(palette.selection_fill()))
+                .text_color(col(palette.text))
         })
         .on_click(cx.listener(move |this, _, _, cx| activate(this, cx)))
         .child(label)
@@ -601,10 +607,13 @@ impl ShellState {
         let mut prompt = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .border_l_2()
-            .border_color(col(palette.outline()))
-            .pl_2()
+            .gap_2()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.surface))
+            .px_3()
+            .py_2()
             .text_sm();
         if delete.request.is_some() {
             return Some(
@@ -621,35 +630,44 @@ impl ShellState {
                 div()
                     .id(format!("delete-error-{index}-{id}"))
                     .debug_selector(|| format!("delete-error-{index}-{id}"))
-                    .text_color(col((219, 105, 105)))
+                    .text_xs()
+                    .text_color(col(palette.danger()))
                     .child(error.clone()),
             );
         }
         Some(
-            prompt.child("Permanently delete this message?").child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(action_button(
-                        palette,
-                        format!("delete-cancel-{index}-{id}"),
-                        "Cancel",
-                        |this, cx| {
-                            this.deleting = None;
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(action_button(
-                        palette,
-                        format!("delete-confirm-{index}-{id}"),
-                        "Delete message",
-                        |this, cx| {
-                            this.confirm_message_delete(cx);
-                        },
-                        cx,
-                    )),
-            ),
+            prompt
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(col(palette.text))
+                        .child("Permanently delete this message?"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(action_button(
+                            palette,
+                            format!("delete-cancel-{index}-{id}"),
+                            "Cancel",
+                            |this, cx| {
+                                this.deleting = None;
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(action_button(
+                            palette,
+                            format!("delete-confirm-{index}-{id}"),
+                            "Delete message",
+                            |this, cx| {
+                                this.confirm_message_delete(cx);
+                            },
+                            cx,
+                        )),
+                ),
         )
     }
 
@@ -670,15 +688,29 @@ impl ShellState {
             .gap_2()
             .px_4()
             .py_3()
+            .bg(col(palette.surface))
             .border_t_1()
-            .border_color(col(palette.outline()))
-            .child("Editing message");
+            .border_color(col(palette.hairline()))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(col(palette.text))
+                    .child("Editing message"),
+            );
         if let Some(reply) = self
             .action_message(index, edit.target.id)
             .and_then(|message| message.reply)
         {
             block = block.child(
                 div()
+                    .rounded_r(px(6.0))
+                    .border_l_2()
+                    .border_color(col(palette.accent_text()))
+                    .bg(col(palette.raised()))
+                    .pl_2()
+                    .pr_2()
+                    .py_1()
                     .text_xs()
                     .text_color(col(palette.muted()))
                     .child(reply_quote_text(reply)),
@@ -691,12 +723,19 @@ impl ShellState {
                     .debug_selector(|| "edit-original-attachments".into())
                     .flex()
                     .flex_wrap()
-                    .gap_2()
+                    .items_center()
+                    .gap_1()
                     .text_xs()
                     .text_color(col(palette.muted()))
                     .child("Attachments (read-only):")
                     .children(edit.attachments.iter().map(|(name, size)| {
-                        div().child(format!("{name} · {}", media::format_size(*size)))
+                        div()
+                            .rounded(px(6.0))
+                            .bg(col(palette.raised()))
+                            .px_2()
+                            .py_1()
+                            .text_color(col(palette.secondary_text()))
+                            .child(format!("{name} · {}", media::format_size(*size)))
                     })),
             );
         }
@@ -705,8 +744,8 @@ impl ShellState {
                 div()
                     .id("edit-error")
                     .debug_selector(|| "edit-error".into())
-                    .text_sm()
-                    .text_color(col((219, 105, 105)))
+                    .text_xs()
+                    .text_color(col(palette.danger()))
                     .child(error.clone()),
             );
         }
@@ -751,39 +790,41 @@ impl ShellState {
                         .id("edit-pending")
                         .debug_selector(|| "edit-pending".into())
                         .text_xs()
+                        .text_color(col(palette.muted()))
                         .child("Saving…"),
                 );
         } else {
             if channel {
-                input = input.child(action_button(
-                    palette,
-                    "edit-mention",
-                    "Mention",
-                    move |this, cx| {
+                input = input.child(
+                    ui::focusable_button(
+                        palette,
+                        "edit-mention",
+                        "Mention",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_mention_picker(index);
                         cx.notify();
-                    },
-                    cx,
-                ));
+                    })),
+                );
             }
             input = input
-                .child(action_button(
-                    palette,
-                    "edit-cancel",
-                    "Cancel",
-                    |this, cx| {
+                .child(
+                    ui::focusable_button(
+                        palette,
+                        "edit-cancel",
+                        "Cancel",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.cancel_message_edit();
                         cx.notify();
-                    },
-                    cx,
-                ))
-                .child(action_button(
-                    palette,
-                    "edit-save",
-                    "Save",
-                    |this, cx| this.submit_message_edit(cx),
-                    cx,
-                ));
+                    })),
+                )
+                .child(
+                    ui::focusable_button(palette, "edit-save", "Save", ui::ButtonKind::Primary)
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_message_edit(cx))),
+                );
         }
         Some(block.child(input))
     }

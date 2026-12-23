@@ -47,6 +47,7 @@ use crate::{
 
 mod message_actions;
 mod message_updates;
+mod ui;
 
 use message_actions::{MessageDelete, MessageEdit, MessageThread};
 
@@ -124,6 +125,48 @@ fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
     (light + 0.05) / (dark + 0.05)
 }
 
+const DARK_INK: Rgb = (11, 13, 18);
+const LIGHT_INK: Rgb = (248, 250, 255);
+
+fn minimum_contrast(foreground: Rgb, backgrounds: &[Rgb]) -> f32 {
+    backgrounds
+        .iter()
+        .map(|background| contrast_ratio(foreground, *background))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// Move `foreground` toward black or white until it reaches `minimum`
+/// contrast against every background, preserving the hue as far as possible.
+fn ensure_contrast_on(foreground: Rgb, backgrounds: &[Rgb], minimum: f32) -> Rgb {
+    if minimum_contrast(foreground, backgrounds) >= minimum {
+        return foreground;
+    }
+    let mut best = foreground;
+    let mut best_score = minimum_contrast(foreground, backgrounds);
+    for step in 1..=20 {
+        for target in [(0, 0, 0), (255, 255, 255)] {
+            let candidate = mix(foreground, target, step as f32 / 20.0);
+            let score = minimum_contrast(candidate, backgrounds);
+            if score >= minimum {
+                return candidate;
+            }
+            if score > best_score {
+                best = candidate;
+                best_score = score;
+            }
+        }
+    }
+    best
+}
+
+fn ink_on(background: Rgb) -> Rgb {
+    if contrast_ratio(DARK_INK, background) >= contrast_ratio(LIGHT_INK, background) {
+        DARK_INK
+    } else {
+        LIGHT_INK
+    }
+}
+
 /// Four-color server theme plus derived shades — same semantics and
 /// values as the egui client's `Palette` (ticket 0.5-02), ported to
 /// RGB tuples for GPUI's `Hsla`.
@@ -138,9 +181,9 @@ struct Palette {
 impl Palette {
     const DEFAULT: Self = Self {
         accent: (150, 160, 255),
-        background: (16, 18, 22),
-        surface: (27, 31, 39),
-        text: (232, 234, 240),
+        background: (12, 14, 19),
+        surface: (22, 26, 35),
+        text: (236, 240, 248),
     };
 
     fn window_fill(&self) -> Rgb {
@@ -148,12 +191,16 @@ impl Palette {
     }
 
     fn outline(&self) -> Rgb {
-        mix(self.text, self.background, 0.7)
+        ensure_contrast_on(
+            mix(self.text, self.background, 0.7),
+            &self.chrome_backgrounds(),
+            3.0,
+        )
     }
 
     fn selection_fill(&self) -> Rgb {
         let fill = mix(self.accent, self.surface, 0.55);
-        if contrast_ratio(self.text, fill) < 3.0 {
+        if contrast_ratio(self.text, fill) < 4.5 {
             self.surface
         } else {
             fill
@@ -165,7 +212,92 @@ impl Palette {
     }
 
     fn muted(&self) -> Rgb {
-        mix(self.text, self.background, 0.42)
+        ensure_contrast_on(
+            mix(self.text, self.background, 0.42),
+            &self.chrome_backgrounds(),
+            4.5,
+        )
+    }
+
+    fn is_light(&self) -> bool {
+        relative_luminance(self.background) > 0.45
+    }
+
+    fn canvas(&self) -> Rgb {
+        self.background
+    }
+
+    fn chrome_backgrounds(&self) -> [Rgb; 8] {
+        [
+            self.canvas(),
+            self.window_fill(),
+            self.surface,
+            self.raised(),
+            self.input_bg(),
+            self.hover(),
+            self.row_hover(),
+            self.call_fill(),
+        ]
+    }
+
+    fn raised(&self) -> Rgb {
+        if self.is_light() {
+            self.surface
+        } else {
+            mix(self.surface, self.text, 0.055)
+        }
+    }
+
+    fn input_bg(&self) -> Rgb {
+        mix(self.background, self.surface, 0.4)
+    }
+
+    fn hover(&self) -> Rgb {
+        mix(
+            self.window_fill(),
+            self.text,
+            if self.is_light() { 0.055 } else { 0.07 },
+        )
+    }
+
+    fn row_hover(&self) -> Rgb {
+        mix(
+            self.background,
+            self.text,
+            if self.is_light() { 0.04 } else { 0.05 },
+        )
+    }
+
+    fn hairline(&self) -> Rgb {
+        mix(self.text, self.background, 0.82)
+    }
+
+    fn secondary_text(&self) -> Rgb {
+        ensure_contrast_on(
+            mix(self.text, self.background, 0.16),
+            &self.chrome_backgrounds(),
+            4.5,
+        )
+    }
+
+    fn accent_text(&self) -> Rgb {
+        ensure_contrast_on(self.accent, &self.chrome_backgrounds(), 4.5)
+    }
+
+    fn accent_ink(&self) -> Rgb {
+        ink_on(self.accent)
+    }
+
+    fn danger(&self) -> Rgb {
+        ensure_contrast_on((225, 96, 106), &self.chrome_backgrounds(), 4.5)
+    }
+
+    fn success(&self) -> Rgb {
+        ensure_contrast_on((86, 198, 132), &self.chrome_backgrounds(), 4.5)
+    }
+
+    fn warning(&self) -> Rgb {
+        ensure_contrast_on((232, 176, 84), &self.chrome_backgrounds(), 4.5)
     }
 }
 
@@ -226,7 +358,7 @@ impl TextInput {
             anchor: None,
             placeholder: String::new(),
             masked: false,
-            surface: default.surface,
+            surface: default.input_bg(),
             text_rgb: default.text,
             muted: default.muted(),
             accent: default.accent,
@@ -238,7 +370,7 @@ impl TextInput {
     }
 
     fn apply_palette(&mut self, palette: Palette) {
-        self.surface = palette.surface;
+        self.surface = palette.input_bg();
         self.text_rgb = palette.text;
         self.muted = palette.muted();
         self.accent = palette.accent;
@@ -515,9 +647,9 @@ impl Render for TextInput {
             .flex_row()
             .items_center()
             .w_full()
-            .rounded_md()
+            .rounded(px(9.0))
             .border_1()
-            .border_color(col(self.outline))
+            .border_color(col(if focused { self.accent } else { self.outline }))
             .bg(col(self.surface))
             .px_3()
             .py_2()
@@ -1100,11 +1232,16 @@ fn preview_card_data(preview: &LinkPreview) -> Option<PreviewCardData> {
 fn message_body_element(palette: Palette, element_id: String, body: String) -> gpui::AnyElement {
     let links = link_spans(&body);
     if links.is_empty() {
-        return div().child(body).into_any_element();
+        return div()
+            .min_w_0()
+            .text_sm()
+            .text_color(col(palette.text))
+            .child(body)
+            .into_any_element();
     }
     let ranges: Vec<Range<usize>> = links.iter().map(|link| link.range.clone()).collect();
     let urls: Vec<String> = links.into_iter().map(|link| link.url).collect();
-    let link_color = col(palette.accent);
+    let link_color = col(palette.accent_text());
     let highlight = HighlightStyle {
         color: Some(link_color),
         underline: Some(UnderlineStyle {
@@ -1126,7 +1263,12 @@ fn message_body_element(palette: Palette, element_id: String, body: String) -> g
                 open_external_url(cx, url);
             }
         });
-    div().min_w_0().child(interactive).into_any_element()
+    div()
+        .min_w_0()
+        .text_sm()
+        .text_color(col(palette.text))
+        .child(interactive)
+        .into_any_element()
 }
 
 fn preview_card_element(
@@ -1142,13 +1284,18 @@ fn preview_card_element(
         .gap_1()
         .min_w_0()
         .max_w(px(520.0))
-        .rounded_md()
+        .rounded(px(10.0))
         .border_1()
-        .border_color(col(palette.outline()))
-        .bg(col(palette.window_fill()))
+        .border_color(col(palette.hairline()))
+        .bg(col(palette.surface))
         .px_3()
         .py_2()
         .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(col(palette.raised()))
+                .border_color(col(palette.outline()))
+        })
         .on_click(move |_event, _window, cx| {
             open_external_url(cx, &url);
         })
@@ -1162,6 +1309,7 @@ fn preview_card_element(
         element = element.child(
             div()
                 .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(col(palette.text))
                 .child(card.title),
         );
@@ -6675,15 +6823,19 @@ fn dm_list_panel(
     lists_loaded: bool,
     cx: &mut Context<ShellState>,
 ) -> Div {
-    let mut panel = div().flex().flex_col().gap_1().p_3().child(
+    let mut panel = div().flex().flex_col().gap_1().p_2().child(
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
+            .px_2()
+            .pt_2()
+            .pb_1()
             .child(
                 div()
-                    .text_sm()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
                     .text_color(col(palette.muted()))
                     .child("DIRECT MESSAGES"),
             )
@@ -6692,13 +6844,23 @@ fn dm_list_panel(
                 div()
                     .id("dm-picker-toggle")
                     .cursor_pointer()
-                    .border_1()
-                    .border_color(col(palette.outline()))
-                    .rounded_md()
+                    .rounded(px(6.0))
                     .px_2()
                     .py_1()
                     .text_xs()
-                    .text_color(col(palette.text))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .when(picker_open, |this| {
+                        this.bg(col(palette.selection_fill()))
+                            .text_color(col(palette.text))
+                    })
+                    .when(!picker_open, |this| {
+                        this.border_1()
+                            .border_color(col(palette.hairline()))
+                            .text_color(col(palette.secondary_text()))
+                            .hover(|style| {
+                                style.bg(col(palette.hover())).text_color(col(palette.text))
+                            })
+                    })
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.dm_picker_open = !this.dm_picker_open;
                         cx.notify();
@@ -6706,21 +6868,25 @@ fn dm_list_panel(
                     .child(if picker_open { "Cancel" } else { "New" }),
             ),
     );
-    let mut filter_chips = div().flex().flex_row().flex_wrap().gap_1().px_1();
+    let mut filter_chips = div().flex().flex_row().flex_wrap().gap_1().px_1().pb_1();
     filter_chips = filter_chips.child(
         div()
             .id("dm-filter-all")
             .cursor_pointer()
-            .border_1()
-            .border_color(col(palette.outline()))
-            .rounded_md()
+            .rounded(px(6.0))
             .px_2()
             .py_1()
             .text_xs()
             .when(filter_active.is_none(), |this| {
                 this.bg(col(palette.selection_fill()))
+                    .text_color(col(palette.text))
             })
-            .text_color(col(palette.text))
+            .when(filter_active.is_some(), |this| {
+                this.border_1()
+                    .border_color(col(palette.hairline()))
+                    .text_color(col(palette.muted()))
+                    .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
+            })
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.dm_filter = None;
                 cx.notify();
@@ -6734,14 +6900,20 @@ fn dm_list_panel(
             div()
                 .id(format!("dm-filter-{index_copy}"))
                 .cursor_pointer()
-                .border_1()
-                .border_color(col(palette.outline()))
-                .rounded_md()
+                .rounded(px(6.0))
                 .px_2()
                 .py_1()
                 .text_xs()
-                .when(active, |this| this.bg(col(palette.selection_fill())))
-                .text_color(col(palette.text))
+                .when(active, |this| {
+                    this.bg(col(palette.selection_fill()))
+                        .text_color(col(palette.text))
+                })
+                .when(!active, |this| {
+                    this.border_1()
+                        .border_color(col(palette.hairline()))
+                        .text_color(col(palette.muted()))
+                        .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
+                })
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                     this.dm_filter = Some(this.servers[index_copy].origin.clone());
                     cx.notify();
@@ -6753,9 +6925,10 @@ fn dm_list_panel(
     if let Some(error) = list_error {
         panel = panel.child(
             div()
-                .px_1()
+                .px_2()
+                .py_1()
                 .text_xs()
-                .text_color(col((219, 105, 105)))
+                .text_color(col(palette.danger()))
                 .child(error.clone()),
         );
     }
@@ -6777,13 +6950,14 @@ fn dm_list_panel(
                         .id(format!("dm-pick-{server_index}-{member_id}"))
                         .w_full()
                         .px_2()
-                        .py_1()
-                        .rounded_md()
+                        .py_2()
+                        .rounded(px(8.0))
                         .cursor_pointer()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_2()
+                        .hover(|style| style.bg(col(palette.hover())))
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.open_member_dm(server_index, member_id.clone(), cx);
                         }))
@@ -6791,7 +6965,7 @@ fn dm_list_panel(
                             member.avatar.as_ref(),
                             &member.id,
                             &member.display_name,
-                            20.0,
+                            28.0,
                             true,
                         ))
                         .child(
@@ -6804,6 +6978,8 @@ fn dm_list_panel(
                                     div()
                                         .min_w_0()
                                         .truncate()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(col(palette.text))
                                         .child(member.display_name.clone()),
                                 )
@@ -6822,8 +6998,9 @@ fn dm_list_panel(
     } else if rows.is_empty() {
         panel = panel.child(
             div()
-                .px_1()
-                .text_sm()
+                .px_2()
+                .py_3()
+                .text_xs()
                 .text_color(col(palette.muted()))
                 .child(if !lists_loaded {
                     "Loading direct messages…"
@@ -6844,14 +7021,24 @@ fn dm_list_panel(
                     .id(format!("dm-{row_id}"))
                     .w_full()
                     .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .py_2()
+                    .rounded(px(8.0))
                     .cursor_pointer()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .when(is_selected, |this| this.bg(col(palette.selection_fill())))
+                    .when(is_selected, |this| {
+                        this.bg(col(palette.selection_fill()))
+                            .border_2()
+                            .border_color(col(palette.accent))
+                            .text_color(col(palette.text))
+                    })
+                    .when(!is_selected, |this| {
+                        this.border_2()
+                            .border_color(col(palette.window_fill()))
+                            .hover(|style| style.bg(col(palette.hover())))
+                    })
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.open_aggregate_dm(row_server_index, row_id.clone(), cx);
                     }))
@@ -6859,7 +7046,7 @@ fn dm_list_panel(
                         row.avatar.as_ref(),
                         &row.member_id,
                         &row.display_name,
-                        20.0,
+                        28.0,
                         true,
                     ))
                     .child(
@@ -6879,6 +7066,8 @@ fn dm_list_panel(
                                             .min_w_0()
                                             .flex_1()
                                             .truncate()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(col(palette.text))
                                             .child(row.display_name.clone()),
                                     )
@@ -6887,14 +7076,18 @@ fn dm_list_panel(
                                             div()
                                                 .size(px(8.0))
                                                 .rounded_full()
-                                                .bg(col(palette.accent)),
+                                                .bg(col(palette.accent_text())),
                                         )
                                     })
                                     .when(!row.available, |this| {
                                         this.child(
                                             div()
                                                 .text_xs()
-                                                .text_color(col(palette.muted()))
+                                                .text_color(col(if is_selected {
+                                                    palette.text
+                                                } else {
+                                                    palette.muted()
+                                                }))
                                                 .child("unavailable"),
                                         )
                                     }),
@@ -6904,7 +7097,11 @@ fn dm_list_panel(
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
-                                    .text_color(col(palette.muted()))
+                                    .text_color(col(if is_selected {
+                                        palette.text
+                                    } else {
+                                        palette.muted()
+                                    }))
                                     .child(format!("{} · {}", row.server_label, row.preview)),
                             ),
                     ),
@@ -6956,7 +7153,9 @@ fn avatar_element(
         .items_center()
         .justify_center()
         .text_color(col((255, 255, 255)))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(initial);
+    placeholder = placeholder.text_size(px((size * 0.42).clamp(10.0, 16.0)));
     if small_text {
         placeholder = placeholder.text_sm();
     }
@@ -6982,25 +7181,47 @@ fn participant_row(
         .flex_row()
         .items_center()
         .gap_2()
-        .px_3()
+        .pl_6()
+        .pr_2()
         .py_1()
         .w_full()
+        .rounded(px(6.0))
+        .hover(|style| style.bg(col(palette.hover())))
         .when(speaking, |this| {
-            this.child(div().text_sm().text_color(col((34, 150, 84))).child("●"))
+            this.child(
+                div()
+                    .w(px(8.0))
+                    .flex()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(col(palette.success()))
+                    .child("●"),
+            )
         })
-        .child(avatar_element(avatar, member_id, display_name, 20.0, true))
+        .when(!speaking, |this| this.child(div().w(px(8.0))))
+        .child(avatar_element(avatar, member_id, display_name, 22.0, true))
         .child(
             div()
                 .min_w_0()
                 .flex_1()
                 .truncate()
+                .text_sm()
                 .when(speaking, |this| this.font_weight(gpui::FontWeight::BOLD))
-                .text_color(col(palette.text))
+                .text_color(col(if muted {
+                    palette.muted()
+                } else if speaking {
+                    palette.text
+                } else {
+                    palette.secondary_text()
+                }))
                 .child(display_name.to_owned()),
         );
     if muted {
         row = row.child(
             div()
+                .rounded(px(4.0))
+                .bg(col(palette.surface))
+                .px_1()
                 .text_xs()
                 .text_color(col(palette.muted()))
                 .child("muted"),
@@ -7013,14 +7234,20 @@ fn participant_row(
             div()
                 .id(format!("gain-toggle-{member_id}"))
                 .cursor_pointer()
+                .rounded(px(6.0))
                 .border_1()
-                .border_color(col(palette.outline()))
-                .rounded_md()
+                .border_color(col(palette.hairline()))
                 .px_2()
                 .py_1()
                 .text_xs()
-                .when(gain_open, |this| this.bg(col(palette.selection_fill())))
-                .text_color(col(palette.text))
+                .when(gain_open, |this| {
+                    this.bg(col(palette.selection_fill()))
+                        .text_color(col(palette.text))
+                })
+                .when(!gain_open, |this| {
+                    this.text_color(col(palette.muted()))
+                        .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
+                })
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                     let target = (toggle_origin.clone(), toggle_member.clone());
                     this.gain_open = if this.gain_open.as_ref() == Some(&target) {
@@ -7375,20 +7602,31 @@ fn channel_marker_badge(
     channel_id: &str,
     marker: ChannelMarker,
 ) -> gpui::AnyElement {
-    let (suffix, symbol, color) = match marker {
-        ChannelMarker::Mention => ("mention", "@", palette.accent),
-        ChannelMarker::Unread => ("unread", "•", palette.text),
-    };
-    div()
-        .id(format!("channel-{suffix}-{channel_id}"))
-        .min_w(px(16.0))
-        .flex()
-        .justify_center()
-        .text_sm()
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_color(col(color))
-        .child(symbol)
-        .into_any_element()
+    match marker {
+        ChannelMarker::Mention => div()
+            .id(format!("channel-mention-{channel_id}"))
+            .min_w(px(18.0))
+            .px_1()
+            .rounded(px(5.0))
+            .bg(col(mix(palette.surface, palette.accent, 0.28)))
+            .flex()
+            .justify_center()
+            .text_xs()
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(col(palette.text))
+            .child("@")
+            .into_any_element(),
+        ChannelMarker::Unread => div()
+            .id(format!("channel-unread-{channel_id}"))
+            .min_w(px(16.0))
+            .flex()
+            .justify_center()
+            .text_sm()
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(col(palette.accent_text()))
+            .child("•")
+            .into_any_element(),
+    }
 }
 
 fn reply_quote_text(reply: &ReplyPreview) -> String {
@@ -7630,11 +7868,11 @@ fn attachment_card(
                     .gap_1()
                     .child(
                         img(image)
-                            .max_w(px(320.0))
-                            .max_h(px(220.0))
-                            .rounded_md()
+                            .max_w(px(360.0))
+                            .max_h(px(240.0))
+                            .rounded(px(10.0))
                             .border_1()
-                            .border_color(col(palette.outline()))
+                            .border_color(col(palette.hairline()))
                             .object_fit(ObjectFit::Contain),
                     )
                     .child(
@@ -7652,13 +7890,13 @@ fn attachment_card(
             };
             div()
                 .id(format!("attachment-placeholder-{position}-{suffix}"))
-                .rounded_md()
+                .rounded(px(10.0))
                 .border_1()
-                .border_color(col(palette.outline()))
-                .bg(col(palette.window_fill()))
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.surface))
                 .px_3()
                 .py_2()
-                .text_sm()
+                .text_xs()
                 .text_color(col(palette.muted()))
                 .child(label)
                 .into_any_element()
@@ -7680,10 +7918,10 @@ fn attachment_card(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .rounded_md()
+                .rounded(px(10.0))
                 .border_1()
-                .border_color(col(palette.outline()))
-                .bg(col(palette.window_fill()))
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.surface))
                 .px_3()
                 .py_2()
                 .child(
@@ -7696,29 +7934,27 @@ fn attachment_card(
                         .child(
                             div()
                                 .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(col(palette.text))
                                 .child(format!("Audio · {} · {}", attachment.name, size)),
                         )
                         .child(
-                            div()
-                                .id(format!("audio-toggle-{position}-{suffix}"))
-                                .cursor_pointer()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .text_color(col(palette.text))
-                                .when(row.audio_busy, |this| this.opacity(0.6))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            ui::button(
+                                palette,
+                                format!("audio-toggle-{position}-{suffix}"),
+                                button_label,
+                                ui::ButtonKind::Secondary,
+                            )
+                            .when(row.audio_busy, |this| ui::disabled(this, palette))
+                            .on_click(cx.listener(
+                                move |this, _ev, _w, cx| {
                                     this.toggle_attachment_audio(
                                         click_origin.clone(),
                                         click_attachment.clone(),
                                         cx,
                                     );
-                                }))
-                                .child(button_label),
+                                },
+                            )),
                         ),
                 );
             let duration = row.audio_duration_ms.filter(|ms| *ms > 0);
@@ -7775,7 +8011,7 @@ fn attachment_card(
                 card = card.child(
                     div()
                         .text_xs()
-                        .text_color(col((219, 105, 105)))
+                        .text_color(col(palette.danger()))
                         .child(error),
                 );
             }
@@ -7800,46 +8036,35 @@ fn attachment_card(
                 .items_center()
                 .when(inline, |this| this.flex_col().items_start())
                 .gap_2()
-                .rounded_md()
+                .rounded(px(10.0))
                 .border_1()
-                .border_color(col(palette.outline()))
-                .bg(col(palette.window_fill()))
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.surface))
                 .px_3()
                 .py_2()
                 .child(
                     div()
                         .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(col(palette.text))
                         .child(format!("Video · {} · {}", attachment.name, size)),
                 )
                 .when(row.inline_video.is_none(), |this| {
                     this.child(
-                        div()
-                            .id(format!("video-play-{position}-{suffix}"))
-                            .debug_selector(|| format!("video-play-{position}-{suffix}"))
-                            .cursor_pointer()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .text_color(col(palette.text))
-                            .when(inline, |this| {
-                                let controls = Palette::DEFAULT;
-                                this.bg(col(controls.surface))
-                                    .border_color(col(controls.muted()))
-                                    .text_color(col(controls.text))
-                            })
-                            .when(row.video_busy, |this| this.opacity(0.6))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.play_attachment_video(
-                                    click_origin.clone(),
-                                    click_attachment.clone(),
-                                    cx,
-                                );
-                            }))
-                            .child(button_label),
+                        ui::button(
+                            palette,
+                            format!("video-play-{position}-{suffix}"),
+                            button_label,
+                            ui::ButtonKind::Secondary,
+                        )
+                        .when(row.video_busy, |this| ui::disabled(this, palette))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.play_attachment_video(
+                                click_origin.clone(),
+                                click_attachment.clone(),
+                                cx,
+                            );
+                        })),
                     )
                 })
                 .when_some(row.inline_video, |this, player| this.child(player));
@@ -7847,7 +8072,7 @@ fn attachment_card(
                 card = card.child(
                     div()
                         .text_xs()
-                        .text_color(col((219, 105, 105)))
+                        .text_color(col(palette.danger()))
                         .child(error),
                 );
             }
@@ -7882,17 +8107,33 @@ fn message_row(
         preview,
     } = row;
     let body_visible = message_body_visible(&body, !attachments.is_empty());
+    let meta_color = if highlighted {
+        palette.text
+    } else {
+        palette.muted()
+    };
     let mut header = div()
         .flex()
         .flex_row()
         .items_center()
         .flex_wrap()
         .gap_2()
-        .child(div().min_w_0().truncate().child(author_name.clone()))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(col(palette.text))
+                .child(author_name.clone()),
+        )
         .when(is_you, |this| {
             this.child(
                 div()
-                    .text_sm()
+                    .rounded(px(4.0))
+                    .bg(col(palette.surface))
+                    .px_1()
+                    .text_xs()
                     .text_color(col(palette.muted()))
                     .child("(You)"),
             )
@@ -7900,8 +8141,8 @@ fn message_row(
         .when(short_timestamp.is_some(), |this| {
             this.child(
                 div()
-                    .text_sm()
-                    .text_color(col(palette.muted()))
+                    .text_xs()
+                    .text_color(col(meta_color))
                     .child(short_timestamp.unwrap_or_default()),
             )
         });
@@ -7911,7 +8152,7 @@ fn message_row(
                 .id(format!("edited-{index}-{id}"))
                 .debug_selector(|| format!("edited-{index}-{id}"))
                 .text_xs()
-                .text_color(col(palette.muted()))
+                .text_color(col(meta_color))
                 .child("edited"),
         );
     }
@@ -7924,8 +8165,13 @@ fn message_row(
             div()
                 .id(format!("reply-{index}-{id}"))
                 .cursor_pointer()
+                .rounded(px(6.0))
+                .px_2()
+                .py_1()
                 .text_xs()
-                .text_color(col(palette.muted()))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(col(meta_color))
+                .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                     if this.start_reply(index, reply_target, reply_author.clone(), &reply_body) {
                         this.focus_composer = true;
@@ -7954,14 +8200,19 @@ fn message_row(
             .flex()
             .flex_col()
             .border_l_2()
-            .border_color(col(palette.outline()))
+            .border_color(col(palette.accent_text()))
+            .bg(col(palette.surface))
+            .rounded_r(px(6.0))
             .pl_2()
-            .text_sm()
+            .pr_2()
+            .py_1()
+            .text_xs()
             .text_color(col(palette.muted()))
             .child(reply_quote_text(&reply));
         if let Some(anchor) = anchor {
             quote = quote
                 .cursor_pointer()
+                .hover(|style| style.bg(col(palette.raised())))
                 .on_click(cx.listener(move |this, _ev, window, cx| {
                     if this.jump_to_reply(index, target_id) {
                         anchor.scroll_to(window, cx);
@@ -8008,8 +8259,10 @@ fn message_row(
         .flex()
         .flex_row()
         .gap_3()
-        .py_1()
-        .rounded_md()
+        .px_2()
+        .py_2()
+        .rounded(px(10.0))
+        .hover(|style| style.bg(col(palette.row_hover())))
         .when(highlighted, |this| {
             this.bg(col(palette.selection_fill()))
                 .border_l_2()
@@ -8053,10 +8306,10 @@ fn attachment_extras(
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .rounded_md()
+                    .rounded(px(8.0))
                     .border_1()
-                    .border_color(col(palette.outline()))
-                    .bg(col(palette.window_fill()))
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.surface))
                     .px_2()
                     .py_1()
                     .text_xs()
@@ -8085,8 +8338,8 @@ fn attachment_extras(
         extras.push(
             div()
                 .id("attachment-error")
-                .text_sm()
-                .text_color(col((219, 105, 105)))
+                .text_xs()
+                .text_color(col(palette.danger()))
                 .child(error.to_owned())
                 .into_any_element(),
         );
@@ -8122,19 +8375,19 @@ fn composer_extras(
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .rounded_md()
+                .rounded(px(8.0))
                 .border_1()
-                .border_color(col(palette.outline()))
-                .bg(col(palette.window_fill()))
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.surface))
                 .px_3()
-                .py_1()
+                .py_2()
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
+                        .text_xs()
+                        .text_color(col(palette.secondary_text()))
                         .child(format!(
                             "↪ Replying to {}: {}",
                             reply.author_name, reply.excerpt
@@ -8144,13 +8397,14 @@ fn composer_extras(
                     div()
                         .id("reply-cancel")
                         .cursor_pointer()
-                        .rounded_md()
+                        .rounded(px(6.0))
                         .border_1()
-                        .border_color(col(palette.outline()))
+                        .border_color(col(palette.hairline()))
                         .px_2()
                         .py_1()
                         .text_xs()
-                        .text_color(col(palette.text))
+                        .text_color(col(palette.secondary_text()))
+                        .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.cancel_reply();
                             cx.notify();
@@ -8176,10 +8430,10 @@ fn composer_extras(
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .rounded_md()
+                    .rounded(px(6.0))
                     .border_1()
-                    .border_color(col(palette.outline()))
-                    .bg(col(palette.window_fill()))
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.surface))
                     .px_2()
                     .py_1()
                     .text_xs()
@@ -8207,10 +8461,10 @@ fn composer_extras(
             .flex_col()
             .max_h(px(160.0))
             .overflow_y_scroll()
-            .rounded_md()
+            .rounded(px(8.0))
             .border_1()
-            .border_color(col(palette.outline()))
-            .bg(col(palette.window_fill()))
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.surface))
             .p_1()
             .text_sm()
             .text_color(col(palette.text));
@@ -8219,6 +8473,7 @@ fn composer_extras(
                 div()
                     .px_2()
                     .py_1()
+                    .text_xs()
                     .text_color(col(palette.muted()))
                     .child("No other members."),
             );
@@ -8229,9 +8484,12 @@ fn composer_extras(
                     div()
                         .id(format!("mention-option-{}", member.id))
                         .cursor_pointer()
-                        .rounded_md()
+                        .rounded(px(6.0))
                         .px_2()
                         .py_1()
+                        .text_sm()
+                        .text_color(col(palette.secondary_text()))
+                        .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.add_mention(index, member_id.clone(), cx);
                         }))
@@ -8304,9 +8562,20 @@ impl Render for ShellState {
                 .id(format!("gpui-tile-{index}"))
                 .size(px(44.0))
                 .rounded(px(12.0))
-                .bg(col(default.surface))
+                .bg(col(default.raised()))
                 .when(selected, |this| {
-                    this.border_2().border_color(col(default.accent))
+                    this.bg(col(default.selection_fill()))
+                        .border_2()
+                        .border_color(col(default.accent))
+                })
+                .when(!selected, |this| {
+                    this.border_1()
+                        .border_color(col(default.hairline()))
+                        .hover(|style| {
+                            style
+                                .bg(col(default.hover()))
+                                .border_color(col(default.outline()))
+                        })
                 })
                 .flex()
                 .items_center()
@@ -8315,16 +8584,17 @@ impl Render for ShellState {
                 .text_color(col(if selected {
                     default.text
                 } else {
-                    default.muted()
+                    default.secondary_text()
                 }))
-                .text_lg()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.open_server(index, cx);
                 }))
                 .child(if let Some(icon) = icon {
                     img(icon)
-                        .size(px(44.0))
-                        .rounded(px(12.0))
+                        .size(px(36.0))
+                        .rounded(px(9.0))
                         .object_fit(ObjectFit::Cover)
                         .into_any_element()
                 } else {
@@ -8338,14 +8608,27 @@ impl Render for ShellState {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .bg(col(palette.surface))
+                .bg(col(palette.canvas()))
                 .text_color(col(palette.text));
             if self.worker_stopped {
                 column = column.child(
                     div()
                         .p_6()
-                        .child(div().text_lg().child("Voice stopped working"))
-                        .child("Close and reopen the app."),
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Voice stopped working"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child("Close and reopen the app."),
+                        ),
                 );
             } else if let Some(error) = self.profile_error.as_ref() {
                 column = column.child(
@@ -8353,33 +8636,45 @@ impl Render for ShellState {
                         .p_6()
                         .flex()
                         .flex_col()
+                        .items_start()
                         .gap_2()
-                        .child(div().text_lg().child("Could not open this profile"))
                         .child(
                             div()
-                                .text_color(col((219, 105, 105)))
-                                .child(error.message()),
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Could not open this profile"),
                         )
                         .child(
                             div()
-                                .id("profile-retry")
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .rounded_md()
-                                .px_3()
-                                .py_1()
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                .text_sm()
+                                .text_color(col(palette.danger()))
+                                .child(error.message()),
+                        )
+                        .child(
+                            ui::button(
+                                palette,
+                                "profile-retry",
+                                "Retry",
+                                ui::ButtonKind::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _ev, _w, cx| {
                                     this.profile_error = None;
                                     this.loaded = false;
                                     let _ = this.commands.send(Command::OpenProfile);
                                     cx.notify();
-                                }))
-                                .child("Retry"),
+                                },
+                            )),
                         ),
                 );
             } else if !self.loaded {
-                column = column.child(div().p_6().child("Loading memberships…"));
+                column = column.child(
+                    div()
+                        .p_6()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("Loading memberships…"),
+                );
             } else if let Some(index) = self.selected {
                 let server = &self.servers[index];
                 let origin = server.origin.clone();
@@ -8390,40 +8685,60 @@ impl Render for ShellState {
                         .p_6()
                         .flex()
                         .flex_col()
+                        .items_start()
                         .gap_2()
                         .child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .text_color(col(palette.muted()))
                                 .child(address),
                         )
-                        .child(div().text_lg().child("Membership removed"))
                         .child(
                             div()
-                                .text_color(col((219, 105, 105)))
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(col(palette.text))
+                                .child("Membership removed"),
+                        )
+                        .child(
+                            div()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(col(palette.hairline()))
+                                .bg(col(palette.surface))
+                                .px_3()
+                                .py_2()
+                                .text_sm()
+                                .text_color(col(palette.danger()))
                                 .child(ApiError::MembershipLost.message()),
                         );
                     if !cleared {
                         block = block.child(
                             div()
-                                .text_color(col((219, 105, 105)))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(col(palette.hairline()))
+                                .bg(col(palette.surface))
+                                .px_3()
+                                .py_2()
+                                .text_sm()
+                                .text_color(col(palette.danger()))
                                 .child("Could not remove the old membership from this profile. Check its permissions."),
                         );
                     }
                     column = column.child(
                         block.child(
-                            div()
-                                .id("join-with-invite")
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .rounded_md()
-                                .px_3()
-                                .py_1()
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            ui::button(
+                                palette,
+                                "join-with-invite",
+                                "Join with an invite",
+                                ui::ButtonKind::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _ev, _w, cx| {
                                     this.invite_for(join_idx, cx);
-                                }))
-                                .child("Join with an invite"),
+                                },
+                            )),
                         ),
                     );
                 } else if server.signed_out {
@@ -8433,23 +8748,37 @@ impl Render for ShellState {
                             .p_6()
                             .flex()
                             .flex_col()
+                            .items_start()
                             .gap_2()
-                            .child(div().text_sm().text_color(col(palette.muted())).child(address))
-                            .child(div().text_lg().child("Signed out"))
-                            .child("No credential is stored for this server on this device. Sign in again to reconnect.")
                             .child(
                                 div()
-                                    .id("sign-in-again")
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(col(palette.outline()))
-                                    .rounded_md()
-                                    .px_3()
-                                    .py_1()
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.signin_for(signin_idx, cx);
-                                    }))
-                                    .child("Sign in"),
+                                    .text_xs()
+                                    .text_color(col(palette.muted()))
+                                    .child(address),
+                            )
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(col(palette.text))
+                                    .child("Signed out"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.secondary_text()))
+                                    .child("No credential is stored for this server on this device. Sign in again to reconnect."),
+                            )
+                            .child(
+                                ui::button(
+                                    palette,
+                                    "sign-in-again",
+                                    "Sign in",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.signin_for(signin_idx, cx);
+                                })),
                             ),
                     );
                 } else if let Some(message) = &server.unavailable {
@@ -8459,37 +8788,54 @@ impl Render for ShellState {
                             .p_6()
                             .flex()
                             .flex_col()
+                            .items_start()
                             .gap_2()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .text_color(col(palette.muted()))
                                     .child(address),
                             )
-                            .child(div().text_lg().child("Server unavailable"))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(col(palette.text))
+                                    .child("Server unavailable"),
+                            )
                             .child(
                                 div()
                                     .text_sm()
                                     .text_color(col(palette.muted()))
                                     .child("Reconnecting automatically"),
                             )
-                            .child(message.clone())
                             .child(
                                 div()
-                                    .id("retry-home")
-                                    .cursor_pointer()
+                                    .rounded(px(8.0))
                                     .border_1()
-                                    .border_color(col(palette.outline()))
-                                    .rounded_md()
+                                    .border_color(col(palette.hairline()))
+                                    .bg(col(palette.surface))
                                     .px_3()
-                                    .py_1()
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    .py_2()
+                                    .text_sm()
+                                    .text_color(col(palette.secondary_text()))
+                                    .child(message.clone()),
+                            )
+                            .child(
+                                ui::button(
+                                    palette,
+                                    "retry-home",
+                                    "Retry now",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
                                         let _ = this
                                             .commands
                                             .send(Command::FetchHome(retry_origin.clone()));
                                         cx.notify();
-                                    }))
-                                    .child("Retry now"),
+                                    },
+                                )),
                             ),
                     );
                 } else if server.membership.is_none() {
@@ -8501,11 +8847,16 @@ impl Render for ShellState {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .text_color(col(palette.muted()))
                                     .child(address),
                             )
-                            .child("Loading membership…"),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.secondary_text()))
+                                    .child("Loading membership…"),
+                            ),
                     );
                 } else if self.dm_view
                     && let Some(open) = server.chat.direct.open.as_ref()
@@ -8537,70 +8888,93 @@ impl Render for ShellState {
                             .gap_2()
                             .px_4()
                             .py_2()
+                            .min_h(px(52.0))
+                            .bg(col(palette.surface))
                             .border_b_1()
-                            .border_color(col(palette.outline()))
+                            .border_color(col(palette.hairline()))
                             .child(avatar_element(
                                 other_avatar.as_ref(),
                                 &other_id,
                                 &other_name,
-                                24.0,
+                                28.0,
                                 true,
                             ))
-                            .child(div().text_lg().child(other_name.clone()))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(col(palette.text))
+                                    .child(other_name.clone()),
+                            )
                             .child(div().flex_1())
-                            .child(div().text_sm().text_color(col(palette.muted())).child(
-                                if available {
-                                    "Direct message"
-                                } else {
-                                    "Member unavailable"
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(col(if available {
+                                        palette.muted()
+                                    } else {
+                                        palette.danger()
+                                    }))
+                                    .child(if available {
+                                        "Direct message"
+                                    } else {
+                                        "Member unavailable"
+                                    }),
+                            ),
                     );
                     match &server.chat.connection {
                         Conn::Connecting => {
-                            column = column.child(
-                                div()
-                                    .px_4()
-                                    .py_1()
-                                    .text_sm()
-                                    .text_color(col(palette.muted()))
-                                    .child("Connecting to text…"),
-                            );
+                            column = column.child(ui::notice(
+                                palette,
+                                ui::NoticeTone::Info,
+                                "Connecting to text…".into(),
+                            ));
                         }
                         Conn::Offline(reason) => {
                             let reconnect_origin = origin.clone();
                             let generation = server.generation;
                             column = column.child(
                                 div()
+                                    .mx_4()
+                                    .my_1()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(col(palette.hairline()))
+                                    .bg(col(palette.surface))
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
-                                    .px_4()
-                                    .py_1()
-                                    .child(
-                                        div().text_sm().text_color(col((219, 105, 105))).child(
-                                            "Text disconnected — reconnecting automatically",
-                                        ),
-                                    )
                                     .child(
                                         div()
-                                            .id("dm-reconnect-btn")
-                                            .cursor_pointer()
-                                            .border_1()
-                                            .border_color(col(palette.outline()))
-                                            .rounded_md()
-                                            .px_2()
-                                            .py_1()
-                                            .text_sm()
-                                            .on_click(cx.listener(move |this, _ev, _w, _cx| {
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(col(palette.danger()))
+                                            .child(
+                                                "Text disconnected — reconnecting automatically",
+                                            ),
+                                    )
+                                    .child(
+                                        ui::button(
+                                            palette,
+                                            "dm-reconnect-btn",
+                                            "Reconnect now",
+                                            ui::ButtonKind::Secondary,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _ev, _w, _cx| {
                                                 let _ = this.commands.send(Command::Text(
                                                     reconnect_origin.clone(),
                                                     generation,
                                                     text::Command::Reconnect,
                                                 ));
-                                            }))
-                                            .child("Reconnect now"),
+                                            }),
+                                        ),
                                     ),
                             );
                             if !reason.is_empty() {
@@ -8608,7 +8982,7 @@ impl Render for ShellState {
                                     div()
                                         .px_4()
                                         .pb_1()
-                                        .text_sm()
+                                        .text_xs()
                                         .text_color(col(palette.muted()))
                                         .child(reason.clone()),
                                 );
@@ -8617,37 +8991,28 @@ impl Render for ShellState {
                         Conn::Online(_) => {}
                     }
                     if !available {
-                        column = column.child(
-                            div()
-                                .px_4()
-                                .py_1()
-                                .text_sm()
-                                .text_color(col((219, 105, 105)))
-                                .child(format!(
-                                    "{other_name} was removed from this server. History stays readable, but you can no longer send messages."
-                                )),
-                        );
+                        column = column.child(ui::notice(
+                            palette,
+                            ui::NoticeTone::Error,
+                            format!(
+                                "{other_name} was removed from this server. History stays readable, but you can no longer send messages."
+                            ),
+                        ));
                     } else if matches!(server.chat.connection, Conn::Offline(_))
                         && (open.loaded || !open.messages.is_empty())
                     {
-                        column = column.child(
-                            div()
-                                .px_4()
-                                .py_1()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child("Cached history — read-only while disconnected."),
-                        );
+                        column = column.child(ui::notice(
+                            palette,
+                            ui::NoticeTone::Warning,
+                            "Cached history — read-only while disconnected.".into(),
+                        ));
                     }
                     if let Some(warning) = &server.chat.direct.warning {
-                        column = column.child(
-                            div()
-                                .px_4()
-                                .py_1()
-                                .text_sm()
-                                .text_color(col((219, 105, 105)))
-                                .child(warning.clone()),
-                        );
+                        column = column.child(ui::notice(
+                            palette,
+                            ui::NoticeTone::Warning,
+                            warning.clone(),
+                        ));
                     }
                     let visible: Vec<MessageRowSnapshot> = open
                         .messages
@@ -8725,11 +9090,13 @@ impl Render for ShellState {
                         open.messages.keys().copied(),
                         pending_rows.len(),
                     );
-                    let mut messages_column = div().flex().flex_col().gap_2().px_4().py_3();
+                    let mut messages_column = div().flex().flex_col().gap_2().px_2().py_3();
                     if open.awaiting.is_some() && !open.loaded {
                         messages_column = messages_column.child(
                             div()
-                                .text_sm()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
                                 .text_color(col(palette.muted()))
                                 .child("Loading history…"),
                         );
@@ -8737,48 +9104,49 @@ impl Render for ShellState {
                         if let Some(oldest) = open.oldest {
                             let load_id = conversation_id.clone();
                             messages_column = messages_column.child(
-                                div()
-                                    .id(format!("dm-load-older-{load_id}"))
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(col(palette.outline()))
-                                    .rounded_md()
-                                    .px_3()
-                                    .py_1()
-                                    .when(!online, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                ui::button(
+                                    palette,
+                                    format!("dm-load-older-{load_id}"),
+                                    "Load older messages",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .when(!online, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
                                         if let Some(index) = this.selected {
                                             this.read_direct(index, Some(oldest));
                                             cx.notify();
                                         }
-                                    }))
-                                    .child("Load older messages"),
+                                    },
+                                )),
                             );
                         }
                     } else if !open.loaded && server.chat.direct.warning.is_some() {
                         let reload_id = conversation_id.clone();
                         messages_column = messages_column.child(
-                            div()
-                                .id(format!("dm-reload-{reload_id}"))
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .rounded_md()
-                                .px_3()
-                                .py_1()
-                                .when(!online, |this| this.opacity(0.5))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            ui::button(
+                                palette,
+                                format!("dm-reload-{reload_id}"),
+                                "Reload history",
+                                ui::ButtonKind::Secondary,
+                            )
+                            .when(!online, |this| ui::disabled(this, palette))
+                            .on_click(cx.listener(
+                                move |this, _ev, _w, cx| {
                                     if let Some(index) = this.selected {
                                         this.read_direct(index, None);
                                         cx.notify();
                                     }
-                                }))
-                                .child("Reload history"),
+                                },
+                            )),
                         );
                     }
                     if open.loaded && open.messages.is_empty() {
                         messages_column = messages_column.child(
                             div()
+                                .px_2()
+                                .py_6()
+                                .text_sm()
                                 .text_color(col(palette.muted()))
                                 .child("No messages yet."),
                         );
@@ -8801,16 +9169,29 @@ impl Render for ShellState {
                         ));
                     }
                     for (send_id, body, files, status_text, retryable) in pending_rows {
-                        let mut row = div().flex().flex_col().gap_1().py_1().child(
-                            div().child(
-                                server
-                                    .members
-                                    .iter()
-                                    .find(|member| member.id == server.self_id)
-                                    .map(|member| member.display_name.clone())
-                                    .unwrap_or_default(),
-                            ),
-                        );
+                        let author_name = server
+                            .members
+                            .iter()
+                            .find(|member| member.id == server.self_id)
+                            .map(|member| member.display_name.clone())
+                            .unwrap_or_default();
+                        let mut row = div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_2()
+                            .py_2()
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(col(palette.hairline()))
+                            .bg(col(palette.surface))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(col(palette.text))
+                                    .child(author_name),
+                            );
                         if !body.trim().is_empty() {
                             row = row.child(message_body_element(
                                 palette,
@@ -8822,7 +9203,7 @@ impl Render for ShellState {
                             let mut list = div().flex().flex_col().gap_1();
                             for (name, size) in files {
                                 list = list.child(
-                                    div().text_sm().text_color(col(palette.muted())).child(
+                                    div().text_xs().text_color(col(palette.muted())).child(
                                         format!(
                                             "Attachment: {name} · {}",
                                             media::format_size(size)
@@ -8834,29 +9215,28 @@ impl Render for ShellState {
                         }
                         row = row.child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .text_color(col(palette.muted()))
                                 .child(status_text),
                         );
                         if retryable {
                             let retry_id = send_id.clone();
                             row = row.child(
-                                div()
-                                    .id(format!("dm-retry-{retry_id}"))
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(col(palette.outline()))
-                                    .rounded_md()
-                                    .px_2()
-                                    .py_1()
-                                    .when(!online, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                ui::button(
+                                    palette,
+                                    format!("dm-retry-{retry_id}"),
+                                    "Retry message",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .when(!online, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
                                         if let Some(index) = this.selected {
                                             this.retry_direct_pending(index, &retry_id);
                                             cx.notify();
                                         }
-                                    }))
-                                    .child("Retry message"),
+                                    },
+                                )),
                             );
                         }
                         messages_column = messages_column.child(row);
@@ -8896,8 +9276,9 @@ impl Render for ShellState {
                             .gap_2()
                             .px_4()
                             .py_3()
+                            .bg(col(palette.surface))
                             .border_t_1()
-                            .border_color(col(palette.outline()));
+                            .border_color(col(palette.hairline()));
                         for extra in extras {
                             composer_block = composer_block.child(extra);
                         }
@@ -8910,20 +9291,16 @@ impl Render for ShellState {
                         ) {
                             composer_block = composer_block.child(extra);
                         }
-                        let dm_attach_button = div()
-                            .id("dm-attach-btn")
-                            .cursor_pointer()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .px_3()
-                            .py_2()
-                            .text_color(col(palette.text))
-                            .when(self.attachment_picking, |this| this.opacity(0.5))
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.pick_attachments(cx);
-                            }))
-                            .child("Attach");
+                        let dm_attach_button = ui::button(
+                            palette,
+                            "dm-attach-btn",
+                            "Attach",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .when(self.attachment_picking, |this| ui::disabled(this, palette))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.pick_attachments(cx);
+                        }));
                         composer_block = composer_block.child(
                             div()
                                 .flex()
@@ -8933,28 +9310,22 @@ impl Render for ShellState {
                                 .child(div().flex_1().child(self.composer.clone()))
                                 .child(dm_attach_button)
                                 .child(
-                                    div()
-                                        .id("dm-send-btn")
-                                        .cursor_pointer()
-                                        .rounded_md()
-                                        .px_3()
-                                        .py_2()
-                                        .bg(col(if sendable {
-                                            palette.selection_fill()
+                                    ui::button(
+                                        palette,
+                                        "dm-send-btn",
+                                        "Send",
+                                        if sendable {
+                                            ui::ButtonKind::Primary
                                         } else {
-                                            palette.surface
-                                        }))
-                                        .border_1()
-                                        .border_color(col(palette.outline()))
-                                        .text_color(col(if sendable {
-                                            palette.text
-                                        } else {
-                                            palette.muted()
-                                        }))
-                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            ui::ButtonKind::Secondary
+                                        },
+                                    )
+                                    .when(!sendable, |this| ui::disabled(this, palette))
+                                    .on_click(cx.listener(
+                                        |this, _ev, _w, cx| {
                                             this.submit_composer(cx);
-                                        }))
-                                        .child("Send"),
+                                        },
+                                    )),
                                 ),
                         );
                         column = column.child(composer_block);
@@ -8965,8 +9336,13 @@ impl Render for ShellState {
                             .p_6()
                             .flex()
                             .flex_col()
-                            .gap_2()
-                            .child(div().text_lg().child("Direct messages"))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("Direct messages"),
+                            )
                             .child(
                                 div()
                                     .text_sm()
@@ -8989,11 +9365,22 @@ impl Render for ShellState {
                             .gap_2()
                             .px_4()
                             .py_2()
+                            .min_h(px(52.0))
+                            .bg(col(palette.surface))
                             .border_b_1()
-                            .border_color(col(palette.outline()))
-                            .child(div().text_lg().child(format!("# {channel_name}")))
+                            .border_color(col(palette.hairline()))
+                            .child(div().text_lg().text_color(col(palette.muted())).child("#"))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(col(palette.text))
+                                    .child(channel_name),
+                            )
                             .child(div().flex_1())
-                            .child(div().text_sm().text_color(col(palette.muted())).child(
+                            .child(div().text_xs().text_color(col(palette.muted())).child(
                                 if archived {
                                     "Archived channel"
                                 } else {
@@ -9003,49 +9390,55 @@ impl Render for ShellState {
                     );
                     match &server.chat.connection {
                         Conn::Connecting => {
-                            column = column.child(
-                                div()
-                                    .px_4()
-                                    .py_1()
-                                    .text_sm()
-                                    .text_color(col(palette.muted()))
-                                    .child("Connecting to text…"),
-                            );
+                            column = column.child(ui::notice(
+                                palette,
+                                ui::NoticeTone::Info,
+                                "Connecting to text…".into(),
+                            ));
                         }
                         Conn::Offline(reason) => {
                             let origin = server.origin.clone();
                             let generation = server.generation;
                             column = column.child(
                                 div()
+                                    .mx_4()
+                                    .my_1()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(col(palette.hairline()))
+                                    .bg(col(palette.surface))
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
-                                    .px_4()
-                                    .py_1()
-                                    .child(
-                                        div().text_sm().text_color(col((219, 105, 105))).child(
-                                            "Text disconnected — reconnecting automatically",
-                                        ),
-                                    )
                                     .child(
                                         div()
-                                            .id("reconnect-btn")
-                                            .cursor_pointer()
-                                            .border_1()
-                                            .border_color(col(palette.outline()))
-                                            .rounded_md()
-                                            .px_2()
-                                            .py_1()
-                                            .text_sm()
-                                            .on_click(cx.listener(move |this, _ev, _w, _cx| {
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(col(palette.danger()))
+                                            .child(
+                                                "Text disconnected — reconnecting automatically",
+                                            ),
+                                    )
+                                    .child(
+                                        ui::button(
+                                            palette,
+                                            "reconnect-btn",
+                                            "Reconnect now",
+                                            ui::ButtonKind::Secondary,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _ev, _w, _cx| {
                                                 let _ = this.commands.send(Command::Text(
                                                     origin.clone(),
                                                     generation,
                                                     text::Command::Reconnect,
                                                 ));
-                                            }))
-                                            .child("Reconnect now"),
+                                            }),
+                                        ),
                                     ),
                             );
                             if !reason.is_empty() {
@@ -9053,7 +9446,7 @@ impl Render for ShellState {
                                     div()
                                         .px_4()
                                         .pb_1()
-                                        .text_sm()
+                                        .text_xs()
                                         .text_color(col(palette.muted()))
                                         .child(reason.clone()),
                                 );
@@ -9062,45 +9455,30 @@ impl Render for ShellState {
                         Conn::Online(_) => {}
                     }
                     if archived {
-                        column = column.child(
-                            div()
-                                .px_4()
-                                .py_1()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child("Archived — history is read-only."),
-                        );
+                        column = column.child(ui::notice(
+                            palette,
+                            ui::NoticeTone::Info,
+                            "Archived — history is read-only.".into(),
+                        ));
                     } else if matches!(server.chat.connection, Conn::Offline(_))
                         && (conversation.loaded || !conversation.messages.is_empty())
                     {
-                        column = column.child(
-                            div()
-                                .px_4()
-                                .py_1()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child("Cached history — read-only while disconnected."),
-                        );
+                        column = column.child(ui::notice(
+                            palette,
+                            ui::NoticeTone::Warning,
+                            "Cached history — read-only while disconnected.".into(),
+                        ));
                     }
                     if let Some(warning) = &server.chat.warning {
-                        column = column.child(
-                            div()
-                                .px_4()
-                                .py_1()
-                                .text_sm()
-                                .text_color(col((219, 105, 105)))
-                                .child(warning.clone()),
-                        );
+                        column = column.child(ui::notice(
+                            palette,
+                            ui::NoticeTone::Warning,
+                            warning.clone(),
+                        ));
                     }
                     if let Some(notice) = &server.chat.notice {
-                        column = column.child(
-                            div()
-                                .px_4()
-                                .py_1()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child(notice.clone()),
-                        );
+                        column =
+                            column.child(ui::notice(palette, ui::NoticeTone::Info, notice.clone()));
                     }
 
                     // Snapshot rows (owned) so listeners can borrow freely.
@@ -9179,11 +9557,13 @@ impl Render for ShellState {
                         conversation.messages.keys().copied(),
                         pending_rows.len(),
                     );
-                    let mut messages_column = div().flex().flex_col().gap_2().px_4().py_3();
+                    let mut messages_column = div().flex().flex_col().gap_2().px_2().py_3();
                     if conversation.awaiting.is_some() {
                         messages_column = messages_column.child(
                             div()
-                                .text_sm()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
                                 .text_color(col(palette.muted()))
                                 .child("Loading history…"),
                         );
@@ -9191,50 +9571,51 @@ impl Render for ShellState {
                         if let Some(oldest) = conversation.oldest {
                             let load_id = channel_id.clone();
                             messages_column = messages_column.child(
-                                div()
-                                    .id(format!("load-older-{load_id}"))
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(col(palette.outline()))
-                                    .rounded_md()
-                                    .px_3()
-                                    .py_1()
-                                    .when(!online, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                ui::button(
+                                    palette,
+                                    format!("load-older-{load_id}"),
+                                    "Load older messages",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .when(!online, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
                                         if let Some(idx) = this.selected {
                                             this.read_page(idx, Some(oldest));
                                             this.reconcile_server(idx);
                                             cx.notify();
                                         }
-                                    }))
-                                    .child("Load older messages"),
+                                    },
+                                )),
                             );
                         }
                     } else if !conversation.loaded && server.chat.warning.is_some() {
                         let reload_id = channel_id.clone();
                         messages_column = messages_column.child(
-                            div()
-                                .id(format!("reload-{reload_id}"))
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(col(palette.outline()))
-                                .rounded_md()
-                                .px_3()
-                                .py_1()
-                                .when(!online, |this| this.opacity(0.5))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            ui::button(
+                                palette,
+                                format!("reload-{reload_id}"),
+                                "Reload history",
+                                ui::ButtonKind::Secondary,
+                            )
+                            .when(!online, |this| ui::disabled(this, palette))
+                            .on_click(cx.listener(
+                                move |this, _ev, _w, cx| {
                                     if let Some(idx) = this.selected {
                                         this.read_page(idx, None);
                                         this.reconcile_server(idx);
                                         cx.notify();
                                     }
-                                }))
-                                .child("Reload history"),
+                                },
+                            )),
                         );
                     }
                     if conversation.loaded && conversation.messages.is_empty() {
                         messages_column = messages_column.child(
                             div()
+                                .px_2()
+                                .py_6()
+                                .text_sm()
                                 .text_color(col(palette.muted()))
                                 .child("No messages yet."),
                         );
@@ -9257,16 +9638,29 @@ impl Render for ShellState {
                         ));
                     }
                     for (send_id, body, files, status_text, retryable) in pending_rows {
-                        let mut row = div().flex().flex_col().gap_1().py_1().child(
-                            div().child(
-                                server
-                                    .members
-                                    .iter()
-                                    .find(|m| m.id == server.self_id)
-                                    .map(|m| m.display_name.clone())
-                                    .unwrap_or_default(),
-                            ),
-                        );
+                        let author_name = server
+                            .members
+                            .iter()
+                            .find(|m| m.id == server.self_id)
+                            .map(|m| m.display_name.clone())
+                            .unwrap_or_default();
+                        let mut row = div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_2()
+                            .py_2()
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(col(palette.hairline()))
+                            .bg(col(palette.surface))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(col(palette.text))
+                                    .child(author_name),
+                            );
                         if !body.trim().is_empty() {
                             row = row.child(message_body_element(
                                 palette,
@@ -9278,7 +9672,7 @@ impl Render for ShellState {
                             let mut list = div().flex().flex_col().gap_1();
                             for (name, size) in files {
                                 list = list.child(
-                                    div().text_sm().text_color(col(palette.muted())).child(
+                                    div().text_xs().text_color(col(palette.muted())).child(
                                         format!(
                                             "Attachment: {name} · {}",
                                             media::format_size(size)
@@ -9290,29 +9684,28 @@ impl Render for ShellState {
                         }
                         row = row.child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .text_color(col(palette.muted()))
                                 .child(status_text),
                         );
                         if retryable {
                             let retry_id = send_id.clone();
                             row = row.child(
-                                div()
-                                    .id(format!("retry-{retry_id}"))
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(col(palette.outline()))
-                                    .rounded_md()
-                                    .px_2()
-                                    .py_1()
-                                    .when(!online, |this| this.opacity(0.5))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                ui::button(
+                                    palette,
+                                    format!("retry-{retry_id}"),
+                                    "Retry message",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .when(!online, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
                                         if let Some(idx) = this.selected {
                                             this.retry_pending(idx, &retry_id);
                                             cx.notify();
                                         }
-                                    }))
-                                    .child("Retry message"),
+                                    },
+                                )),
                             );
                         }
                         messages_column = messages_column.child(row);
@@ -9364,8 +9757,9 @@ impl Render for ShellState {
                             .gap_2()
                             .px_4()
                             .py_3()
+                            .bg(col(palette.surface))
                             .border_t_1()
-                            .border_color(col(palette.outline()));
+                            .border_color(col(palette.hairline()));
                         for extra in extras {
                             composer_block = composer_block.child(extra);
                         }
@@ -9378,38 +9772,22 @@ impl Render for ShellState {
                         ) {
                             composer_block = composer_block.child(extra);
                         }
-                        let attach_button = div()
-                            .id("attach-btn")
-                            .debug_selector(|| "attach-btn".into())
-                            .cursor_pointer()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .px_3()
-                            .py_2()
-                            .text_color(col(palette.text))
-                            .when(self.attachment_picking, |this| this.opacity(0.5))
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.pick_attachments(cx);
-                            }))
-                            .child("Attach");
-                        let mention_button = div()
-                            .id("mention-btn")
-                            .cursor_pointer()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .px_3()
-                            .py_2()
-                            .when(self.mention_picker_open, |this| {
-                                this.bg(col(palette.selection_fill()))
-                            })
-                            .text_color(col(palette.text))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.toggle_mention_picker(index);
-                                cx.notify();
-                            }))
-                            .child("@");
+                        let attach_button =
+                            ui::button(palette, "attach-btn", "Attach", ui::ButtonKind::Secondary)
+                                .when(self.attachment_picking, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.pick_attachments(cx);
+                                }));
+                        let mention_button =
+                            ui::button(palette, "mention-btn", "@", ui::ButtonKind::Secondary)
+                                .when(self.mention_picker_open, |this| {
+                                    this.bg(col(palette.selection_fill()))
+                                        .border_color(col(palette.accent))
+                                })
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.toggle_mention_picker(index);
+                                    cx.notify();
+                                }));
                         composer_block = composer_block.child(
                             div()
                                 .flex()
@@ -9420,29 +9798,22 @@ impl Render for ShellState {
                                 .child(attach_button)
                                 .child(mention_button)
                                 .child(
-                                    div()
-                                        .id("send-btn")
-                                        .debug_selector(|| "send-btn".into())
-                                        .cursor_pointer()
-                                        .rounded_md()
-                                        .px_3()
-                                        .py_2()
-                                        .bg(col(if sendable {
-                                            palette.selection_fill()
+                                    ui::button(
+                                        palette,
+                                        "send-btn",
+                                        "Send",
+                                        if sendable {
+                                            ui::ButtonKind::Primary
                                         } else {
-                                            palette.surface
-                                        }))
-                                        .border_1()
-                                        .border_color(col(palette.outline()))
-                                        .text_color(col(if sendable {
-                                            palette.text
-                                        } else {
-                                            palette.muted()
-                                        }))
-                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            ui::ButtonKind::Secondary
+                                        },
+                                    )
+                                    .when(!sendable, |this| ui::disabled(this, palette))
+                                    .on_click(cx.listener(
+                                        |this, _ev, _w, cx| {
                                             this.submit_composer(cx);
-                                        }))
-                                        .child("Send"),
+                                        },
+                                    )),
                                 ),
                         );
                         column = column.child(composer_block);
@@ -9450,14 +9821,77 @@ impl Render for ShellState {
                 } else if server.text_channels().next().is_none()
                     && server.archived_channels().next().is_none()
                 {
-                    column = column.child(div().p_6().child("No active text channels."));
+                    column = column.child(
+                        div()
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(col(palette.text))
+                                    .child("No active text channels"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child("This server has no text channels yet."),
+                            ),
+                    );
                 } else {
-                    column = column.child(div().p_6().child("No text channel selected."));
+                    column = column.child(
+                        div()
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(col(palette.text))
+                                    .child("Select a text channel"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(col(palette.muted()))
+                                    .child("Choose a channel from the sidebar to start reading."),
+                            ),
+                    );
                 }
             } else if self.loaded {
-                column = column.child(div().p_6().child("No servers joined yet."));
+                column = column.child(
+                    div()
+                        .p_6()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(col(palette.text))
+                                .child("No servers joined yet"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child("Add a server from the rail or top bar."),
+                        ),
+                );
             } else {
-                column = column.child(div().p_6().child("Loading memberships…"));
+                column = column.child(
+                    div()
+                        .p_6()
+                        .text_sm()
+                        .text_color(col(palette.muted()))
+                        .child("Loading memberships…"),
+                );
             }
             column
         };
@@ -10017,8 +10451,15 @@ impl Render for ShellState {
             } else {
                 let mut rail_children = vec![
                     div()
-                        .text_xl()
-                        .text_color(col(default.accent))
+                        .size(px(34.0))
+                        .rounded(px(10.0))
+                        .bg(col(default.accent))
+                        .text_color(col(default.accent_ink()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::BOLD)
                         .child("V")
                         .into_any_element(),
                 ];
@@ -10027,10 +10468,22 @@ impl Render for ShellState {
                         .id("dm-view-rail")
                         .size(px(44.0))
                         .rounded(px(12.0))
+                        .bg(col(if self.dm_view {
+                            default.selection_fill()
+                        } else {
+                            default.raised()
+                        }))
                         .when(self.dm_view, |this| {
-                            this.bg(col(default.selection_fill()))
-                                .border_2()
-                                .border_color(col(default.accent))
+                            this.border_2().border_color(col(default.accent))
+                        })
+                        .when(!self.dm_view, |this| {
+                            this.border_1()
+                                .border_color(col(default.hairline()))
+                                .hover(|style| {
+                                    style
+                                        .bg(col(default.hover()))
+                                        .border_color(col(default.outline()))
+                                })
                         })
                         .flex()
                         .items_center()
@@ -10039,9 +10492,9 @@ impl Render for ShellState {
                         .text_color(col(if self.dm_view {
                             default.text
                         } else {
-                            default.muted()
+                            default.secondary_text()
                         }))
-                        .text_sm()
+                        .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.open_dm_view(cx);
@@ -10057,14 +10510,26 @@ impl Render for ShellState {
                         .id("add-server-rail")
                         .size(px(44.0))
                         .rounded(px(12.0))
+                        .bg(col(default.raised()))
+                        .border_1()
+                        .border_color(col(default.hairline()))
                         .when(self.show_join, |this| {
-                            this.bg(col(default.surface)).opacity(0.5)
+                            this.bg(col(default.input_bg()))
+                                .border_color(col(default.outline()))
+                                .text_color(col(default.muted()))
+                        })
+                        .when(!self.show_join, |this| {
+                            this.hover(|style| {
+                                style
+                                    .bg(col(default.hover()))
+                                    .border_color(col(default.outline()))
+                            })
                         })
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_color(col(default.muted()))
+                        .text_color(col(default.secondary_text()))
                         .text_lg()
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             if !this.show_join {
@@ -10080,14 +10545,32 @@ impl Render for ShellState {
                         .id("settings-open-rail")
                         .size(px(44.0))
                         .rounded(px(12.0))
+                        .bg(col(if self.show_settings {
+                            default.selection_fill()
+                        } else {
+                            default.raised()
+                        }))
                         .when(self.show_settings, |this| {
-                            this.bg(col(default.selection_fill()))
+                            this.border_2().border_color(col(default.accent))
+                        })
+                        .when(!self.show_settings, |this| {
+                            this.border_1()
+                                .border_color(col(default.hairline()))
+                                .hover(|style| {
+                                    style
+                                        .bg(col(default.hover()))
+                                        .border_color(col(default.outline()))
+                                })
                         })
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_color(col(default.muted()))
+                        .text_color(col(if self.show_settings {
+                            default.text
+                        } else {
+                            default.secondary_text()
+                        }))
                         .text_lg()
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.toggle_settings(cx);
@@ -10096,16 +10579,17 @@ impl Render for ShellState {
                         .into_any_element(),
                 );
                 let rail = div()
-                    .w(px(64.0))
+                    .w(px(68.0))
                     .h_full()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .pt_4()
+                    .pb_3()
                     .bg(col(default.window_fill()))
                     .border_r_1()
-                    .border_color(col(default.outline()))
+                    .border_color(col(default.hairline()))
                     .children(rail_children);
 
                 let (text_rows, archived_rows, voice_rows): (
@@ -10157,59 +10641,59 @@ impl Render for ShellState {
                     .unwrap_or_else(|| "?".to_owned());
                 let mut sidebar = div()
                     .id("sidebar-scroll")
-                    .w(px(230.0))
+                    .debug_selector(|| "sidebar-scroll".into())
+                    .w(px(240.0))
                     .h_full()
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .p_3()
+                    .gap_1()
+                    .p_2()
                     .overflow_y_scroll()
                     .bg(col(palette.window_fill()))
                     .border_r_1()
-                    .border_color(col(palette.outline()))
+                    .border_color(col(palette.hairline()))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .px_1()
-                            .pb_1()
+                            .px_2()
+                            .py_2()
                             .child(if let Some(icon) = sidebar_icon {
                                 img(icon)
-                                    .size(px(24.0))
-                                    .rounded(px(7.0))
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
                                     .object_fit(ObjectFit::Cover)
                                     .into_any_element()
                             } else {
                                 div()
-                                    .size(px(24.0))
-                                    .rounded(px(7.0))
-                                    .bg(col(palette.surface))
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .bg(col(palette.raised()))
                                     .border_1()
-                                    .border_color(col(palette.outline()))
+                                    .border_color(col(palette.hairline()))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_sm()
-                                    .text_color(col(palette.muted()))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(col(palette.accent_text()))
                                     .child(sidebar_initial)
                                     .into_any_element()
                             })
                             .child(
                                 div()
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(col(palette.text))
                                     .child(sidebar_name.clone()),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child("TEXT CHANNELS"),
-                    );
+                    .child(ui::section_label(palette.muted(), "TEXT CHANNELS"));
                 for (id, name) in &text_rows {
                     let row_id = id.clone();
                     let is_selected = selected_id_now.as_deref() == Some(id.as_str());
@@ -10217,25 +10701,50 @@ impl Render for ShellState {
                     let mut row = div()
                         .id(format!("channel-{row_id}"))
                         .w_full()
-                        .px_3()
+                        .px_2()
                         .py_1()
-                        .rounded_md()
+                        .rounded(px(8.0))
                         .cursor_pointer()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .when(is_selected, |this| this.bg(col(palette.selection_fill())))
-                        .text_color(col(palette.text))
+                        .when(is_selected, |this| {
+                            this.bg(col(palette.selection_fill()))
+                                .text_color(col(palette.text))
+                        })
+                        .when(!is_selected, |this| {
+                            this.text_color(col(palette.secondary_text()))
+                                .hover(|style| {
+                                    style.bg(col(palette.hover())).text_color(col(palette.text))
+                                })
+                        })
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.select_channel(row_id.clone(), cx);
                         }))
                         .child(
                             div()
+                                .w(px(12.0))
+                                .flex()
+                                .justify_center()
+                                .text_color(col(if is_selected {
+                                    palette.text
+                                } else {
+                                    palette.muted()
+                                }))
+                                .child("#"),
+                        )
+                        .child(
+                            div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .child(format!("# {name}")),
+                                .font_weight(if is_selected {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .child(name.clone()),
                         );
                     if let Some(marker) = marker {
                         row = row.child(channel_marker_badge(palette, id, marker));
@@ -10243,12 +10752,8 @@ impl Render for ShellState {
                     sidebar = sidebar.child(row);
                 }
                 if !archived_rows.is_empty() {
-                    sidebar = sidebar.child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child("ARCHIVED CHANNELS"),
-                    );
+                    sidebar =
+                        sidebar.child(ui::section_label(palette.muted(), "ARCHIVED CHANNELS"));
                     for (id, name) in &archived_rows {
                         let row_id = id.clone();
                         let is_selected = selected_id_now.as_deref() == Some(id.as_str());
@@ -10256,25 +10761,47 @@ impl Render for ShellState {
                         let mut row = div()
                             .id(format!("archived-channel-{row_id}"))
                             .w_full()
-                            .px_3()
+                            .px_2()
                             .py_1()
-                            .rounded_md()
+                            .rounded(px(8.0))
                             .cursor_pointer()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .when(is_selected, |this| this.bg(col(palette.selection_fill())))
-                            .text_color(col(palette.muted()))
+                            .when(is_selected, |this| {
+                                this.bg(col(palette.selection_fill()))
+                                    .text_color(col(palette.text))
+                            })
+                            .when(!is_selected, |this| {
+                                this.text_color(col(palette.muted())).hover(|style| {
+                                    style
+                                        .bg(col(palette.hover()))
+                                        .text_color(col(palette.secondary_text()))
+                                })
+                            })
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.select_channel(row_id.clone(), cx);
                             }))
                             .child(
                                 div()
+                                    .w(px(12.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_color(col(palette.muted()))
+                                    .child("#"),
+                            )
+                            .child(
+                                div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .child(format!("# {name}")),
+                                    .font_weight(if is_selected {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .child(name.clone()),
                             );
                         if let Some(marker) = marker {
                             row = row.child(channel_marker_badge(palette, id, marker));
@@ -10282,17 +10809,13 @@ impl Render for ShellState {
                         sidebar = sidebar.child(row);
                     }
                 }
-                sidebar = sidebar.child(
-                    div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child("VOICE CHANNELS"),
-                );
+                sidebar = sidebar.child(ui::section_label(palette.muted(), "VOICE CHANNELS"));
                 if voice_rows.is_empty() {
                     sidebar = sidebar.child(
                         div()
-                            .px_3()
-                            .text_sm()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
                             .text_color(col(palette.muted()))
                             .child("None"),
                     );
@@ -10300,8 +10823,9 @@ impl Render for ShellState {
                 if !presence_known && self.selected.is_some() {
                     sidebar = sidebar.child(
                         div()
-                            .px_3()
-                            .text_sm()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
                             .text_color(col(palette.muted()))
                             .child("Presence unavailable"),
                     );
@@ -10315,15 +10839,24 @@ impl Render for ShellState {
                         div()
                             .id(format!("voice-channel-{row_id}"))
                             .w_full()
-                            .px_3()
+                            .px_2()
                             .py_1()
-                            .rounded_md()
+                            .rounded(px(8.0))
                             .cursor_pointer()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .text_color(col(palette.text))
+                            .when(in_call, |this| {
+                                this.bg(col(palette.selection_fill()))
+                                    .text_color(col(palette.text))
+                            })
+                            .when(!in_call, |this| {
+                                this.text_color(col(palette.secondary_text()))
+                                    .hover(|style| {
+                                        style.bg(col(palette.hover())).text_color(col(palette.text))
+                                    })
+                            })
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.join_voice(
                                     selected_index,
@@ -10334,12 +10867,45 @@ impl Render for ShellState {
                                     cx,
                                 );
                             }))
-                            .child(div().child(name.clone()))
-                            .child(div().flex_1())
                             .child(
                                 div()
+                                    .w(px(12.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_color(col(if in_call {
+                                        palette.text
+                                    } else {
+                                        palette.muted()
+                                    }))
+                                    .child(if in_call { "●" } else { "○" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(if in_call {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .rounded(px(6.0))
+                                    .px_2()
+                                    .py_1()
                                     .text_xs()
-                                    .text_color(col(palette.muted()))
+                                    .when(in_call, |this| {
+                                        this.bg(col(palette.surface))
+                                            .text_color(col(palette.success()))
+                                    })
+                                    .when(!in_call, |this| {
+                                        this.border_1()
+                                            .border_color(col(palette.hairline()))
+                                            .text_color(col(palette.muted()))
+                                    })
                                     .child(if in_call { "In call" } else { "Join" }),
                             ),
                     );
@@ -10348,9 +10914,9 @@ impl Render for ShellState {
                         if parts.is_empty() {
                             sidebar = sidebar.child(
                                 div()
-                                    .px_3()
+                                    .px_6()
                                     .py_1()
-                                    .text_sm()
+                                    .text_xs()
                                     .text_color(col(palette.muted()))
                                     .child("Empty"),
                             );
@@ -10391,23 +10957,23 @@ impl Render for ShellState {
                 }) {
                     sidebar = sidebar.child(
                         div()
-                            .px_3()
+                            .px_2()
                             .py_1()
                             .text_xs()
-                            .text_color(col((219, 105, 105)))
+                            .text_color(col(palette.danger()))
                             .child("Could not save volume levels on this device."),
                     );
                 }
 
                 let dm_sidebar = div()
                     .id("dm-sidebar-scroll")
-                    .w(px(250.0))
+                    .w(px(252.0))
                     .h_full()
                     .min_h_0()
                     .overflow_y_scroll()
                     .bg(col(palette.window_fill()))
                     .border_r_1()
-                    .border_color(col(palette.outline()))
+                    .border_color(col(palette.hairline()))
                     .child(dm_list_panel(
                         palette,
                         &direct_rows,
@@ -10426,28 +10992,25 @@ impl Render for ShellState {
                 let selected_index = self.selected.unwrap_or(0);
                 let mut members_sidebar = div()
                     .id("members-sidebar")
-                    .w(px(200.0))
+                    .debug_selector(|| "members-sidebar".into())
+                    .w(px(208.0))
                     .h_full()
                     .min_h_0()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .p_3()
+                    .p_2()
                     .overflow_y_scroll()
                     .bg(col(palette.window_fill()))
                     .border_l_1()
-                    .border_color(col(palette.outline()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child("MEMBERS"),
-                    );
+                    .border_color(col(palette.hairline()))
+                    .child(ui::section_label(palette.muted(), "MEMBERS"));
                 if member_rows.is_empty() {
                     members_sidebar = members_sidebar.child(
                         div()
-                            .px_1()
-                            .text_sm()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
                             .text_color(col(palette.muted()))
                             .child("No members."),
                     );
@@ -10460,17 +11023,17 @@ impl Render for ShellState {
                         .w_full()
                         .px_2()
                         .py_1()
-                        .rounded_md()
+                        .rounded(px(8.0))
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .text_color(col(palette.text))
+                        .text_color(col(palette.secondary_text()))
                         .child(avatar_element(
                             member.avatar.as_ref(),
                             &member.id,
                             &member.display_name,
-                            20.0,
+                            24.0,
                             true,
                         ))
                         .child(
@@ -10478,21 +11041,38 @@ impl Render for ShellState {
                                 .min_w_0()
                                 .flex_1()
                                 .truncate()
+                                .text_sm()
+                                .font_weight(if is_self {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::MEDIUM
+                                })
+                                .text_color(col(if is_self {
+                                    palette.muted()
+                                } else {
+                                    palette.text
+                                }))
                                 .child(member.display_name.clone()),
                         );
                     if is_self {
                         row = row.child(
                             div()
+                                .rounded(px(4.0))
+                                .bg(col(palette.surface))
+                                .px_1()
                                 .text_xs()
                                 .text_color(col(palette.muted()))
                                 .child("(You)"),
                         );
                     } else {
-                        row =
-                            row.cursor_pointer()
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.open_member_dm(selected_index, member_id.clone(), cx);
-                                }));
+                        row = row
+                            .cursor_pointer()
+                            .hover(|style| {
+                                style.bg(col(palette.hover())).text_color(col(palette.text))
+                            })
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.open_member_dm(selected_index, member_id.clone(), cx);
+                            }));
                     }
                     members_sidebar = members_sidebar.child(row);
                 }
@@ -10530,27 +11110,45 @@ impl Render for ShellState {
                     .py_2()
                     .bg(col(default.window_fill()))
                     .border_b_1()
-                    .border_color(col(default.outline()))
-                    .child(div().text_lg().text_color(col(default.accent)).child("V"));
+                    .border_color(col(default.hairline()))
+                    .child(
+                        div()
+                            .size(px(30.0))
+                            .rounded(px(9.0))
+                            .bg(col(default.accent))
+                            .text_color(col(default.accent_ink()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("V"),
+                    );
                 top = top.child(
                     div()
                         .id("dm-view-narrow")
                         .cursor_pointer()
+                        .rounded(px(9.0))
                         .border_1()
-                        .border_color(col(if self.dm_view {
-                            default.accent
-                        } else {
-                            default.outline()
-                        }))
-                        .rounded_md()
-                        .px_2()
+                        .px_3()
                         .py_1()
-                        .when(self.dm_view, |this| this.bg(col(default.selection_fill())))
-                        .text_color(col(if self.dm_view {
-                            default.text
-                        } else {
-                            default.muted()
-                        }))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .when(self.dm_view, |this| {
+                            this.bg(col(default.selection_fill()))
+                                .border_color(col(default.accent))
+                                .text_color(col(default.text))
+                        })
+                        .when(!self.dm_view, |this| {
+                            this.bg(col(default.raised()))
+                                .border_color(col(default.hairline()))
+                                .text_color(col(default.secondary_text()))
+                                .hover(|style| {
+                                    style
+                                        .bg(col(default.hover()))
+                                        .border_color(col(default.outline()))
+                                })
+                        })
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.open_dm_view(cx);
                         }))
@@ -10562,40 +11160,34 @@ impl Render for ShellState {
                 top = top
                     .child(div().flex_1())
                     .child(
-                        div()
-                            .id("add-server-narrow")
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(default.outline()))
-                            .rounded_md()
-                            .px_3()
-                            .py_1()
-                            .when(self.show_join, |this| this.opacity(0.5))
-                            .text_color(col(default.text))
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                if !this.show_join {
-                                    this.open_join(cx);
-                                }
-                            }))
-                            .child("Add server"),
+                        ui::button(
+                            default,
+                            "add-server-narrow",
+                            "Add server",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .when(self.show_join, |this| ui::disabled(this, default))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            if !this.show_join {
+                                this.open_join(cx);
+                            }
+                        })),
                     )
                     .child(
-                        div()
-                            .id("settings-open-narrow")
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(default.outline()))
-                            .rounded_md()
-                            .px_3()
-                            .py_1()
-                            .when(self.show_settings, |this| {
-                                this.bg(col(default.selection_fill()))
-                            })
-                            .text_color(col(default.text))
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.toggle_settings(cx);
-                            }))
-                            .child("Settings"),
+                        ui::button(
+                            default,
+                            "settings-open-narrow",
+                            "Settings",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .when(self.show_settings, |this| {
+                            this.bg(col(default.selection_fill()))
+                                .border_color(col(default.accent))
+                                .text_color(col(default.text))
+                        })
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.toggle_settings(cx);
+                        })),
                     );
                 let chip_rows: Vec<(String, String)> =
                     match self.selected.and_then(|index| self.servers.get(index)) {
@@ -10615,32 +11207,56 @@ impl Render for ShellState {
                 let mut chips = div()
                     .flex()
                     .flex_row()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_1()
                     .px_3()
                     .py_2()
                     .bg(col(palette.window_fill()))
                     .border_b_1()
-                    .border_color(col(palette.outline()));
+                    .border_color(col(palette.hairline()));
                 for (id, name) in &chip_rows {
                     let row_id = id.clone();
                     let is_selected = selected_id_now.as_deref() == Some(id.as_str());
                     let marker = self.channel_marker(self.selected.unwrap_or(0), id);
                     let mut chip = div()
                         .id(format!("chip-{row_id}"))
-                        .px_3()
+                        .px_2()
                         .py_1()
-                        .rounded_md()
+                        .rounded(px(8.0))
                         .cursor_pointer()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_1()
-                        .when(is_selected, |this| this.bg(col(palette.selection_fill())))
-                        .text_color(col(palette.text))
+                        .text_sm()
+                        .font_weight(if is_selected {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .when(is_selected, |this| {
+                            this.bg(col(palette.selection_fill()))
+                                .text_color(col(palette.text))
+                        })
+                        .when(!is_selected, |this| {
+                            this.text_color(col(palette.secondary_text()))
+                                .hover(|style| {
+                                    style.bg(col(palette.hover())).text_color(col(palette.text))
+                                })
+                        })
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.select_channel(row_id.clone(), cx);
                         }))
-                        .child(format!("# {name}"));
+                        .child(
+                            div()
+                                .text_color(col(if is_selected {
+                                    palette.text
+                                } else {
+                                    palette.muted()
+                                }))
+                                .child("#"),
+                        )
+                        .child(name.clone());
                     if let Some(marker) = marker {
                         chip = chip.child(channel_marker_badge(palette, id, marker));
                     }
@@ -10652,7 +11268,7 @@ impl Render for ShellState {
                     .overflow_y_scroll()
                     .bg(col(palette.window_fill()))
                     .border_b_1()
-                    .border_color(col(palette.outline()))
+                    .border_color(col(palette.hairline()))
                     .child(dm_list_panel(
                         palette,
                         &direct_rows,
@@ -10670,17 +11286,12 @@ impl Render for ShellState {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .px_3()
-                    .py_2()
+                    .px_2()
+                    .py_1()
                     .bg(col(palette.window_fill()))
                     .border_b_1()
-                    .border_color(col(palette.outline()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child("VOICE CHANNELS"),
-                    );
+                    .border_color(col(palette.hairline()))
+                    .child(ui::section_label(palette.muted(), "VOICE CHANNELS"));
                 let narrow_voice_rows: Vec<(String, String)> =
                     match self.selected.and_then(|index| self.servers.get(index)) {
                         Some(server) => server
@@ -10692,12 +11303,13 @@ impl Render for ShellState {
                 if narrow_voice_rows.is_empty() {
                     voice_section = voice_section.child(
                         div()
-                            .text_sm()
+                            .px_2()
+                            .text_xs()
                             .text_color(col(palette.muted()))
                             .child("None"),
                     );
                 } else {
-                    let mut voice_chips = div().flex().flex_row().flex_wrap().gap_2();
+                    let mut voice_chips = div().flex().flex_row().flex_wrap().gap_1().px_2();
                     let selected_index = self.selected.unwrap_or(0);
                     for (id, name) in &narrow_voice_rows {
                         let row_id = id.clone();
@@ -10706,14 +11318,28 @@ impl Render for ShellState {
                         voice_chips = voice_chips.child(
                             div()
                                 .id(format!("voice-chip-{row_id}"))
-                                .px_3()
+                                .px_2()
                                 .py_1()
-                                .rounded_md()
+                                .rounded(px(8.0))
                                 .cursor_pointer()
-                                .when(in_call, |this| this.bg(col(palette.selection_fill())))
                                 .border_1()
-                                .border_color(col(palette.outline()))
-                                .text_color(col(palette.text))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .when(in_call, |this| {
+                                    this.bg(col(palette.selection_fill()))
+                                        .border_color(col(palette.accent))
+                                        .text_color(col(palette.text))
+                                })
+                                .when(!in_call, |this| {
+                                    this.bg(col(palette.surface))
+                                        .border_color(col(palette.hairline()))
+                                        .text_color(col(palette.secondary_text()))
+                                        .hover(|style| {
+                                            style
+                                                .bg(col(palette.hover()))
+                                                .text_color(col(palette.text))
+                                        })
+                                })
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     this.join_voice(
                                         selected_index,
@@ -10736,7 +11362,8 @@ impl Render for ShellState {
                 if !presence_known && self.selected.is_some() {
                     voice_section = voice_section.child(
                         div()
-                            .text_sm()
+                            .px_2()
+                            .text_xs()
                             .text_color(col(palette.muted()))
                             .child("Presence unavailable"),
                     );
@@ -10778,10 +11405,10 @@ impl Render for ShellState {
                 }) {
                     voice_section = voice_section.child(
                         div()
-                            .px_3()
+                            .px_2()
                             .py_1()
                             .text_xs()
-                            .text_color(col((219, 105, 105)))
+                            .text_color(col(palette.danger()))
                             .child("Could not save volume levels on this device."),
                     );
                 }
@@ -10814,6 +11441,11 @@ impl Render for ShellState {
                         .unwrap_or(Palette::DEFAULT)
                 })
                 .unwrap_or(palette);
+            let bar_fill = if self.voice.active().is_some() {
+                call_palette.call_fill()
+            } else {
+                call_palette.surface
+            };
             let mut bar = div()
                 .flex()
                 .flex_row()
@@ -10821,9 +11453,9 @@ impl Render for ShellState {
                 .gap_3()
                 .px_4()
                 .py_2()
-                .bg(col(call_palette.call_fill()))
+                .bg(col(bar_fill))
                 .border_t_1()
-                .border_color(col(call_palette.outline()))
+                .border_color(col(call_palette.hairline()))
                 .text_color(col(call_palette.text));
             if let Some(call) = self.voice.active() {
                 let other_server = self
@@ -10851,7 +11483,7 @@ impl Render for ShellState {
                                 div()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(col((34, 150, 84)))
+                                    .text_color(col(call_palette.success()))
                                     .child(if call.connected {
                                         "VOICE CONNECTED"
                                     } else {
@@ -10860,11 +11492,12 @@ impl Render for ShellState {
                             )
                             .child(
                                 div()
-                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(format!("{} / {}", call.server_name, call.channel.name)),
                             ),
                     )
-                    .child(div().text_sm().text_color(col(call_palette.muted())).child(
+                    .child(div().text_xs().text_color(col(call_palette.muted())).child(
                         if other_server {
                             format!("{mic_line} · Other server")
                         } else {
@@ -10874,40 +11507,35 @@ impl Render for ShellState {
                 if !wide {
                     info = info.flex_shrink_0();
                 }
+                let mute_label = if call.muted {
+                    "Unmute microphone"
+                } else {
+                    "Mute microphone"
+                };
                 bar = bar
                     .child(info)
                     .child(
-                        div()
-                            .id("voice-mute-btn")
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(col(call_palette.outline()))
-                            .rounded_md()
-                            .px_3()
-                            .py_1()
-                            .when(!call.connected, |this| this.opacity(0.5))
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.toggle_mute_voice(cx);
-                            }))
-                            .child(if call.muted {
-                                "Unmute microphone"
-                            } else {
-                                "Mute microphone"
-                            }),
+                        ui::button(
+                            call_palette,
+                            "voice-mute-btn",
+                            mute_label,
+                            ui::ButtonKind::Secondary,
+                        )
+                        .when(!call.connected, |this| ui::disabled(this, call_palette))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.toggle_mute_voice(cx);
+                        })),
                     )
                     .child(
-                        div()
-                            .id("voice-leave-btn")
-                            .cursor_pointer()
-                            .rounded_md()
-                            .px_3()
-                            .py_1()
-                            .bg(col(mix((219, 105, 105), (0, 0, 0), 0.5)))
-                            .text_color(col((255, 255, 255)))
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.leave_voice(cx);
-                            }))
-                            .child("Leave voice"),
+                        ui::button(
+                            call_palette,
+                            "voice-leave-btn",
+                            "Leave voice",
+                            ui::ButtonKind::Danger,
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.leave_voice(cx);
+                        })),
                     );
             } else if let Some((origin, end)) = self.voice.notice() {
                 match end {
@@ -10918,23 +11546,38 @@ impl Render for ShellState {
                             "Voice session ended"
                         };
                         bar = bar
-                            .child(div().font_weight(gpui::FontWeight::BOLD).child(title))
                             .child(
                                 div()
                                     .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(col(call_palette.muted()))
                                     .child(origin.as_str().trim_end_matches('/').to_owned()),
                             )
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(col((219, 105, 105)))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(col(mix(
+                                        call_palette.surface,
+                                        call_palette.danger(),
+                                        0.45,
+                                    )))
+                                    .text_xs()
+                                    .text_color(col(call_palette.danger()))
                                     .child(message.clone()),
                             );
                     }
                     _ => {
                         bar = bar.child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .text_color(col(call_palette.muted()))
                                 .child("Not in a voice channel"),
                         );
@@ -10943,7 +11586,7 @@ impl Render for ShellState {
             } else {
                 bar = bar.child(
                     div()
-                        .text_sm()
+                        .text_xs()
                         .text_color(col(call_palette.muted()))
                         .child("Not in a voice channel"),
                 );
@@ -11380,6 +12023,91 @@ mod tests {
         });
         server.chat.connection = Conn::Offline("bye".into());
         assert_eq!(server.status(), Some("Text offline"));
+    }
+
+    #[test]
+    fn design_tokens_keep_contrast_across_themes() {
+        let light = resolve_palette(Some(&theme("#3b5bdb", "#f5f5f5", "#ffffff", "#1f2328")));
+        let saturated = Palette {
+            accent: (255, 204, 0),
+            background: (10, 12, 16),
+            surface: (25, 29, 36),
+            text: (240, 243, 248),
+        };
+        for palette in [Palette::DEFAULT, light, saturated] {
+            for surface in [
+                palette.canvas(),
+                palette.window_fill(),
+                palette.surface,
+                palette.raised(),
+                palette.input_bg(),
+                palette.hover(),
+                palette.row_hover(),
+                palette.call_fill(),
+                palette.selection_fill(),
+            ] {
+                assert!(
+                    contrast_ratio(palette.text, surface) >= 4.5,
+                    "text contrast on surface in {palette:?}"
+                );
+            }
+            assert!(contrast_ratio(palette.accent_ink(), palette.accent) >= 4.5);
+            let chrome = palette.chrome_backgrounds();
+            for role in [
+                "accent",
+                "secondary",
+                "muted",
+                "danger",
+                "success",
+                "warning",
+            ] {
+                let color = match role {
+                    "accent" => palette.accent_text(),
+                    "secondary" => palette.secondary_text(),
+                    "muted" => palette.muted(),
+                    "danger" => palette.danger(),
+                    "success" => palette.success(),
+                    _ => palette.warning(),
+                };
+                assert!(
+                    minimum_contrast(color, &chrome) >= 4.5,
+                    "{role} contrast across chrome in {palette:?}"
+                );
+            }
+            assert!(minimum_contrast(palette.outline(), &chrome) >= 3.0);
+            let shades = [
+                palette.canvas(),
+                palette.window_fill(),
+                palette.surface,
+                palette.raised(),
+            ];
+            assert!(
+                shades
+                    .windows(2)
+                    .all(|pair| { relative_luminance(pair[0]) <= relative_luminance(pair[1]) }),
+                "surface shades ordered in {palette:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepted_mid_luminance_theme_keeps_semantic_roles_readable() {
+        let palette = resolve_palette(Some(&theme("#3b5bdb", "#808080", "#8a8a8a", "#ffffff")));
+        assert_eq!(palette.background, (128, 128, 128));
+        let chrome = palette.chrome_backgrounds();
+        for color in [
+            palette.accent_text(),
+            palette.secondary_text(),
+            palette.muted(),
+            palette.danger(),
+            palette.success(),
+            palette.warning(),
+        ] {
+            assert!(minimum_contrast(color, &chrome) >= 4.5);
+        }
+        assert!(minimum_contrast(palette.outline(), &chrome) >= 3.0);
+        assert_ne!(palette.danger(), palette.success());
+        assert_ne!(palette.success(), palette.warning());
     }
 
     #[test]

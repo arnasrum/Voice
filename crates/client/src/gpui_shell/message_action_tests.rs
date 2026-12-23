@@ -1042,3 +1042,52 @@ fn live_direct_mutations_update_preview_unread_and_deletion_without_new_messages
         assert_eq!(rows(state)[0].preview, "Newest edited");
     });
 }
+
+#[gpui::test]
+fn rendered_wide_composer_controls_share_height(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    assert!(view.debug_bounds("sidebar-scroll").is_some());
+    assert!(view.debug_bounds("members-sidebar").is_some());
+    assert!(view.debug_bounds("settings-open-narrow").is_none());
+    let attach = view.debug_bounds("attach-btn").unwrap();
+    let mention = view.debug_bounds("mention-btn").unwrap();
+    let send = view.debug_bounds("send-btn").unwrap();
+    assert_eq!(attach.size.height, px(32.0));
+    assert_eq!(mention.size.height, attach.size.height);
+    assert_eq!(send.size.height, attach.size.height);
+    assert_eq!(attach.top(), mention.top());
+    assert_eq!(attach.top(), send.top());
+}
+
+#[gpui::test]
+fn rendered_compact_shell_chips_and_composer_controls_share_height(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+    });
+    let window = cx.open_window(size(px(700.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    assert!(view.debug_bounds("sidebar-scroll").is_none());
+    assert!(view.debug_bounds("members-sidebar").is_none());
+    assert!(view.debug_bounds("settings-open-narrow").is_some());
+    let attach = view.debug_bounds("attach-btn").unwrap();
+    let mention = view.debug_bounds("mention-btn").unwrap();
+    let send = view.debug_bounds("send-btn").unwrap();
+    assert_eq!(send.size.height, attach.size.height);
+    assert_eq!(attach.size.height, mention.size.height);
+}
