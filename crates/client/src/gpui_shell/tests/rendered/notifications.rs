@@ -125,7 +125,7 @@ fn notification_activation_navigates_to_channel_and_direct_conversation(cx: &mut
 
     state.update(cx, |state, cx| {
         state.show_settings = true;
-        state.quick_switcher_open = true;
+        state.quick_switcher.open = true;
         state.show_join = true;
         state.navigate_to_notification(
             crate::notifications::FocusRequest {
@@ -139,7 +139,7 @@ fn notification_activation_navigates_to_channel_and_direct_conversation(cx: &mut
         assert_eq!(state.selected, Some(1));
         assert!(!state.dm_view);
         assert!(!state.show_settings);
-        assert!(!state.quick_switcher_open);
+        assert!(!state.quick_switcher.open);
         assert!(!state.show_join);
         assert_eq!(
             state.servers[1]

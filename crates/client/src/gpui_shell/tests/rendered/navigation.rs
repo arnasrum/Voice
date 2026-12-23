@@ -50,13 +50,13 @@ fn quick_switcher_filters_selects_and_esc_preserves_draft(cx: &mut gpui::TestApp
     view.simulate_keystrokes("down down up");
     view.run_until_parked();
     state.read_with(cx, |state, _| {
-        assert!(state.quick_switcher_open);
-        assert_eq!(state.quick_switcher_selected, 1);
+        assert!(state.quick_switcher.open);
+        assert_eq!(state.quick_switcher.selected, 1);
     });
     view.simulate_keystrokes("r a n");
     view.run_until_parked();
     state.read_with(cx, |state, app| {
-        assert_eq!(state.quick_switcher_input.read(app).value(), "ran");
+        assert_eq!(state.quick_switcher.input.read(app).value(), "ran");
         let entries = state.quick_switcher_filtered("ran");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].label, "Random");
@@ -64,7 +64,7 @@ fn quick_switcher_filters_selects_and_esc_preserves_draft(cx: &mut gpui::TestApp
     view.simulate_keystrokes("down up enter");
     view.run_until_parked();
     state.read_with(cx, |state, _| {
-        assert!(!state.quick_switcher_open);
+        assert!(!state.quick_switcher.open);
         assert_eq!(
             state.servers[0]
                 .chat
@@ -90,7 +90,7 @@ fn quick_switcher_filters_selects_and_esc_preserves_draft(cx: &mut gpui::TestApp
     view.run_until_parked();
     expect_controls(&mut view, &[], &["quick-switcher"]);
     state.read_with(cx, |state, app| {
-        assert!(!state.quick_switcher_open);
+        assert!(!state.quick_switcher.open);
         assert_eq!(state.composer.read(app).content, "keep draft");
     });
 
@@ -118,13 +118,13 @@ fn quick_switcher_filters_selects_and_esc_preserves_draft(cx: &mut gpui::TestApp
     view.simulate_keystrokes(open_switcher);
     view.run_until_parked();
     state.read_with(cx, |state, _| {
-        assert!(state.quick_switcher_open);
+        assert!(state.quick_switcher.open);
         assert!(!state.show_settings);
     });
     view.simulate_keystrokes("escape");
     view.run_until_parked();
     state.read_with(cx, |state, app| {
-        assert!(!state.quick_switcher_open);
+        assert!(!state.quick_switcher.open);
         assert_eq!(state.composer.read(app).content, "keep draft");
     });
 }
