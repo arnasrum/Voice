@@ -1,5 +1,6 @@
 mod appearance;
 mod attachments;
+mod emotes;
 mod text;
 mod voice;
 
@@ -80,6 +81,7 @@ impl AppState {
             server_icon: contents.server_icon,
             theme: contents.theme,
             upload_max_bytes: self.attachments.read().unwrap().upload_max_bytes,
+            emotes: contents.emotes,
         }
     }
 }
@@ -193,6 +195,12 @@ pub(crate) async fn serve(
                 .put(attachments::put_attachment_limits)
                 .layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
+        .route(
+            "/v1/admin/emotes",
+            post(emotes::add_emote).layer(DefaultBodyLimit::max(emotes::MAX_EMOTE_BYTES + 4096)),
+        )
+        .route("/v1/admin/emotes/{id}", delete(emotes::delete_emote))
+        .route("/v1/emotes/{id}", get(emotes::get_emote))
         .route("/v1/home", get(home))
         .route(
             "/v1/channels/{id}/attachments",

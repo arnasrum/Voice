@@ -4668,6 +4668,7 @@ impl ShellState {
             server_icon,
             theme,
             upload_max_bytes,
+            emotes: _,
         } = ready.home;
         let self_id = membership.id.clone();
         // A refresh proves the server is reachable again; allow one retry
@@ -14077,6 +14078,7 @@ mod dm_tests {
                 server_icon: None,
                 theme: None,
                 upload_max_bytes: 100 * 1024 * 1024,
+                emotes: Vec::new(),
             };
             state.apply(
                 Reply::DisplayNameChanged {
@@ -14248,6 +14250,7 @@ mod dm_tests {
                 server_icon: None,
                 theme: None,
                 upload_max_bytes: 100 * 1024 * 1024,
+                emotes: Vec::new(),
             };
             state.apply(
                 Reply::DisplayNameChanged {
@@ -15605,6 +15608,7 @@ mod dm_tests {
                 server_icon: None,
                 theme: None,
                 upload_max_bytes: 1000,
+                emotes: Vec::new(),
             };
             state.upsert_home(
                 origin,

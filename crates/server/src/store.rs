@@ -10,7 +10,7 @@ use std::fmt;
 use anyhow::Context;
 use sqlx::{PgConnection, PgPool, migrate::MigrateError};
 use uuid::Uuid;
-use voice_protocol::{AttachmentSettings, Channel, ChannelKind, Membership, ServerTheme};
+use voice_protocol::{AttachmentSettings, Channel, ChannelKind, Emote, Membership, ServerTheme};
 
 use crate::secret::Digest;
 
@@ -25,6 +25,7 @@ pub(crate) struct HomeContents {
     pub(crate) channels: Vec<Channel>,
     pub(crate) server_icon: Option<String>,
     pub(crate) theme: Option<ServerTheme>,
+    pub(crate) emotes: Vec<Emote>,
 }
 
 pub(crate) enum MembershipAccess<T> {
@@ -283,7 +284,7 @@ impl Store {
             return Ok(ResetOutcome::Invalid);
         }
         let channels = channels(&mut transaction).await?;
-        let (members, server_icon, theme) = appearance(&mut transaction).await?;
+        let (members, server_icon, theme, emotes) = appearance(&mut transaction).await?;
         transaction.commit().await?;
         let avatar = members
             .iter()
@@ -295,6 +296,7 @@ impl Store {
             channels,
             server_icon,
             theme,
+            emotes,
         }))
     }
 
@@ -651,7 +653,7 @@ impl Store {
         if result.rows_affected() == 0 {
             return Err(SignupError::InviteUnusable);
         }
-        let (members, server_icon, theme) = appearance(&mut transaction).await?;
+        let (members, server_icon, theme, emotes) = appearance(&mut transaction).await?;
         transaction.commit().await?;
         Ok(HomeContents {
             membership: membership(id, display_name, Some(username), false, None),
@@ -659,6 +661,7 @@ impl Store {
             channels,
             server_icon,
             theme,
+            emotes,
         })
     }
 
@@ -671,7 +674,7 @@ impl Store {
             MembershipAccess::Unknown => Ok(MembershipAccess::Unknown),
             MembershipAccess::Removed => Ok(MembershipAccess::Removed),
             MembershipAccess::Active((id, display_name, username, is_admin, thumbnail_hash)) => {
-                let (members, server_icon, theme) = appearance(&mut connection).await?;
+                let (members, server_icon, theme, emotes) = appearance(&mut connection).await?;
                 let avatar = thumbnail_hash.as_deref().map(|hash| avatar_url(id, hash));
                 Ok(MembershipAccess::Active(HomeContents {
                     membership: membership(id, display_name, username, is_admin, avatar),
@@ -679,6 +682,7 @@ impl Store {
                     channels: channels(&mut connection).await?,
                     server_icon,
                     theme,
+                    emotes,
                 }))
             }
         }
@@ -992,10 +996,22 @@ fn icon_url(hash: &str) -> String {
     format!("/v1/server-icon?v={}", hash.get(..16).unwrap_or(hash))
 }
 
+fn emote_url(id: Uuid, hash: &str) -> String {
+    format!("/v1/emotes/{id}?v={}", hash.get(..16).unwrap_or(hash))
+}
+
 /// All active members (with avatar URLs) plus the server icon URL and theme.
 async fn appearance(
     connection: &mut PgConnection,
-) -> Result<(Vec<Membership>, Option<String>, Option<ServerTheme>), sqlx::Error> {
+) -> Result<
+    (
+        Vec<Membership>,
+        Option<String>,
+        Option<ServerTheme>,
+        Vec<Emote>,
+    ),
+    sqlx::Error,
+> {
     let members = sqlx::query_as::<_, (Uuid, String, Option<String>, bool, Option<String>)>(
         "SELECT id, display_name, username, is_admin, thumbnail_hash FROM memberships
          WHERE removed_at IS NULL ORDER BY display_name_key",
@@ -1033,7 +1049,123 @@ async fn appearance(
         }),
         _ => None,
     };
-    Ok((members, icon_hash.as_deref().map(icon_url), theme))
+    let emotes = sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT id, name, content_hash FROM server_emotes
+         WHERE deleted_at IS NULL ORDER BY name",
+    )
+    .fetch_all(&mut *connection)
+    .await?
+    .into_iter()
+    .map(|(id, name, hash)| Emote {
+        id: id.to_string(),
+        name,
+        url: emote_url(id, &hash),
+    })
+    .collect();
+    Ok((members, icon_hash.as_deref().map(icon_url), theme, emotes))
+}
+
+pub(crate) enum EmoteCreateOutcome {
+    Created(Emote),
+    NameTaken,
+    LimitReached,
+}
+
+impl Store {
+    pub(crate) async fn create_emote(
+        &self,
+        name: &str,
+        png: &[u8],
+        hash: &str,
+    ) -> Result<EmoteCreateOutcome, DatabaseError> {
+        let mut transaction = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('voice_server_emotes', 0))")
+            .execute(&mut *transaction)
+            .await?;
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM server_emotes WHERE name = $1)",
+        )
+        .bind(name)
+        .fetch_one(&mut *transaction)
+        .await?
+        {
+            return Ok(EmoteCreateOutcome::NameTaken);
+        }
+        let active: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM server_emotes WHERE deleted_at IS NULL")
+                .fetch_one(&mut *transaction)
+                .await?;
+        if active >= 64 {
+            return Ok(EmoteCreateOutcome::LimitReached);
+        }
+        let id = Uuid::new_v4();
+        match sqlx::query(
+            "INSERT INTO server_emotes (id, name, png, content_hash)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(png)
+        .bind(hash)
+        .execute(&mut *transaction)
+        .await
+        {
+            Ok(_) => {}
+            Err(sqlx::Error::Database(error))
+                if error.constraint() == Some("server_emotes_name_key") =>
+            {
+                return Ok(EmoteCreateOutcome::NameTaken);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        transaction.commit().await?;
+        Ok(EmoteCreateOutcome::Created(Emote {
+            id: id.to_string(),
+            name: name.to_owned(),
+            url: emote_url(id, hash),
+        }))
+    }
+
+    pub(crate) async fn delete_emote(&self, id: Uuid) -> Result<bool, DatabaseError> {
+        let result = sqlx::query(
+            "UPDATE server_emotes
+             SET png = NULL, content_hash = NULL, deleted_at = statement_timestamp()
+             WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .execute(&self.0)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub(crate) async fn emote(&self, id: Uuid) -> Result<Option<(Vec<u8>, String)>, DatabaseError> {
+        Ok(sqlx::query_as::<_, (Vec<u8>, String)>(
+            "SELECT png, content_hash FROM server_emotes
+             WHERE id = $1 AND deleted_at IS NULL AND png IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn clear_server_emotes(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM server_emotes")
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn emote_record(&self, id: Uuid) -> Result<Option<(bool, bool)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT png IS NOT NULL, content_hash IS NOT NULL
+             FROM server_emotes WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.0)
+        .await
+    }
 }
 
 pub(crate) enum AdminOutcome {

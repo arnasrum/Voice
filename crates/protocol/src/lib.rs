@@ -25,6 +25,13 @@ fn default_upload_max_bytes() -> u64 {
     100 * 1024 * 1024
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Emote {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Home {
     pub server_name: String,
@@ -35,6 +42,8 @@ pub struct Home {
     pub theme: Option<ServerTheme>,
     #[serde(default = "default_upload_max_bytes")]
     pub upload_max_bytes: u64,
+    #[serde(default)]
+    pub emotes: Vec<Emote>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
