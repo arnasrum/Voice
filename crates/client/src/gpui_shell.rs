@@ -18,12 +18,12 @@ use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
     Focusable, HighlightStyle, Hsla, Image, ImageFormat, InteractiveText, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point,
-    QuitMode, RenderImage, ScrollAnchor, ScrollHandle, StyledImage, StyledText, Task,
+    QuitMode, RenderImage, ScrollAnchor, ScrollEvent, ScrollHandle, StyledImage, StyledText, Task,
     TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowOptions, anchored, canvas,
     deferred, div, img, px, quad, rgb, size,
 };
 use gpui_platform::application;
-use time::OffsetDateTime;
+use time::{Date, OffsetDateTime, UtcOffset};
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 use voice_protocol::{
@@ -879,13 +879,157 @@ struct MessageRowSnapshot {
     author_id: String,
     author_name: String,
     body: String,
-    short_timestamp: Option<String>,
+    sent_at_unix_ms: Option<i64>,
     edited: bool,
     is_you: bool,
     avatar: Option<Arc<Image>>,
     reply_to: Option<ReplyPreview>,
     attachments: Vec<AttachmentRow>,
     preview: Option<LinkPreview>,
+}
+
+const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
+
+struct RowPresentation {
+    group_start: bool,
+    day_label: Option<String>,
+    show_unread: bool,
+}
+
+fn current_local_offset() -> UtcOffset {
+    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC)
+}
+
+fn local_offset_at(ms: i64) -> UtcOffset {
+    OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000))
+        .ok()
+        .and_then(|time| UtcOffset::local_offset_at(time).ok())
+        .unwrap_or(UtcOffset::UTC)
+}
+
+fn local_today() -> Date {
+    OffsetDateTime::now_utc()
+        .to_offset(current_local_offset())
+        .date()
+}
+
+fn local_datetime(ms: i64, offset: UtcOffset) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000))
+        .ok()
+        .map(|time| time.to_offset(offset))
+}
+
+fn local_date(ms: i64, offset: UtcOffset) -> Option<Date> {
+    local_datetime(ms, offset).map(OffsetDateTime::date)
+}
+
+fn short_local_timestamp(ms: i64, offset: UtcOffset) -> Option<String> {
+    let time = local_datetime(ms, offset)?;
+    let (hour, minute, _) = time.to_hms();
+    let suffix = if hour < 12 { "AM" } else { "PM" };
+    let hour = match hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    Some(format!("{hour}:{minute:02} {suffix}"))
+}
+
+fn full_local_timestamp(ms: i64, offset: UtcOffset) -> Option<String> {
+    let time = local_datetime(ms, offset)?;
+    let date = time.date();
+    let (hour, minute, second) = time.to_hms();
+    let suffix = if hour < 12 { "AM" } else { "PM" };
+    let hour = match hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    let (offset_hour, offset_minute, _) = offset.as_hms();
+    let zone = if offset_hour == 0 && offset_minute == 0 {
+        "UTC".to_owned()
+    } else {
+        format!(
+            "UTC{}{:02}:{:02}",
+            if offset.is_negative() { '-' } else { '+' },
+            offset_hour.abs(),
+            offset_minute.abs()
+        )
+    };
+    Some(format!(
+        "{}, {} {}, {} at {hour}:{minute:02}:{second:02} {suffix} {zone}",
+        date.weekday(),
+        date.month(),
+        date.day(),
+        date.year()
+    ))
+}
+
+fn day_separator_label(date: Date, today: Date) -> String {
+    if date == today {
+        "Today".to_owned()
+    } else if today.previous_day() == Some(date) {
+        "Yesterday".to_owned()
+    } else {
+        format!("{} {}, {}", date.month(), date.day(), date.year())
+    }
+}
+
+fn row_presentations(
+    rows: &[MessageRowSnapshot],
+    unread_divider: Option<i64>,
+    today: Date,
+) -> Vec<RowPresentation> {
+    let mut presentations = Vec::with_capacity(rows.len());
+    let mut previous: Option<&MessageRowSnapshot> = None;
+    let mut previous_date: Option<Date> = None;
+    for row in rows {
+        let date = row
+            .sent_at_unix_ms
+            .and_then(|ms| local_date(ms, local_offset_at(ms)));
+        let day_changed = date != previous_date;
+        let day_label = if day_changed {
+            date.map(|date| day_separator_label(date, today))
+        } else {
+            None
+        };
+        let group_start = match previous {
+            None => true,
+            Some(previous) => {
+                if day_changed
+                    || previous.author_id != row.author_id
+                    || previous.reply_to.is_some()
+                    || row.reply_to.is_some()
+                {
+                    true
+                } else {
+                    match (previous.sent_at_unix_ms, row.sent_at_unix_ms) {
+                        (Some(previous), Some(current)) => {
+                            current < previous || current - previous > GROUP_WINDOW_MS
+                        }
+                        _ => true,
+                    }
+                }
+            }
+        };
+        presentations.push(RowPresentation {
+            group_start,
+            day_label,
+            show_unread: unread_divider == Some(row.id),
+        });
+        previous = Some(row);
+        previous_date = date;
+    }
+    presentations
+}
+
+fn capture_unread_divider<'a>(
+    messages: impl Iterator<Item = (i64, &'a str)>,
+    self_id: &str,
+    marker: Option<i64>,
+) -> Option<i64> {
+    messages
+        .filter(|(id, author_id)| *author_id != self_id && marker.is_none_or(|read| *id > read))
+        .map(|(id, _)| id)
+        .min()
 }
 
 fn reply_excerpt(body: &str) -> String {
@@ -899,7 +1043,6 @@ fn reply_excerpt(body: &str) -> String {
 
 struct DirectVisible {
     message: DirectMessage,
-    short_timestamp: Option<String>,
     expires_at: Option<Instant>,
 }
 
@@ -908,13 +1051,8 @@ impl From<DirectMessage> for DirectVisible {
         let expires_at = message
             .expires_in_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64));
-        let short_timestamp = message
-            .sent_at_unix_ms
-            .and_then(format_timestamp)
-            .map(|t| t[11..16].to_owned());
         Self {
             message,
-            short_timestamp,
             expires_at,
         }
     }
@@ -931,6 +1069,10 @@ struct DirectChat {
     timeline: u64,
     scroll: ScrollHandle,
     viewport: message_updates::TimelineViewport,
+    visit_read_marker: Option<i64>,
+    visit_unread_captured: bool,
+    unread_divider: Option<i64>,
+    unseen_count: usize,
 }
 
 impl DirectChat {
@@ -945,7 +1087,18 @@ impl DirectChat {
             timeline: 1,
             scroll: ScrollHandle::new(),
             viewport: Default::default(),
+            visit_read_marker: None,
+            visit_unread_captured: false,
+            unread_divider: None,
+            unseen_count: 0,
         }
+    }
+
+    fn begin_visit(&mut self, read_marker: Option<i64>) {
+        self.visit_read_marker = read_marker;
+        self.visit_unread_captured = false;
+        self.unread_divider = None;
+        self.unseen_count = 0;
     }
 }
 
@@ -981,7 +1134,6 @@ impl Default for DirectData {
 
 struct VisibleMessage {
     message: TextMessage,
-    short_timestamp: Option<String>,
     expires_at: Option<Instant>,
 }
 
@@ -990,26 +1142,11 @@ impl From<TextMessage> for VisibleMessage {
         let expires_at = message
             .expires_in_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64));
-        let short_timestamp = message
-            .sent_at_unix_ms
-            .and_then(format_timestamp)
-            .map(|t| t[11..16].to_owned());
         Self {
             message,
-            short_timestamp,
             expires_at,
         }
     }
-}
-
-fn format_timestamp(ms: i64) -> Option<String> {
-    let sent = OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000)).ok()?;
-    let (year, month, day) = sent.to_calendar_date();
-    let (hour, minute, second) = sent.to_hms();
-    let month = u8::from(month);
-    Some(format!(
-        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC"
-    ))
 }
 
 #[derive(Default)]
@@ -1021,6 +1158,19 @@ struct Conversation {
     awaiting: Option<u64>,
     loaded: bool,
     timeline: u64,
+    visit_read_marker: Option<i64>,
+    visit_unread_captured: bool,
+    unread_divider: Option<i64>,
+    unseen_count: usize,
+}
+
+impl Conversation {
+    fn begin_visit(&mut self, read_marker: Option<i64>) {
+        self.visit_read_marker = read_marker;
+        self.visit_unread_captured = false;
+        self.unread_divider = None;
+        self.unseen_count = 0;
+    }
 }
 
 struct ChatData {
@@ -3516,6 +3666,7 @@ impl ShellState {
         }
         Self::sort_direct_conversations(list);
         self.refresh_direct_last_deadlines(index, Instant::now());
+        self.refresh_open_visit_markers(index);
     }
 
     fn start_direct(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
@@ -3600,7 +3751,10 @@ impl ShellState {
             .remove(&Self::dm_draft_key(&origin, &conversation_id))
             .unwrap_or_default();
         let name = conversation.member.display_name.clone();
-        self.servers[index].chat.direct.open = Some(DirectChat::new(conversation_id.clone()));
+        let read_marker = conversation.last_read_message_id;
+        let mut open = DirectChat::new(conversation_id.clone());
+        open.begin_visit(read_marker);
+        self.servers[index].chat.direct.open = Some(open);
         self.dm_picker_open = false;
         self.servers[index].chat.direct.warning = None;
         self.prune_media_state();
@@ -3942,10 +4096,17 @@ impl ShellState {
             .drafts
             .remove(&Self::draft_key(&origin, &channel_id))
             .unwrap_or_default();
-        self.servers[index].chat.conversation = Some(Conversation {
+        let read_marker = self.servers[index]
+            .chat
+            .channel_summaries
+            .get(&channel_id)
+            .and_then(|summary| summary.last_read_message_id);
+        let mut conversation = Conversation {
             channel_id,
             ..Conversation::default()
-        });
+        };
+        conversation.begin_visit(read_marker);
+        self.servers[index].chat.conversation = Some(conversation);
         self.prune_media_state();
         if self.selected == Some(index) && self.servers[index].chat.direct.open.is_none() {
             self.composer.update(cx, |input, cx| {
@@ -4006,10 +4167,17 @@ impl ShellState {
             .channel_name(&channel_id)
             .unwrap_or_default()
             .to_owned();
-        self.servers[index].chat.conversation = Some(Conversation {
+        let read_marker = self.servers[index]
+            .chat
+            .channel_summaries
+            .get(&channel_id)
+            .and_then(|summary| summary.last_read_message_id);
+        let mut conversation = Conversation {
             channel_id: channel_id.clone(),
             ..Conversation::default()
-        });
+        };
+        conversation.begin_visit(read_marker);
+        self.servers[index].chat.conversation = Some(conversation);
         self.prune_media_state();
         self.servers[index].chat.warning = None;
         self.servers[index].chat.notice = None;
@@ -4785,12 +4953,71 @@ impl ShellState {
 
     fn at_bottom(&self, index: usize) -> bool {
         let scroll = &self.servers[index].chat.scroll;
-        scroll.offset().y >= -scroll.max_offset().y - px(2.0)
+        scroll.offset().y <= -scroll.max_offset().y + px(2.0)
+    }
+
+    fn refresh_open_visit_markers(&mut self, index: usize) {
+        let channel_id = self.servers[index]
+            .chat
+            .conversation
+            .as_ref()
+            .filter(|conversation| !conversation.visit_unread_captured)
+            .map(|conversation| conversation.channel_id.clone());
+        if let Some(channel_id) = channel_id {
+            let marker = self.servers[index]
+                .chat
+                .channel_summaries
+                .get(&channel_id)
+                .and_then(|summary| summary.last_read_message_id);
+            if let Some(conversation) = self.servers[index]
+                .chat
+                .conversation
+                .as_mut()
+                .filter(|conversation| conversation.channel_id == channel_id)
+            {
+                conversation.visit_read_marker = marker;
+            }
+        }
+    }
+
+    fn note_scrolled(&mut self, index: usize) {
+        if self.selected != Some(index) {
+            return;
+        }
+        if let Some(open) = self.servers[index].chat.direct.open.as_mut() {
+            let at_bottom = open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
+            if at_bottom {
+                open.unseen_count = 0;
+            }
+            return;
+        }
+        let at_bottom = self.at_bottom(index);
+        if at_bottom && let Some(conversation) = self.servers[index].chat.conversation.as_mut() {
+            conversation.unseen_count = 0;
+        }
+    }
+
+    fn jump_to_present(&mut self, index: usize) {
+        let scroll = if let Some(open) = self.servers[index].chat.direct.open.as_ref() {
+            open.scroll.clone()
+        } else {
+            self.servers[index].chat.scroll.clone()
+        };
+        let max = scroll.max_offset();
+        scroll.set_offset(gpui::point(px(0.0), -max.y));
+        scroll.scroll_to_bottom();
+        if let Some(open) = self.servers[index].chat.direct.open.as_mut() {
+            open.unseen_count = 0;
+        } else if let Some(conversation) = self.servers[index].chat.conversation.as_mut() {
+            conversation.unseen_count = 0;
+        }
     }
 
     fn insert_message(&mut self, index: usize, message: TextMessage) {
         let was_bottom = self.at_bottom(index);
         let own = self.servers[index].self_id == message.author_id;
+        let channel_visible =
+            self.selected == Some(index) && self.servers[index].chat.direct.open.is_none();
         let server = &mut self.servers[index];
         let inserted = server
             .chat
@@ -4799,6 +5026,11 @@ impl ShellState {
             .filter(|c| c.channel_id == message.channel_id && c.loaded)
             .map(|c| {
                 c.messages.insert(message.id, message.into());
+                if own || was_bottom {
+                    c.unseen_count = 0;
+                } else if channel_visible {
+                    c.unseen_count += 1;
+                }
             })
             .is_some();
         if inserted && (own || was_bottom) {
@@ -4816,19 +5048,44 @@ impl ShellState {
                 server.chat.warning = None;
                 server.chat.voice_presence = None;
                 server.chat.online_members = None;
+                let channel_read_marker = server.chat.conversation.as_ref().and_then(|c| {
+                    server
+                        .chat
+                        .channel_summaries
+                        .get(&c.channel_id)
+                        .and_then(|summary| summary.last_read_message_id)
+                });
                 if let Some(conversation) = &mut server.chat.conversation {
                     let channel_id = std::mem::take(&mut conversation.channel_id);
-                    *conversation = Conversation {
+                    let mut next = Conversation {
                         channel_id,
                         ..Conversation::default()
                     };
+                    next.begin_visit(channel_read_marker);
+                    *conversation = next;
                 }
                 server.chat.direct.list_awaiting = false;
                 server.chat.direct.opening = None;
                 server.chat.direct.warning = None;
+                let direct_read_marker = server
+                    .chat
+                    .direct
+                    .open
+                    .as_ref()
+                    .and_then(|open| {
+                        server
+                            .chat
+                            .direct
+                            .conversations
+                            .iter()
+                            .find(|conversation| conversation.id == open.conversation_id)
+                    })
+                    .and_then(|conversation| conversation.last_read_message_id);
                 if let Some(open) = &mut server.chat.direct.open {
                     // A missed delete may be outside the latest page. Don't merge cached history across connections.
-                    *open = DirectChat::new(std::mem::take(&mut open.conversation_id));
+                    let mut next = DirectChat::new(std::mem::take(&mut open.conversation_id));
+                    next.begin_visit(direct_read_marker);
+                    *open = next;
                 }
                 if self.selected == Some(index) {
                     self.pending_reply = None;
@@ -4909,6 +5166,7 @@ impl ShellState {
                 };
                 let reveal_older = before.is_some();
                 let latest_id = messages.iter().map(|message| message.id).max();
+                let self_id = self.servers[index].self_id.clone();
                 let matched = {
                     let server = &mut self.servers[index];
                     if let Some(conversation) = server
@@ -4927,6 +5185,16 @@ impl ShellState {
                         conversation
                             .messages
                             .extend(messages.into_iter().map(|m| (m.id, m.into())));
+                        if !reveal_older && !conversation.visit_unread_captured {
+                            conversation.unread_divider = capture_unread_divider(
+                                conversation.messages.values().map(|visible| {
+                                    (visible.message.id, visible.message.author_id.as_str())
+                                }),
+                                &self_id,
+                                conversation.visit_read_marker,
+                            );
+                            conversation.visit_unread_captured = true;
+                        }
                         true
                     } else {
                         false
@@ -5082,6 +5350,7 @@ impl ShellState {
                     .into_iter()
                     .map(|summary| (summary.channel_id.clone(), summary))
                     .collect();
+                self.refresh_open_visit_markers(index);
                 self.migrate_channel_reads(index);
             }
             TextEvent::ChannelSummaryUpdated { summary } => {
@@ -5099,6 +5368,7 @@ impl ShellState {
                     .chat
                     .channel_summaries
                     .insert(summary.channel_id.clone(), summary);
+                self.refresh_open_visit_markers(index);
             }
             TextEvent::ChannelActivity {
                 channel_id,
@@ -5200,6 +5470,32 @@ impl ShellState {
                         })
                 };
                 self.refresh_direct_last_deadlines(index, Instant::now());
+                self.refresh_open_visit_markers(index);
+                let open_conversation = self.servers[index]
+                    .chat
+                    .direct
+                    .open
+                    .as_ref()
+                    .filter(|open| !open.visit_unread_captured)
+                    .map(|open| open.conversation_id.clone());
+                if let Some(conversation_id) = open_conversation {
+                    let marker = self.servers[index]
+                        .chat
+                        .direct
+                        .conversations
+                        .iter()
+                        .find(|conversation| conversation.id == conversation_id)
+                        .and_then(|conversation| conversation.last_read_message_id);
+                    if let Some(open) = self.servers[index]
+                        .chat
+                        .direct
+                        .open
+                        .as_mut()
+                        .filter(|open| open.conversation_id == conversation_id)
+                    {
+                        open.visit_read_marker = marker;
+                    }
+                }
                 self.prune_message_actions();
                 if self.selected == Some(index)
                     && let Some((conversation_id, message_id)) = read_target
@@ -5259,7 +5555,7 @@ impl ShellState {
                         return;
                     }
                     let was_bottom =
-                        open.scroll.offset().y >= -open.scroll.max_offset().y - px(2.0);
+                        open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
                     let latest = before.is_none();
                     let before_max = open.messages.keys().next_back().copied().unwrap_or(0);
                     let newest = messages.last().map(|message| {
@@ -5308,6 +5604,16 @@ impl ShellState {
                             .insert(message.id, DirectVisible::from(message));
                     }
                     open.awaiting = None;
+                    if latest && !open.visit_unread_captured {
+                        open.unread_divider = capture_unread_divider(
+                            open.messages.values().map(|visible| {
+                                (visible.message.id, visible.message.author_id.as_str())
+                            }),
+                            &self_id,
+                            open.visit_read_marker,
+                        );
+                        open.visit_unread_captured = true;
+                    }
                     if latest {
                         if let Some((id, author_id, _)) = newest {
                             if id > before_max && (author_id == self_id || was_bottom) {
@@ -5370,6 +5676,7 @@ impl ShellState {
                     );
                     self.refresh_direct_last_deadlines(index, Instant::now());
                     let self_id = self.servers[index].self_id.clone();
+                    let visible = self.selected == Some(index);
                     let mut inserted = false;
                     if let Some(open) = self.servers[index]
                         .chat
@@ -5379,12 +5686,15 @@ impl ShellState {
                         .filter(|open| open.conversation_id == conversation_id && open.loaded)
                     {
                         let was_bottom =
-                            open.scroll.offset().y >= -open.scroll.max_offset().y - px(2.0);
+                            open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
                         let own = message.author_id == self_id;
                         open.messages
                             .insert(message.id, DirectVisible::from(message));
                         if own || was_bottom {
                             open.scroll.scroll_to_bottom();
+                            open.unseen_count = 0;
+                        } else if visible {
+                            open.unseen_count += 1;
                         }
                         inserted = true;
                     }
@@ -9714,6 +10024,149 @@ fn attachment_card(
     }
 }
 
+fn day_separator_element(palette: Palette, message_id: i64, label: String) -> gpui::AnyElement {
+    let id = format!("day-separator-{message_id}");
+    let debug_id = id.clone();
+    let aria = format!("Messages from {label}");
+    div()
+        .id(id)
+        .debug_selector(move || debug_id.clone().into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .pt_2()
+        .pb_1()
+        .child(div().flex_1().h(px(1.0)).bg(col(palette.hairline())))
+        .child(
+            div()
+                .id(format!("day-separator-label-{message_id}"))
+                .role(gpui::Role::Label)
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(col(palette.muted()))
+                .aria_label(aria)
+                .child(label),
+        )
+        .child(div().flex_1().h(px(1.0)).bg(col(palette.hairline())))
+        .into_any_element()
+}
+
+fn unread_divider_element(palette: Palette, message_id: i64) -> gpui::AnyElement {
+    let id = format!("unread-divider-{message_id}");
+    let debug_id = id.clone();
+    div()
+        .id(id)
+        .debug_selector(move || debug_id.clone().into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .pt_1()
+        .child(div().flex_1().h(px(1.0)).bg(col(palette.accent)))
+        .child(
+            div()
+                .id("unread-divider-label")
+                .role(gpui::Role::Label)
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(col(palette.accent_text()))
+                .aria_label("New messages")
+                .child("New"),
+        )
+        .child(div().flex_1().h(px(1.0)).bg(col(palette.accent)))
+        .into_any_element()
+}
+
+fn jump_present_label(unseen: usize) -> String {
+    if unseen == 0 {
+        "Jump to present".to_owned()
+    } else {
+        format!("Jump to present · {unseen} new")
+    }
+}
+
+fn conversation_state(
+    palette: Palette,
+    id: &'static str,
+    title: &'static str,
+    detail: &'static str,
+) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .px_2()
+        .py_6()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(col(palette.text))
+                .child(title),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(col(palette.muted()))
+                .child(detail),
+        )
+        .into_any_element()
+}
+
+struct TimestampTooltip {
+    text: String,
+    palette: Palette,
+}
+
+impl Render for TimestampTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(col(self.palette.outline()))
+            .bg(col(self.palette.surface))
+            .text_xs()
+            .text_color(col(self.palette.text))
+            .child(self.text.clone())
+    }
+}
+
+fn timestamp_element(
+    palette: Palette,
+    index: usize,
+    id: i64,
+    short: String,
+    full: Option<String>,
+    meta_color: Rgb,
+) -> gpui::AnyElement {
+    let mut timestamp = div()
+        .id(format!("timestamp-{index}-{id}"))
+        .debug_selector(|| format!("timestamp-{index}-{id}"))
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Label)
+        .text_xs()
+        .text_color(col(meta_color))
+        .child(short);
+    if let Some(full) = full {
+        let tooltip_text = full.clone();
+        timestamp = timestamp.aria_label(full).tooltip(move |_window, cx| {
+            cx.new(|_| TimestampTooltip {
+                text: tooltip_text.clone(),
+                palette,
+            })
+            .into()
+        });
+    }
+    timestamp.into_any_element()
+}
+
 fn message_row(
     state: &ShellState,
     palette: Palette,
@@ -9723,6 +10176,7 @@ fn message_row(
     anchors: &HashMap<i64, ScrollAnchor>,
     can_reply: bool,
     highlighted: bool,
+    group_start: bool,
     cx: &mut Context<ShellState>,
 ) -> gpui::AnyElement {
     let MessageRowSnapshot {
@@ -9731,10 +10185,10 @@ fn message_row(
         author_id,
         author_name,
         body,
-        short_timestamp,
+        sent_at_unix_ms,
         edited,
         is_you,
-        avatar,
+        avatar: avatar_image,
         reply_to,
         attachments,
         preview,
@@ -9745,56 +10199,68 @@ fn message_row(
     } else {
         palette.muted()
     };
+    let time_offset = sent_at_unix_ms
+        .map(local_offset_at)
+        .unwrap_or(UtcOffset::UTC);
+    let short_timestamp = sent_at_unix_ms.and_then(|ms| short_local_timestamp(ms, time_offset));
+    let full_timestamp = sent_at_unix_ms.and_then(|ms| full_local_timestamp(ms, time_offset));
     let header_origin = origin.clone();
     let header_member = author_id.clone();
-    let mut header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap_2()
-        .child(
-            div()
-                .id(format!("message-author-{index}-{id}"))
-                .debug_selector(move || format!("message-author-{index}-{id}"))
-                .min_w_0()
-                .truncate()
-                .cursor_pointer()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(col(palette.text))
-                .hover(|style| style.text_color(col(palette.accent_text())))
-                .on_click(
-                    cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
-                        this.open_profile_popup(
-                            header_origin.clone(),
-                            header_member.clone(),
-                            event.position(),
-                            cx,
-                        );
-                    }),
+    let mut header = if group_start {
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                div()
+                    .id(format!("message-author-{index}-{id}"))
+                    .debug_selector(move || format!("message-author-{index}-{id}"))
+                    .min_w_0()
+                    .truncate()
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(col(palette.text))
+                    .hover(|style| style.text_color(col(palette.accent_text())))
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
+                            this.open_profile_popup(
+                                header_origin.clone(),
+                                header_member.clone(),
+                                event.position(),
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(author_name.clone()),
+            )
+            .when(is_you, |this| {
+                this.child(
+                    div()
+                        .rounded(px(4.0))
+                        .bg(col(palette.surface))
+                        .px_1()
+                        .text_xs()
+                        .text_color(col(palette.muted()))
+                        .child("(You)"),
                 )
-                .child(author_name.clone()),
-        )
-        .when(is_you, |this| {
-            this.child(
-                div()
-                    .rounded(px(4.0))
-                    .bg(col(palette.surface))
-                    .px_1()
-                    .text_xs()
-                    .text_color(col(palette.muted()))
-                    .child("(You)"),
-            )
-        })
-        .when(short_timestamp.is_some(), |this| {
-            this.child(
-                div()
-                    .text_xs()
-                    .text_color(col(meta_color))
-                    .child(short_timestamp.unwrap_or_default()),
-            )
-        });
+            });
+        if let Some(short) = short_timestamp {
+            header = header.child(timestamp_element(
+                palette,
+                index,
+                id,
+                short,
+                full_timestamp,
+                meta_color,
+            ));
+        }
+        header
+    } else {
+        div().flex().flex_row().items_center().gap_2()
+    };
     if edited {
         header = header.child(
             div()
@@ -9813,6 +10279,7 @@ fn message_row(
         header = header.child(
             div()
                 .id(format!("reply-{index}-{id}"))
+                .debug_selector(|| format!("reply-{index}-{id}"))
                 .cursor_pointer()
                 .rounded(px(6.0))
                 .px_2()
@@ -9905,6 +10372,37 @@ fn message_row(
     }
     let avatar_origin = origin.clone();
     let avatar_member = author_id.clone();
+    let avatar = if group_start {
+        div()
+            .id(format!("message-avatar-{index}-{id}"))
+            .debug_selector(move || format!("message-avatar-{index}-{id}"))
+            .w(px(28.0))
+            .flex_none()
+            .cursor_pointer()
+            .rounded_full()
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
+                    this.open_profile_popup(
+                        avatar_origin.clone(),
+                        avatar_member.clone(),
+                        event.position(),
+                        cx,
+                    );
+                }),
+            )
+            .child(avatar_element(
+                avatar_image.as_ref(),
+                &author_id,
+                &author_name,
+                28.0,
+                false,
+            ))
+    } else {
+        div()
+            .id(format!("message-avatar-spacer-{index}-{id}"))
+            .w(px(28.0))
+            .flex_none()
+    };
     div()
         .id(format!("message-{index}-{id}"))
         .debug_selector(|| format!("message-{index}-{id}"))
@@ -9913,6 +10411,7 @@ fn message_row(
         .gap_3()
         .px_2()
         .py_2()
+        .when(!group_start, |this| this.py_1())
         .rounded(px(10.0))
         .border_b_1()
         .border_color(col(palette.hairline()))
@@ -9930,30 +10429,7 @@ fn message_row(
                 this.open_message_menu(index, id, event.position, cx);
             }),
         )
-        .child(
-            div()
-                .id(format!("message-avatar-{index}-{id}"))
-                .debug_selector(move || format!("message-avatar-{index}-{id}"))
-                .cursor_pointer()
-                .rounded_full()
-                .on_click(
-                    cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
-                        this.open_profile_popup(
-                            avatar_origin.clone(),
-                            avatar_member.clone(),
-                            event.position(),
-                            cx,
-                        );
-                    }),
-                )
-                .child(avatar_element(
-                    avatar.as_ref(),
-                    &author_id,
-                    &author_name,
-                    28.0,
-                    false,
-                )),
-        )
+        .child(avatar)
         .child(inner)
         .into_any_element()
 }
@@ -10771,7 +11247,7 @@ impl Render for ShellState {
                                 author_id,
                                 author_name: visible.message.author_name.clone(),
                                 body: visible.message.body.clone(),
-                                short_timestamp: visible.short_timestamp.clone(),
+                                sent_at_unix_ms: visible.message.sent_at_unix_ms,
                                 edited: visible.message.edited_at_unix_ms.is_some(),
                                 is_you: visible.message.author_id == server.self_id,
                                 avatar,
@@ -10782,6 +11258,9 @@ impl Render for ShellState {
                             }
                         })
                         .collect();
+                    let today = local_today();
+                    let presentations = row_presentations(&visible, open.unread_divider, today);
+                    let at_bottom = open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
                     let anchors: HashMap<i64, ScrollAnchor> = open
                         .messages
                         .keys()
@@ -10830,15 +11309,13 @@ impl Render for ShellState {
                         pending_rows.len(),
                     );
                     let mut messages_column = div().flex().flex_col().gap_2().px_2().py_3();
-                    if open.awaiting.is_some() && !open.loaded {
-                        messages_column = messages_column.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .text_color(col(palette.muted()))
-                                .child("Loading history…"),
-                        );
+                    if open.awaiting.is_some() {
+                        messages_column = messages_column.child(conversation_state(
+                            palette,
+                            "dm-loading-history",
+                            "Loading history…",
+                            "Fetching messages from the server.",
+                        ));
                     } else if open.has_more {
                         if let Some(oldest) = open.oldest {
                             let load_id = conversation_id.clone();
@@ -10881,31 +11358,36 @@ impl Render for ShellState {
                         );
                     }
                     if open.loaded && open.messages.is_empty() {
-                        messages_column = messages_column.child(
-                            div()
-                                .px_2()
-                                .py_6()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child("No messages yet."),
-                        );
-                    }
-                    for row in visible {
-                        let id = row.id;
-                        messages_column = messages_column.child(timeline.row(
-                            id,
-                            message_row(
-                                self,
-                                palette,
-                                index,
-                                row,
-                                anchors.get(&id).cloned(),
-                                &anchors,
-                                available,
-                                self.highlight_message == Some(id),
-                                cx,
-                            ),
+                        messages_column = messages_column.child(conversation_state(
+                            palette,
+                            "dm-empty-history",
+                            "No messages yet.",
+                            "Send a direct message below to start the conversation.",
                         ));
+                    }
+                    for (row, presentation) in visible.into_iter().zip(presentations) {
+                        let id = row.id;
+                        let mut wrapped = div().flex().flex_col();
+                        if let Some(label) = presentation.day_label {
+                            wrapped = wrapped.child(day_separator_element(palette, id, label));
+                        }
+                        if presentation.show_unread {
+                            wrapped = wrapped.child(unread_divider_element(palette, id));
+                        }
+                        wrapped = wrapped.child(message_row(
+                            self,
+                            palette,
+                            index,
+                            row,
+                            anchors.get(&id).cloned(),
+                            &anchors,
+                            available,
+                            self.highlight_message == Some(id),
+                            presentation.group_start,
+                            cx,
+                        ));
+                        messages_column =
+                            messages_column.child(timeline.row(id, wrapped.into_any_element()));
                     }
                     for (send_id, body, files, status_text, retryable) in pending_rows {
                         let author_name = server
@@ -10991,10 +11473,36 @@ impl Render for ShellState {
                                 ))
                                 .track_scroll(&open.scroll)
                                 .overflow_y_scroll()
-                                .flex_1(),
+                                .flex_1()
+                                .on_scroll(cx.listener(
+                                    move |this, _ev: &ScrollEvent, _window, cx| {
+                                        this.note_scrolled(index);
+                                        cx.notify();
+                                    },
+                                )),
                             messages_column,
                         ),
                     );
+                    if !at_bottom {
+                        column = column.child(
+                            div().flex().justify_end().px_4().pb_2().child(
+                                ui::button(
+                                    palette,
+                                    "jump-present-btn",
+                                    jump_present_label(open.unseen_count),
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
+                                        if let Some(index) = this.selected {
+                                            this.jump_to_present(index);
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                        );
+                    }
                     if available && let Some(editor) = self.edit_composer(index, palette, cx) {
                         column = column.child(editor);
                     } else if available {
@@ -11093,13 +11601,20 @@ impl Render for ShellState {
                                     ui::button(
                                         palette,
                                         "dm-send-btn",
-                                        "Send",
+                                        if online { "Send" } else { "Send (offline)" },
                                         if sendable {
                                             ui::ButtonKind::Primary
                                         } else {
                                             ui::ButtonKind::Secondary
                                         },
                                     )
+                                    .aria_label(if sendable {
+                                        "Send"
+                                    } else if !online {
+                                        "Send unavailable while offline"
+                                    } else {
+                                        "Send unavailable until you enter a message or attach files"
+                                    })
                                     .when(!sendable, |this| ui::disabled(this, palette))
                                     .on_click(cx.listener(
                                         |this, _ev, _w, cx| {
@@ -11280,7 +11795,7 @@ impl Render for ShellState {
                                 author_id,
                                 author_name: visible.message.author_name.clone(),
                                 body: visible.message.body.clone(),
-                                short_timestamp: visible.short_timestamp.clone(),
+                                sent_at_unix_ms: visible.message.sent_at_unix_ms,
                                 edited: visible.message.edited_at_unix_ms.is_some(),
                                 is_you: visible.message.author_id == server.self_id,
                                 avatar,
@@ -11291,6 +11806,11 @@ impl Render for ShellState {
                             }
                         })
                         .collect();
+                    let today = local_today();
+                    let presentations =
+                        row_presentations(&visible, conversation.unread_divider, today);
+                    let at_bottom = server.chat.scroll.offset().y
+                        <= -server.chat.scroll.max_offset().y + px(2.0);
                     let anchors: HashMap<i64, ScrollAnchor> = conversation
                         .messages
                         .keys()
@@ -11339,14 +11859,12 @@ impl Render for ShellState {
                     );
                     let mut messages_column = div().flex().flex_col().gap_2().px_2().py_3();
                     if conversation.awaiting.is_some() {
-                        messages_column = messages_column.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .text_color(col(palette.muted()))
-                                .child("Loading history…"),
-                        );
+                        messages_column = messages_column.child(conversation_state(
+                            palette,
+                            "loading-history",
+                            "Loading history…",
+                            "Fetching messages from the server.",
+                        ));
                     } else if conversation.has_more {
                         if let Some(oldest) = conversation.oldest {
                             let load_id = channel_id.clone();
@@ -11391,31 +11909,36 @@ impl Render for ShellState {
                         );
                     }
                     if conversation.loaded && conversation.messages.is_empty() {
-                        messages_column = messages_column.child(
-                            div()
-                                .px_2()
-                                .py_6()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child("No messages yet."),
-                        );
-                    }
-                    for row in visible {
-                        let id = row.id;
-                        messages_column = messages_column.child(timeline.row(
-                            id,
-                            message_row(
-                                self,
-                                palette,
-                                index,
-                                row,
-                                anchors.get(&id).cloned(),
-                                &anchors,
-                                !archived,
-                                self.highlight_message == Some(id),
-                                cx,
-                            ),
+                        messages_column = messages_column.child(conversation_state(
+                            palette,
+                            "empty-history",
+                            "No messages yet.",
+                            "Send the first message below to start the conversation.",
                         ));
+                    }
+                    for (row, presentation) in visible.into_iter().zip(presentations) {
+                        let id = row.id;
+                        let mut wrapped = div().flex().flex_col();
+                        if let Some(label) = presentation.day_label {
+                            wrapped = wrapped.child(day_separator_element(palette, id, label));
+                        }
+                        if presentation.show_unread {
+                            wrapped = wrapped.child(unread_divider_element(palette, id));
+                        }
+                        wrapped = wrapped.child(message_row(
+                            self,
+                            palette,
+                            index,
+                            row,
+                            anchors.get(&id).cloned(),
+                            &anchors,
+                            !archived,
+                            self.highlight_message == Some(id),
+                            presentation.group_start,
+                            cx,
+                        ));
+                        messages_column =
+                            messages_column.child(timeline.row(id, wrapped.into_any_element()));
                     }
                     for (send_id, body, files, status_text, retryable) in pending_rows {
                         let author_name = server
@@ -11503,10 +12026,36 @@ impl Render for ShellState {
                                 ))
                                 .track_scroll(&server.chat.scroll)
                                 .overflow_y_scroll()
-                                .flex_1(),
+                                .flex_1()
+                                .on_scroll(cx.listener(
+                                    move |this, _ev: &ScrollEvent, _window, cx| {
+                                        this.note_scrolled(index);
+                                        cx.notify();
+                                    },
+                                )),
                             messages_column,
                         ),
                     );
+                    if !at_bottom {
+                        column = column.child(
+                            div().flex().justify_end().px_4().pb_2().child(
+                                ui::button(
+                                    palette,
+                                    "jump-present-btn",
+                                    jump_present_label(conversation.unseen_count),
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
+                                        if let Some(index) = this.selected {
+                                            this.jump_to_present(index);
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                        );
+                    }
 
                     if !archived && let Some(editor) = self.edit_composer(index, palette, cx) {
                         column = column.child(editor);
@@ -11628,13 +12177,20 @@ impl Render for ShellState {
                                     ui::button(
                                         palette,
                                         "send-btn",
-                                        "Send",
+                                        if online { "Send" } else { "Send (offline)" },
                                         if sendable {
                                             ui::ButtonKind::Primary
                                         } else {
                                             ui::ButtonKind::Secondary
                                         },
                                     )
+                                    .aria_label(if sendable {
+                                        "Send"
+                                    } else if !online {
+                                        "Send unavailable while offline"
+                                    } else {
+                                        "Send unavailable until you enter a message or attach files"
+                                    })
                                     .when(!sendable, |this| ui::disabled(this, palette))
                                     .on_click(cx.listener(
                                         |this, _ev, _w, cx| {
@@ -15389,6 +15945,7 @@ mod dm_tests {
             awaiting: None,
             loaded: true,
             timeline: 1,
+            ..Conversation::default()
         });
         let mut direct_chat = DirectChat::new("c-bob".into());
         direct_chat.messages.insert(
@@ -15658,6 +16215,7 @@ mod dm_tests {
                 awaiting: None,
                 loaded: true,
                 timeline: 1,
+                ..Conversation::default()
             });
             let mut other = server(&Options {
                 origin: Origin::parse("https://other.example").unwrap(),
@@ -15686,6 +16244,7 @@ mod dm_tests {
                 awaiting: None,
                 loaded: true,
                 timeline: 1,
+                ..Conversation::default()
             });
             state.servers.push(other);
             state.selected = Some(0);
