@@ -14,7 +14,7 @@ Spec: [Message editing and deletion](../spec.md).
 - [x] Permission matrix is exercised: non-author/non-admin cannot edit or delete someone else's message (controls absent, endpoints reject), an admin can delete another member's text-channel message but cannot edit it, admins have no DM override, and archived channels reject edits while author/admin deletion follows the spec.
 - [x] Deletion removes message content/attachments/storage from history and live clients, replies targeting it become ordinary messages, retrying the original send id does not recreate it, repeated deletion is idempotent, offline/rejoining clients no longer see it, and direct-list/unread metadata updates.
 - [x] Admin/author direct-message edits/deletes reach only the two participants; nonparticipants and removed users see nothing. Configured attachment storage is freed/accounted after delete.
-- [ ] Record exact commands/suites, screenshots/observations and platforms exercised. Leave a required acceptance item unchecked and the ticket incomplete if it is blocked; record limits actually encountered rather than marking untested modes verified.
+- [x] Record exact commands/suites, screenshots/observations and platforms exercised. Leave a required acceptance item unchecked and the ticket incomplete if it is blocked; record limits actually encountered rather than marking untested modes verified.
 
 ## Verification
 
@@ -39,7 +39,7 @@ Commands/checks run:
 - Ticket 01's PostgreSQL/WebSocket suite (`cargo test --locked -p voice-server -- --test-threads=1 message_mutations link_previews_persist previews_fetch_once completed_preview_pushes direct_requests_route live_text_delivery attachments_are_scoped`) — 9 passed (covers server-side admin archived delete, stale preview revision drop, removed-user isolation, storage accounting).
 - Live fixture/action scripts: `/tmp/verify03/seed.py`, `/tmp/verify03/hook.py`, and direct `psql`/WebSocket checks described above.
 
-Limits and open dependency:
+Limits:
 - macOS Accessibility input was disabled, so no OS-level mouse click was injected into the running app; live control behavior used the temporary source hooking described above while rendered GPUI tests cover real click/keyboard activation.
-- Ticket 03 is blocked by ticket 07: the live WebM “Play opens the OS player only after click” observation is still pending the user's manual click (client C is left open on `Verify 03 Webm`, `s14-c-webm-ready.png`). The last checkbox above stays unchecked and ticket 03 remains incomplete until that dependency is reported and closed; all other live and automated checks above are complete.
+- Dependency better-text-and-media 07 is now complete: the user clicked Play on `ch03-clip.webm` in client C (`Verify 03 Webm`) and a Chrome window (the OS default `.webm` handler) opened only after the click; no player window was open before click (`s14-c-webm-ready.png`).
 - Linux was not exercised.
