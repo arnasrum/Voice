@@ -1,0 +1,790 @@
+use super::*;
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) enum MessageThread {
+    Channel(String),
+    Direct(String),
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct MessageTarget {
+    pub(super) origin: Origin,
+    pub(super) thread: MessageThread,
+    pub(super) id: i64,
+}
+
+pub(super) struct MessageEdit {
+    target: MessageTarget,
+    input: Entity<TextInput>,
+    pub(super) mentions: Vec<MentionChip>,
+    attachments: Vec<(String, u64)>,
+    request: Option<MutationRequest>,
+    error: Option<String>,
+}
+
+pub(super) struct MessageDelete {
+    target: MessageTarget,
+    request: Option<MutationRequest>,
+    error: Option<String>,
+}
+
+struct MutationRequest {
+    id: String,
+    deadline: Instant,
+}
+
+struct ActionMessage<'a> {
+    body: &'a str,
+    mentions: &'a [String],
+    attachments: &'a [Attachment],
+    reply: Option<&'a ReplyPreview>,
+    can_edit: bool,
+    can_delete: bool,
+}
+
+impl ShellState {
+    fn thread_at(&self, index: usize) -> Option<(&str, bool)> {
+        if self.selected != Some(index) {
+            return None;
+        }
+        let server = self.servers.get(index)?;
+        if server.signed_out || server.removed.is_some() || server.membership.is_none() {
+            return None;
+        }
+        if let Some(open) = &server.chat.direct.open {
+            Some((&open.conversation_id, true))
+        } else if !self.dm_view {
+            Some((&server.chat.conversation.as_ref()?.channel_id, false))
+        } else {
+            None
+        }
+    }
+
+    fn action_message(&self, index: usize, id: i64) -> Option<ActionMessage<'_>> {
+        let (thread_id, direct) = self.thread_at(index)?;
+        let server = &self.servers[index];
+        let now = Instant::now();
+        if direct {
+            let open = server.chat.direct.open.as_ref()?;
+            let visible = open.messages.get(&id)?;
+            if visible.expires_at.is_some_and(|deadline| deadline <= now) {
+                return None;
+            }
+            let message = &visible.message;
+            let allowed = self.direct_available(index) && message.author_id == server.self_id;
+            Some(ActionMessage {
+                body: &message.body,
+                mentions: &[],
+                attachments: &message.attachments,
+                reply: message.reply_to.as_ref(),
+                can_edit: allowed,
+                can_delete: allowed,
+            })
+        } else {
+            let channel = server
+                .channels
+                .iter()
+                .find(|channel| channel.id == thread_id && channel.kind == ChannelKind::Text)?;
+            let visible = server.chat.conversation.as_ref()?.messages.get(&id)?;
+            if visible.expires_at.is_some_and(|deadline| deadline <= now) {
+                return None;
+            }
+            let message = &visible.message;
+            let author = message.author_id == server.self_id;
+            Some(ActionMessage {
+                body: &message.body,
+                mentions: &message.mentions,
+                attachments: &message.attachments,
+                reply: message.reply_to.as_ref(),
+                can_edit: author && !channel.archived,
+                can_delete: author
+                    || server
+                        .membership
+                        .as_ref()
+                        .is_some_and(|member| member.is_admin),
+            })
+        }
+    }
+
+    pub(super) fn current_message_target(&self, index: usize, id: i64) -> Option<MessageTarget> {
+        let (thread, direct) = self.thread_at(index)?;
+        Some(MessageTarget {
+            origin: self.servers[index].origin.clone(),
+            thread: if direct {
+                MessageThread::Direct(thread.to_owned())
+            } else {
+                MessageThread::Channel(thread.to_owned())
+            },
+            id,
+        })
+    }
+
+    fn target_index(&self, target: &MessageTarget) -> Option<usize> {
+        let index = self.selected?;
+        let (id, direct) = self.thread_at(index)?;
+        (self.servers[index].origin == target.origin
+            && match &target.thread {
+                MessageThread::Channel(channel) => !direct && channel == id,
+                MessageThread::Direct(conversation) => direct && conversation == id,
+            })
+        .then_some(index)
+    }
+
+    pub(super) fn composer_input(&self) -> &Entity<TextInput> {
+        self.editing
+            .as_ref()
+            .map_or(&self.composer, |edit| &edit.input)
+    }
+
+    pub(super) fn active_mentions(&self) -> &[MentionChip] {
+        self.editing
+            .as_ref()
+            .map_or(&self.pending_mentions, |edit| &edit.mentions)
+    }
+
+    pub(super) fn edit_in_flight(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|edit| edit.request.is_some())
+    }
+
+    pub(super) fn start_message_edit(&mut self, target: MessageTarget, cx: &mut Context<Self>) {
+        if self.editing.is_some() || self.attachment_picking {
+            return;
+        }
+        let Some(index) = self.target_index(&target) else {
+            return;
+        };
+        let Some(message) = self
+            .action_message(index, target.id)
+            .filter(|message| message.can_edit)
+        else {
+            return;
+        };
+        if !matches!(self.servers[index].chat.connection, Conn::Online(_)) {
+            return;
+        }
+        let body = message.body.to_owned();
+        let attachments = message
+            .attachments
+            .iter()
+            .map(|file| (file.name.clone(), file.size_bytes))
+            .collect();
+        let palette = self.palette();
+        let mentions = message
+            .mentions
+            .iter()
+            .map(|id| MentionChip {
+                id: id.clone(),
+                display_name: self.servers[index]
+                    .members
+                    .iter()
+                    .find(|member| member.id == *id)
+                    .map_or_else(
+                        || "Former member".to_owned(),
+                        |member| member.display_name.clone(),
+                    ),
+            })
+            .collect();
+        let input = cx.new(|cx| {
+            let mut input = TextInput::new(cx);
+            input.apply_palette(palette);
+            input.set_content(body, "Edit message".into(), cx);
+            input
+        });
+        cx.subscribe(&input, |this, input, _: &Submit, cx| {
+            if this.composer_input() == &input {
+                this.submit_message_edit(cx);
+            }
+        })
+        .detach();
+        cx.observe(&input, |_this, _input, cx| cx.notify()).detach();
+        self.editing = Some(MessageEdit {
+            target,
+            input,
+            mentions,
+            attachments,
+            request: None,
+            error: None,
+        });
+        self.mention_picker_open = false;
+        self.focus_composer = true;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_message_edit(&mut self) {
+        if self.editing.take().is_some() {
+            self.mention_picker_open = false;
+            self.focus_composer = true;
+        }
+    }
+
+    fn send_message_mutation(
+        &self,
+        index: usize,
+        request: TextRequest,
+    ) -> Result<(), &'static str> {
+        let server = &self.servers[index];
+        let Conn::Online(epoch) = server.chat.connection else {
+            return Err("Text is offline. Try again once connected.");
+        };
+        self.commands
+            .send(Command::Text(
+                server.origin.clone(),
+                server.generation,
+                text::Command::Request { epoch, request },
+            ))
+            .map_err(|_| "The background worker stopped.")
+    }
+
+    pub(super) fn submit_message_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.editing.as_ref().filter(|edit| edit.request.is_none()) else {
+            return;
+        };
+        let Some(index) = self.target_index(&edit.target) else {
+            return;
+        };
+        let Some(message) = self
+            .action_message(index, edit.target.id)
+            .filter(|message| message.can_edit)
+        else {
+            return;
+        };
+        let body = edit.input.read(cx).value();
+        let validation = if body.len() > 4096 {
+            Some("Messages must be at most 4096 UTF-8 bytes.")
+        } else if body
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            Some("Messages cannot contain control characters other than line breaks and tabs.")
+        } else if body.trim().is_empty() && message.attachments.is_empty() {
+            Some("Enter a message.")
+        } else {
+            None
+        };
+        if let Some(error) = validation {
+            self.editing.as_mut().unwrap().error = Some(error.into());
+            cx.notify();
+            return;
+        }
+        let id = Uuid::new_v4().to_string();
+        let message_id = edit.target.id;
+        let request = match &edit.target.thread {
+            MessageThread::Channel(channel_id) => TextRequest::Edit {
+                channel_id: channel_id.clone(),
+                message_id,
+                request_id: id.clone(),
+                body: body.to_owned(),
+                mentions: edit.mentions.iter().map(|chip| chip.id.clone()).collect(),
+            },
+            MessageThread::Direct(conversation_id) => TextRequest::DirectEdit {
+                conversation_id: conversation_id.clone(),
+                message_id,
+                request_id: id.clone(),
+                body: body.to_owned(),
+            },
+        };
+        let result = self.send_message_mutation(index, request);
+        let edit = self.editing.as_mut().unwrap();
+        edit.error = result.err().map(str::to_owned);
+        edit.request = result.ok().map(|()| MutationRequest {
+            id,
+            deadline: Instant::now() + CONFIRM_TIMEOUT,
+        });
+        self.mention_picker_open = false;
+        cx.notify();
+    }
+
+    pub(super) fn start_message_delete(&mut self, target: MessageTarget) {
+        if self
+            .deleting
+            .as_ref()
+            .is_some_and(|delete| delete.target == target || delete.request.is_some())
+        {
+            return;
+        }
+        let Some(index) = self.target_index(&target) else {
+            return;
+        };
+        if !matches!(self.servers[index].chat.connection, Conn::Online(_))
+            || !self
+                .action_message(index, target.id)
+                .is_some_and(|message| message.can_delete)
+        {
+            return;
+        }
+        self.deleting = Some(MessageDelete {
+            target,
+            request: None,
+            error: None,
+        });
+    }
+
+    pub(super) fn confirm_message_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(delete) = self
+            .deleting
+            .as_ref()
+            .filter(|delete| delete.request.is_none())
+        else {
+            return;
+        };
+        let Some(index) = self.target_index(&delete.target) else {
+            return;
+        };
+        if !self
+            .action_message(index, delete.target.id)
+            .is_some_and(|message| message.can_delete)
+        {
+            return;
+        }
+        let message_id = delete.target.id;
+        let id = Uuid::new_v4().to_string();
+        let request = match &delete.target.thread {
+            MessageThread::Channel(channel_id) => TextRequest::Delete {
+                channel_id: channel_id.clone(),
+                message_id,
+                request_id: id.clone(),
+            },
+            MessageThread::Direct(conversation_id) => TextRequest::DirectDelete {
+                conversation_id: conversation_id.clone(),
+                message_id,
+                request_id: id.clone(),
+            },
+        };
+        let result = self.send_message_mutation(index, request);
+        let delete = self.deleting.as_mut().unwrap();
+        delete.error = result.err().map(str::to_owned);
+        delete.request = result.ok().map(|()| MutationRequest {
+            id,
+            deadline: Instant::now() + CONFIRM_TIMEOUT,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn finish_edit(&mut self, index: usize, request_id: &str, _cx: &mut Context<Self>) {
+        if self.editing.as_ref().is_some_and(|edit| {
+            edit.target.origin == self.servers[index].origin
+                && edit
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.id == request_id)
+        }) {
+            self.cancel_message_edit();
+        }
+    }
+
+    pub(super) fn finish_delete(&mut self, index: usize, request_id: &str) {
+        if self.deleting.as_ref().is_some_and(|delete| {
+            delete.target.origin == self.servers[index].origin
+                && delete
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.id == request_id)
+        }) {
+            self.deleting = None;
+        }
+    }
+
+    pub(super) fn reject_mutation(&mut self, index: usize, request_id: &str, message: String) {
+        let origin = &self.servers[index].origin;
+        if let Some(edit) = self.editing.as_mut().filter(|edit| {
+            &edit.target.origin == origin
+                && edit
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.id == request_id)
+        }) {
+            edit.request = None;
+            edit.error = Some(message);
+        } else if let Some(delete) = self.deleting.as_mut().filter(|delete| {
+            &delete.target.origin == origin
+                && delete
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.id == request_id)
+        }) {
+            delete.request = None;
+            delete.error = Some(message);
+        }
+    }
+
+    fn valid_action_target(&self, target: &MessageTarget, edit: bool) -> bool {
+        let Some(index) = self.target_index(target) else {
+            return false;
+        };
+        if let Some(message) = self.action_message(index, target.id) {
+            return if edit {
+                message.can_edit
+            } else {
+                message.can_delete
+            };
+        }
+        // On reconnect, wait for history before deciding whether the target disappeared.
+        let server = &self.servers[index];
+        match &target.thread {
+            MessageThread::Channel(id) => {
+                server
+                    .chat
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|channel| !channel.loaded)
+                    && server.channels.iter().any(|channel| {
+                        &channel.id == id
+                            && channel.kind == ChannelKind::Text
+                            && (!edit || !channel.archived)
+                    })
+            }
+            MessageThread::Direct(_) => {
+                server
+                    .chat
+                    .direct
+                    .open
+                    .as_ref()
+                    .is_some_and(|open| !open.loaded)
+                    && self.direct_available(index)
+            }
+        }
+    }
+
+    pub(super) fn prune_message_actions(&mut self) {
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|edit| !self.valid_action_target(&edit.target, true))
+        {
+            self.cancel_message_edit();
+        }
+        if self
+            .deleting
+            .as_ref()
+            .is_some_and(|delete| !self.valid_action_target(&delete.target, false))
+        {
+            self.deleting = None;
+        }
+    }
+
+    pub(super) fn fail_unconfirmed_mutations(
+        &mut self,
+        disconnected: Option<usize>,
+        now: Instant,
+    ) -> bool {
+        let origin = disconnected.map(|index| &self.servers[index].origin);
+        let failed = |target: &MessageTarget, request: Option<&MutationRequest>| {
+            request.is_some_and(|request| {
+                origin.map_or(now >= request.deadline, |origin| origin == &target.origin)
+            })
+        };
+        let error = "No confirmation received. Check the message before retrying.";
+        let mut changed = false;
+        if let Some(edit) = self
+            .editing
+            .as_mut()
+            .filter(|edit| failed(&edit.target, edit.request.as_ref()))
+        {
+            edit.request = None;
+            edit.error = Some(error.into());
+            changed = true;
+        }
+        if let Some(delete) = self
+            .deleting
+            .as_mut()
+            .filter(|delete| failed(&delete.target, delete.request.as_ref()))
+        {
+            delete.request = None;
+            delete.error = Some(error.into());
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn action_button(
+    palette: Palette,
+    id: impl Into<gpui::SharedString>,
+    label: &'static str,
+    activate: impl Fn(&mut ShellState, &mut Context<ShellState>) + 'static,
+    cx: &mut Context<ShellState>,
+) -> gpui::Stateful<Div> {
+    let id = id.into();
+    div()
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
+        .focusable()
+        .tab_stop(true)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .rounded_md()
+        .border_1()
+        .border_color(col(palette.outline()))
+        .px_2()
+        .py_1()
+        .text_xs()
+        .text_color(col(palette.text))
+        .hover(|this| this.bg(col(palette.selection_fill())))
+        .focus(|this| {
+            this.border_color(col(palette.accent))
+                .bg(col(palette.selection_fill()))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| activate(this, cx)))
+        .child(label)
+}
+
+impl ShellState {
+    pub(super) fn message_buttons(
+        &self,
+        index: usize,
+        id: i64,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let mut buttons = Vec::new();
+        if !matches!(self.servers[index].chat.connection, Conn::Online(_)) {
+            return buttons;
+        }
+        let Some(message) = self.action_message(index, id) else {
+            return buttons;
+        };
+        if message.can_edit
+            && self.editing.is_none()
+            && !self.attachment_picking
+            && let Some(target) = self.current_message_target(index, id)
+        {
+            buttons.push(
+                action_button(
+                    palette,
+                    format!("edit-{index}-{id}"),
+                    "Edit",
+                    move |this, cx| {
+                        this.start_message_edit(target.clone(), cx);
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        if message.can_delete
+            && self
+                .deleting
+                .as_ref()
+                .is_none_or(|delete| delete.request.is_none())
+            && let Some(target) = self.current_message_target(index, id)
+        {
+            buttons.push(
+                action_button(
+                    palette,
+                    format!("delete-{index}-{id}"),
+                    "Delete",
+                    move |this, cx| {
+                        this.start_message_delete(target.clone());
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        buttons
+    }
+
+    pub(super) fn delete_prompt(
+        &self,
+        index: usize,
+        id: i64,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let delete = self.deleting.as_ref().filter(|delete| {
+            delete.target.id == id && self.target_index(&delete.target) == Some(index)
+        })?;
+        let mut prompt = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_l_2()
+            .border_color(col(palette.outline()))
+            .pl_2()
+            .text_sm();
+        if delete.request.is_some() {
+            return Some(
+                prompt.child(
+                    div()
+                        .id(format!("delete-pending-{index}-{id}"))
+                        .debug_selector(|| format!("delete-pending-{index}-{id}"))
+                        .child("Deleting message…"),
+                ),
+            );
+        }
+        if let Some(error) = &delete.error {
+            prompt = prompt.child(
+                div()
+                    .id(format!("delete-error-{index}-{id}"))
+                    .debug_selector(|| format!("delete-error-{index}-{id}"))
+                    .text_color(col((219, 105, 105)))
+                    .child(error.clone()),
+            );
+        }
+        Some(
+            prompt.child("Permanently delete this message?").child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(action_button(
+                        palette,
+                        format!("delete-cancel-{index}-{id}"),
+                        "Cancel",
+                        |this, cx| {
+                            this.deleting = None;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(action_button(
+                        palette,
+                        format!("delete-confirm-{index}-{id}"),
+                        "Delete message",
+                        |this, cx| {
+                            this.confirm_message_delete(cx);
+                        },
+                        cx,
+                    )),
+            ),
+        )
+    }
+
+    pub(super) fn edit_composer(
+        &self,
+        index: usize,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        let edit = self.editing.as_ref()?;
+        let channel = matches!(edit.target.thread, MessageThread::Channel(_));
+        let pending = edit.request.is_some();
+        let mut block = div()
+            .id("edit-composer")
+            .debug_selector(|| "edit-composer".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(col(palette.outline()))
+            .child("Editing message");
+        if let Some(reply) = self
+            .action_message(index, edit.target.id)
+            .and_then(|message| message.reply)
+        {
+            block = block.child(
+                div()
+                    .text_xs()
+                    .text_color(col(palette.muted()))
+                    .child(reply_quote_text(reply)),
+            );
+        }
+        if !edit.attachments.is_empty() {
+            block = block.child(
+                div()
+                    .id("edit-original-attachments")
+                    .debug_selector(|| "edit-original-attachments".into())
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(col(palette.muted()))
+                    .child("Attachments (read-only):")
+                    .children(edit.attachments.iter().map(|(name, size)| {
+                        div().child(format!("{name} · {}", media::format_size(*size)))
+                    })),
+            );
+        }
+        if let Some(error) = &edit.error {
+            block = block.child(
+                div()
+                    .id("edit-error")
+                    .debug_selector(|| "edit-error".into())
+                    .text_sm()
+                    .text_color(col((219, 105, 105)))
+                    .child(error.clone()),
+            );
+        }
+        let members: Vec<_> = if channel && self.mention_picker_open {
+            let server = &self.servers[index];
+            server
+                .members
+                .iter()
+                .filter(|member| member.id != server.self_id)
+                .map(|member| MentionChip {
+                    id: member.id.clone(),
+                    display_name: member.display_name.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        block = block.children(composer_extras(
+            palette,
+            index,
+            None,
+            &edit.mentions,
+            self.mention_picker_open,
+            &members,
+            channel,
+            cx,
+        ));
+        let mut input = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(edit.input.clone()));
+        if pending {
+            input = input
+                .capture_key_down(|event, _, cx| {
+                    if event.keystroke.key != "tab" {
+                        cx.stop_propagation();
+                    }
+                })
+                .child(
+                    div()
+                        .id("edit-pending")
+                        .debug_selector(|| "edit-pending".into())
+                        .text_xs()
+                        .child("Saving…"),
+                );
+        } else {
+            if channel {
+                input = input.child(action_button(
+                    palette,
+                    "edit-mention",
+                    "Mention",
+                    move |this, cx| {
+                        this.toggle_mention_picker(index);
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            input = input
+                .child(action_button(
+                    palette,
+                    "edit-cancel",
+                    "Cancel",
+                    |this, cx| {
+                        this.cancel_message_edit();
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(action_button(
+                    palette,
+                    "edit-save",
+                    "Save",
+                    |this, cx| this.submit_message_edit(cx),
+                    cx,
+                ));
+        }
+        Some(block.child(input))
+    }
+}

@@ -45,6 +45,11 @@ use crate::{
     },
 };
 
+mod message_actions;
+mod message_updates;
+
+use message_actions::{MessageDelete, MessageEdit, MessageThread};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JoinMode {
     Join,
@@ -493,7 +498,9 @@ impl Render for TextInput {
         }
         div()
             .id("composer-input")
+            .debug_selector(|| "composer-input".into())
             .track_focus(&self.focus)
+            .tab_stop(true)
             .on_key_down(
                 cx.listener(|this, event: &KeyDownEvent, _window, cx| this.handle_key(event, cx)),
             )
@@ -662,6 +669,7 @@ struct MessageRowSnapshot {
     author_name: String,
     body: String,
     short_timestamp: Option<String>,
+    edited: bool,
     is_you: bool,
     avatar: Option<Arc<Image>>,
     reply_to: Option<ReplyPreview>,
@@ -711,6 +719,7 @@ struct DirectChat {
     loaded: bool,
     timeline: u64,
     scroll: ScrollHandle,
+    viewport: message_updates::TimelineViewport,
 }
 
 impl DirectChat {
@@ -724,12 +733,14 @@ impl DirectChat {
             loaded: false,
             timeline: 1,
             scroll: ScrollHandle::new(),
+            viewport: Default::default(),
         }
     }
 }
 
 struct DirectData {
     conversations: Vec<DirectConversation>,
+    last_deadlines: HashMap<i64, Instant>,
     list_loaded: bool,
     list_awaiting: bool,
     list_error: Option<String>,
@@ -744,6 +755,7 @@ impl Default for DirectData {
     fn default() -> Self {
         Self {
             conversations: Vec::new(),
+            last_deadlines: HashMap::new(),
             list_loaded: false,
             list_awaiting: false,
             list_error: None,
@@ -803,6 +815,7 @@ struct Conversation {
 struct ChatData {
     connection: Conn,
     scroll: ScrollHandle,
+    viewport: message_updates::TimelineViewport,
     expected: VecDeque<Expected>,
     next_read: u64,
     pending: Vec<PendingSend>,
@@ -825,6 +838,7 @@ impl Default for ChatData {
         Self {
             connection: Conn::Connecting,
             scroll: ScrollHandle::new(),
+            viewport: Default::default(),
             expected: VecDeque::new(),
             next_read: 0,
             pending: Vec::new(),
@@ -1348,6 +1362,8 @@ struct ShellState {
     form_palette: Palette,
     commands: UnboundedSender<Command>,
     composer: Entity<TextInput>,
+    editing: Option<MessageEdit>,
+    deleting: Option<MessageDelete>,
     drafts: HashMap<String, String>,
     focus_composer: bool,
     voice: VoiceBar,
@@ -1424,7 +1440,9 @@ impl ShellState {
             .unwrap_or_default();
         let composer = cx.new(|cx| TextInput::new(cx));
         cx.subscribe(&composer, |this, _input, _event: &Submit, cx| {
-            this.submit_composer(cx);
+            if this.editing.is_none() {
+                this.submit_composer(cx);
+            }
         })
         .detach();
         cx.observe(&composer, |_this, _input, cx| {
@@ -1524,6 +1542,8 @@ impl ShellState {
             form_palette: Palette::DEFAULT,
             commands,
             composer,
+            editing: None,
+            deleting: None,
             drafts: HashMap::new(),
             focus_composer: false,
             voice: VoiceBar::default(),
@@ -1690,6 +1710,9 @@ impl ShellState {
     }
 
     fn current_attachment_target(&self) -> Option<(usize, Origin, UploadTarget)> {
+        if self.editing.is_some() {
+            return None;
+        }
         let index = self.selected?;
         let server = self.servers.get(index)?;
         if server.signed_out
@@ -2203,6 +2226,8 @@ impl ShellState {
     }
 
     fn clear_composer_context(&mut self) {
+        self.editing = None;
+        self.deleting = None;
         self.pending_reply = None;
         self.pending_mentions.clear();
         self.mention_picker_open = false;
@@ -2234,7 +2259,7 @@ impl ShellState {
         author_name: String,
         body: &str,
     ) -> bool {
-        if !self.message_is_loaded(index, target_id) {
+        if self.editing.is_some() || !self.message_is_loaded(index, target_id) {
             return false;
         }
         self.pending_reply = Some(PendingReply {
@@ -2285,9 +2310,10 @@ impl ShellState {
         else {
             return;
         };
-        if self.pending_mentions.len() >= MAX_MENTIONS
+        if self.edit_in_flight()
+            || self.active_mentions().len() >= MAX_MENTIONS
             || self
-                .pending_mentions
+                .active_mentions()
                 .iter()
                 .any(|chip| chip.id == member.id)
         {
@@ -2298,16 +2324,27 @@ impl ShellState {
             display_name: member.display_name.clone(),
         };
         let text = format!("@{} ", chip.display_name);
-        self.pending_mentions.push(chip);
+        if let Some(edit) = self.editing.as_mut() {
+            edit.mentions.push(chip);
+        } else {
+            self.pending_mentions.push(chip);
+        }
         self.mention_picker_open = false;
-        self.composer
+        self.composer_input()
             .update(cx, |input, cx| input.insert_text(&text, cx));
         self.focus_composer = true;
         cx.notify();
     }
 
     fn remove_mention(&mut self, member_id: &str) {
-        self.pending_mentions.retain(|chip| chip.id != member_id);
+        if self.edit_in_flight() {
+            return;
+        }
+        if let Some(edit) = self.editing.as_mut() {
+            edit.mentions.retain(|chip| chip.id != member_id);
+        } else {
+            self.pending_mentions.retain(|chip| chip.id != member_id);
+        }
     }
 
     fn request_direct_list(&mut self, index: usize) {
@@ -2387,6 +2424,7 @@ impl ShellState {
             list.push(conversation);
         }
         Self::sort_direct_conversations(list);
+        self.refresh_direct_last_deadlines(index, Instant::now());
     }
 
     fn start_direct(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
@@ -3410,6 +3448,10 @@ impl ShellState {
     }
 
     fn submit_composer(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            self.submit_message_edit(cx);
+            return;
+        }
         let Some(index) = self.selected else {
             return;
         };
@@ -3590,10 +3632,10 @@ impl ShellState {
 
     fn expire_pending_all(&mut self) -> bool {
         let now = Instant::now();
-        let mut changed = false;
+        let mut changed = self.fail_unconfirmed_mutations(None, now);
         for index in 0..self.servers.len() {
+            let mut expired = self.prune_expired_chat_messages(index, now);
             let server = &mut self.servers[index];
-            let mut expired = false;
             for item in &mut server.chat.pending {
                 if let SendStatus::Pending(deadline) = item.status
                     && now >= deadline
@@ -3602,28 +3644,11 @@ impl ShellState {
                     expired = true;
                 }
             }
-            if let Some(conversation) = &mut server.chat.conversation {
-                let before = conversation.messages.len();
-                conversation
-                    .messages
-                    .retain(|_, visible| visible.expires_at.is_none_or(|e| e > now));
-                if conversation.messages.len() != before {
-                    expired = true;
-                }
-            }
             for item in &mut server.chat.direct.pending {
                 if let SendStatus::Pending(deadline) = item.status
                     && now >= deadline
                 {
                     item.status = SendStatus::Unconfirmed;
-                    expired = true;
-                }
-            }
-            if let Some(open) = &mut server.chat.direct.open {
-                let before = open.messages.len();
-                open.messages
-                    .retain(|_, visible| visible.expires_at.is_none_or(|e| e > now));
-                if open.messages.len() != before {
                     expired = true;
                 }
             }
@@ -3677,7 +3702,12 @@ impl ShellState {
                 server.chat.direct.opening = None;
                 server.chat.direct.warning = None;
                 if let Some(open) = &mut server.chat.direct.open {
-                    open.awaiting = None;
+                    // A missed delete may be outside the latest page. Don't merge cached history across connections.
+                    *open = DirectChat::new(std::mem::take(&mut open.conversation_id));
+                }
+                if self.selected == Some(index) {
+                    self.pending_reply = None;
+                    self.highlight_message = None;
                 }
                 self.set_channels(index, channels, cx);
                 self.prune_media_state();
@@ -3694,6 +3724,7 @@ impl ShellState {
                 }
             }
             text::Update::Disconnected(message) => {
+                self.fail_unconfirmed_mutations(Some(index), Instant::now());
                 let server = &mut self.servers[index];
                 server.chat.connection = Conn::Offline(message.to_owned());
                 server.chat.voice_presence = None;
@@ -3730,12 +3761,7 @@ impl ShellState {
                 message_id,
                 preview,
             } => {
-                if let Some(conversation) = self.servers[index].chat.conversation.as_mut()
-                    && conversation.channel_id == channel_id
-                    && let Some(message) = conversation.messages.get_mut(&message_id)
-                {
-                    message.message.preview = Some(preview);
-                }
+                self.apply_channel_preview(index, &channel_id, message_id, preview);
             }
             TextEvent::History {
                 channel_id,
@@ -3761,6 +3787,9 @@ impl ShellState {
                         conversation.loaded = true;
                         conversation.has_more = has_more;
                         conversation.oldest = messages.first().map(|m| m.id);
+                        if !reveal_older {
+                            conversation.messages.clear();
+                        }
                         conversation
                             .messages
                             .extend(messages.into_iter().map(|m| (m.id, m.into())));
@@ -3769,6 +3798,9 @@ impl ShellState {
                         false
                     }
                 };
+                if matched {
+                    self.prune_message_actions();
+                }
                 if matched && !reveal_older {
                     self.servers[index].chat.scroll.scroll_to_bottom();
                     let read_id = latest_id.or_else(|| {
@@ -3903,7 +3935,9 @@ impl ShellState {
                 None => {}
             },
             TextEvent::Channels { channels } => {
-                if self.set_channels(index, channels, cx)
+                let changed = self.set_channels(index, channels, cx);
+                self.prune_message_actions();
+                if changed
                     && self.selected == Some(index)
                     && !self.dm_view
                     && self.servers[index].chat.direct.open.is_none()
@@ -4015,6 +4049,8 @@ impl ShellState {
                                 .map(|message| (conversation.id.clone(), message.sent_at_unix_ms))
                         })
                 };
+                self.refresh_direct_last_deadlines(index, Instant::now());
+                self.prune_message_actions();
                 if self.selected == Some(index)
                     && let Some((conversation_id, sent_at)) = read_target
                 {
@@ -4111,6 +4147,7 @@ impl ShellState {
                     true
                 };
                 if matched {
+                    self.prune_message_actions();
                     self.servers[index].chat.direct.warning = None;
                     if self.selected == Some(index) && before.is_none() {
                         self.mark_dm_read(&origin, &conversation_id, latest_sent_at);
@@ -4158,6 +4195,7 @@ impl ShellState {
                     Self::sort_direct_conversations(
                         &mut self.servers[index].chat.direct.conversations,
                     );
+                    self.refresh_direct_last_deadlines(index, Instant::now());
                     let origin = self.servers[index].origin.clone();
                     let self_id = self.servers[index].self_id.clone();
                     let sent_at = message.sent_at_unix_ms;
@@ -4184,7 +4222,7 @@ impl ShellState {
                     }
                 }
             }
-            TextEvent::EditAccepted { .. }
+            event @ (TextEvent::EditAccepted { .. }
             | TextEvent::DeleteAccepted { .. }
             | TextEvent::DirectEditAccepted { .. }
             | TextEvent::DirectDeleteAccepted { .. }
@@ -4192,8 +4230,10 @@ impl ShellState {
             | TextEvent::MessageEdited { .. }
             | TextEvent::MessageDeleted { .. }
             | TextEvent::DirectMessageEdited { .. }
-            | TextEvent::DirectMessageDeleted { .. }
-            | TextEvent::MembershipRemoved => {}
+            | TextEvent::DirectMessageDeleted { .. }) => {
+                self.apply_message_mutation(index, event, cx)
+            }
+            TextEvent::MembershipRemoved => {}
         }
     }
 
@@ -4277,6 +4317,7 @@ impl ShellState {
         if theme_changed && self.show_settings && self.selected == Some(index) {
             self.sync_theme_form(cx);
         }
+        self.prune_message_actions();
         self.prune_thumbnails();
         self.loaded = true;
         index
@@ -6254,6 +6295,7 @@ impl ShellState {
                 self.prune_media_state();
             }
         }
+        self.prune_message_actions();
         if self.voice.target().is_none() {
             self.call_devices = None;
         }
@@ -7272,6 +7314,7 @@ fn attachment_card(
 }
 
 fn message_row(
+    state: &ShellState,
     palette: Palette,
     index: usize,
     row: MessageRowSnapshot,
@@ -7288,6 +7331,7 @@ fn message_row(
         author_name,
         body,
         short_timestamp,
+        edited,
         is_you,
         avatar,
         reply_to,
@@ -7299,8 +7343,9 @@ fn message_row(
         .flex()
         .flex_row()
         .items_center()
+        .flex_wrap()
         .gap_2()
-        .child(div().child(author_name.clone()))
+        .child(div().min_w_0().truncate().child(author_name.clone()))
         .when(is_you, |this| {
             this.child(
                 div()
@@ -7317,11 +7362,22 @@ fn message_row(
                     .child(short_timestamp.unwrap_or_default()),
             )
         });
-    if can_reply {
+    if edited {
+        header = header.child(
+            div()
+                .id(format!("edited-{index}-{id}"))
+                .debug_selector(|| format!("edited-{index}-{id}"))
+                .text_xs()
+                .text_color(col(palette.muted()))
+                .child("edited"),
+        );
+    }
+    header = header.child(div().flex_1());
+    if can_reply && state.editing.is_none() {
         let reply_target = id;
         let reply_author = author_name.clone();
         let reply_body = body.clone();
-        header = header.child(div().flex_1()).child(
+        header = header.child(
             div()
                 .id(format!("reply-{index}-{id}"))
                 .cursor_pointer()
@@ -7336,6 +7392,7 @@ fn message_row(
                 .child("Reply"),
         );
     }
+    header = header.children(state.message_buttons(index, id, palette, cx));
     let mut inner = div()
         .flex_1()
         .min_w_0()
@@ -7343,6 +7400,9 @@ fn message_row(
         .flex_col()
         .gap_1()
         .child(header);
+    if let Some(prompt) = state.delete_prompt(index, id, palette, cx) {
+        inner = inner.child(prompt);
+    }
     if let Some(reply) = reply_to {
         let target_id = reply.id;
         let anchor = anchors.get(&target_id).cloned();
@@ -7387,6 +7447,7 @@ fn message_row(
     if !attachments.is_empty() {
         let mut cards = div()
             .id(format!("attachments-{index}-{id}"))
+            .debug_selector(|| format!("attachments-{index}-{id}"))
             .flex()
             .flex_col()
             .gap_2()
@@ -7400,6 +7461,7 @@ fn message_row(
     }
     div()
         .id(format!("message-{index}-{id}"))
+        .debug_selector(|| format!("message-{index}-{id}"))
         .flex()
         .flex_row()
         .gap_3()
@@ -7434,6 +7496,7 @@ fn attachment_extras(
     if !staged.is_empty() {
         let mut chips = div()
             .id("staged-attachments")
+            .debug_selector(|| "staged-attachments".into())
             .flex()
             .flex_row()
             .flex_wrap()
@@ -7650,7 +7713,7 @@ impl Render for ShellState {
                 })
                 .unwrap_or(true);
             if !archived {
-                window.focus(&self.composer.read(cx).focus_handle(cx), cx);
+                window.focus(&self.composer_input().read(cx).focus_handle(cx), cx);
             }
         }
         if let Some(field) = self.focus_join.take() {
@@ -8062,6 +8125,7 @@ impl Render for ShellState {
                                 author_name: visible.message.author_name.clone(),
                                 body: visible.message.body.clone(),
                                 short_timestamp: visible.short_timestamp.clone(),
+                                edited: visible.message.edited_at_unix_ms.is_some(),
                                 is_you: visible.message.author_id == server.self_id,
                                 avatar,
                                 reply_to: visible.message.reply_to.clone(),
@@ -8113,6 +8177,11 @@ impl Render for ShellState {
                             })
                             .collect();
                     let online = matches!(server.chat.connection, Conn::Online(_));
+                    let timeline = open.viewport.render(
+                        &open.scroll,
+                        open.messages.keys().copied(),
+                        pending_rows.len(),
+                    );
                     let mut messages_column = div().flex().flex_col().gap_2().px_4().py_3();
                     if open.awaiting.is_some() && !open.loaded {
                         messages_column = messages_column.child(
@@ -8173,15 +8242,19 @@ impl Render for ShellState {
                     }
                     for row in visible {
                         let id = row.id;
-                        messages_column = messages_column.child(message_row(
-                            palette,
-                            index,
-                            row,
-                            anchors.get(&id).cloned(),
-                            &anchors,
-                            available,
-                            self.highlight_message == Some(id),
-                            cx,
+                        messages_column = messages_column.child(timeline.row(
+                            id,
+                            message_row(
+                                self,
+                                palette,
+                                index,
+                                row,
+                                anchors.get(&id).cloned(),
+                                &anchors,
+                                available,
+                                self.highlight_message == Some(id),
+                                cx,
+                            ),
                         ));
                     }
                     for (send_id, body, files, status_text, retryable) in pending_rows {
@@ -8246,17 +8319,21 @@ impl Render for ShellState {
                         messages_column = messages_column.child(row);
                     }
                     column = column.child(
-                        div()
-                            .id(format!(
-                                "dm-chat-{}-{}",
-                                open.conversation_id, open.timeline
-                            ))
-                            .track_scroll(&open.scroll)
-                            .overflow_y_scroll()
-                            .flex_1()
-                            .child(messages_column),
+                        timeline.finish(
+                            div()
+                                .id(format!(
+                                    "dm-chat-{}-{}",
+                                    open.conversation_id, open.timeline
+                                ))
+                                .track_scroll(&open.scroll)
+                                .overflow_y_scroll()
+                                .flex_1(),
+                            messages_column,
+                        ),
                     );
-                    if available {
+                    if available && let Some(editor) = self.edit_composer(index, palette, cx) {
+                        column = column.child(editor);
+                    } else if available {
                         let sendable = online
                             && (!self.composer.read(cx).content.trim().is_empty()
                                 || !self.staged_attachments.is_empty());
@@ -8503,6 +8580,7 @@ impl Render for ShellState {
                                 author_name: visible.message.author_name.clone(),
                                 body: visible.message.body.clone(),
                                 short_timestamp: visible.short_timestamp.clone(),
+                                edited: visible.message.edited_at_unix_ms.is_some(),
                                 is_you: visible.message.author_id == server.self_id,
                                 avatar,
                                 reply_to: visible.message.reply_to.clone(),
@@ -8553,6 +8631,11 @@ impl Render for ShellState {
                             })
                             .collect();
                     let online = matches!(server.chat.connection, Conn::Online(_));
+                    let timeline = server.chat.viewport.render(
+                        &server.chat.scroll,
+                        conversation.messages.keys().copied(),
+                        pending_rows.len(),
+                    );
                     let mut messages_column = div().flex().flex_col().gap_2().px_4().py_3();
                     if conversation.awaiting.is_some() {
                         messages_column = messages_column.child(
@@ -8615,15 +8698,19 @@ impl Render for ShellState {
                     }
                     for row in visible {
                         let id = row.id;
-                        messages_column = messages_column.child(message_row(
-                            palette,
-                            index,
-                            row,
-                            anchors.get(&id).cloned(),
-                            &anchors,
-                            !archived,
-                            self.highlight_message == Some(id),
-                            cx,
+                        messages_column = messages_column.child(timeline.row(
+                            id,
+                            message_row(
+                                self,
+                                palette,
+                                index,
+                                row,
+                                anchors.get(&id).cloned(),
+                                &anchors,
+                                !archived,
+                                self.highlight_message == Some(id),
+                                cx,
+                            ),
                         ));
                     }
                     for (send_id, body, files, status_text, retryable) in pending_rows {
@@ -8689,19 +8776,23 @@ impl Render for ShellState {
                     }
 
                     column = column.child(
-                        div()
-                            .id(format!(
-                                "chat-{}-{channel_id}-{}",
-                                server.origin.as_str(),
-                                conversation.timeline
-                            ))
-                            .track_scroll(&server.chat.scroll)
-                            .overflow_y_scroll()
-                            .flex_1()
-                            .child(messages_column),
+                        timeline.finish(
+                            div()
+                                .id(format!(
+                                    "chat-{}-{channel_id}-{}",
+                                    server.origin.as_str(),
+                                    conversation.timeline
+                                ))
+                                .track_scroll(&server.chat.scroll)
+                                .overflow_y_scroll()
+                                .flex_1(),
+                            messages_column,
+                        ),
                     );
 
-                    if !archived {
+                    if !archived && let Some(editor) = self.edit_composer(index, palette, cx) {
+                        column = column.child(editor);
+                    } else if !archived {
                         let sendable = online
                             && (!self.composer.read(cx).content.trim().is_empty()
                                 || !self.staged_attachments.is_empty());
@@ -8746,6 +8837,7 @@ impl Render for ShellState {
                         }
                         let attach_button = div()
                             .id("attach-btn")
+                            .debug_selector(|| "attach-btn".into())
                             .cursor_pointer()
                             .rounded_md()
                             .border_1()
@@ -8787,6 +8879,7 @@ impl Render for ShellState {
                                 .child(
                                     div()
                                         .id("send-btn")
+                                        .debug_selector(|| "send-btn".into())
                                         .cursor_pointer()
                                         .rounded_md()
                                         .px_3()
@@ -10316,6 +10409,16 @@ impl Render for ShellState {
         };
 
         div()
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "tab" {
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .font_family("Helvetica")
             .size_full()
             .flex()
@@ -10941,6 +11044,11 @@ mod appearance_tests {
 #[cfg(test)]
 mod dm_tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    mod message_action_tests {
+        include!("gpui_shell/message_action_tests.rs");
+    }
 
     fn member(id: &str, name: &str) -> Membership {
         Membership {
