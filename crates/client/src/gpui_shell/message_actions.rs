@@ -1,4 +1,5 @@
 use super::*;
+use gpui::ClipboardItem;
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) enum MessageThread {

@@ -1,4 +1,5 @@
 use super::*;
+use gpui::{ClipboardEntry, ClipboardItem};
 
 #[gpui::test]
 fn pasted_clipboard_image_stages_attachment_and_text_still_pastes(

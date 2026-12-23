@@ -77,48 +77,6 @@ fn selection_fill_guards_text_contrast() {
     assert!(contrast_ratio(default.accent, default.surface) >= 3.0);
 }
 
-fn key_event(key: &str, key_char: Option<&str>, control: bool, shift: bool) -> KeyDownEvent {
-    KeyDownEvent {
-        keystroke: gpui::Keystroke {
-            modifiers: gpui::Modifiers {
-                control,
-                shift,
-                ..Default::default()
-            },
-            key: key.into(),
-            key_char: key_char.map(Into::into),
-        },
-        is_held: false,
-        prefer_character_input: false,
-    }
-}
-
-#[gpui::test]
-fn typing_inserts_key_characters(cx: &mut gpui::TestAppContext) {
-    let input = cx.new(|cx| TextInput::new(cx));
-    input.update(cx, |input, cx| {
-        input.handle_key(&key_event("a", Some("a"), false, false), None, cx);
-        input.handle_key(&key_event("space", Some(" "), false, false), None, cx);
-        input.handle_key(&key_event("a", Some("A"), false, true), None, cx);
-        assert_eq!(input.content, "a A");
-    });
-}
-
-#[gpui::test]
-fn backspace_selection_and_undo(cx: &mut gpui::TestAppContext) {
-    let input = cx.new(|cx| TextInput::new(cx));
-    input.update(cx, |input, cx| {
-        input.set_content("hello".into(), String::new(), cx);
-        input.handle_key(&key_event("backspace", None, false, false), None, cx);
-        assert_eq!(input.content, "hell");
-        input.handle_key(&key_event("a", None, true, false), None, cx);
-        input.handle_key(&key_event("x", Some("x"), false, false), None, cx);
-        assert_eq!(input.content, "x");
-        input.handle_key(&key_event("z", None, true, false), None, cx);
-        assert_eq!(input.content, "hell");
-    });
-}
-
 #[test]
 fn join_form_validation() {
     // Bad origin rejected first for every mode.

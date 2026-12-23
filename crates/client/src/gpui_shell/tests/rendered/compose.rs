@@ -1,4 +1,5 @@
 use super::*;
+use gpui::ClipboardItem;
 
 #[gpui::test]
 fn rendered_wide_composer_controls_share_height(cx: &mut gpui::TestAppContext) {

@@ -1,5 +1,6 @@
 use super::emotes::{EmotePiece, split_emote_pieces};
 use super::*;
+use gpui::{HighlightStyle, StyledText};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
