@@ -235,9 +235,17 @@ impl ShellState {
                 UploadTarget::Channel(id) => Self::draft_key(&server.origin, id),
                 UploadTarget::Direct(id) => Self::dm_draft_key(&server.origin, id),
             };
-            self.pending_drafts
-                .insert(key, (send_id.to_owned(), item.body.clone()));
-            self.schedule_draft_save();
+            // The queue is in submission order, not retry order.
+            let has_newer_draft = self.pending_drafts.get(&key).is_some_and(|(draft_id, _)| {
+                server.chat.pending[position + 1..]
+                    .iter()
+                    .any(|pending| pending.id == *draft_id)
+            });
+            if !has_newer_draft {
+                self.pending_drafts
+                    .insert(key, (send_id.to_owned(), item.body.clone()));
+                self.schedule_draft_save();
+            }
         }
         let server = &mut self.servers[index];
         let item = &mut server.chat.pending[position];

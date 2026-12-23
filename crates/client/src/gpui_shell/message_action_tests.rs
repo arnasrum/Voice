@@ -4717,6 +4717,81 @@ fn late_send_receipt_preserves_a_newer_draft(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn retrying_an_older_pending_send_preserves_the_newer_draft(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let png = tiny_attachment_png();
+    let older_send = state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        while commands.try_recv().is_ok() {}
+        assert!(state.stage_attachment("older.png".into(), png.clone()));
+        state.composer.update(cx, |input, cx| {
+            input.set_content("older message".into(), String::new(), cx)
+        });
+        state.submit_composer(cx);
+        state.servers[0].chat.pending[0].id.clone()
+    });
+    let Ok(Command::UploadAttachment { client_id: older_file, .. }) = commands.try_recv() else {
+        panic!("expected the older attachment upload");
+    };
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AttachmentUploaded {
+                origin: origin.clone(),
+                client_id: older_file.clone(),
+                result: Err(AttachmentError::Rejected("upload failed".into())),
+            },
+            cx,
+        );
+        assert!(state.stage_attachment("newer.png".into(), png));
+        state.composer.update(cx, |input, cx| {
+            input.set_content("newer draft".into(), String::new(), cx)
+        });
+        state.submit_composer(cx);
+        state.flush_drafts(cx);
+        state.retry_pending(0, &older_send);
+    });
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::UploadAttachment { name, .. }) if name == "newer.png"
+    ));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::UploadAttachment { client_id, .. }) if client_id == older_file
+    ));
+    state.update(cx, |state, cx| {
+        // The retried attachment finishes first; the newer upload is still in flight.
+        state.apply(
+            Reply::AttachmentUploaded {
+                origin,
+                client_id: older_file.clone(),
+                result: Ok(test_draft(&older_file, AttachmentKind::Image)),
+            },
+            cx,
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Text(_, _, text::Command::Request {
+                request: TextRequest::Send { send_id, .. },
+                ..
+            })) if send_id == older_send
+        ));
+        state.apply_text_event(
+            0,
+            TextEvent::Accepted { send_id: older_send, message: None },
+            cx,
+        );
+        state.flush_drafts(cx);
+    });
+    let (reopened, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    reopened.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        assert_eq!(state.composer.read(cx).content, "newer draft");
+    });
+}
+
+#[gpui::test]
 fn draft_cleanup_removes_stale_channels_directs_and_servers(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
