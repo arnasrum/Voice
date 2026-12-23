@@ -7,14 +7,31 @@ pub(super) enum ButtonKind {
     Danger,
 }
 
-/// Compact button shared across the shell. Focus order stays with the
-/// existing controls; callers attach clicks and keyboard handling.
+pub(super) trait FocusRing {
+    fn focus_ring(self, palette: Palette) -> gpui::Stateful<Div>;
+}
+
+impl FocusRing for gpui::Stateful<Div> {
+    fn focus_ring(self, palette: Palette) -> gpui::Stateful<Div> {
+        self.focus(move |style| {
+            style.border_color(col(palette.text)).shadow(vec![
+                gpui::BoxShadow::new(px(0.0), px(0.0), col(palette.text)).spread_radius(px(1.5)),
+            ])
+        })
+    }
+}
+
+pub(super) fn focus_ring(element: gpui::Stateful<Div>, palette: Palette) -> gpui::Stateful<Div> {
+    element.focus_ring(palette)
+}
+
+/// Compact button shared across the shell. Every button is a keyboard focus
+/// stop and activates with Enter/Space through GPUI's focusable click support.
 fn button_base(
     palette: Palette,
     id: impl Into<String>,
     label: impl Into<String>,
     kind: ButtonKind,
-    focusable: bool,
 ) -> gpui::Stateful<Div> {
     let id = id.into();
     let debug_id = id.clone();
@@ -24,7 +41,8 @@ fn button_base(
         .debug_selector(move || debug_id.clone().into())
         .aria_label(label.clone())
         .role(gpui::Role::Button)
-        .when(focusable, |this| this.focusable().tab_stop(true))
+        .focusable()
+        .tab_stop(true)
         .cursor_pointer()
         .h(px(32.0))
         .px_3()
@@ -36,9 +54,8 @@ fn button_base(
         .border_1()
         .text_sm()
         .font_weight(gpui::FontWeight::BOLD)
-        .focus(|this| this.border_color(col(palette.accent_text())))
         .child(label);
-    match kind {
+    let styled = match kind {
         ButtonKind::Primary => base
             .bg(col(palette.accent))
             .border_color(col(palette.accent))
@@ -57,7 +74,8 @@ fn button_base(
             .border_color(col(palette.danger()))
             .text_color(col(ink_on(palette.danger())))
             .hover(|this| this.opacity(0.9)),
-    }
+    };
+    focus_ring(styled, palette)
 }
 
 pub(super) fn button(
@@ -66,22 +84,27 @@ pub(super) fn button(
     label: impl Into<String>,
     kind: ButtonKind,
 ) -> gpui::Stateful<Div> {
-    button_base(palette, id, label, kind, false)
+    button_base(palette, id, label, kind)
 }
 
-/// Shared button that keeps keyboard focus stops for existing dialogs and
-/// edit flows without adding focus stops to the rest of the shell.
 pub(super) fn focusable_button(
     palette: Palette,
     id: impl Into<String>,
     label: impl Into<String>,
     kind: ButtonKind,
 ) -> gpui::Stateful<Div> {
-    button_base(palette, id, label, kind, true)
+    button_base(palette, id, label, kind)
 }
 
 pub(super) fn disabled(button: gpui::Stateful<Div>, palette: Palette) -> gpui::Stateful<Div> {
     button
+        .tab_stop(false)
+        .on_key_down(|event, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
         .bg(col(palette.input_bg()))
         .border_color(col(palette.outline()))
         .text_color(col(palette.muted()))
@@ -109,6 +132,7 @@ pub(super) fn icon_button(
         .debug_selector(move || debug_id.clone().into())
         .aria_label(label)
         .role(gpui::Role::Button)
+        .when(!disabled, |this| this.focusable().tab_stop(true))
         .size(px(28.0))
         .flex()
         .flex_none()
@@ -133,12 +157,15 @@ pub(super) fn icon_button(
             .text_color(col(palette.secondary_text()))
             .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)));
     }
-    button.child(
-        gpui::svg()
-            .data(icon)
-            .size(px(16.0))
-            .flex_none()
-            .text_color(icon_color),
+    focus_ring(
+        button.child(
+            gpui::svg()
+                .data(icon)
+                .size(px(16.0))
+                .flex_none()
+                .text_color(icon_color),
+        ),
+        palette,
     )
 }
 

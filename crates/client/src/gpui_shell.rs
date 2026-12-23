@@ -17,8 +17,8 @@ use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths,
     FileDropEvent, FocusHandle, Focusable, HighlightStyle, Hsla, Image, ImageFormat,
-    InteractiveText, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    PathPromptOptions, Pixels, Point, QuitMode, RenderImage, ScrollAnchor, ScrollEvent,
+    InteractiveText, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ObjectFit, PathPromptOptions, Pixels, Point, QuitMode, RenderImage, ScrollAnchor, ScrollEvent,
     ScrollHandle, StyledImage, StyledText, Task, TitlebarOptions, UnderlineStyle, Window,
     WindowBounds, WindowOptions, anchored, canvas, deferred, div, img, point, px, quad, rgb, size,
 };
@@ -60,6 +60,8 @@ mod message_actions;
 mod message_updates;
 mod profile;
 mod ui;
+
+use ui::FocusRing as _;
 
 use composer::{
     DRAFT_SAVE_DEBOUNCE, DraftTarget, InlineEmoteOption, InlineTrigger, InlineTriggerKind,
@@ -2309,6 +2311,12 @@ struct FocusedMessage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallDeviceKind {
+    Input,
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChannelAdminRequest {
     Create,
     Rename,
@@ -2404,6 +2412,8 @@ struct ShellState {
     quick_switcher_scroll: ScrollHandle,
     read_marker_rollbacks: HashMap<String, ReadMarkerRollback>,
     conversation_menu: Option<ConversationMenu>,
+    focus_conversation_menu: bool,
+    conversation_mark_focus: FocusHandle,
     drafts: HashMap<String, String>,
     draft_save_due: Option<Instant>,
     draft_observed: Option<(Option<String>, String)>,
@@ -2412,6 +2422,13 @@ struct ShellState {
     focus_composer: bool,
     voice: VoiceBar,
     call_devices: Option<(String, String)>,
+    call_device_menu: Option<CallDeviceKind>,
+    focus_call_device_button: Option<CallDeviceKind>,
+    voice_input_device_focus: FocusHandle,
+    voice_output_device_focus: FocusHandle,
+    ptt_held: bool,
+    ptt_key_active: bool,
+    capture_push_to_talk_key: bool,
     show_settings: bool,
     settings_section: SettingsSection,
     settings_focus: FocusHandle,
@@ -2790,6 +2807,8 @@ impl ShellState {
             quick_switcher_scroll: ScrollHandle::new(),
             read_marker_rollbacks: HashMap::new(),
             conversation_menu: None,
+            focus_conversation_menu: false,
+            conversation_mark_focus: cx.focus_handle(),
             drafts,
             draft_save_due: None,
             draft_observed: None,
@@ -2798,6 +2817,13 @@ impl ShellState {
             focus_composer: false,
             voice: VoiceBar::default(),
             call_devices: None,
+            call_device_menu: None,
+            focus_call_device_button: None,
+            voice_input_device_focus: cx.focus_handle(),
+            voice_output_device_focus: cx.focus_handle(),
+            ptt_held: false,
+            ptt_key_active: false,
+            capture_push_to_talk_key: false,
             // Smoke-test aid: VOICE_GPUI_OPEN_SETTINGS=1 opens Settings
             // (Audio tab); =account, =notifications or =server opens that
             // section; VOICE_GPUI_OPEN_DMS=1 opens the top-level DM view.
@@ -5733,6 +5759,8 @@ impl ShellState {
                                 let debug_id = debug_id.clone();
                                 move || format!("inline-emote-option-{debug_id}")
                             })
+                            .role(gpui::Role::Button)
+                            .aria_selected(selected)
                             .aria_label(format!(
                                 "{}emote {label}",
                                 if selected { "Selected " } else { "" }
@@ -6381,6 +6409,33 @@ impl ShellState {
                     conversation.unread_count > 0 || conversation.mention_count > 0
                 }),
         }
+    }
+
+    fn toggle_selected_conversation_unread(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        let kind = if let Some(open) = server.chat.direct.open.as_ref() {
+            ConversationMenuKind::Direct(open.conversation_id.clone())
+        } else if let Some(conversation) = server.chat.conversation.as_ref() {
+            ConversationMenuKind::Channel(conversation.channel_id.clone())
+        } else {
+            return;
+        };
+        let menu = ConversationMenu {
+            server_index: index,
+            kind,
+            position: gpui::point(px(0.0), px(0.0)),
+        };
+        if !self.conversation_menu_can_toggle(&menu) {
+            return;
+        }
+        let mark_read = self.conversation_menu_is_unread(&menu);
+        self.conversation_menu = Some(menu);
+        self.activate_conversation_menu(mark_read, cx);
     }
 
     fn activate_conversation_menu(&mut self, mark_read: bool, cx: &mut Context<Self>) {
@@ -9634,6 +9689,10 @@ impl ShellState {
         let generation = server.generation;
         let server_name = server.name.clone().unwrap_or_default();
         self.stop_device_tests();
+        self.ptt_held = false;
+        self.ptt_key_active = false;
+        self.call_device_menu = None;
+        self.device_lists = Some(audio::list_devices());
         self.call_devices = Some(self.resolve_call_devices());
         let command = self.voice.join(origin, generation, server_name, channel);
         let _ = self.commands.send(command);
@@ -9645,14 +9704,186 @@ impl ShellState {
             let _ = self.commands.send(command);
         }
         self.call_devices = None;
+        self.call_device_menu = None;
+        self.ptt_held = false;
+        self.ptt_key_active = false;
+        cx.notify();
+    }
+
+    fn rejoin_voice(&mut self, cx: &mut Context<Self>) {
+        self.ptt_held = false;
+        self.ptt_key_active = false;
+        self.call_device_menu = None;
+        self.device_lists = Some(audio::list_devices());
+        let generation = self.voice.notice().and_then(|notice| {
+            self.servers
+                .iter()
+                .find(|server| server.origin == notice.origin)
+                .map(|server| server.generation)
+                .or(Some(notice.generation))
+        });
+        if let Some(generation) = generation
+            && let Some(command) = self.voice.rejoin(generation)
+        {
+            self.call_devices = Some(self.resolve_call_devices());
+            let _ = self.commands.send(command);
+        } else {
+            self.call_devices = None;
+        }
+        cx.notify();
+    }
+
+    fn push_to_talk_key(&self) -> String {
+        normalize_push_to_talk_key(&self.audio_settings.push_to_talk_key)
+    }
+
+    fn sync_voice_mute(&mut self, cx: &mut Context<Self>) {
+        let Some(call) = self.voice.active() else {
+            self.ptt_held = false;
+            self.ptt_key_active = false;
+            return;
+        };
+        let muted = call.muted || (self.audio_settings.push_to_talk && !self.ptt_held);
+        if let Some(command) = self.voice.mute_command(muted) {
+            let _ = self.commands.send(command);
+        }
         cx.notify();
     }
 
     fn toggle_mute_voice(&mut self, cx: &mut Context<Self>) {
-        if let Some(command) = self.voice.toggle_mute() {
+        if self.voice.toggle_mute_state().is_some() {
+            self.sync_voice_mute(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn toggle_deafen_voice(&mut self, cx: &mut Context<Self>) {
+        if let Some(command) = self.voice.toggle_deafen() {
             let _ = self.commands.send(command);
         }
         cx.notify();
+    }
+
+    fn text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return false;
+        };
+        [
+            &self.join_origin,
+            &self.join_invite,
+            &self.join_display_name,
+            &self.join_username,
+            &self.join_reset_token,
+            &self.join_password,
+            &self.upgrade_username,
+            &self.upgrade_password,
+            &self.display_name_input,
+            &self.attachment_upload_limit,
+            &self.attachment_storage_limit,
+            &self.admin_emote_name,
+            &self.admin_channel_create_name,
+            &self.admin_channel_rename_input,
+            &self.composer,
+            &self.quick_switcher_input,
+            &self.theme_accent,
+            &self.theme_background,
+            &self.theme_surface,
+            &self.theme_text,
+            &self.emote_search,
+        ]
+        .into_iter()
+        .any(|input| input.read(cx).focus_handle(cx) == focused)
+    }
+
+    fn handle_push_to_talk_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.to_lowercase();
+        if self.capture_push_to_talk_key {
+            if key == "escape" {
+                self.capture_push_to_talk_key = false;
+                cx.notify();
+                return true;
+            }
+            if key.is_empty()
+                || key.len() > 32
+                || matches!(
+                    key.as_str(),
+                    "shift"
+                        | "control"
+                        | "alt"
+                        | "platform"
+                        | "meta"
+                        | "command"
+                        | "super"
+                        | "space"
+                        | "enter"
+                        | "tab"
+                        | "backspace"
+                        | "delete"
+                        | "up"
+                        | "down"
+                        | "left"
+                        | "right"
+                )
+            {
+                return true;
+            }
+            self.audio_settings.push_to_talk_key = normalize_push_to_talk_key(&key);
+            self.capture_push_to_talk_key = false;
+            self.ptt_held = false;
+            self.ptt_key_active = false;
+            self.apply_audio_settings(cx);
+            self.sync_voice_mute(cx);
+            return true;
+        }
+        if !self.audio_settings.push_to_talk
+            || self.ptt_key_active
+            || event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+            || key != self.push_to_talk_key()
+        {
+            return false;
+        }
+        let Some((connected, muted)) = self.voice.active().map(|call| (call.connected, call.muted))
+        else {
+            return false;
+        };
+        if !connected {
+            return false;
+        }
+        self.ptt_key_active = true;
+        if !muted {
+            self.ptt_held = true;
+            self.sync_voice_mute(cx);
+        } else {
+            cx.notify();
+        }
+        true
+    }
+
+    fn handle_push_to_talk_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) -> bool {
+        if self.capture_push_to_talk_key
+            || !self.audio_settings.push_to_talk
+            || !self.ptt_key_active
+        {
+            return false;
+        }
+        if event.keystroke.key.to_lowercase() == self.push_to_talk_key() {
+            self.ptt_held = false;
+            self.ptt_key_active = false;
+            if self.voice.active().is_some_and(|call| call.connected) {
+                self.sync_voice_mute(cx);
+            } else {
+                cx.notify();
+            }
+            return true;
+        }
+        false
     }
 
     fn stop_device_tests(&mut self) {
@@ -9666,6 +9897,7 @@ impl ShellState {
     fn dismiss_settings(&mut self) {
         let was_open = self.show_settings;
         self.show_settings = false;
+        self.capture_push_to_talk_key = false;
         if was_open {
             self.stop_device_tests();
         }
@@ -9810,6 +10042,15 @@ impl ShellState {
             self.flush_drafts(cx);
         }
         let mut changed = false;
+        if cx.active_window().is_none() && (self.ptt_held || self.ptt_key_active) {
+            let was_holding = self.ptt_held;
+            self.ptt_held = false;
+            self.ptt_key_active = false;
+            if was_holding && let Some(command) = self.voice.mute_command(true) {
+                let _ = self.commands.send(command);
+            }
+            changed = true;
+        }
         if self.tick_count % 20 == 0 {
             self.notifications.refresh_permission();
         }
@@ -10116,6 +10357,8 @@ impl ShellState {
             .child(label("Devices"))
             .child(div().text_sm().child("Microphone"))
             .children(device_rows(
+                "device",
+                false,
                 true,
                 &self.audio_settings.input,
                 &lists.inputs,
@@ -10124,6 +10367,8 @@ impl ShellState {
             ))
             .child(div().text_sm().child("Playback device"))
             .children(device_rows(
+                "device",
+                false,
                 false,
                 &self.audio_settings.output,
                 &lists.outputs,
@@ -10163,7 +10408,7 @@ impl ShellState {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .focus(|this| this.bg(col(palette.hover())))
+                    .focus_ring(palette)
                     .child(
                         div()
                             .size(px(18.0))
@@ -10186,6 +10431,102 @@ impl ShellState {
                 "Reduce steady background noise in outgoing microphone audio. Applies immediately.",
             ));
         content = content.child(noise);
+
+        let ptt_on = self.audio_settings.push_to_talk;
+        let ptt_key = push_to_talk_key_label(&self.push_to_talk_key());
+        let capturing_ptt = self.capture_push_to_talk_key;
+        let ptt = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Push to talk"))
+            .child(
+                div()
+                    .id("ptt-toggle")
+                    .debug_selector(|| "ptt-toggle".into())
+                    .role(gpui::Role::CheckBox)
+                    .aria_label("Push to talk")
+                    .aria_toggled(if ptt_on {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .rounded(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .focus_ring(palette)
+                    .child(
+                        div()
+                            .size(px(18.0))
+                            .border_1()
+                            .border_color(col(palette.outline()))
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(col(palette.accent_text()))
+                            .when(ptt_on, |this| this.child("✓")),
+                    )
+                    .child("Hold the push-to-talk key to transmit when not muted")
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.audio_settings.push_to_talk = !this.audio_settings.push_to_talk;
+                        this.ptt_held = false;
+                        this.ptt_key_active = false;
+                        this.capture_push_to_talk_key = false;
+                        this.apply_audio_settings(cx);
+                        this.sync_voice_mute(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("Push-to-talk key"),
+                    )
+                    .child(
+                        ui::focusable_button(
+                            palette,
+                            "ptt-key-capture",
+                            if capturing_ptt {
+                                "Press a key… (Esc to cancel)".to_owned()
+                            } else {
+                                format!("Set key ({ptt_key})")
+                            },
+                            ui::ButtonKind::Secondary,
+                        )
+                        .aria_label(format!("Push-to-talk key: {ptt_key}"))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.capture_push_to_talk_key = true;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child(
+                        "Off by default. Local microphone and speaker tests stay local and are never transmitted.",
+                    ),
+            );
+        content = content.child(ptt);
 
         let mut tests = div()
             .flex()
@@ -11017,7 +11358,11 @@ impl ShellState {
             ("Up / Down".to_owned(), "Move picker or switcher selection"),
             (
                 "Right click".to_owned(),
-                "Mark a channel or direct message read/unread",
+                "Open channel or direct message actions",
+            ),
+            (
+                "Alt+Shift+M".to_owned(),
+                "Mark the current channel or direct message read/unread",
             ),
             ("Esc".to_owned(), "Close the topmost menu or overlay"),
         ];
@@ -11138,12 +11483,13 @@ impl ShellState {
                                     .text_color(col(palette.text))
                             })
                     })
-                    .focus(|this| this.border_color(col(palette.accent)))
+                    .focus_ring(palette)
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         if this.settings_section != target {
                             if this.settings_section == SettingsSection::Audio {
                                 this.stop_device_tests();
                             }
+                            this.capture_push_to_talk_key = false;
                             this.settings_section = target;
                             this.settings_scroll
                                 .set_offset(gpui::point(px(0.0), px(0.0)));
@@ -11379,7 +11725,7 @@ impl ShellState {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .focus(|this| this.bg(col(palette.hover())))
+                    .focus_ring(palette)
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.remember_me = !this.remember_me;
                         if !this.remember_me {
@@ -13656,6 +14002,13 @@ impl ShellState {
             }
             Reply::Voice { id, update } => {
                 self.voice.update(id, update);
+                if self.voice.active().is_some_and(|call| call.connected) {
+                    self.sync_voice_mute(cx);
+                } else if self.voice.active().is_none() {
+                    self.ptt_held = false;
+                    self.ptt_key_active = false;
+                    self.call_device_menu = None;
+                }
             }
             Reply::Appearance {
                 origin,
@@ -13818,6 +14171,9 @@ impl ShellState {
         self.prune_message_actions();
         if self.voice.target().is_none() {
             self.call_devices = None;
+            self.call_device_menu = None;
+            self.ptt_held = false;
+            self.ptt_key_active = false;
         }
     }
 }
@@ -13905,6 +14261,8 @@ fn build_join_command(
 }
 
 fn device_rows(
+    prefix: &str,
+    close_call_menu: bool,
     is_input: bool,
     current: &DeviceChoice,
     names: &[String],
@@ -13934,11 +14292,20 @@ fn device_rows(
     }
     let mut rows = Vec::new();
     for (label, choice, selected) in options {
-        let id = format!("device-{}-{label}", if is_input { "in" } else { "out" });
+        let compact = prefix.starts_with("call-device");
+        let id = format!("{prefix}-{}-{label}", if is_input { "in" } else { "out" });
+        let debug_id = id.clone();
+        let device_role = if is_input { "microphone" } else { "speakers" };
         rows.push(
             div()
                 .id(id)
-                .w_full()
+                .debug_selector(move || debug_id.clone())
+                .role(gpui::Role::Button)
+                .aria_label(format!("Use {label} for {device_role}"))
+                .focusable()
+                .tab_stop(true)
+                .focus_ring(palette)
+                .when(!compact, |this| this.w_full())
                 .px_3()
                 .py_1()
                 .rounded_md()
@@ -13952,6 +14319,14 @@ fn device_rows(
                     } else {
                         this.audio_settings.output = choice.clone();
                         this.test_playback = None;
+                    }
+                    if close_call_menu {
+                        this.call_device_menu = None;
+                        this.focus_call_device_button = Some(if is_input {
+                            CallDeviceKind::Input
+                        } else {
+                            CallDeviceKind::Output
+                        });
                     }
                     this.apply_audio_settings(cx);
                 }))
@@ -14118,6 +14493,17 @@ fn dm_list_panel(
             .child(
                 div()
                     .id("dm-picker-toggle")
+                    .debug_selector(|| "dm-picker-toggle".into())
+                    .role(gpui::Role::Button)
+                    .aria_label(if picker_open {
+                        "Cancel new direct message"
+                    } else {
+                        "New direct message"
+                    })
+                    .focusable()
+                    .tab_stop(true)
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .cursor_pointer()
                     .rounded(px(6.0))
                     .px_2()
@@ -14140,6 +14526,7 @@ fn dm_list_panel(
                         this.dm_picker_open = !this.dm_picker_open;
                         cx.notify();
                     }))
+                    .focus_ring(palette)
                     .child(if picker_open { "Cancel" } else { "New" }),
             ),
     );
@@ -14147,6 +14534,13 @@ fn dm_list_panel(
     filter_chips = filter_chips.child(
         div()
             .id("dm-filter-all")
+            .debug_selector(|| "dm-filter-all".into())
+            .role(gpui::Role::Button)
+            .aria_label("All server direct messages")
+            .focusable()
+            .tab_stop(true)
+            .border_1()
+            .border_color(gpui::transparent_black())
             .cursor_pointer()
             .rounded(px(6.0))
             .px_2()
@@ -14166,6 +14560,7 @@ fn dm_list_panel(
                 this.dm_filter = None;
                 cx.notify();
             }))
+            .focus_ring(palette)
             .child("All"),
     );
     for (filter_index, label, active) in filter_options {
@@ -14174,6 +14569,16 @@ fn dm_list_panel(
         filter_chips = filter_chips.child(
             div()
                 .id(format!("dm-filter-{index_copy}"))
+                .debug_selector({
+                    let id = index_copy;
+                    move || format!("dm-filter-{id}")
+                })
+                .role(gpui::Role::Button)
+                .aria_label(format!("Direct messages on {label}"))
+                .focusable()
+                .tab_stop(true)
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .cursor_pointer()
                 .rounded(px(6.0))
                 .px_2()
@@ -14193,6 +14598,7 @@ fn dm_list_panel(
                     this.dm_filter = Some(this.servers[index_copy].origin.clone());
                     cx.notify();
                 }))
+                .focus_ring(palette)
                 .child(div().max_w(px(110.0)).truncate().child(label.clone())),
         );
     }
@@ -14200,6 +14606,8 @@ fn dm_list_panel(
     if let Some(error) = list_error {
         panel = panel.child(
             div()
+                .id("dm-list-error")
+                .debug_selector(|| "dm-list-error".into())
                 .px_2()
                 .py_1()
                 .text_xs()
@@ -14211,6 +14619,8 @@ fn dm_list_panel(
         if picker_members.is_empty() {
             panel = panel.child(
                 div()
+                    .id("dm-picker-empty")
+                    .debug_selector(|| "dm-picker-empty".into())
                     .px_1()
                     .text_sm()
                     .text_color(col(palette.muted()))
@@ -14223,6 +14633,19 @@ fn dm_list_panel(
                 panel = panel.child(
                     div()
                         .id(format!("dm-pick-{server_index}-{member_id}"))
+                        .debug_selector({
+                            let id = member_id.clone();
+                            move || format!("dm-pick-{server_index}-{id}")
+                        })
+                        .role(gpui::Role::Button)
+                        .aria_label(format!(
+                            "Start direct message with {} on {}",
+                            member.display_name, member.server_label
+                        ))
+                        .focusable()
+                        .tab_stop(true)
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .w_full()
                         .px_2()
                         .py_2()
@@ -14236,6 +14659,7 @@ fn dm_list_panel(
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.open_member_dm(server_index, member_id.clone(), cx);
                         }))
+                        .focus_ring(palette)
                         .child(avatar_element(
                             member.avatar.as_ref(),
                             &member.id,
@@ -14271,20 +14695,42 @@ fn dm_list_panel(
             }
         }
     } else if rows.is_empty() {
-        panel = panel.child(
-            div()
-                .px_2()
-                .py_3()
-                .text_xs()
-                .text_color(col(palette.muted()))
-                .child(if !lists_loaded {
-                    "Loading direct messages…"
-                } else if filter_active.is_some() {
-                    "No direct messages on this server."
-                } else {
-                    "No direct messages yet."
-                }),
-        );
+        let failed = list_error.is_some();
+        let (state_id, state_label) = if failed {
+            ("dm-error-state", "Direct messages could not be loaded.")
+        } else if !lists_loaded {
+            ("dm-empty-state", "Loading direct messages…")
+        } else if filter_active.is_some() {
+            ("dm-empty-state", "No direct messages on this server.")
+        } else {
+            ("dm-empty-state", "No direct messages yet.")
+        };
+        let mut empty = div()
+            .id(state_id)
+            .debug_selector(move || state_id.into())
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .px_2()
+            .py_3()
+            .text_xs()
+            .text_color(col(palette.muted()))
+            .child(state_label);
+        if failed {
+            let retry_selected = selected;
+            empty = empty.child(
+                ui::button(palette, "dm-retry", "Retry", ui::ButtonKind::Secondary).on_click(
+                    cx.listener(move |this, _ev, _w, cx| {
+                        if let Some(index) = retry_selected {
+                            this.request_direct_list(index);
+                            cx.notify();
+                        }
+                    }),
+                ),
+            );
+        }
+        panel = panel.child(empty);
     } else {
         for row in rows {
             let row_id = row.id.clone();
@@ -14296,6 +14742,14 @@ fn dm_list_panel(
                 div()
                     .id(format!("dm-{row_id}"))
                     .debug_selector(move || format!("dm-{debug_row}"))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!(
+                        "Direct message with {}{}",
+                        row.display_name,
+                        if row.available { "" } else { " (unavailable)" }
+                    ))
+                    .focusable()
+                    .tab_stop(true)
                     .w_full()
                     .px_2()
                     .py_2()
@@ -14326,6 +14780,7 @@ fn dm_list_panel(
                                     kind: ConversationMenuKind::Direct(menu_conversation.clone()),
                                     position: event.position,
                                 });
+                                this.focus_conversation_menu = true;
                                 cx.notify();
                             }
                         }),
@@ -14333,6 +14788,7 @@ fn dm_list_panel(
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.open_aggregate_dm(row_server_index, row_id.clone(), cx);
                     }))
+                    .focus_ring(palette)
                     .child(avatar_element(
                         row.avatar.as_ref(),
                         &row.member_id,
@@ -14469,7 +14925,11 @@ fn participant_row(
     cx: &mut Context<ShellState>,
 ) -> gpui::AnyElement {
     let mut root = div().flex().flex_col().w_full();
+    let participant_debug = member_id.to_owned();
     let mut row = div()
+        .id(format!("participant-{member_id}"))
+        .debug_selector(move || format!("participant-{participant_debug}"))
+        .role(gpui::Role::ListItem)
         .flex()
         .flex_row()
         .items_center()
@@ -14479,20 +14939,33 @@ fn participant_row(
         .py_1()
         .w_full()
         .rounded(px(6.0))
+        .aria_label(format!(
+            "{}: {}",
+            display_name,
+            if muted {
+                "muted"
+            } else if speaking {
+                "speaking"
+            } else {
+                "not speaking"
+            }
+        ))
         .hover(|style| style.bg(col(palette.hover())))
-        .when(speaking, |this| {
-            this.child(
-                div()
-                    .w(px(8.0))
-                    .flex()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(col(palette.success()))
-                    .child("●"),
-            )
-        })
-        .when(!speaking, |this| this.child(div().w(px(8.0))))
-        .child(avatar_element(avatar, member_id, display_name, 22.0, true))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(1.5))
+                .rounded_full()
+                .border_2()
+                .border_color(if speaking {
+                    col(palette.success())
+                } else {
+                    gpui::transparent_black()
+                })
+                .child(avatar_element(avatar, member_id, display_name, 22.0, true)),
+        )
         .child(
             div()
                 .min_w_0()
@@ -14517,40 +14990,33 @@ fn participant_row(
                 .px_1()
                 .text_xs()
                 .text_color(col(palette.muted()))
-                .child("muted"),
+                .child("Muted"),
         );
     }
     if !is_self {
         let toggle_origin = origin.clone();
         let toggle_member = member_id.to_owned();
         row = row.child(
-            div()
-                .id(format!("gain-toggle-{member_id}"))
-                .cursor_pointer()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(col(palette.hairline()))
-                .px_2()
-                .py_1()
-                .text_xs()
-                .when(gain_open, |this| {
-                    this.bg(col(palette.selection_fill()))
-                        .text_color(col(palette.text))
-                })
-                .when(!gain_open, |this| {
-                    this.text_color(col(palette.muted()))
-                        .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
-                })
-                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    let target = (toggle_origin.clone(), toggle_member.clone());
-                    this.gain_open = if this.gain_open.as_ref() == Some(&target) {
-                        None
-                    } else {
-                        Some(target)
-                    };
-                    cx.notify();
-                }))
-                .child("Volume"),
+            ui::focusable_button(
+                palette,
+                format!("gain-toggle-{member_id}"),
+                "Volume",
+                if gain_open {
+                    ui::ButtonKind::Primary
+                } else {
+                    ui::ButtonKind::Secondary
+                },
+            )
+            .aria_label(format!("Adjust volume for {display_name}"))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                let target = (toggle_origin.clone(), toggle_member.clone());
+                this.gain_open = if this.gain_open.as_ref() == Some(&target) {
+                    None
+                } else {
+                    Some(target)
+                };
+                cx.notify();
+            })),
         );
     }
     root = root.child(row);
@@ -14712,8 +15178,10 @@ fn gain_slider(
     let click_geometry = geometry.clone();
     let click_origin = origin.clone();
     let click_member = member_id.to_owned();
+    let gain_track_debug = member_id.to_owned();
     let track = div()
         .id(format!("gain-track-{member_id}"))
+        .debug_selector(move || format!("gain-track-{gain_track_debug}"))
         .flex_1()
         .min_w(px(36.0))
         .h(px(14.0))
@@ -14842,6 +15310,36 @@ fn gain_slider(
                 .child(format!("{:.0}%", gain * 100.0)),
         )
         .child(reset)
+}
+
+fn server_status_label(status: &str, loading: &'static str) -> &'static str {
+    match status {
+        "Removed" => "Membership removed",
+        "Signed out" => "Signed out",
+        "Offline" => "Server unavailable",
+        "Loading" => loading,
+        "Text offline" => "Text offline",
+        _ => loading,
+    }
+}
+
+fn normalize_push_to_talk_key(value: &str) -> String {
+    let key = value.trim().to_lowercase();
+    if key.is_empty() {
+        audio::default_push_to_talk_key()
+    } else {
+        key
+    }
+}
+
+fn push_to_talk_key_label(value: &str) -> String {
+    match normalize_push_to_talk_key(value).as_str() {
+        "space" => "Space".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "enter" => "Enter".to_owned(),
+        key if key.chars().count() == 1 => key.to_uppercase(),
+        key => key.to_owned(),
+    }
 }
 
 fn validate_display_name(value: &str) -> Result<(), &'static str> {
@@ -16095,18 +16593,19 @@ fn pending_attachment_list(
             .flex_row()
             .items_center()
             .gap_2()
+            .min_w_0()
             .text_xs()
             .text_color(col(if file.failed {
                 palette.danger()
             } else {
                 palette.muted()
             }))
-            .child(format!(
+            .child(div().flex_1().min_w_0().truncate().child(format!(
                 "{} · {} · {}",
                 file.name,
                 media::format_size(file.size),
                 file.status
-            ));
+            )));
         if file.can_retry {
             let retry_send = send_id.to_owned();
             let retry_attachment = file.id.clone();
@@ -16185,6 +16684,8 @@ fn attachment_extras(
                     .flex_row()
                     .items_center()
                     .gap_1()
+                    .min_w_0()
+                    .max_w(px(260.0))
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(col(palette.hairline()))
@@ -16193,17 +16694,27 @@ fn attachment_extras(
                     .py_1()
                     .text_xs()
                     .text_color(col(palette.text))
-                    .child(format!(
+                    .child(div().flex_1().min_w_0().truncate().child(format!(
                         "{} · {} · Queued",
                         attachment.name,
                         media::format_size(attachment.bytes.len() as u64)
-                    ))
+                    )))
                     .child(
                         div()
                             .id(format!("attachment-remove-{}", attachment.id))
+                            .debug_selector({
+                                let id = attachment.id.clone();
+                                move || format!("attachment-remove-{id}")
+                            })
+                            .role(gpui::Role::Button)
                             .aria_label(format!("Remove {}", attachment.name))
+                            .focusable()
+                            .tab_stop(true)
                             .cursor_pointer()
+                            .rounded(px(4.0))
+                            .px_1()
                             .text_color(col(palette.muted()))
+                            .focus_ring(palette)
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.remove_staged_attachment(&remove_id);
                                 cx.notify();
@@ -16299,6 +16810,11 @@ fn composer_extras(
                 .child(
                     div()
                         .id("reply-cancel")
+                        .debug_selector(|| "reply-cancel".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Cancel reply")
+                        .focusable()
+                        .tab_stop(true)
                         .cursor_pointer()
                         .rounded(px(6.0))
                         .border_1()
@@ -16308,6 +16824,7 @@ fn composer_extras(
                         .text_xs()
                         .text_color(col(palette.secondary_text()))
                         .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
+                        .focus_ring(palette)
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.cancel_reply();
                             cx.notify();
@@ -16345,8 +16862,19 @@ fn composer_extras(
                     .child(
                         div()
                             .id(format!("mention-remove-{}", chip.id))
+                            .debug_selector({
+                                let id = chip.id.clone();
+                                move || format!("mention-remove-{id}")
+                            })
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Remove mention {}", chip.display_name))
+                            .focusable()
+                            .tab_stop(true)
                             .cursor_pointer()
+                            .rounded(px(4.0))
+                            .px_1()
                             .text_color(col(palette.muted()))
+                            .focus_ring(palette)
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.remove_mention(&remove_id);
                                 cx.notify();
@@ -16402,7 +16930,7 @@ fn composer_extras(
                         .text_sm()
                         .text_color(col(palette.secondary_text()))
                         .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
-                        .focus(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
+                        .focus_ring(palette)
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.add_mention(index, member_id.clone(), cx);
                         }))
@@ -16688,9 +17216,12 @@ impl ShellState {
             )
             .child(
                 ui::button(palette, id, label, ui::ButtonKind::Secondary)
+                    .track_focus(&self.conversation_mark_focus)
                     .when(!enabled, |this| ui::disabled(this, palette))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.activate_conversation_menu(mark_read, cx);
+                        this.focus_composer = true;
+                        cx.notify();
                     })),
             );
         let backdrop = div()
@@ -16704,6 +17235,7 @@ impl ShellState {
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     this.conversation_menu = None;
+                    this.focus_composer = true;
                     cx.notify();
                 }),
             );
@@ -16726,7 +17258,29 @@ impl ShellState {
 
 impl Render for ShellState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.app_active = window.is_window_active();
+        if self.focus_conversation_menu {
+            self.focus_conversation_menu = false;
+            if self.conversation_menu.is_some() {
+                window.focus(&self.conversation_mark_focus, cx);
+            }
+        }
+        if let Some(kind) = self.focus_call_device_button.take() {
+            let handle = match kind {
+                CallDeviceKind::Input => &self.voice_input_device_focus,
+                CallDeviceKind::Output => &self.voice_output_device_focus,
+            };
+            window.focus(handle, cx);
+        }
+        let window_active = window.is_window_active();
+        if !window_active && (self.ptt_held || self.ptt_key_active) {
+            let was_holding = self.ptt_held;
+            self.ptt_held = false;
+            self.ptt_key_active = false;
+            if was_holding && let Some(command) = self.voice.mute_command(true) {
+                let _ = self.commands.send(command);
+            }
+        }
+        self.app_active = window_active;
         let badge = self.notification_badge_state();
         if self.last_badge_state.as_ref() != Some(&badge) {
             apply_badge_state(window, &badge);
@@ -16827,48 +17381,59 @@ impl Render for ShellState {
                 .as_deref()
                 .and_then(|url| state.thumbnails.get(url))
                 .cloned();
-            div()
-                .id(format!("gpui-tile-{index}"))
-                .size(px(44.0))
-                .rounded(px(12.0))
-                .bg(col(default.raised()))
-                .when(selected, |this| {
-                    this.bg(col(default.selection_fill()))
-                        .border_2()
-                        .border_color(col(default.accent))
-                })
-                .when(!selected, |this| {
-                    this.border_1()
-                        .border_color(col(default.hairline()))
-                        .hover(|style| {
-                            style
-                                .bg(col(default.hover()))
-                                .border_color(col(default.outline()))
-                        })
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(col(if selected {
-                    default.text
-                } else {
-                    default.secondary_text()
-                }))
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.open_server(index, cx);
-                }))
-                .child(if let Some(icon) = icon {
-                    img(icon)
-                        .size(px(36.0))
-                        .rounded(px(9.0))
-                        .object_fit(ObjectFit::Cover)
-                        .into_any_element()
-                } else {
-                    server.tile_label().into_any_element()
-                })
+            ui::focus_ring(
+                div()
+                    .id(format!("gpui-tile-{index}"))
+                    .debug_selector({
+                        let id = index;
+                        move || format!("gpui-tile-{id}")
+                    })
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{} server", server_display_label(server)))
+                    .focusable()
+                    .tab_stop(true)
+                    .size(px(44.0))
+                    .rounded(px(12.0))
+                    .bg(col(default.raised()))
+                    .when(selected, |this| {
+                        this.bg(col(default.selection_fill()))
+                            .border_2()
+                            .border_color(col(default.accent))
+                    })
+                    .when(!selected, |this| {
+                        this.border_1()
+                            .border_color(col(default.hairline()))
+                            .hover(|style| {
+                                style
+                                    .bg(col(default.hover()))
+                                    .border_color(col(default.outline()))
+                            })
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(col(if selected {
+                        default.text
+                    } else {
+                        default.secondary_text()
+                    }))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.open_server(index, cx);
+                    }))
+                    .child(if let Some(icon) = icon {
+                        img(icon)
+                            .size(px(36.0))
+                            .rounded(px(9.0))
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element()
+                    } else {
+                        server.tile_label().into_any_element()
+                    }),
+                default,
+            )
         };
 
         let pane = {
@@ -18690,127 +19255,147 @@ impl Render for ShellState {
                         .into_any_element(),
                 ];
                 rail_children.push(
-                    div()
-                        .id("dm-view-rail")
-                        .size(px(44.0))
-                        .rounded(px(12.0))
-                        .bg(col(if self.dm_view {
-                            default.selection_fill()
-                        } else {
-                            default.raised()
-                        }))
-                        .when(self.dm_view, |this| {
-                            this.border_2().border_color(col(default.accent))
-                        })
-                        .when(!self.dm_view, |this| {
-                            this.border_1()
-                                .border_color(col(default.hairline()))
-                                .hover(|style| {
-                                    style
-                                        .bg(col(default.hover()))
-                                        .border_color(col(default.outline()))
-                                })
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(col(if self.dm_view {
-                            default.text
-                        } else {
-                            default.secondary_text()
-                        }))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.open_dm_view(cx);
-                        }))
-                        .child("DM")
-                        .into_any_element(),
+                    ui::focus_ring(
+                        div()
+                            .id("dm-view-rail")
+                            .debug_selector(|| "dm-view-rail".into())
+                            .role(gpui::Role::Button)
+                            .aria_label("Direct messages")
+                            .focusable()
+                            .tab_stop(true)
+                            .size(px(44.0))
+                            .rounded(px(12.0))
+                            .bg(col(if self.dm_view {
+                                default.selection_fill()
+                            } else {
+                                default.raised()
+                            }))
+                            .when(self.dm_view, |this| {
+                                this.border_2().border_color(col(default.accent))
+                            })
+                            .when(!self.dm_view, |this| {
+                                this.border_1().border_color(col(default.hairline())).hover(
+                                    |style| {
+                                        style
+                                            .bg(col(default.hover()))
+                                            .border_color(col(default.outline()))
+                                    },
+                                )
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(col(if self.dm_view {
+                                default.text
+                            } else {
+                                default.secondary_text()
+                            }))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.open_dm_view(cx);
+                            }))
+                            .child("DM"),
+                        default,
+                    )
+                    .into_any_element(),
                 );
                 for index in 0..self.servers.len() {
                     rail_children.push(tile(self, index, cx).into_any_element());
                 }
                 rail_children.push(
-                    div()
-                        .id("add-server-rail")
-                        .size(px(44.0))
-                        .rounded(px(12.0))
-                        .bg(col(default.raised()))
-                        .border_1()
-                        .border_color(col(default.hairline()))
-                        .when(self.show_join, |this| {
-                            this.bg(col(default.input_bg()))
-                                .border_color(col(default.outline()))
-                                .text_color(col(default.muted()))
-                        })
-                        .when(!self.show_join, |this| {
-                            this.hover(|style| {
-                                style
-                                    .bg(col(default.hover()))
+                    ui::focus_ring(
+                        div()
+                            .id("add-server-rail")
+                            .debug_selector(|| "add-server-rail".into())
+                            .role(gpui::Role::Button)
+                            .aria_label("Add server")
+                            .focusable()
+                            .tab_stop(true)
+                            .size(px(44.0))
+                            .rounded(px(12.0))
+                            .bg(col(default.raised()))
+                            .border_1()
+                            .border_color(col(default.hairline()))
+                            .when(self.show_join, |this| {
+                                this.bg(col(default.input_bg()))
                                     .border_color(col(default.outline()))
+                                    .text_color(col(default.muted()))
                             })
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(col(default.secondary_text()))
-                        .text_lg()
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            if !this.show_join {
-                                this.open_join(cx);
-                            }
-                        }))
-                        .child("+")
-                        .into_any_element(),
-                );
-                rail_children.push(div().flex_1().into_any_element());
-                rail_children.push(
-                    div()
-                        .id("settings-open-rail")
-                        .debug_selector(|| "settings-open-rail".into())
-                        .role(gpui::Role::Button)
-                        .aria_label("Settings")
-                        .focusable()
-                        .size(px(44.0))
-                        .rounded(px(12.0))
-                        .bg(col(if self.show_settings {
-                            default.selection_fill()
-                        } else {
-                            default.raised()
-                        }))
-                        .when(self.show_settings, |this| {
-                            this.border_2().border_color(col(default.accent))
-                        })
-                        .when(!self.show_settings, |this| {
-                            this.border_1()
-                                .border_color(col(default.hairline()))
-                                .hover(|style| {
+                            .when(!self.show_join, |this| {
+                                this.hover(|style| {
                                     style
                                         .bg(col(default.hover()))
                                         .border_color(col(default.outline()))
                                 })
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(col(if self.show_settings {
-                            default.text
-                        } else {
-                            default.secondary_text()
-                        }))
-                        .text_lg()
-                        .focus(|this| {
-                            this.border_color(col(default.accent))
-                                .bg(col(default.hover()))
-                        })
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.toggle_settings(window, cx);
-                        }))
-                        .child("\u{2699}")
-                        .into_any_element(),
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(col(default.secondary_text()))
+                            .text_lg()
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                if !this.show_join {
+                                    this.open_join(cx);
+                                }
+                            }))
+                            .child("+"),
+                        default,
+                    )
+                    .into_any_element(),
+                );
+                rail_children.push(div().flex_1().into_any_element());
+                rail_children.push(
+                    ui::focus_ring(
+                        div()
+                            .id("settings-open-rail")
+                            .debug_selector(|| "settings-open-rail".into())
+                            .role(gpui::Role::Button)
+                            .aria_label("Settings")
+                            .focusable()
+                            .tab_stop(true)
+                            .size(px(44.0))
+                            .rounded(px(12.0))
+                            .bg(col(if self.show_settings {
+                                default.selection_fill()
+                            } else {
+                                default.raised()
+                            }))
+                            .when(self.show_settings, |this| {
+                                this.border_2().border_color(col(default.accent))
+                            })
+                            .when(!self.show_settings, |this| {
+                                this.border_1().border_color(col(default.hairline())).hover(
+                                    |style| {
+                                        style
+                                            .bg(col(default.hover()))
+                                            .border_color(col(default.outline()))
+                                    },
+                                )
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(col(if self.show_settings {
+                                default.text
+                            } else {
+                                default.secondary_text()
+                            }))
+                            .text_lg()
+                            .focus(|this| {
+                                this.border_color(col(default.accent))
+                                    .bg(col(default.hover()))
+                            })
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.toggle_settings(window, cx);
+                            }))
+                            .child("\u{2699}"),
+                        default,
+                    )
+                    .into_any_element(),
                 );
                 let rail = div()
                     .w(px(68.0))
@@ -18868,6 +19453,10 @@ impl Render for ShellState {
                         )
                     })
                     .unwrap_or_default();
+                let sidebar_status = self
+                    .selected
+                    .and_then(|index| self.servers.get(index))
+                    .and_then(|server| server.status());
                 let sidebar_initial = sidebar_name
                     .chars()
                     .find(|c| c.is_alphanumeric())
@@ -18928,6 +19517,25 @@ impl Render for ShellState {
                             ),
                     )
                     .child(ui::section_label(palette.muted(), "TEXT CHANNELS"));
+                if text_rows.is_empty() {
+                    let (state_id, state_label) = match sidebar_status {
+                        Some(status) => (
+                            "sidebar-state-text",
+                            server_status_label(status, "Loading channels…"),
+                        ),
+                        None => ("sidebar-empty-text", "No text channels."),
+                    };
+                    sidebar = sidebar.child(
+                        div()
+                            .id(state_id)
+                            .debug_selector(move || state_id.into())
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(col(palette.muted()))
+                            .child(state_label),
+                    );
+                }
                 for (id, name) in &text_rows {
                     let row_id = id.clone();
                     let debug_row = row_id.clone();
@@ -18936,6 +19544,10 @@ impl Render for ShellState {
                     let mut row = div()
                         .id(format!("channel-{row_id}"))
                         .debug_selector(move || format!("channel-{debug_row}"))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("Text channel {name}"))
+                        .focusable()
+                        .tab_stop(true)
                         .w_full()
                         .px_2()
                         .py_1()
@@ -18965,6 +19577,7 @@ impl Render for ShellState {
                                         kind: ConversationMenuKind::Channel(menu_channel.clone()),
                                         position: event.position,
                                     });
+                                    this.focus_conversation_menu = true;
                                     cx.notify();
                                 }
                             }),
@@ -18972,6 +19585,7 @@ impl Render for ShellState {
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.select_channel(row_id.clone(), cx);
                         }))
+                        .focus_ring(palette)
                         .child(
                             div()
                                 .w(px(12.0))
@@ -19012,6 +19626,10 @@ impl Render for ShellState {
                         let mut row = div()
                             .id(format!("archived-channel-{row_id}"))
                             .debug_selector(move || format!("archived-channel-{debug_row}"))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Archived channel {name}"))
+                            .focusable()
+                            .tab_stop(true)
                             .w_full()
                             .px_2()
                             .py_1()
@@ -19044,6 +19662,7 @@ impl Render for ShellState {
                                             ),
                                             position: event.position,
                                         });
+                                        this.focus_conversation_menu = true;
                                         cx.notify();
                                     }
                                 }),
@@ -19051,6 +19670,7 @@ impl Render for ShellState {
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.select_channel(row_id.clone(), cx);
                             }))
+                            .focus_ring(palette)
                             .child(
                                 div()
                                     .w(px(12.0))
@@ -19079,13 +19699,22 @@ impl Render for ShellState {
                 }
                 sidebar = sidebar.child(ui::section_label(palette.muted(), "VOICE CHANNELS"));
                 if voice_rows.is_empty() {
+                    let (state_id, state_label) = match sidebar_status {
+                        Some(status) => (
+                            "sidebar-state-voice",
+                            server_status_label(status, "Loading voice channels…"),
+                        ),
+                        None => ("sidebar-empty-voice", "No voice channels."),
+                    };
                     sidebar = sidebar.child(
                         div()
+                            .id(state_id)
+                            .debug_selector(move || state_id.into())
                             .px_2()
                             .py_1()
                             .text_xs()
                             .text_color(col(palette.muted()))
-                            .child("None"),
+                            .child(state_label),
                     );
                 }
                 if !presence_known && self.selected.is_some() {
@@ -19106,6 +19735,14 @@ impl Render for ShellState {
                     sidebar = sidebar.child(
                         div()
                             .id(format!("voice-channel-{row_id}"))
+                            .debug_selector({
+                                let id = row_id.clone();
+                                move || format!("voice-channel-{id}")
+                            })
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Voice channel {name}"))
+                            .focusable()
+                            .tab_stop(true)
                             .w_full()
                             .px_2()
                             .py_1()
@@ -19135,6 +19772,7 @@ impl Render for ShellState {
                                     cx,
                                 );
                             }))
+                            .focus_ring(palette)
                             .child(
                                 div()
                                     .w(px(12.0))
@@ -19274,13 +19912,22 @@ impl Render for ShellState {
                     .border_color(col(palette.hairline()))
                     .child(ui::section_label(palette.muted(), "MEMBERS"));
                 if member_rows.is_empty() {
+                    let (state_id, state_label) = match sidebar_status {
+                        Some(status) => (
+                            "members-state",
+                            server_status_label(status, "Loading members…"),
+                        ),
+                        None => ("members-empty-state", "No members."),
+                    };
                     members_sidebar = members_sidebar.child(
                         div()
+                            .id(state_id)
+                            .debug_selector(move || state_id.into())
                             .px_2()
                             .py_1()
                             .text_xs()
                             .text_color(col(palette.muted()))
-                            .child("No members."),
+                            .child(state_label),
                     );
                 }
                 let member_origin = self
@@ -19292,9 +19939,20 @@ impl Render for ShellState {
                     let member_debug = member_id.clone();
                     let is_self = member.is_self;
                     let online = member.online;
+                    let presence_label = match online {
+                        Some(true) => "online",
+                        Some(false) => "offline",
+                        None => "presence unavailable",
+                    };
+                    let member_label = format!("{} — {presence_label}", member.display_name);
+                    let clickable = member_origin.is_some();
                     let mut row = div()
                         .id(format!("member-{member_id}"))
                         .debug_selector(move || format!("member-{member_debug}"))
+                        .aria_label(member_label)
+                        .when(clickable, |this| {
+                            this.role(gpui::Role::Button).focusable().tab_stop(true)
+                        })
                         .w_full()
                         .px_2()
                         .py_1()
@@ -19381,6 +20039,7 @@ impl Render for ShellState {
                                 },
                             ));
                     }
+                    row = row.focus_ring(palette);
                     members_sidebar = members_sidebar.child(row);
                 }
 
@@ -19435,6 +20094,12 @@ impl Render for ShellState {
                 top = top.child(
                     div()
                         .id("dm-view-narrow")
+                        .debug_selector(|| "dm-view-narrow".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Direct messages")
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_ring(default)
                         .cursor_pointer()
                         .rounded(px(9.0))
                         .border_1()
@@ -19498,12 +20163,20 @@ impl Render for ShellState {
                             this.toggle_settings(window, cx);
                         })),
                     );
-                let chip_rows: Vec<(String, String)> =
+                let compact_status = self
+                    .selected
+                    .and_then(|index| self.servers.get(index))
+                    .and_then(|server| server.status());
+                let chip_rows: Vec<(String, String, bool)> =
                     match self.selected.and_then(|index| self.servers.get(index)) {
                         Some(server) => server
                             .text_channels()
-                            .chain(server.archived_channels())
-                            .map(|c| (c.id.clone(), c.name.clone()))
+                            .map(|c| (c.id.clone(), c.name.clone(), false))
+                            .chain(
+                                server
+                                    .archived_channels()
+                                    .map(|c| (c.id.clone(), c.name.clone(), true)),
+                            )
                             .collect(),
                         None => Vec::new(),
                     };
@@ -19523,12 +20196,46 @@ impl Render for ShellState {
                     .bg(col(palette.window_fill()))
                     .border_b_1()
                     .border_color(col(palette.hairline()));
-                for (id, name) in &chip_rows {
+                if chip_rows.is_empty() {
+                    let (state_id, state_label) = match compact_status {
+                        Some(status) => (
+                            "compact-state-text",
+                            server_status_label(status, "Loading channels…"),
+                        ),
+                        None => ("compact-empty-text", "No text channels."),
+                    };
+                    chips = chips.child(
+                        div()
+                            .id(state_id)
+                            .debug_selector(move || state_id.into())
+                            .text_xs()
+                            .text_color(col(palette.muted()))
+                            .child(state_label),
+                    );
+                }
+                for (id, name, archived) in &chip_rows {
                     let row_id = id.clone();
                     let is_selected = selected_id_now.as_deref() == Some(id.as_str());
                     let marker = self.channel_marker(self.selected.unwrap_or(0), id);
+                    let archived = *archived;
                     let mut chip = div()
                         .id(format!("chip-{row_id}"))
+                        .debug_selector({
+                            let id = row_id.clone();
+                            move || format!("chip-{id}")
+                        })
+                        .role(gpui::Role::Button)
+                        .aria_label(format!(
+                            "{}{name}",
+                            if archived {
+                                "Archived text channel "
+                            } else {
+                                "Text channel "
+                            }
+                        ))
+                        .focusable()
+                        .tab_stop(true)
+                        .max_w(px(220.0))
                         .px_2()
                         .py_1()
                         .rounded(px(8.0))
@@ -19563,6 +20270,7 @@ impl Render for ShellState {
                                         kind: ConversationMenuKind::Channel(menu_channel.clone()),
                                         position: event.position,
                                     });
+                                    this.focus_conversation_menu = true;
                                     cx.notify();
                                 }
                             }),
@@ -19570,6 +20278,7 @@ impl Render for ShellState {
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.select_channel(row_id.clone(), cx);
                         }))
+                        .focus_ring(palette)
                         .child(
                             div()
                                 .text_color(col(if is_selected {
@@ -19579,7 +20288,15 @@ impl Render for ShellState {
                                 }))
                                 .child("#"),
                         )
-                        .child(name.clone());
+                        .child(div().min_w_0().truncate().child(name.clone()))
+                        .when(archived, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(col(palette.muted()))
+                                    .child("Archived"),
+                            )
+                        });
                     if let Some(marker) = marker {
                         chip = chip.child(channel_marker_badge(palette, id, marker));
                     }
@@ -19624,12 +20341,21 @@ impl Render for ShellState {
                         None => Vec::new(),
                     };
                 if narrow_voice_rows.is_empty() {
+                    let (state_id, state_label) = match compact_status {
+                        Some(status) => (
+                            "compact-state-voice",
+                            server_status_label(status, "Loading voice channels…"),
+                        ),
+                        None => ("compact-empty-voice", "No voice channels."),
+                    };
                     voice_section = voice_section.child(
                         div()
+                            .id(state_id)
+                            .debug_selector(move || state_id.into())
                             .px_2()
                             .text_xs()
                             .text_color(col(palette.muted()))
-                            .child("None"),
+                            .child(state_label),
                     );
                 } else {
                     let mut voice_chips = div().flex().flex_row().flex_wrap().gap_1().px_2();
@@ -19641,6 +20367,18 @@ impl Render for ShellState {
                         voice_chips = voice_chips.child(
                             div()
                                 .id(format!("voice-chip-{row_id}"))
+                                .debug_selector({
+                                    let id = row_id.clone();
+                                    move || format!("voice-chip-{id}")
+                                })
+                                .role(gpui::Role::Button)
+                                .aria_label(format!(
+                                    "Voice channel {name}{}",
+                                    if in_call { " (in call)" } else { "" }
+                                ))
+                                .focusable()
+                                .tab_stop(true)
+                                .max_w(px(220.0))
                                 .px_2()
                                 .py_1()
                                 .rounded(px(8.0))
@@ -19673,11 +20411,12 @@ impl Render for ShellState {
                                         cx,
                                     );
                                 }))
-                                .child(if in_call {
+                                .focus_ring(palette)
+                                .child(div().min_w_0().truncate().child(if in_call {
                                     format!("{name} · In call")
                                 } else {
                                     name.clone()
-                                }),
+                                })),
                         );
                     }
                     voice_section = voice_section.child(voice_chips);
@@ -19770,10 +20509,11 @@ impl Render for ShellState {
                 call_palette.surface
             };
             let mut bar = div()
+                .id("voice-bar")
+                .debug_selector(|| "voice-bar".into())
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
+                .flex_col()
+                .gap_2()
                 .px_4()
                 .py_2()
                 .bg(col(bar_fill))
@@ -19786,10 +20526,36 @@ impl Render for ShellState {
                     .and_then(|index| self.servers.get(index))
                     .is_some_and(|s| s.origin != call.origin);
                 let address = call.origin.as_str().trim_end_matches('/');
-                let mic_line = format!(
-                    "{address} · Microphone {}",
-                    if call.muted { "muted" } else { "unmuted" }
-                );
+                let ptt_key = push_to_talk_key_label(&self.push_to_talk_key());
+                let mic_state = if call.muted {
+                    "Microphone muted".to_owned()
+                } else if self.audio_settings.push_to_talk {
+                    if self.ptt_held {
+                        "Microphone live (push to talk)".to_owned()
+                    } else {
+                        format!("Microphone idle (hold {ptt_key})")
+                    }
+                } else {
+                    "Microphone unmuted".to_owned()
+                };
+                let speaker_state = if call.deafened {
+                    "Deafened — incoming audio off"
+                } else {
+                    "Listening"
+                };
+                let state_line = format!("{address} · {mic_state} · {speaker_state}");
+                let in_use = self
+                    .call_devices
+                    .clone()
+                    .unwrap_or_else(|| ("System default".into(), "System default".into()));
+                let device_line = format!("In use: {} → {}", in_use.0, in_use.1);
+                let status_id = if !call.connected {
+                    "voice-status-joining"
+                } else if call.deafened {
+                    "voice-status-connected-deafened"
+                } else {
+                    "voice-status-connected"
+                };
                 let mut info = div()
                     .flex()
                     .flex_col()
@@ -19804,13 +20570,21 @@ impl Render for ShellState {
                             .gap_2()
                             .child(
                                 div()
+                                    .id(status_id)
+                                    .debug_selector(move || status_id.into())
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(col(call_palette.success()))
-                                    .child(if call.connected {
-                                        "VOICE CONNECTED"
+                                    .text_color(col(if call.deafened {
+                                        call_palette.danger()
                                     } else {
+                                        call_palette.success()
+                                    }))
+                                    .child(if !call.connected {
                                         "JOINING VOICE…"
+                                    } else if call.deafened {
+                                        "VOICE CONNECTED · DEAFENED"
+                                    } else {
+                                        "VOICE CONNECTED"
                                     }),
                             )
                             .child(
@@ -19822,11 +20596,17 @@ impl Render for ShellState {
                     )
                     .child(div().text_xs().text_color(col(call_palette.muted())).child(
                         if other_server {
-                            format!("{mic_line} · Other server")
+                            format!("{state_line} · Other server")
                         } else {
-                            mic_line
+                            state_line
                         },
-                    ));
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(col(call_palette.muted()))
+                            .child(device_line),
+                    );
                 if !wide {
                     info = info.flex_shrink_0();
                 }
@@ -19835,10 +20615,16 @@ impl Render for ShellState {
                 } else {
                     "Mute microphone"
                 };
-                bar = bar
+                let deafen_label = if call.deafened { "Undeafen" } else { "Deafen" };
+                let row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
                     .child(info)
                     .child(
-                        ui::button(
+                        ui::focusable_button(
                             call_palette,
                             "voice-mute-btn",
                             mute_label,
@@ -19850,7 +20636,19 @@ impl Render for ShellState {
                         })),
                     )
                     .child(
-                        ui::button(
+                        ui::focusable_button(
+                            call_palette,
+                            "voice-deafen-btn",
+                            deafen_label,
+                            ui::ButtonKind::Secondary,
+                        )
+                        .when(!call.connected, |this| ui::disabled(this, call_palette))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.toggle_deafen_voice(cx);
+                        })),
+                    )
+                    .child(
+                        ui::focusable_button(
                             call_palette,
                             "voice-leave-btn",
                             "Leave voice",
@@ -19860,7 +20658,164 @@ impl Render for ShellState {
                             this.leave_voice(cx);
                         })),
                     );
-            } else if let Some((origin, end)) = self.voice.notice() {
+                bar = bar.child(row);
+                let input_open = self.call_device_menu == Some(CallDeviceKind::Input);
+                let output_open = self.call_device_menu == Some(CallDeviceKind::Output);
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(col(call_palette.muted()))
+                                .child("Next-call devices:"),
+                        )
+                        .child(
+                            ui::focusable_button(
+                                call_palette,
+                                "voice-input-device-btn",
+                                format!("Microphone: {}", in_use.0),
+                                if input_open {
+                                    ui::ButtonKind::Primary
+                                } else {
+                                    ui::ButtonKind::Secondary
+                                },
+                            )
+                            .aria_label(format!(
+                                "Choose microphone for next call. In use: {}",
+                                in_use.0
+                            ))
+                            .track_focus(&self.voice_input_device_focus)
+                            .on_click(cx.listener(
+                                |this, _ev, _w, cx| {
+                                    this.device_lists = Some(audio::list_devices());
+                                    this.call_device_menu =
+                                        if this.call_device_menu == Some(CallDeviceKind::Input) {
+                                            None
+                                        } else {
+                                            Some(CallDeviceKind::Input)
+                                        };
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            ui::focusable_button(
+                                call_palette,
+                                "voice-output-device-btn",
+                                format!("Speakers: {}", in_use.1),
+                                if output_open {
+                                    ui::ButtonKind::Primary
+                                } else {
+                                    ui::ButtonKind::Secondary
+                                },
+                            )
+                            .aria_label(format!(
+                                "Choose speakers for next call. In use: {}",
+                                in_use.1
+                            ))
+                            .track_focus(&self.voice_output_device_focus)
+                            .on_click(cx.listener(
+                                |this, _ev, _w, cx| {
+                                    this.device_lists = Some(audio::list_devices());
+                                    this.call_device_menu =
+                                        if this.call_device_menu == Some(CallDeviceKind::Output) {
+                                            None
+                                        } else {
+                                            Some(CallDeviceKind::Output)
+                                        };
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                );
+                if let Some(kind) = self.call_device_menu {
+                    let lists = self.device_lists.clone().unwrap_or(DeviceLists {
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                        default_input: None,
+                        default_output: None,
+                    });
+                    let (is_input, current, names, current_in_use) = match kind {
+                        CallDeviceKind::Input => (
+                            true,
+                            &self.audio_settings.input,
+                            &lists.inputs,
+                            in_use.0.clone(),
+                        ),
+                        CallDeviceKind::Output => (
+                            false,
+                            &self.audio_settings.output,
+                            &lists.outputs,
+                            in_use.1.clone(),
+                        ),
+                    };
+                    let picker_label = if is_input {
+                        format!(
+                            "Apply microphone changes on the next call. This call keeps {current_in_use}."
+                        )
+                    } else {
+                        format!(
+                            "Apply speaker changes on the next call. This call keeps {current_in_use}."
+                        )
+                    };
+                    bar = bar.child(
+                        div()
+                            .id("call-device-picker")
+                            .debug_selector(|| "call-device-picker".into())
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(col(call_palette.hairline()))
+                            .bg(col(call_palette.window_fill()))
+                            .p_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(col(call_palette.muted()))
+                                    .child(picker_label),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .w_full()
+                                    .children(device_rows(
+                                        "call-device",
+                                        true,
+                                        is_input,
+                                        current,
+                                        names,
+                                        call_palette,
+                                        cx,
+                                    )),
+                            ),
+                    );
+                }
+                if self.audio_save_failed {
+                    bar = bar.child(
+                        div()
+                            .id("call-device-error")
+                            .debug_selector(|| "call-device-error".into())
+                            .text_xs()
+                            .text_color(col(call_palette.danger()))
+                            .child("Could not save audio settings on this device."),
+                    );
+                }
+            } else if let Some(notice) = self.voice.notice() {
+                let origin = notice.origin.clone();
+                let channel_name = notice.channel.name.clone();
+                let end = &notice.end;
                 match end {
                     voice::End::Unavailable(message) | voice::End::Server(message) => {
                         let title = if matches!(end, voice::End::Unavailable(_)) {
@@ -19868,34 +20823,73 @@ impl Render for ShellState {
                         } else {
                             "Voice session ended"
                         };
+                        bar = bar.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .flex_wrap()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(title),
+                                )
+                                .child(div().text_xs().text_color(col(call_palette.muted())).child(
+                                    format!(
+                                        "{} · {} · Rejoin starts muted",
+                                        origin.as_str().trim_end_matches('/'),
+                                        channel_name
+                                    ),
+                                ))
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(col(mix(
+                                            call_palette.surface,
+                                            call_palette.danger(),
+                                            0.45,
+                                        )))
+                                        .text_xs()
+                                        .text_color(col(call_palette.danger()))
+                                        .child(message.clone()),
+                                )
+                                .child(
+                                    ui::focusable_button(
+                                        call_palette,
+                                        "voice-rejoin-btn",
+                                        "Rejoin muted",
+                                        ui::ButtonKind::Secondary,
+                                    )
+                                    .aria_label(format!("Rejoin {channel_name} muted"))
+                                    .on_click(cx.listener(
+                                        |this, _ev, _w, cx| {
+                                            this.rejoin_voice(cx);
+                                        },
+                                    )),
+                                ),
+                        );
+                    }
+                    voice::End::MembershipUnknown | voice::End::MembershipLost => {
                         bar = bar
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(title),
+                                    .child("Voice membership unavailable"),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(col(call_palette.muted()))
-                                    .child(origin.as_str().trim_end_matches('/').to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(6.0))
-                                    .border_1()
-                                    .border_color(col(mix(
-                                        call_palette.surface,
-                                        call_palette.danger(),
-                                        0.45,
-                                    )))
-                                    .text_xs()
-                                    .text_color(col(call_palette.danger()))
-                                    .child(message.clone()),
-                            );
+                            .child(div().text_xs().text_color(col(call_palette.muted())).child(
+                                format!(
+                                    "{} · {} · Sign in again to reconnect voice",
+                                    origin.as_str().trim_end_matches('/'),
+                                    channel_name
+                                ),
+                            ));
                     }
                     _ => {
                         bar = bar.child(
@@ -20005,6 +20999,13 @@ impl Render for ShellState {
         div()
             .track_focus(&self.image_modal_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if (this.capture_push_to_talk_key || !this.text_input_focused(window, cx))
+                    && this.handle_push_to_talk_key_down(event, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 let key = event.keystroke.key.as_str();
                 let modifiers = &event.keystroke.modifiers;
                 let primary = if cfg!(target_os = "macos") {
@@ -20019,6 +21020,22 @@ impl Render for ShellState {
                 }
                 if primary && !modifiers.alt && !modifiers.shift && (key == "," || key == "comma") {
                     this.toggle_settings(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if modifiers.alt
+                    && modifiers.shift
+                    && !primary
+                    && !modifiers.control
+                    && key == "m"
+                    && !this.show_settings
+                    && this.image_modal.is_none()
+                    && !this.quick_switcher_open
+                    && this.message_menu.is_none()
+                    && this.profile_popup.is_none()
+                    && this.conversation_menu.is_none()
+                {
+                    this.toggle_selected_conversation_unread(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -20057,6 +21074,7 @@ impl Render for ShellState {
                 }
                 if key == "escape" && this.conversation_menu.is_some() {
                     this.conversation_menu = None;
+                    this.focus_composer = true;
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -20100,20 +21118,40 @@ impl Render for ShellState {
                     cx.stop_propagation();
                     return;
                 }
+                if key == "escape" && this.call_device_menu.is_some() {
+                    this.focus_call_device_button = this.call_device_menu.take();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if key == "escape" && this.dm_filter.is_some() {
                     this.dm_filter = None;
                     cx.notify();
                     cx.stop_propagation();
                     return;
                 }
+                if key == "escape" && this.pending_reply.is_some() {
+                    this.cancel_reply();
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if key == "tab" {
-                    if this.show_settings {
+                    if this.conversation_menu.is_some() {
+                        window.focus(&this.conversation_mark_focus, cx);
+                    } else if this.show_settings {
                         this.trap_settings_tab(event.keystroke.modifiers.shift, window, cx);
                     } else if event.keystroke.modifiers.shift {
                         window.focus_prev(cx);
                     } else {
                         window.focus_next(cx);
                     }
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
+                if this.handle_push_to_talk_key_up(event, cx) {
+                    window.prevent_default();
                     cx.stop_propagation();
                 }
             }))

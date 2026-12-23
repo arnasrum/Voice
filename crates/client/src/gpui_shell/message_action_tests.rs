@@ -3917,12 +3917,19 @@ fn rendered_message_rows_use_roving_focus_and_keyboard_context_menu(
     let mut view = VisualTestContext::from_window(*window, cx);
     view.run_until_parked();
     state.read_with(cx, |state, _| assert!(state.message_focus.tab_stop));
-    view.simulate_keystrokes("tab");
-    view.run_until_parked();
-    view.update(|window, cx| {
-        let expected = state.read(cx).message_focus.clone();
-        assert_eq!(window.focused(cx), Some(expected));
-    });
+    let mut reached = false;
+    for _ in 0..40 {
+        view.simulate_keystrokes("tab");
+        view.run_until_parked();
+        reached = view.update(|window, cx| {
+            let expected = state.read(cx).message_focus.clone();
+            window.focused(cx) == Some(expected)
+        });
+        if reached {
+            break;
+        }
+    }
+    assert!(reached, "message row should be reachable by keyboard");
     expect_controls(
         &mut view,
         &["reply-0-3", "more-0-3"],
@@ -6176,4 +6183,758 @@ fn admin_channel_actions_wait_for_initial_load_and_apply_live_updates(
             ("voice".to_owned(), true),
         ]
     );
+}
+
+#[gpui::test]
+fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let call_id = state.update(cx, |state, cx| {
+        state.servers[0].channels = vec![Channel {
+            id: "voice-1".into(),
+            name: "Lounge".into(),
+            kind: ChannelKind::Voice,
+            archived: false,
+        }];
+        let command = state.voice.join(
+            origin.clone(),
+            3,
+            "Server".into(),
+            VoiceChannel {
+                id: "voice-1".into(),
+                name: "Lounge".into(),
+            },
+        );
+        let id = match command {
+            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
+            _ => unreachable!(),
+        };
+        state.call_devices = Some(("Mic A".into(), "Out A".into()));
+        state.device_lists = Some(DeviceLists {
+            inputs: vec!["Mic A".into()],
+            outputs: vec!["Out A".into()],
+            default_input: Some("Mic A".into()),
+            default_output: Some("Out A".into()),
+        });
+        cx.notify();
+        id
+    });
+    let window = cx.open_window(size(px(1100.0), px(760.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    while commands.try_recv().is_ok() {}
+    expect_controls(
+        &mut view,
+        &[
+            "voice-bar",
+            "voice-status-joining",
+            "voice-mute-btn",
+            "voice-deafen-btn",
+            "voice-leave-btn",
+            "voice-input-device-btn",
+            "voice-output-device-btn",
+        ],
+        &["voice-rejoin-btn", "call-device-picker"],
+    );
+
+    state.update(cx, |state, cx| {
+        state.voice.update(call_id, voice::Update::Connected);
+        state.sync_voice_mute(cx);
+    });
+    view.run_until_parked();
+    while commands.try_recv().is_ok() {}
+    expect_controls(&mut view, &["voice-status-connected"], &[]);
+
+    let other_origin = Origin::parse("https://other.example").unwrap();
+    state.update(cx, |state, cx| {
+        state.servers.push(server(&Options {
+            origin: other_origin,
+        }));
+        state.selected = Some(1);
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(&mut view, &["voice-bar", "voice-status-connected"], &[]);
+
+    click(&mut view, "voice-deafen-btn");
+    match commands.try_recv() {
+        Ok(Command::Voice(_, _, voice::Command::SetDeafened { deafened: true, .. })) => {}
+        _ => panic!("expected deafen command"),
+    }
+    state.read_with(cx, |state, _| {
+        assert!(state.voice.active().is_some_and(|call| call.deafened && call.muted));
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["voice-status-connected-deafened"],
+        &["voice-status-connected"],
+    );
+
+    click(&mut view, "voice-mute-btn");
+    match commands.try_recv() {
+        Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: false, .. })) => {}
+        _ => panic!("expected effective unmute command"),
+    }
+    state.read_with(cx, |state, _| {
+        assert!(state.voice.active().is_some_and(|call| call.deafened && !call.muted));
+    });
+    click(&mut view, "voice-deafen-btn");
+    match commands.try_recv() {
+        Ok(Command::Voice(_, _, voice::Command::SetDeafened { deafened: false, .. })) => {}
+        _ => panic!("expected undeafen command"),
+    }
+    state.read_with(cx, |state, _| {
+        assert!(state.voice.active().is_some_and(|call| !call.deafened && !call.muted));
+    });
+
+    state.update(cx, |state, cx| {
+        state
+            .voice
+            .update(call_id, voice::Update::Ended(voice::End::Unavailable("lost".into())));
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["voice-rejoin-btn"],
+        &["voice-mute-btn", "voice-deafen-btn", "voice-input-device-btn"],
+    );
+    state.update(cx, |state, cx| {
+        state.servers[0].generation = 9;
+        state.rejoin_voice(cx);
+    });
+    match commands.try_recv() {
+        Ok(Command::Voice(_, 9, voice::Command::Join { .. })) => {}
+        _ => panic!("expected muted rejoin command with current generation"),
+    }
+    state.read_with(cx, |state, _| {
+        assert!(
+            state
+                .voice
+                .active()
+                .is_some_and(|call| call.muted && !call.deafened && !call.connected)
+        );
+    });
+}
+
+#[gpui::test]
+fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, _cx| {
+        let command = state.voice.join(
+            origin,
+            3,
+            "Server".into(),
+            VoiceChannel {
+                id: "voice-1".into(),
+                name: "Lounge".into(),
+            },
+        );
+        let id = match command {
+            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
+            _ => unreachable!(),
+        };
+        state.voice.update(id, voice::Update::Connected);
+        assert!(state.voice.toggle_mute_state().is_some());
+        state.audio_settings.push_to_talk = true;
+        state.audio_settings.push_to_talk_key = "v".into();
+    });
+    while commands.try_recv().is_ok() {}
+
+    let down = KeyDownEvent {
+        keystroke: gpui::Keystroke {
+            modifiers: gpui::Modifiers::default(),
+            key: "v".into(),
+            key_char: Some("v".into()),
+        },
+        is_held: false,
+        prefer_character_input: false,
+    };
+    state.update(cx, |state, cx| {
+        assert!(state.handle_push_to_talk_key_down(&down, cx));
+        assert!(state.ptt_held);
+    });
+    match commands.try_recv() {
+        Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: false, .. })) => {}
+        _ => panic!("expected PTT transmit command"),
+    }
+    let up = KeyUpEvent {
+        keystroke: gpui::Keystroke {
+            modifiers: gpui::Modifiers::default(),
+            key: "v".into(),
+            key_char: Some("v".into()),
+        },
+    };
+    state.update(cx, |state, cx| {
+        assert!(state.handle_push_to_talk_key_up(&up, cx));
+        assert!(!state.ptt_held);
+    });
+    match commands.try_recv() {
+        Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: true, .. })) => {}
+        _ => panic!("expected PTT release-to-mute command"),
+    }
+
+    // Manually muted calls do not transmit while the PTT key is held.
+    state.update(cx, |state, cx| {
+        state.voice.toggle_mute_state();
+        while commands.try_recv().is_ok() {}
+        assert!(state.voice.active().is_some_and(|call| call.muted));
+        assert!(state.handle_push_to_talk_key_down(&down, cx));
+        assert!(!state.ptt_held);
+        assert!(state.ptt_key_active);
+        assert!(commands.try_recv().is_err());
+        assert!(state.periodic_tick(cx));
+        assert!(!state.ptt_key_active);
+        assert!(commands.try_recv().is_err());
+    });
+    while commands.try_recv().is_ok() {}
+
+    // Capturing a new key updates the persisted setting.
+    state.update(cx, |state, cx| {
+        state.capture_push_to_talk_key = true;
+        let space = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: "space".into(),
+                key_char: Some(" ".into()),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(state.handle_push_to_talk_key_down(&space, cx));
+        assert!(state.capture_push_to_talk_key);
+        assert_eq!(state.audio_settings.push_to_talk_key, "v");
+        let event = KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: "b".into(),
+                key_char: Some("b".into()),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(state.handle_push_to_talk_key_down(&event, cx));
+        assert!(!state.capture_push_to_talk_key);
+        assert_eq!(state.audio_settings.push_to_talk_key, "b");
+    });
+    let mut saved = false;
+    while let Ok(command) = commands.try_recv() {
+        if let Command::SetAudioDevices(settings) = command {
+            assert_eq!(settings.push_to_talk_key, "b");
+            assert!(settings.push_to_talk);
+            saved = true;
+        }
+    }
+    assert!(saved);
+    state.update(cx, |state, _cx| {
+        state.capture_push_to_talk_key = true;
+        state.dismiss_settings();
+        assert!(!state.capture_push_to_talk_key);
+    });
+}
+
+#[gpui::test]
+fn rendered_audio_settings_exposes_ptt_controls(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Audio;
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(760.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["ptt-toggle", "ptt-key-capture", "noise-toggle"],
+        &["settings-notifications"],
+    );
+    settings_click(&mut view, &state, "ptt-toggle");
+    state.read_with(cx, |state, _| assert!(state.audio_settings.push_to_talk));
+    let mut saved = false;
+    while let Ok(command) = commands.try_recv() {
+        if let Command::SetAudioDevices(settings) = command {
+            assert!(settings.push_to_talk);
+            saved = true;
+        }
+    }
+    assert!(saved);
+    settings_click(&mut view, &state, "ptt-key-capture");
+    state.read_with(cx, |state, _| assert!(state.capture_push_to_talk_key));
+}
+
+#[gpui::test]
+fn rendered_voice_device_pickers_show_in_use_choices_and_errors(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        let command = state.voice.join(
+            origin,
+            3,
+            "Server".into(),
+            VoiceChannel {
+                id: "voice-1".into(),
+                name: "Lounge".into(),
+            },
+        );
+        let id = match command {
+            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
+            _ => unreachable!(),
+        };
+        state.voice.update(id, voice::Update::Connected);
+        state.call_devices = Some(("Mic A".into(), "Out A".into()));
+        state.device_lists = Some(DeviceLists {
+            inputs: vec!["Mic A".into(), "Mic B".into()],
+            outputs: vec!["Out A".into(), "Out B".into()],
+            default_input: Some("Mic A".into()),
+            default_output: Some("Out A".into()),
+        });
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(820.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    while commands.try_recv().is_ok() {}
+    click(&mut view, "voice-input-device-btn");
+    state.update(cx, |state, cx| {
+        state.device_lists = Some(DeviceLists {
+            inputs: vec!["Mic A".into(), "Mic B".into()],
+            outputs: vec!["Out A".into(), "Out B".into()],
+            default_input: Some("Mic A".into()),
+            default_output: Some("Out A".into()),
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "call-device-picker",
+            "call-device-in-System default",
+            "call-device-in-Mic A",
+            "call-device-in-Mic B",
+        ],
+        &[],
+    );
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    expect_controls(&mut view, &[], &["call-device-picker"]);
+    let input_focus = state.read_with(cx, |state, _| state.voice_input_device_focus.clone());
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.focused(cx), Some(input_focus.clone()));
+        })
+        .unwrap();
+    click(&mut view, "voice-input-device-btn");
+    state.update(cx, |state, cx| {
+        state.device_lists = Some(DeviceLists {
+            inputs: vec!["Mic A".into(), "Mic B".into()],
+            outputs: vec!["Out A".into(), "Out B".into()],
+            default_input: Some("Mic A".into()),
+            default_output: Some("Out A".into()),
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(&mut view, &["call-device-picker"], &[]);
+    click(&mut view, "call-device-in-Mic B");
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.focused(cx), Some(input_focus));
+        })
+        .unwrap();
+    state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.audio_settings.input,
+            DeviceChoice::Named("Mic B".into())
+        );
+        assert!(state.call_device_menu.is_none());
+        assert_eq!(
+            state.call_devices,
+            Some(("Mic A".into(), "Out A".into()))
+        );
+    });
+    match commands.try_recv() {
+        Ok(Command::SetAudioDevices(settings)) => {
+            assert_eq!(settings.input, DeviceChoice::Named("Mic B".into()));
+        }
+        _ => panic!("expected audio settings save"),
+    }
+    state.update(cx, |state, cx| {
+        state.apply(Reply::AudioSettingsSaveFailed, cx);
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(&mut view, &["call-device-error"], &["call-device-picker"]);
+}
+
+#[gpui::test]
+fn rendered_voice_participants_show_state_and_volume_entry(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.servers[0].channels = vec![Channel {
+            id: "voice-1".into(),
+            name: "Lounge".into(),
+            kind: ChannelKind::Voice,
+            archived: false,
+        }];
+        state.servers[0].chat.voice_presence = Some(HashMap::from([(
+            "voice-1".to_owned(),
+            vec![
+                VoiceParticipant {
+                    member_id: "bob".into(),
+                    display_name: "Bob".into(),
+                    muted: false,
+                    speaking: true,
+                },
+                VoiceParticipant {
+                    member_id: "carol".into(),
+                    display_name: "Carol".into(),
+                    muted: true,
+                    speaking: false,
+                },
+            ],
+        )]));
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(760.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "participant-bob",
+            "participant-carol",
+            "gain-toggle-bob",
+            "gain-toggle-carol",
+        ],
+        &["gain-track-bob"],
+    );
+    click(&mut view, "gain-toggle-bob");
+    view.run_until_parked();
+    expect_controls(&mut view, &["gain-track-bob"], &[]);
+    state.read_with(cx, |state, _| {
+        let origin = &state.servers[0].origin;
+        assert!(
+            state
+                .gain_open
+                .as_ref()
+                .is_some_and(|(open_origin, id)| open_origin == origin && id == "bob")
+        );
+    });
+}
+
+fn long_name_state(state: &mut ShellState, cx: &mut Context<ShellState>) {
+    let long_name = "Very long display name that should truncate cleanly ".repeat(4);
+    state.servers[0].name = Some("Extremely long server name ".repeat(6));
+    state.servers[0].channels = vec![
+        text_channel("general", &"Long text channel name ".repeat(6), false),
+        Channel {
+            id: "voice-long".into(),
+            name: "Long voice channel name ".repeat(6),
+            kind: ChannelKind::Voice,
+            archived: false,
+        },
+    ];
+    state.servers[0].members = vec![member("me", &long_name), member("bob", &long_name)];
+    state.servers[0].membership = Some(member("me", &long_name));
+    state.select_channel("general".into(), cx);
+    state.servers[0].chat.conversation = Some(Conversation {
+        channel_id: "general".into(),
+        messages: BTreeMap::from([(
+            1,
+            channel_message(
+                1,
+                "general",
+                "bob",
+                "Bob",
+                &format!("Long message body {}", "word ".repeat(180)),
+                None,
+            ),
+        )]),
+        loaded: true,
+        ..Conversation::default()
+    });
+    state.servers[0].chat.connection = Conn::Online(1);
+}
+
+#[gpui::test]
+fn rendered_long_names_stay_inside_compact_window(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        long_name_state(state, cx);
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(700.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "settings-open-narrow",
+            "chip-general",
+            "voice-chip-voice-long",
+            "composer-frame",
+            "attach-btn",
+            "mention-btn",
+            "emote-btn",
+            "send-btn",
+            "message-0-1",
+            "voice-bar",
+        ],
+        &[],
+    );
+    for id in [
+        "settings-open-narrow",
+        "chip-general",
+        "voice-chip-voice-long",
+        "composer-frame",
+        "attach-btn",
+        "mention-btn",
+        "emote-btn",
+        "send-btn",
+        "voice-bar",
+    ] {
+        let bounds = view.debug_bounds(id).unwrap();
+        assert!(
+            bounds.left() >= px(0.0)
+                && bounds.top() >= px(0.0)
+                && bounds.right() <= px(700.0)
+                && bounds.bottom() <= px(750.0),
+            "{id} escaped compact window: {bounds:?}"
+        );
+    }
+    let frame = view.debug_bounds("composer-frame").unwrap();
+    for id in ["attach-btn", "mention-btn", "emote-btn", "send-btn"] {
+        let control = view.debug_bounds(id).unwrap();
+        assert!(control.right() <= 700.0.into());
+        assert!(
+            control.bottom() >= frame.top() && control.top() <= frame.bottom(),
+            "{id} outside composer frame"
+        );
+    }
+}
+
+#[gpui::test]
+fn rendered_long_names_stay_inside_wide_window(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        long_name_state(state, cx);
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "sidebar-scroll",
+            "channel-general",
+            "members-sidebar",
+            "message-0-1",
+            "composer-frame",
+            "send-btn",
+        ],
+        &[],
+    );
+    let sidebar = view.debug_bounds("sidebar-scroll").unwrap();
+    let members = view.debug_bounds("members-sidebar").unwrap();
+    let channel = view.debug_bounds("channel-general").unwrap();
+    assert!(channel.left() >= sidebar.left() && channel.right() <= sidebar.right());
+    let message = view.debug_bounds("message-0-1").unwrap();
+    assert!(message.left() >= sidebar.right() && message.right() <= members.left());
+    for id in ["sidebar-scroll", "members-sidebar", "composer-frame", "send-btn"] {
+        let bounds = view.debug_bounds(id).unwrap();
+        assert!(
+            bounds.left() >= px(0.0)
+                && bounds.top() >= px(0.0)
+                && bounds.right() <= px(1100.0)
+                && bounds.bottom() <= px(750.0),
+            "{id} escaped wide window: {bounds:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn rendered_empty_states_are_explicit_in_channel_dm_and_member_surfaces(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.servers[0].channels.clear();
+        state.servers[0].members.clear();
+        state.servers[0].chat.voice_presence = Some(HashMap::new());
+        state.servers[0].chat.direct.list_loaded = true;
+        state.servers[0].chat.direct.conversations.clear();
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "sidebar-empty-text",
+            "sidebar-empty-voice",
+            "members-empty-state",
+        ],
+        &["dm-empty-state"],
+    );
+    state.update(cx, |state, cx| {
+        state.open_dm_view(cx);
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["dm-empty-state"],
+        &["members-empty-state"],
+    );
+}
+
+#[test]
+fn focus_ring_tokens_contrast_across_default_light_and_saturated_themes() {
+    let light = resolve_palette(Some(&ServerTheme {
+        accent: "#3b5bdb".into(),
+        background: "#f5f5f5".into(),
+        surface: "#ffffff".into(),
+        text: "#1f2328".into(),
+    }));
+    let saturated = resolve_palette(Some(&ServerTheme {
+        accent: "#ff4d00".into(),
+        background: "#120a1a".into(),
+        surface: "#21102e".into(),
+        text: "#fff4e6".into(),
+    }));
+    for palette in [Palette::DEFAULT, light, saturated] {
+        assert!(
+            contrast_ratio(palette.text, palette.selection_fill()) >= 3.0,
+            "focus ring contrast on selection in {palette:?}"
+        );
+        assert!(
+            contrast_ratio(palette.text, palette.call_fill()) >= 3.0,
+            "focus ring/status contrast on call bar in {palette:?}"
+        );
+        assert_ne!(
+            palette.success(),
+            palette.danger(),
+            "success and error states stay visually distinct in {palette:?}"
+        );
+    }
+}
+
+
+#[gpui::test]
+fn rendered_compact_empty_channel_and_voice_states_are_explicit(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.servers[0].channels.clear();
+        state.servers[0].members.clear();
+        state.servers[0].chat.voice_presence = Some(HashMap::new());
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(700.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["compact-empty-text", "compact-empty-voice"],
+        &["compact-state-text", "compact-state-voice"],
+    );
+}
+
+#[gpui::test]
+fn rendered_dm_failure_state_is_not_shown_as_loading(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.servers[0].chat.direct.list_loaded = false;
+        state.servers[0].chat.direct.list_error = Some("Direct messages failed.".into());
+        state.dm_view = true;
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["dm-list-error", "dm-error-state", "dm-retry"],
+        &["dm-empty-state"],
+    );
+}
+
+#[gpui::test]
+fn keyboard_shortcut_toggles_selected_conversation_unread(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(
+                1,
+                channel_message(1, "general", "bob", "Bob", "Unread", None),
+            )]),
+            cx,
+        );
+        state.servers[0].chat.channel_summaries.insert(
+            "general".into(),
+            ChannelSummary {
+                channel_id: "general".into(),
+                latest_message_id: Some(1),
+                latest_mention_id: None,
+                last_read_message_id: None,
+                unread_count: 1,
+                mention_count: 0,
+            },
+        );
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    while commands.try_recv().is_ok() {}
+    view.simulate_keystrokes("alt-shift-m");
+    view.run_until_parked();
+    let mut marked = false;
+    while let Ok(command) = commands.try_recv() {
+        if let Command::Text(_, _, text::Command::Request {
+            request: TextRequest::MarkRead { channel_id, .. },
+            ..
+        }) = command
+            && channel_id == "general"
+        {
+            marked = true;
+        }
+    }
+    assert!(marked, "Alt+Shift+M should mark the selected channel read");
 }

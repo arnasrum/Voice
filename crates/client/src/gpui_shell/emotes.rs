@@ -1,3 +1,4 @@
+use super::ui::FocusRing as _;
 use super::*;
 
 pub(super) const MAX_EMOTE_BYTES: usize = 256 * 1024;
@@ -587,7 +588,7 @@ fn picker_option(
         .text_sm()
         .text_color(col(palette.secondary_text()))
         .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
-        .focus(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
+        .focus_ring(palette)
         .child(content)
 }
 

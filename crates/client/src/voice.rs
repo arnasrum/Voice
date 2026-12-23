@@ -74,6 +74,7 @@ type AudioStartup = JoinHandle<Result<audio::Session, String>>;
 pub enum Command {
     Join { id: Uuid, channel_id: String },
     SetMuted { id: Uuid, muted: bool },
+    SetDeafened { id: Uuid, deafened: bool },
     Leave { id: Uuid },
 }
 
@@ -99,6 +100,7 @@ impl End {
 pub struct Session {
     pub id: Uuid,
     muted: watch::Sender<bool>,
+    deafened: watch::Sender<bool>,
     stop: Option<oneshot::Sender<()>>,
     updates: mpsc::UnboundedReceiver<Update>,
     task: JoinHandle<()>,
@@ -130,6 +132,7 @@ impl Session {
                     header
                 });
         let (muted, mute_changes) = watch::channel(true);
+        let (deafened, deafen_changes) = watch::channel(false);
         let (speaking, speaking_changes) = watch::channel(false);
         let (stop, stopping) = oneshot::channel();
         let (events, updates) = mpsc::unbounded_channel();
@@ -144,6 +147,7 @@ impl Session {
                 authorization,
                 channel_id,
                 mute_changes,
+                deafen_changes,
                 speaking,
                 speaking_changes,
                 devices,
@@ -159,6 +163,7 @@ impl Session {
         Self {
             id,
             muted,
+            deafened,
             stop: Some(stop),
             updates,
             task,
@@ -167,6 +172,10 @@ impl Session {
 
     pub fn set_muted(&self, muted: bool) {
         self.muted.send_replace(muted);
+    }
+
+    pub fn set_deafened(&self, deafened: bool) {
+        self.deafened.send_replace(deafened);
     }
 
     pub fn stop(&mut self) {
@@ -187,6 +196,7 @@ async fn run(
     authorization: Option<HeaderValue>,
     channel_id: String,
     muted: watch::Receiver<bool>,
+    deafened: watch::Receiver<bool>,
     speaking: watch::Sender<bool>,
     speaking_changes: watch::Receiver<bool>,
     devices: AudioSettings,
@@ -249,6 +259,7 @@ async fn run(
             states,
             tracks,
             muted,
+            deafened,
             speaking,
             devices,
             noise_suppression,
@@ -499,6 +510,7 @@ struct Media {
     states: mpsc::UnboundedReceiver<RTCPeerConnectionState>,
     tracks: mpsc::UnboundedReceiver<Arc<TrackRemote>>,
     muted: watch::Receiver<bool>,
+    deafened: watch::Receiver<bool>,
     speaking: watch::Sender<bool>,
     devices: AudioSettings,
     noise_suppression: Arc<AtomicBool>,
@@ -519,6 +531,7 @@ impl Media {
             mut states,
             mut tracks,
             mut muted,
+            mut deafened,
             speaking,
             devices,
             noise_suppression,
@@ -553,6 +566,7 @@ impl Media {
             Err(_) => return End::unavailable("Could not initialize the audio devices."),
         };
         let audio = active_audio.insert(audio);
+        audio.set_deafened(*deafened.borrow());
         if updates.send(Update::Connected).is_err() {
             return End::Left;
         }
@@ -576,6 +590,12 @@ impl Media {
                         return End::Left;
                     }
                     apply_mute(audio, &mut muted, &mut packets);
+                }
+                change = deafened.changed() => {
+                    if change.is_err() {
+                        return End::Left;
+                    }
+                    audio.set_deafened(*deafened.borrow_and_update());
                 }
                 _ = &mut rtcp => return End::unavailable(UDP_LOST),
                 remote = tracks.recv() => if let Some(remote) = remote {

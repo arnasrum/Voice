@@ -1991,6 +1991,15 @@ impl State {
                     voice.session.set_muted(muted);
                 }
             }
+            voice::Command::SetDeafened { id, deafened } => {
+                if let Some(voice) = self
+                    .voice
+                    .as_ref()
+                    .filter(|voice| voice.origin == origin && voice.session.id == id)
+                {
+                    voice.session.set_deafened(deafened);
+                }
+            }
             voice::Command::Leave { id } => {
                 if let Some(voice) = self
                     .voice

@@ -401,6 +401,8 @@ mod tests {
             .load_audio_settings()
             .unwrap_or_else(|error| panic!("{}", error.message()));
         assert!(!settings.noise_suppression);
+        assert!(!settings.push_to_talk);
+        assert_eq!(settings.push_to_talk_key, "v");
     }
 
     #[test]
@@ -412,6 +414,8 @@ mod tests {
             input: crate::audio::DeviceChoice::Named("USB Mic".to_owned()),
             output: crate::audio::DeviceChoice::SystemDefault,
             noise_suppression: true,
+            push_to_talk: true,
+            push_to_talk_key: "space".to_owned(),
         };
         profile.save_audio_settings(&settings).unwrap();
         drop(profile);

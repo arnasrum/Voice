@@ -53,12 +53,32 @@ pub(crate) enum DeviceChoice {
     Named(String),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) fn default_push_to_talk_key() -> String {
+    "v".to_owned()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AudioSettings {
     pub input: DeviceChoice,
     pub output: DeviceChoice,
     #[serde(default)]
     pub noise_suppression: bool,
+    #[serde(default)]
+    pub push_to_talk: bool,
+    #[serde(default = "default_push_to_talk_key")]
+    pub push_to_talk_key: String,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            input: DeviceChoice::default(),
+            output: DeviceChoice::default(),
+            noise_suppression: false,
+            push_to_talk: false,
+            push_to_talk_key: default_push_to_talk_key(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -98,6 +118,7 @@ pub(crate) struct Session {
 
 struct Shared {
     stopped: Arc<AtomicBool>,
+    deafened: AtomicBool,
     capture: Mutex<CaptureSetting>,
     inbox: Mutex<Inbox>,
     gains: GainTable,
@@ -126,6 +147,7 @@ impl Session {
         };
         let shared = Arc::new(Shared {
             stopped: Arc::new(AtomicBool::new(false)),
+            deafened: AtomicBool::new(false),
             capture: Mutex::new(setting),
             inbox: Mutex::new(Inbox::default()),
             gains,
@@ -184,6 +206,13 @@ impl Session {
                     _ => "The audio worker stopped unexpectedly".to_owned(),
                 })
             }
+        }
+    }
+
+    pub(crate) fn set_deafened(&self, deafened: bool) {
+        self.shared.deafened.store(deafened, Ordering::Release);
+        if let Some(owner) = &self.owner {
+            owner.thread().unpark();
         }
     }
 
@@ -310,14 +339,28 @@ fn run(
             )?;
         }
         mixer.receive(&mut shared.inbox.lock().unwrap());
-        while output.needs_samples() && mixer.mix(&mut mixed, &shared.gains, &shared.gain_origin)? {
-            output.samples.write(|batch| {
-                for sample in mixed.iter().copied() {
-                    resampler.push(sample, |sample| {
-                        batch.push(sample);
-                    });
-                }
-            });
+        if output_is_deafened(shared) {
+            while output.needs_samples() {
+                output.samples.write(|batch| {
+                    for _ in 0..FRAME_SAMPLES {
+                        resampler.push(0.0, |sample| {
+                            batch.push(sample);
+                        });
+                    }
+                });
+            }
+        } else {
+            while output.needs_samples()
+                && mixer.mix(&mut mixed, &shared.gains, &shared.gain_origin)?
+            {
+                output.samples.write(|batch| {
+                    for sample in mixed.iter().copied() {
+                        resampler.push(sample, |sample| {
+                            batch.push(sample);
+                        });
+                    }
+                });
+            }
         }
         thread::park_timeout(OWNER_INTERVAL);
     }
@@ -348,13 +391,29 @@ impl SpeakingDetector {
     }
 }
 
+fn output_is_deafened(shared: &Shared) -> bool {
+    shared.deafened.load(Ordering::Acquire)
+}
+
 fn frame_rms(frame: &[f32]) -> f32 {
     (frame.iter().map(|sample| sample * sample).sum::<f32>() / frame.len() as f32).sqrt()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SPEAKING_HANGOVER_FRAMES, SpeakingDetector, frame_rms};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    use super::{
+        CaptureSetting, SPEAKING_HANGOVER_FRAMES, Shared, SpeakingDetector, frame_rms,
+        output_is_deafened,
+    };
+    use crate::audio::playback::Inbox;
 
     #[test]
     fn detector_activates_on_level_and_clears_after_hangover() {
@@ -384,6 +443,26 @@ mod tests {
     fn rms_of_silence_and_constant_signal() {
         assert_eq!(frame_rms(&[0.0; 960]), 0.0);
         assert!((frame_rms(&[0.5; 960]) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn deafen_flag_gates_output_silencing() {
+        let shared = Shared {
+            stopped: Arc::new(AtomicBool::new(false)),
+            deafened: AtomicBool::new(false),
+            capture: Mutex::new(CaptureSetting {
+                muted: true,
+                revision: 0,
+            }),
+            inbox: Mutex::new(Inbox::default()),
+            gains: Arc::new(Mutex::new(HashMap::new())),
+            gain_origin: String::new(),
+        };
+        assert!(!output_is_deafened(&shared));
+        shared.deafened.store(true, Ordering::Release);
+        assert!(output_is_deafened(&shared));
+        shared.deafened.store(false, Ordering::Release);
+        assert!(!output_is_deafened(&shared));
     }
 }
 
