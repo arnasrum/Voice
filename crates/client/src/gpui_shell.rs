@@ -738,6 +738,9 @@ enum Expected {
         conversation_id: String,
         read_id: u64,
     },
+    MigrationHistory {
+        conversation_id: String,
+    },
 }
 
 const MAX_MESSAGE_ATTACHMENTS: usize = 4;
@@ -1635,8 +1638,9 @@ struct ShellState {
     theme_surface: Entity<TextInput>,
     theme_text: Entity<TextInput>,
     profile_dir: PathBuf,
-    dm_reads: HashMap<String, i64>,
-    channel_reads: HashMap<String, i64>,
+    legacy_dm_reads: HashMap<String, i64>,
+    legacy_channel_reads: HashMap<String, i64>,
+    read_migrations_sent: HashSet<String>,
     pending_reply: Option<PendingReply>,
     pending_mentions: Vec<MentionChip>,
     mention_picker_open: bool,
@@ -1675,12 +1679,12 @@ impl ShellState {
         audio_settings: AudioSettings,
         audio_load_failed: bool,
         profile_dir: PathBuf,
-        dm_reads: HashMap<String, i64>,
+        legacy_dm_reads: HashMap<String, i64>,
         cx: &mut Context<Self>,
     ) -> Self {
         let open_settings = std::env::var("VOICE_GPUI_OPEN_SETTINGS").ok();
         let open_dms = std::env::var_os("VOICE_GPUI_OPEN_DMS").is_some();
-        let channel_reads = load_channel_reads(&profile_dir);
+        let legacy_channel_reads = load_channel_reads(&profile_dir);
         let member_gains = Profile::new(profile_dir.clone())
             .load_member_gains()
             .unwrap_or_default();
@@ -1890,8 +1894,9 @@ impl ShellState {
             theme_surface,
             theme_text,
             profile_dir,
-            dm_reads,
-            channel_reads,
+            legacy_dm_reads,
+            legacy_channel_reads,
+            read_migrations_sent: HashSet::new(),
             pending_reply: None,
             pending_mentions: Vec::new(),
             mention_picker_open: false,
@@ -1939,69 +1944,339 @@ impl ShellState {
         format!("{}|dm|{}", origin.as_str(), conversation_id)
     }
 
-    fn save_dm_reads(&self) {
-        if self.profile_dir.as_os_str().is_empty() {
-            return;
-        }
-        if let Ok(bytes) = serde_json::to_vec(&self.dm_reads) {
-            let _ = std::fs::write(self.profile_dir.join("dm-reads.json"), bytes);
-        }
-    }
-
-    fn mark_dm_read(&mut self, origin: &Origin, conversation_id: &str, sent_at_ms: Option<i64>) {
-        let Some(sent_at) = sent_at_ms else {
-            return;
-        };
-        let key = Self::dm_read_key(origin, conversation_id);
-        let entry = self.dm_reads.entry(key).or_insert(i64::MIN);
-        if sent_at > *entry {
-            *entry = sent_at;
-            self.save_dm_reads();
-        }
-    }
-
     fn channel_read_key(origin: &Origin, channel_id: &str) -> String {
         format!("{}|channel|{}", origin.as_str(), channel_id)
     }
 
-    fn save_channel_reads(&self) {
+    fn migration_key(origin: &Origin, kind: &str, id: &str) -> String {
+        format!("{kind}|{}|{id}", origin.as_str())
+    }
+
+    fn clear_legacy_channel_read(&mut self, key: &str) {
+        if self.legacy_channel_reads.remove(key).is_none() {
+            return;
+        }
         if self.profile_dir.as_os_str().is_empty() {
             return;
         }
-        if let Ok(bytes) = serde_json::to_vec(&self.channel_reads) {
-            let _ = std::fs::write(self.profile_dir.join("channel-reads.json"), bytes);
+        let path = self.profile_dir.join("channel-reads.json");
+        if self.legacy_channel_reads.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else if let Ok(bytes) = serde_json::to_vec(&self.legacy_channel_reads) {
+            let _ = std::fs::write(path, bytes);
         }
     }
 
-    fn mark_channel_read(&mut self, origin: &Origin, channel_id: &str, message_id: Option<i64>) {
+    fn clear_legacy_dm_read(&mut self, key: &str) {
+        if self.legacy_dm_reads.remove(key).is_none() {
+            return;
+        }
+        if self.profile_dir.as_os_str().is_empty() {
+            return;
+        }
+        let path = self.profile_dir.join("dm-reads.json");
+        if self.legacy_dm_reads.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else if let Ok(bytes) = serde_json::to_vec(&self.legacy_dm_reads) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+
+    fn send_channel_mark_read(
+        &mut self,
+        index: usize,
+        channel_id: &str,
+        message_id: Option<i64>,
+    ) -> bool {
+        let Some(server) = self.servers.get_mut(index) else {
+            return false;
+        };
+        let Conn::Online(epoch) = server.chat.connection else {
+            return false;
+        };
+        let _ = self.commands.send(Command::Text(
+            server.origin.clone(),
+            server.generation,
+            text::Command::Request {
+                epoch,
+                request: TextRequest::MarkRead {
+                    channel_id: channel_id.to_owned(),
+                    message_id,
+                },
+            },
+        ));
+        true
+    }
+
+    fn send_direct_mark_read(
+        &mut self,
+        index: usize,
+        conversation_id: &str,
+        message_id: Option<i64>,
+    ) -> bool {
+        let Some(server) = self.servers.get_mut(index) else {
+            return false;
+        };
+        let Conn::Online(epoch) = server.chat.connection else {
+            return false;
+        };
+        let _ = self.commands.send(Command::Text(
+            server.origin.clone(),
+            server.generation,
+            text::Command::Request {
+                epoch,
+                request: TextRequest::DirectMarkRead {
+                    conversation_id: conversation_id.to_owned(),
+                    message_id,
+                },
+            },
+        ));
+        true
+    }
+
+    fn mark_dm_read(&mut self, index: usize, conversation_id: &str, message_id: Option<i64>) {
         let Some(message_id) = message_id else {
             return;
         };
-        let key = Self::channel_read_key(origin, channel_id);
-        let entry = self.channel_reads.entry(key).or_insert(i64::MIN);
-        if message_id > *entry {
-            *entry = message_id;
-            self.save_channel_reads();
+        if self.selected != Some(index) {
+            return;
         }
+        if !self.servers[index]
+            .chat
+            .direct
+            .open
+            .as_ref()
+            .is_some_and(|open| open.conversation_id == conversation_id)
+        {
+            return;
+        }
+        self.send_direct_mark_read(index, conversation_id, Some(message_id));
+    }
+
+    fn mark_channel_read(&mut self, index: usize, channel_id: &str, message_id: Option<i64>) {
+        let Some(message_id) = message_id else {
+            return;
+        };
+        if self.selected != Some(index) || self.dm_view {
+            return;
+        }
+        let selected_here = self.servers[index].chat.direct.open.is_none()
+            && self.servers[index]
+                .chat
+                .conversation
+                .as_ref()
+                .is_some_and(|conversation| conversation.channel_id == channel_id);
+        if selected_here {
+            self.send_channel_mark_read(index, channel_id, Some(message_id));
+        }
+    }
+
+    fn migrate_channel_reads(&mut self, index: usize) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        let origin = server.origin.clone();
+        let settled: Vec<String> = server
+            .chat
+            .channel_summaries
+            .iter()
+            .filter(|(_, summary)| summary.last_read_message_id.is_some())
+            .map(|(channel_id, _)| channel_id.clone())
+            .collect();
+        let pending: Vec<(String, i64)> = server
+            .chat
+            .channel_summaries
+            .iter()
+            .filter(|(_, summary)| summary.last_read_message_id.is_none())
+            .filter_map(|(channel_id, _)| {
+                self.legacy_channel_reads
+                    .get(&Self::channel_read_key(&origin, channel_id))
+                    .filter(|&&message_id| message_id > 0)
+                    .map(|&message_id| (channel_id.clone(), message_id))
+            })
+            .collect();
+        for channel_id in settled {
+            self.clear_legacy_channel_read(&Self::channel_read_key(&origin, &channel_id));
+            self.read_migrations_sent
+                .remove(&Self::migration_key(&origin, "channel", &channel_id));
+        }
+        for (channel_id, message_id) in pending {
+            let key = Self::migration_key(&origin, "channel", &channel_id);
+            if self.read_migrations_sent.contains(&key) {
+                continue;
+            }
+            if self.send_channel_mark_read(index, &channel_id, Some(message_id)) {
+                self.read_migrations_sent.insert(key);
+            }
+        }
+    }
+
+    fn migrate_dm_reads(&mut self, index: usize) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        let origin = server.origin.clone();
+        let settled: Vec<String> = server
+            .chat
+            .direct
+            .conversations
+            .iter()
+            .filter(|conversation| conversation.last_read_message_id.is_some())
+            .map(|conversation| conversation.id.clone())
+            .collect();
+        let pending: Vec<(String, Option<(i64, Option<i64>)>)> = server
+            .chat
+            .direct
+            .conversations
+            .iter()
+            .filter(|conversation| conversation.last_read_message_id.is_none())
+            .filter_map(|conversation| {
+                self.legacy_dm_reads
+                    .get(&Self::dm_read_key(&origin, &conversation.id))?;
+                let last = conversation.last_message.as_ref();
+                Some((
+                    conversation.id.clone(),
+                    last.map(|message| (message.id, message.sent_at_unix_ms)),
+                ))
+            })
+            .collect();
+        for conversation_id in settled {
+            self.clear_legacy_dm_read(&Self::dm_read_key(&origin, &conversation_id));
+            self.read_migrations_sent
+                .remove(&Self::migration_key(&origin, "dm", &conversation_id));
+        }
+        for (conversation_id, last) in pending {
+            let key = Self::migration_key(&origin, "dm", &conversation_id);
+            if self.read_migrations_sent.contains(&key) {
+                continue;
+            }
+            let Some((message_id, sent_at)) = last else {
+                self.clear_legacy_dm_read(&Self::dm_read_key(&origin, &conversation_id));
+                continue;
+            };
+            let local = self
+                .legacy_dm_reads
+                .get(&Self::dm_read_key(&origin, &conversation_id))
+                .copied()
+                .unwrap_or(i64::MIN);
+            if sent_at.is_some_and(|sent_at| local >= sent_at) {
+                if self.send_direct_mark_read(index, &conversation_id, Some(message_id)) {
+                    self.read_migrations_sent.insert(key);
+                }
+            } else if let Some(server) = self.servers.get_mut(index) {
+                let Conn::Online(epoch) = server.chat.connection else {
+                    continue;
+                };
+                server.chat.expected.push_back(Expected::MigrationHistory {
+                    conversation_id: conversation_id.clone(),
+                });
+                let _ = self.commands.send(Command::Text(
+                    server.origin.clone(),
+                    server.generation,
+                    text::Command::Request {
+                        epoch,
+                        request: TextRequest::DirectRead {
+                            conversation_id,
+                            before: None,
+                        },
+                    },
+                ));
+                self.read_migrations_sent.insert(key);
+            }
+        }
+    }
+
+    fn migrate_dm_messages(
+        &mut self,
+        index: usize,
+        conversation_id: &str,
+        messages: &[DirectMessage],
+        has_more: bool,
+    ) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        let origin = server.origin.clone();
+        let key = Self::dm_read_key(&origin, conversation_id);
+        let Some(&local) = self.legacy_dm_reads.get(&key) else {
+            return;
+        };
+        if server
+            .chat
+            .direct
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+            .is_some_and(|conversation| conversation.last_read_message_id.is_some())
+        {
+            self.clear_legacy_dm_read(&key);
+            return;
+        }
+        let read_through = messages
+            .iter()
+            .filter(|message| message.sent_at_unix_ms.is_some_and(|sent| sent <= local))
+            .map(|message| message.id)
+            .max();
+        if let Some(message_id) = read_through {
+            if self.send_direct_mark_read(index, conversation_id, Some(message_id)) {
+                self.read_migrations_sent.insert(Self::migration_key(
+                    &origin,
+                    "dm",
+                    conversation_id,
+                ));
+            }
+            return;
+        }
+        let oldest = messages.first().map(|message| message.id);
+        if has_more
+            && let Some(server) = self.servers.get_mut(index)
+            && let Conn::Online(epoch) = server.chat.connection
+        {
+            server.chat.expected.push_back(Expected::MigrationHistory {
+                conversation_id: conversation_id.to_owned(),
+            });
+            let _ = self.commands.send(Command::Text(
+                server.origin.clone(),
+                server.generation,
+                text::Command::Request {
+                    epoch,
+                    request: TextRequest::DirectRead {
+                        conversation_id: conversation_id.to_owned(),
+                        before: oldest,
+                    },
+                },
+            ));
+        } else {
+            self.clear_legacy_dm_read(&key);
+            self.read_migrations_sent
+                .remove(&Self::migration_key(&origin, "dm", conversation_id));
+        }
+    }
+
+    fn migrate_dm_from_open_history(&mut self, index: usize, conversation_id: &str) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        let Some(open) = server.chat.direct.open.as_ref() else {
+            return;
+        };
+        if !open.loaded || open.conversation_id != conversation_id {
+            return;
+        }
+        let messages: Vec<DirectMessage> = open
+            .messages
+            .values()
+            .map(|visible| visible.message.clone())
+            .collect();
+        self.migrate_dm_messages(index, conversation_id, &messages, open.has_more);
     }
 
     fn channel_marker(&self, index: usize, channel_id: &str) -> Option<ChannelMarker> {
         let server = self.servers.get(index)?;
         let summary = server.chat.channel_summaries.get(channel_id)?;
-        let read = self
-            .channel_reads
-            .get(&Self::channel_read_key(&server.origin, channel_id))
-            .copied()
-            .unwrap_or(i64::MIN);
-        if summary
-            .latest_mention_id
-            .is_some_and(|message_id| message_id > read)
-        {
+        if summary.mention_count > 0 {
             Some(ChannelMarker::Mention)
-        } else if summary
-            .latest_message_id
-            .is_some_and(|message_id| message_id > read)
-        {
+        } else if summary.unread_count > 0 {
             Some(ChannelMarker::Unread)
         } else {
             None
@@ -2009,17 +2284,17 @@ impl ShellState {
     }
 
     fn note_selected_channel_message(&mut self, index: usize, channel_id: &str, message_id: i64) {
-        let selected_here = self.selected == Some(index)
-            && !self.dm_view
-            && self.servers[index].chat.direct.open.is_none()
+        if self.selected != Some(index) || self.dm_view {
+            return;
+        }
+        if self.servers[index].chat.direct.open.is_none()
             && self.servers[index]
                 .chat
                 .conversation
                 .as_ref()
-                .is_some_and(|conversation| conversation.channel_id == channel_id);
-        if selected_here {
-            let origin = self.servers[index].origin.clone();
-            self.mark_channel_read(&origin, channel_id, Some(message_id));
+                .is_some_and(|conversation| conversation.channel_id == channel_id)
+        {
+            self.mark_channel_read(index, channel_id, Some(message_id));
         }
     }
 
@@ -3001,7 +3276,6 @@ impl ShellState {
         };
         self.clear_composer_context();
         let origin = self.servers[index].origin.clone();
-        let self_id = self.servers[index].self_id.clone();
         let current = self.composer.read(cx).content.clone();
         if let Some(old) = self.servers[index].chat.direct.open.as_ref() {
             let key = Self::dm_draft_key(&origin, &old.conversation_id);
@@ -3029,9 +3303,11 @@ impl ShellState {
         self.prune_media_state();
         if self.selected == Some(index)
             && let Some(last) = conversation.last_message.as_ref()
-            && last.author_id != self_id
+            && conversation
+                .last_read_message_id
+                .is_none_or(|read| last.id > read)
         {
-            self.mark_dm_read(&origin, &conversation_id, last.sent_at_unix_ms);
+            self.mark_dm_read(index, &conversation_id, Some(last.id));
         }
         self.composer.update(cx, |input, cx| {
             input.set_content(draft, format!("Message to {name}"), cx)
@@ -4273,6 +4549,12 @@ impl ShellState {
                 self.message_menu = None;
                 self.profile_popup = None;
                 self.fail_unconfirmed_mutations(Some(index), Instant::now());
+                let origin = self.servers[index].origin.clone();
+                let channel_prefix = format!("channel|{}|", origin.as_str());
+                let dm_prefix = format!("dm|{}|", origin.as_str());
+                self.read_migrations_sent.retain(|key| {
+                    !key.starts_with(&channel_prefix) && !key.starts_with(&dm_prefix)
+                });
                 let server = &mut self.servers[index];
                 server.chat.connection = Conn::Offline(message.to_owned());
                 server.chat.voice_presence = None;
@@ -4359,18 +4641,7 @@ impl ShellState {
                             .get(&channel_id)
                             .and_then(|summary| summary.latest_message_id)
                     });
-                    if self.selected == Some(index)
-                        && !self.dm_view
-                        && self.servers[index].chat.direct.open.is_none()
-                        && self.servers[index]
-                            .chat
-                            .conversation
-                            .as_ref()
-                            .is_some_and(|conversation| conversation.channel_id == channel_id)
-                    {
-                        let origin = self.servers[index].origin.clone();
-                        self.mark_channel_read(&origin, &channel_id, read_id);
-                    }
+                    self.mark_channel_read(index, &channel_id, read_id);
                 }
             }
             TextEvent::Message { message } => {
@@ -4481,6 +4752,15 @@ impl ShellState {
                         server.chat.direct.warning = Some(message);
                     }
                 }
+                Some(Expected::MigrationHistory { conversation_id }) => {
+                    let origin = self.servers[index].origin.clone();
+                    self.clear_legacy_dm_read(&Self::dm_read_key(&origin, &conversation_id));
+                    self.read_migrations_sent.remove(&Self::migration_key(
+                        &origin,
+                        "dm",
+                        &conversation_id,
+                    ));
+                }
                 None => {}
             },
             TextEvent::Channels { channels } => {
@@ -4499,8 +4779,19 @@ impl ShellState {
                     .into_iter()
                     .map(|summary| (summary.channel_id.clone(), summary))
                     .collect();
+                self.migrate_channel_reads(index);
             }
             TextEvent::ChannelSummaryUpdated { summary } => {
+                let origin = self.servers[index].origin.clone();
+                if summary.last_read_message_id.is_some() {
+                    let key = Self::channel_read_key(&origin, &summary.channel_id);
+                    self.clear_legacy_channel_read(&key);
+                    self.read_migrations_sent.remove(&Self::migration_key(
+                        &origin,
+                        "channel",
+                        &summary.channel_id,
+                    ));
+                }
                 self.servers[index]
                     .chat
                     .channel_summaries
@@ -4510,6 +4801,8 @@ impl ShellState {
                 channel_id,
                 message_id,
                 mentions_caller,
+                unread_count,
+                mention_count,
             } => {
                 {
                     let server = &mut self.servers[index];
@@ -4521,6 +4814,9 @@ impl ShellState {
                             channel_id: channel_id.clone(),
                             latest_message_id: None,
                             latest_mention_id: None,
+                            last_read_message_id: None,
+                            unread_count: 0,
+                            mention_count: 0,
                         });
                     if summary
                         .latest_message_id
@@ -4535,6 +4831,8 @@ impl ShellState {
                     {
                         summary.latest_mention_id = Some(message_id);
                     }
+                    summary.unread_count = unread_count;
+                    summary.mention_count = mention_count;
                 }
                 self.note_selected_channel_message(index, &channel_id, message_id);
             }
@@ -4571,8 +4869,6 @@ impl ShellState {
                 ) {
                     self.servers[index].chat.expected.pop_front();
                 }
-                let origin = self.servers[index].origin.clone();
-                let self_id = self.servers[index].self_id.clone();
                 let read_target = {
                     let server = &mut self.servers[index];
                     server.chat.direct.list_awaiting = false;
@@ -4594,20 +4890,33 @@ impl ShellState {
                                 .find(|conversation| conversation.id == open.conversation_id)
                         })
                         .and_then(|conversation| {
-                            conversation
-                                .last_message
-                                .as_ref()
-                                .filter(|message| message.author_id != self_id)
-                                .map(|message| (conversation.id.clone(), message.sent_at_unix_ms))
+                            (conversation.unread_count > 0)
+                                .then(|| conversation.last_message.as_ref())
+                                .flatten()
+                                .map(|message| (conversation.id.clone(), message.id))
                         })
                 };
                 self.refresh_direct_last_deadlines(index, Instant::now());
                 self.prune_message_actions();
                 if self.selected == Some(index)
-                    && let Some((conversation_id, sent_at)) = read_target
+                    && let Some((conversation_id, message_id)) = read_target
                 {
-                    self.mark_dm_read(&origin, &conversation_id, sent_at);
+                    self.mark_dm_read(index, &conversation_id, Some(message_id));
                 }
+                self.migrate_dm_reads(index);
+            }
+            TextEvent::DirectConversationUpdated { conversation } => {
+                let origin = self.servers[index].origin.clone();
+                let conversation_id = conversation.id.clone();
+                if conversation.last_read_message_id.is_some() {
+                    self.clear_legacy_dm_read(&Self::dm_read_key(&origin, &conversation_id));
+                    self.read_migrations_sent.remove(&Self::migration_key(
+                        &origin,
+                        "dm",
+                        &conversation_id,
+                    ));
+                }
+                self.upsert_direct_conversation(index, conversation);
             }
             TextEvent::DirectHistory {
                 conversation_id,
@@ -4615,6 +4924,15 @@ impl ShellState {
                 messages,
                 has_more,
             } => {
+                if matches!(
+                    self.servers[index].chat.expected.front(),
+                    Some(Expected::MigrationHistory { conversation_id: expected })
+                        if expected == &conversation_id
+                ) {
+                    self.servers[index].chat.expected.pop_front();
+                    self.migrate_dm_messages(index, &conversation_id, &messages, has_more);
+                    return;
+                }
                 let valid = matches!(
                     self.servers[index].chat.expected.front(),
                     Some(Expected::DirectHistory { conversation_id: expected, .. })
@@ -4627,9 +4945,8 @@ impl ShellState {
                     Some(Expected::DirectHistory { read_id, .. }) => read_id,
                     _ => return,
                 };
-                let origin = self.servers[index].origin.clone();
                 let self_id = self.servers[index].self_id.clone();
-                let mut latest_sent_at = None;
+                let mut latest_message_id = None;
                 let matched = {
                     let server = &mut self.servers[index];
                     let Some(open) = server.chat.direct.open.as_mut() else {
@@ -4689,11 +5006,11 @@ impl ShellState {
                     }
                     open.awaiting = None;
                     if latest {
-                        if let Some((id, author_id, sent_at)) = newest {
+                        if let Some((id, author_id, _)) = newest {
                             if id > before_max && (author_id == self_id || was_bottom) {
                                 open.scroll.scroll_to_bottom();
                             }
-                            latest_sent_at = sent_at;
+                            latest_message_id = Some(id);
                         }
                     }
                     true
@@ -4702,7 +5019,8 @@ impl ShellState {
                     self.prune_message_actions();
                     self.servers[index].chat.direct.warning = None;
                     if self.selected == Some(index) && before.is_none() {
-                        self.mark_dm_read(&origin, &conversation_id, latest_sent_at);
+                        self.mark_dm_read(index, &conversation_id, latest_message_id);
+                        self.migrate_dm_from_open_history(index, &conversation_id);
                     }
                     self.prune_media_state();
                 }
@@ -4748,9 +5066,7 @@ impl ShellState {
                         &mut self.servers[index].chat.direct.conversations,
                     );
                     self.refresh_direct_last_deadlines(index, Instant::now());
-                    let origin = self.servers[index].origin.clone();
                     let self_id = self.servers[index].self_id.clone();
-                    let sent_at = message.sent_at_unix_ms;
                     let mut inserted = false;
                     if let Some(open) = self.servers[index]
                         .chat
@@ -4770,7 +5086,7 @@ impl ShellState {
                         inserted = true;
                     }
                     if inserted && self.selected == Some(index) {
-                        self.mark_dm_read(&origin, &conversation_id, sent_at);
+                        self.mark_dm_read(index, &conversation_id, Some(message_id));
                     }
                 }
             }
@@ -4784,6 +5100,29 @@ impl ShellState {
             | TextEvent::DirectMessageEdited { .. }
             | TextEvent::DirectMessageDeleted { .. }) => {
                 self.apply_message_mutation(index, event, cx)
+            }
+            TextEvent::ReadMarkerRejected {
+                channel_id,
+                conversation_id,
+                ..
+            } => {
+                let origin = self.servers[index].origin.clone();
+                if let Some(channel_id) = channel_id {
+                    self.clear_legacy_channel_read(&Self::channel_read_key(&origin, &channel_id));
+                    self.read_migrations_sent.remove(&Self::migration_key(
+                        &origin,
+                        "channel",
+                        &channel_id,
+                    ));
+                }
+                if let Some(conversation_id) = conversation_id {
+                    self.clear_legacy_dm_read(&Self::dm_read_key(&origin, &conversation_id));
+                    self.read_migrations_sent.remove(&Self::migration_key(
+                        &origin,
+                        "dm",
+                        &conversation_id,
+                    ));
+                }
             }
             TextEvent::MembershipRemoved => {}
         }
@@ -4813,6 +5152,7 @@ impl ShellState {
             theme,
             upload_max_bytes,
             emotes,
+            channel_summaries,
         } = ready.home;
         let self_id = membership.id.clone();
         // A refresh proves the server is reachable again; allow one retry
@@ -4860,6 +5200,20 @@ impl ShellState {
             }
             index
         };
+        if matches!(self.servers[index].chat.connection, Conn::Online(_)) {
+            for summary in channel_summaries {
+                self.servers[index]
+                    .chat
+                    .channel_summaries
+                    .entry(summary.channel_id.clone())
+                    .or_insert(summary);
+            }
+        } else {
+            self.servers[index].chat.channel_summaries = channel_summaries
+                .into_iter()
+                .map(|summary| (summary.channel_id.clone(), summary))
+                .collect();
+        }
         if self.servers[index].chat.conversation.is_none() {
             let channels = self.servers[index].channels.clone();
             self.set_channels(index, channels, cx);
@@ -7631,7 +7985,6 @@ fn server_display_label(server: &ShellServer) -> String {
 fn aggregate_direct_rows(
     servers: &[ShellServer],
     thumbnails: &HashMap<String, Arc<Image>>,
-    dm_reads: &HashMap<String, i64>,
     filter: Option<&Origin>,
 ) -> Vec<DirectListRow> {
     let mut rows = Vec::new();
@@ -7641,13 +7994,8 @@ fn aggregate_direct_rows(
         }
         let server_label = server_display_label(server);
         for conversation in &server.chat.direct.conversations {
-            let key = ShellState::dm_read_key(&server.origin, &conversation.id);
             let last = conversation.last_message.as_ref();
-            let unread = last.is_some_and(|message| {
-                message.author_id != server.self_id
-                    && message.sent_at_unix_ms.unwrap_or(0)
-                        > dm_reads.get(&key).copied().unwrap_or(i64::MIN)
-            });
+            let unread = conversation.unread_count > 0;
             let sort_ts = last
                 .and_then(|message| message.sent_at_unix_ms)
                 .unwrap_or(0);
@@ -11532,7 +11880,6 @@ impl Render for ShellState {
         let direct_rows = aggregate_direct_rows(
             &self.servers,
             &self.thumbnails,
-            &self.dm_reads,
             dm_filter_active.as_ref(),
         );
         let dm_filter_options: Vec<(usize, String, bool)> = self
@@ -13815,6 +14162,9 @@ mod dm_tests {
             member: other,
             available,
             last_message: last,
+            last_read_message_id: None,
+            unread_count: 0,
+            mention_count: 0,
         }
     }
 
@@ -13880,12 +14230,14 @@ mod dm_tests {
     }
 
     #[gpui::test]
-    fn direct_list_open_history_and_persistence(cx: &mut gpui::TestAppContext) {
+    fn direct_list_open_history_and_server_markers(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
         let last_bob = message(9, "c-bob", "bob", "Bob", "hey", 1_700_000_009_000);
+        let mut bob = conversation("c-bob", member("bob", "Bob"), true, Some(last_bob));
+        bob.unread_count = 1;
         let conversations = vec![
-            conversation("c-bob", member("bob", "Bob"), true, Some(last_bob)),
+            bob,
             conversation(
                 "c-carol",
                 member("carol", "Carol"),
@@ -13900,24 +14252,37 @@ mod dm_tests {
             assert!(state.servers[0].chat.direct.list_loaded);
             state.select_dm(0, "c-bob".into(), cx);
             assert!(state.servers[0].chat.direct.open.is_some());
-            assert_eq!(
-                state.dm_reads.get("https://dm.example/|dm|c-bob"),
-                Some(&1_700_000_009_000)
-            );
             assert_eq!(state.composer.read(cx).placeholder, "Message to Bob");
         });
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(Command::Text(_, 3, text::Command::Request { request: TextRequest::DirectRead { conversation_id, before: None }, .. })) if conversation_id == "c-bob"
-        ));
-        // Persisted read marker is on disk and reloads into a fresh state.
-        let reloaded = load_dm_reads(dir.path());
-        assert_eq!(
-            reloaded.get("https://dm.example/|dm|c-bob"),
-            Some(&1_700_000_009_000)
-        );
+        let mut marked = false;
+        let mut read = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(_, 3, text::Command::Request { request, .. }) = command {
+                match request {
+                    TextRequest::DirectMarkRead {
+                        conversation_id,
+                        message_id,
+                    } if conversation_id == "c-bob" && message_id == Some(9) => marked = true,
+                    TextRequest::DirectRead {
+                        conversation_id,
+                        before: None,
+                    } if conversation_id == "c-bob" => read = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(marked, "opening an unread DM advances its server marker");
+        assert!(read);
+        assert!(load_dm_reads(dir.path()).is_empty());
 
         state.update(cx, |state, cx| {
+            let mut updated = conversation(
+                "c-bob",
+                member("bob", "Bob"),
+                true,
+                Some(message(9, "c-bob", "bob", "Bob", "hey", 1_700_000_009_000)),
+            );
+            updated.last_read_message_id = Some(9);
             state.apply_text_event(
                 0,
                 TextEvent::DirectHistory {
@@ -13937,6 +14302,15 @@ mod dm_tests {
             assert_eq!(open.oldest, Some(8));
             assert!(open.has_more);
             assert!(open.awaiting.is_none());
+            let conversation = state.servers[0]
+                .chat
+                .direct
+                .conversations
+                .iter()
+                .find(|conversation| conversation.id == "c-bob")
+                .unwrap();
+            assert_eq!(conversation.last_read_message_id, Some(9));
+            assert_eq!(conversation.unread_count, 0);
         });
     }
 
@@ -14023,6 +14397,13 @@ mod dm_tests {
                 10
             );
         });
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Text(_, _, text::Command::Request {
+                request: TextRequest::DirectMarkRead { conversation_id, message_id: Some(10) },
+                ..
+            })) if conversation_id == "c-bob"
+        ));
         // Rejected pending sends are marked failed and can be retried.
         state.update(cx, |state, cx| {
             state.composer.update(cx, |input, cx| {
@@ -14117,7 +14498,22 @@ mod dm_tests {
             assert!(state.servers[0].chat.direct.pending.is_empty());
             assert_eq!(state.composer.read(cx).content, "should not send");
         });
-        assert!(receiver.try_recv().is_err());
+        while let Ok(command) = receiver.try_recv() {
+            assert!(
+                !matches!(
+                    command,
+                    Command::Text(
+                        _,
+                        _,
+                        text::Command::Request {
+                            request: TextRequest::DirectSend { .. },
+                            ..
+                        }
+                    )
+                ),
+                "removed conversation must not send"
+            );
+        }
     }
 
     #[gpui::test]
@@ -14315,7 +14711,7 @@ mod dm_tests {
     #[gpui::test]
     fn unread_markers_only_advance_while_selected(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
         let origin = Origin::parse("https://other.example").unwrap();
         state.update(cx, |state, cx| {
             let mut second = server(&Options { origin });
@@ -14329,6 +14725,9 @@ mod dm_tests {
                 cx,
             );
             state.select_dm(0, "c-bob".into(), cx);
+        });
+        while receiver.try_recv().is_ok() {}
+        state.update(cx, |state, cx| {
             state.selected = Some(1);
             state.apply_text_event(
                 0,
@@ -14347,10 +14746,24 @@ mod dm_tests {
                 },
                 cx,
             );
+        });
+        while let Ok(command) = receiver.try_recv() {
             assert!(
-                state.dm_reads.get("https://dm.example/|dm|c-bob").is_none(),
+                !matches!(
+                    command,
+                    Command::Text(
+                        _,
+                        _,
+                        text::Command::Request {
+                            request: TextRequest::DirectMarkRead { .. },
+                            ..
+                        }
+                    )
+                ),
                 "background conversation must not clear unread"
             );
+        }
+        state.update(cx, |state, cx| {
             state.selected = Some(0);
             state.read_direct(0, None);
             state.apply_text_event(
@@ -14370,11 +14783,28 @@ mod dm_tests {
                 },
                 cx,
             );
-            assert_eq!(
-                state.dm_reads.get("https://dm.example/|dm|c-bob"),
-                Some(&1_700_000_003_000)
-            );
         });
+        let mut marked = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(
+                _,
+                _,
+                text::Command::Request {
+                    request:
+                        TextRequest::DirectMarkRead {
+                            conversation_id,
+                            message_id,
+                        },
+                    ..
+                },
+            ) = command
+                && conversation_id == "c-bob"
+                && message_id == Some(3)
+            {
+                marked = true;
+            }
+        }
+        assert!(marked, "visible conversation advances its server marker");
     }
 
     #[gpui::test]
@@ -14430,7 +14860,7 @@ mod dm_tests {
             });
             second.name = Some("Second".into());
             second.chat.connection = Conn::Online(8);
-            second.chat.direct.conversations = vec![conversation(
+            let mut eve = conversation(
                 "c-eve",
                 member("eve", "Eve"),
                 true,
@@ -14442,8 +14872,10 @@ mod dm_tests {
                     "second server",
                     1_700_000_004_000,
                 )),
-            )];
-            state.servers[0].chat.direct.conversations = vec![conversation(
+            );
+            eve.unread_count = 1;
+            second.chat.direct.conversations = vec![eve];
+            let mut bob = conversation(
                 "c-bob",
                 member("bob", "Bob"),
                 true,
@@ -14455,10 +14887,11 @@ mod dm_tests {
                     "first server",
                     1_700_000_003_000,
                 )),
-            )];
+            );
+            bob.unread_count = 1;
+            state.servers[0].chat.direct.conversations = vec![bob];
             state.servers.push(second);
-            let all =
-                aggregate_direct_rows(&state.servers, &state.thumbnails, &state.dm_reads, None);
+            let all = aggregate_direct_rows(&state.servers, &state.thumbnails, None);
             assert_eq!(all.len(), 2);
             assert_eq!(all[0].id, "c-eve");
             assert_eq!(all[0].server_index, 1);
@@ -14469,7 +14902,6 @@ mod dm_tests {
             let filtered = aggregate_direct_rows(
                 &state.servers,
                 &state.thumbnails,
-                &state.dm_reads,
                 Some(&state.servers[1].origin),
             );
             assert_eq!(filtered.len(), 1);
@@ -14733,6 +15165,7 @@ mod dm_tests {
                 theme: None,
                 upload_max_bytes: 100 * 1024 * 1024,
                 emotes: Vec::new(),
+                channel_summaries: Vec::new(),
             };
             state.apply(
                 Reply::DisplayNameChanged {
@@ -14905,6 +15338,7 @@ mod dm_tests {
                 theme: None,
                 upload_max_bytes: 100 * 1024 * 1024,
                 emotes: Vec::new(),
+                channel_summaries: Vec::new(),
             };
             state.apply(
                 Reply::DisplayNameChanged {
@@ -15359,7 +15793,6 @@ mod dm_tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
-        let origin_a = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
         state.update(cx, |state, cx| {
             state.servers[0].channels = vec![
                 text_channel("general", "General", false),
@@ -15374,16 +15807,25 @@ mod dm_tests {
                             channel_id: "general".into(),
                             latest_message_id: Some(10),
                             latest_mention_id: Some(10),
+                            last_read_message_id: None,
+                            unread_count: 2,
+                            mention_count: 1,
                         },
                         ChannelSummary {
                             channel_id: "random".into(),
                             latest_message_id: Some(4),
                             latest_mention_id: None,
+                            last_read_message_id: None,
+                            unread_count: 1,
+                            mention_count: 0,
                         },
                         ChannelSummary {
                             channel_id: "old".into(),
                             latest_message_id: Some(7),
                             latest_mention_id: Some(7),
+                            last_read_message_id: None,
+                            unread_count: 1,
+                            mention_count: 1,
                         },
                     ],
                 },
@@ -15405,6 +15847,9 @@ mod dm_tests {
                         channel_id: "old".into(),
                         latest_message_id: Some(6),
                         latest_mention_id: None,
+                        last_read_message_id: None,
+                        unread_count: 1,
+                        mention_count: 0,
                     },
                 },
                 cx,
@@ -15417,6 +15862,9 @@ mod dm_tests {
                         channel_id: "old".into(),
                         latest_message_id: None,
                         latest_mention_id: None,
+                        last_read_message_id: None,
+                        unread_count: 0,
+                        mention_count: 0,
                     },
                 },
                 cx,
@@ -15440,17 +15888,29 @@ mod dm_tests {
                 },
                 cx,
             );
-            assert_eq!(state.channel_marker(0, "general"), None);
+            assert_eq!(
+                state.channel_marker(0, "general"),
+                Some(ChannelMarker::Mention)
+            );
             assert_eq!(
                 state.channel_marker(0, "random"),
                 Some(ChannelMarker::Unread)
             );
-            assert_eq!(
-                state
-                    .channel_reads
-                    .get(&ShellState::channel_read_key(&origin_a, "general")),
-                Some(&10)
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaryUpdated {
+                    summary: ChannelSummary {
+                        channel_id: "general".into(),
+                        latest_message_id: Some(10),
+                        latest_mention_id: Some(10),
+                        last_read_message_id: Some(10),
+                        unread_count: 0,
+                        mention_count: 0,
+                    },
+                },
+                cx,
             );
+            assert_eq!(state.channel_marker(0, "general"), None);
 
             state.apply_text_event(
                 0,
@@ -15474,12 +15934,6 @@ mod dm_tests {
                 cx,
             );
             assert_eq!(state.channel_marker(0, "general"), None);
-            assert_eq!(
-                state
-                    .channel_reads
-                    .get(&ShellState::channel_read_key(&origin_a, "general")),
-                Some(&11)
-            );
 
             state.select_channel("random".into(), cx);
             state.apply_text_event(
@@ -15491,6 +15945,24 @@ mod dm_tests {
                         channel_message(4, "random", "bob", "Bob", "earlier", None).message,
                     ],
                     has_more: false,
+                },
+                cx,
+            );
+            assert_eq!(
+                state.channel_marker(0, "random"),
+                Some(ChannelMarker::Unread)
+            );
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaryUpdated {
+                    summary: ChannelSummary {
+                        channel_id: "random".into(),
+                        latest_message_id: Some(4),
+                        latest_mention_id: None,
+                        last_read_message_id: Some(4),
+                        unread_count: 0,
+                        mention_count: 0,
+                    },
                 },
                 cx,
             );
@@ -15515,12 +15987,6 @@ mod dm_tests {
                 },
                 cx,
             );
-            assert_eq!(
-                state
-                    .channel_reads
-                    .get(&ShellState::channel_read_key(&origin_a, "random")),
-                Some(&5)
-            );
             assert_eq!(state.channel_marker(0, "random"), None);
 
             state.apply_text_event(
@@ -15529,6 +15995,8 @@ mod dm_tests {
                     channel_id: "general".into(),
                     message_id: 12,
                     mentions_caller: false,
+                    unread_count: 1,
+                    mention_count: 0,
                 },
                 cx,
             );
@@ -15542,6 +16010,8 @@ mod dm_tests {
                     channel_id: "general".into(),
                     message_id: 13,
                     mentions_caller: true,
+                    unread_count: 2,
+                    mention_count: 1,
                 },
                 cx,
             );
@@ -15555,6 +16025,8 @@ mod dm_tests {
                     channel_id: "general".into(),
                     message_id: 14,
                     mentions_caller: false,
+                    unread_count: 3,
+                    mention_count: 1,
                 },
                 cx,
             );
@@ -15576,13 +16048,25 @@ mod dm_tests {
                 },
                 cx,
             );
-            assert_eq!(state.channel_marker(0, "general"), None);
             assert_eq!(
-                state
-                    .channel_reads
-                    .get(&ShellState::channel_read_key(&origin_a, "general")),
-                Some(&14)
+                state.channel_marker(0, "general"),
+                Some(ChannelMarker::Mention)
             );
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaryUpdated {
+                    summary: ChannelSummary {
+                        channel_id: "general".into(),
+                        latest_message_id: Some(14),
+                        latest_mention_id: Some(14),
+                        last_read_message_id: Some(14),
+                        unread_count: 0,
+                        mention_count: 0,
+                    },
+                },
+                cx,
+            );
+            assert_eq!(state.channel_marker(0, "general"), None);
 
             state.select_channel("old".into(), cx);
             state.apply_text_event(
@@ -15598,12 +16082,21 @@ mod dm_tests {
                 cx,
             );
             assert_eq!(state.channel_marker(0, "old"), None);
-            assert_eq!(
-                state
-                    .channel_reads
-                    .get(&ShellState::channel_read_key(&origin_a, "old")),
-                Some(&7)
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaryUpdated {
+                    summary: ChannelSummary {
+                        channel_id: "old".into(),
+                        latest_message_id: Some(7),
+                        latest_mention_id: None,
+                        last_read_message_id: Some(7),
+                        unread_count: 0,
+                        mention_count: 0,
+                    },
+                },
+                cx,
             );
+            assert_eq!(state.channel_marker(0, "old"), None);
 
             let origin_b = Origin::parse("https://other.example").unwrap();
             let mut second = server(&Options { origin: origin_b });
@@ -15615,6 +16108,9 @@ mod dm_tests {
                     channel_id: "general".into(),
                     latest_message_id: Some(3),
                     latest_mention_id: Some(3),
+                    last_read_message_id: None,
+                    unread_count: 1,
+                    mention_count: 1,
                 },
             )]);
             state.servers.push(second);
@@ -15624,18 +16120,9 @@ mod dm_tests {
             );
         });
 
-        let reads = load_channel_reads(dir.path());
-        assert_eq!(
-            reads.get(&ShellState::channel_read_key(&origin_a, "general")),
-            Some(&14)
-        );
-        assert_eq!(
-            reads.get(&ShellState::channel_read_key(&origin_a, "random")),
-            Some(&5)
-        );
-        assert_eq!(
-            reads.get(&ShellState::channel_read_key(&origin_a, "old")),
-            Some(&7)
+        assert!(
+            load_channel_reads(dir.path()).is_empty(),
+            "server markers are not persisted back to legacy local files"
         );
 
         let (reloaded, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
@@ -15648,11 +16135,17 @@ mod dm_tests {
                             channel_id: "general".into(),
                             latest_message_id: Some(14),
                             latest_mention_id: Some(13),
+                            last_read_message_id: Some(14),
+                            unread_count: 0,
+                            mention_count: 0,
                         },
                         ChannelSummary {
                             channel_id: "random".into(),
                             latest_message_id: Some(5),
                             latest_mention_id: None,
+                            last_read_message_id: Some(5),
+                            unread_count: 0,
+                            mention_count: 0,
                         },
                     ],
                 },
@@ -15660,6 +16153,448 @@ mod dm_tests {
             );
             assert_eq!(state.channel_marker(0, "general"), None);
             assert_eq!(state.channel_marker(0, "random"), None);
+        });
+    }
+
+    #[gpui::test]
+    fn legacy_read_files_migrate_once_without_becoming_source_of_truth(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = Origin::parse("https://dm.example").unwrap();
+        let channel_legacy = HashMap::from([
+            (ShellState::channel_read_key(&origin, "general"), 10),
+            (ShellState::channel_read_key(&origin, "random"), 5),
+        ]);
+        std::fs::write(
+            dir.path().join("channel-reads.json"),
+            serde_json::to_vec(&channel_legacy).unwrap(),
+        )
+        .unwrap();
+        let dm_legacy = HashMap::from([
+            (ShellState::dm_read_key(&origin, "c-bob"), 1_700_000_009_000),
+            (
+                ShellState::dm_read_key(&origin, "c-carol"),
+                1_700_000_008_000,
+            ),
+            (
+                ShellState::dm_read_key(&origin, "c-dave"),
+                1_700_000_005_000,
+            ),
+        ]);
+        std::fs::write(
+            dir.path().join("dm-reads.json"),
+            serde_json::to_vec(&dm_legacy).unwrap(),
+        )
+        .unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), dm_legacy.clone());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![
+                text_channel("general", "General", false),
+                text_channel("random", "Random", false),
+            ];
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaries {
+                    channels: vec![
+                        ChannelSummary {
+                            channel_id: "general".into(),
+                            latest_message_id: Some(12),
+                            latest_mention_id: None,
+                            last_read_message_id: None,
+                            unread_count: 2,
+                            mention_count: 0,
+                        },
+                        ChannelSummary {
+                            channel_id: "random".into(),
+                            latest_message_id: Some(5),
+                            latest_mention_id: None,
+                            last_read_message_id: Some(5),
+                            unread_count: 0,
+                            mention_count: 0,
+                        },
+                    ],
+                },
+                cx,
+            );
+            let mut bob = conversation(
+                "c-bob",
+                member("bob", "Bob"),
+                true,
+                Some(message(9, "c-bob", "bob", "Bob", "hey", 1_700_000_009_000)),
+            );
+            bob.unread_count = 1;
+            let mut carol = conversation(
+                "c-carol",
+                member("carol", "Carol"),
+                true,
+                Some(message(
+                    7,
+                    "c-carol",
+                    "carol",
+                    "Carol",
+                    "old",
+                    1_700_000_007_000,
+                )),
+            );
+            carol.last_read_message_id = Some(3);
+            carol.unread_count = 1;
+            let mut dave = conversation(
+                "c-dave",
+                member("dave", "Dave"),
+                true,
+                Some(message(
+                    20,
+                    "c-dave",
+                    "dave",
+                    "Dave",
+                    "new",
+                    1_700_000_009_000,
+                )),
+            );
+            dave.unread_count = 1;
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversations {
+                    conversations: vec![bob, carol, dave],
+                },
+                cx,
+            );
+        });
+
+        let mut channel_general = false;
+        let mut channel_random = false;
+        let mut dm_bob = false;
+        let mut dm_carol = false;
+        let mut dm_dave_read = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(_, _, text::Command::Request { request, .. }) = command {
+                match request {
+                    TextRequest::MarkRead {
+                        channel_id,
+                        message_id: Some(10),
+                    } if channel_id == "general" => channel_general = true,
+                    TextRequest::MarkRead { channel_id, .. } if channel_id == "random" => {
+                        channel_random = true
+                    }
+                    TextRequest::DirectMarkRead {
+                        conversation_id,
+                        message_id: Some(9),
+                    } if conversation_id == "c-bob" => dm_bob = true,
+                    TextRequest::DirectMarkRead {
+                        conversation_id, ..
+                    } if conversation_id == "c-carol" => dm_carol = true,
+                    TextRequest::DirectRead {
+                        conversation_id,
+                        before: None,
+                    } if conversation_id == "c-dave" => dm_dave_read = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            channel_general,
+            "legacy channel marker advances missing server marker"
+        );
+        assert!(
+            !channel_random,
+            "existing server marker wins over legacy file"
+        );
+        assert!(
+            dm_bob,
+            "legacy DM timestamp migrates to latest retained message"
+        );
+        assert!(!dm_carol, "existing server marker wins over legacy DM file");
+        assert!(
+            dm_dave_read,
+            "older legacy DM timestamp locates its message in history"
+        );
+
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::DirectHistory {
+                    conversation_id: "c-dave".into(),
+                    before: None,
+                    messages: vec![
+                        message(14, "c-dave", "dave", "Dave", "before", 1_700_000_004_000),
+                        message(15, "c-dave", "dave", "Dave", "read", 1_700_000_005_000),
+                        message(20, "c-dave", "dave", "Dave", "unread", 1_700_000_009_000),
+                    ],
+                    has_more: false,
+                },
+                cx,
+            );
+        });
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Text(_, _, text::Command::Request {
+                request: TextRequest::DirectMarkRead {
+                    conversation_id,
+                    message_id: Some(15),
+                },
+                ..
+            })) if conversation_id == "c-dave"
+        ));
+
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaryUpdated {
+                    summary: ChannelSummary {
+                        channel_id: "general".into(),
+                        latest_message_id: Some(12),
+                        latest_mention_id: None,
+                        last_read_message_id: Some(10),
+                        unread_count: 2,
+                        mention_count: 0,
+                    },
+                },
+                cx,
+            );
+            let mut bob = conversation(
+                "c-bob",
+                member("bob", "Bob"),
+                true,
+                Some(message(9, "c-bob", "bob", "Bob", "hey", 1_700_000_009_000)),
+            );
+            bob.last_read_message_id = Some(9);
+            let mut carol = conversation(
+                "c-carol",
+                member("carol", "Carol"),
+                true,
+                Some(message(
+                    7,
+                    "c-carol",
+                    "carol",
+                    "Carol",
+                    "old",
+                    1_700_000_007_000,
+                )),
+            );
+            carol.last_read_message_id = Some(3);
+            let mut dave = conversation(
+                "c-dave",
+                member("dave", "Dave"),
+                true,
+                Some(message(
+                    20,
+                    "c-dave",
+                    "dave",
+                    "Dave",
+                    "new",
+                    1_700_000_009_000,
+                )),
+            );
+            dave.last_read_message_id = Some(15);
+            dave.unread_count = 2;
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversationUpdated { conversation: bob },
+                cx,
+            );
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversationUpdated { conversation: dave },
+                cx,
+            );
+            state.apply_text_event(
+                0,
+                TextEvent::DirectConversations {
+                    conversations: vec![
+                        conversation(
+                            "c-bob",
+                            member("bob", "Bob"),
+                            true,
+                            Some(message(9, "c-bob", "bob", "Bob", "hey", 1_700_000_009_000)),
+                        ),
+                        carol,
+                        conversation(
+                            "c-dave",
+                            member("dave", "Dave"),
+                            true,
+                            Some(message(
+                                20,
+                                "c-dave",
+                                "dave",
+                                "Dave",
+                                "new",
+                                1_700_000_009_000,
+                            )),
+                        ),
+                    ],
+                },
+                cx,
+            );
+            assert!(state.legacy_channel_reads.is_empty());
+            assert!(state.legacy_dm_reads.is_empty());
+            assert!(state.read_migrations_sent.is_empty());
+        });
+        while let Ok(command) = receiver.try_recv() {
+            assert!(
+                !matches!(
+                    command,
+                    Command::Text(
+                        _,
+                        _,
+                        text::Command::Request {
+                            request: TextRequest::MarkRead { .. }
+                                | TextRequest::DirectMarkRead { .. }
+                                | TextRequest::DirectRead { .. },
+                            ..
+                        }
+                    )
+                ),
+                "settled legacy markers must not be migrated twice"
+            );
+        }
+        assert!(
+            load_channel_reads(dir.path()).is_empty(),
+            "migrated channel markers must not remain in legacy files"
+        );
+        assert!(
+            load_dm_reads(dir.path()).is_empty(),
+            "migrated DM markers must not remain in legacy files"
+        );
+        assert!(!dir.path().join("channel-reads.json").exists());
+        assert!(!dir.path().join("dm-reads.json").exists());
+    }
+
+    #[gpui::test]
+    fn selected_channel_views_send_read_markers_but_offline_views_do_not(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.select_channel("general".into(), cx);
+        });
+        while let Ok(command) = receiver.try_recv() {
+            assert!(!matches!(
+                command,
+                Command::Text(
+                    _,
+                    _,
+                    text::Command::Request {
+                        request: TextRequest::MarkRead { .. },
+                        ..
+                    }
+                )
+            ));
+        }
+        state.update(cx, |state, cx| {
+            state.apply_text_event(
+                0,
+                TextEvent::History {
+                    channel_id: "general".into(),
+                    before: None,
+                    messages: vec![
+                        channel_message(10, "general", "bob", "Bob", "seen", None).message,
+                    ],
+                    has_more: false,
+                },
+                cx,
+            );
+            state.apply_text_event(
+                0,
+                TextEvent::Message {
+                    message: channel_message(11, "general", "bob", "Bob", "live", None).message,
+                },
+                cx,
+            );
+            state.servers[0].chat.connection = Conn::Offline("offline".into());
+            state.mark_channel_read(0, "general", Some(12));
+            state.servers[0].chat.direct.open = Some(DirectChat::new("c-bob".into()));
+            state.mark_dm_read(0, "c-bob", Some(3));
+        });
+        let mut read_ids = Vec::new();
+        let mut direct_read = false;
+        while let Ok(command) = receiver.try_recv() {
+            match command {
+                Command::Text(
+                    _,
+                    _,
+                    text::Command::Request {
+                        request:
+                            TextRequest::MarkRead {
+                                channel_id,
+                                message_id,
+                            },
+                        ..
+                    },
+                ) if channel_id == "general" => read_ids.push(message_id),
+                Command::Text(
+                    _,
+                    _,
+                    text::Command::Request {
+                        request: TextRequest::DirectMarkRead { .. },
+                        ..
+                    },
+                ) => direct_read = true,
+                _ => {}
+            }
+        }
+        assert_eq!(read_ids, vec![Some(10), Some(11)]);
+        assert!(!direct_read, "offline DM views must not send markers");
+    }
+
+    #[gpui::test]
+    fn home_refresh_preserves_live_channel_summaries_while_online(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let origin = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
+        state.update(cx, |state, cx| {
+            state.servers[0].channels = vec![text_channel("general", "General", false)];
+            state.apply_text_event(
+                0,
+                TextEvent::ChannelSummaryUpdated {
+                    summary: ChannelSummary {
+                        channel_id: "general".into(),
+                        latest_message_id: Some(12),
+                        latest_mention_id: Some(12),
+                        last_read_message_id: Some(10),
+                        unread_count: 2,
+                        mention_count: 1,
+                    },
+                },
+                cx,
+            );
+            let stale = Home {
+                server_name: "Server".into(),
+                membership: member("me", "Me"),
+                members: vec![member("me", "Me")],
+                channels: vec![text_channel("general", "General", false)],
+                server_icon: None,
+                theme: None,
+                upload_max_bytes: 100 * 1024 * 1024,
+                emotes: Vec::new(),
+                channel_summaries: vec![ChannelSummary {
+                    channel_id: "general".into(),
+                    latest_message_id: Some(12),
+                    latest_mention_id: Some(12),
+                    last_read_message_id: Some(10),
+                    unread_count: 0,
+                    mention_count: 0,
+                }],
+            };
+            state.apply(
+                Reply::HomeLoaded {
+                    origin,
+                    result: Ok(ReadyServer {
+                        home: stale,
+                        generation: 8,
+                    }),
+                },
+                cx,
+            );
+            let summary = state.servers[0]
+                .chat
+                .channel_summaries
+                .get("general")
+                .unwrap();
+            assert_eq!(summary.unread_count, 2);
+            assert_eq!(summary.mention_count, 1);
         });
     }
 
@@ -15806,6 +16741,9 @@ mod dm_tests {
                     channel_id: "general".into(),
                     latest_message_id: Some(10),
                     latest_mention_id: Some(10),
+                    last_read_message_id: None,
+                    unread_count: 1,
+                    mention_count: 1,
                 },
             )]);
             second.chat.direct.conversations =
@@ -15829,14 +16767,20 @@ mod dm_tests {
                 state.channel_marker(1, "general"),
                 Some(ChannelMarker::Mention)
             );
-            assert!(
-                state
-                    .channel_reads
-                    .get(&ShellState::channel_read_key(&origin_b, "general"))
-                    .is_none()
-            );
         });
-        while receiver.try_recv().is_ok() {}
+        let mut background_marked = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(origin, _, text::Command::Request { request, .. }) = command
+                && origin == origin_b
+                && matches!(request, TextRequest::MarkRead { .. })
+            {
+                background_marked = true;
+            }
+        }
+        assert!(
+            !background_marked,
+            "background history must not advance a read marker"
+        );
 
         state.update(cx, |state, cx| state.switch_server(1, cx));
         let mut cleared_a = false;
@@ -15922,7 +16866,7 @@ mod dm_tests {
     #[gpui::test]
     fn in_flight_channel_history_does_not_mark_read_while_dm_open(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
         let origin = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
         state.update(cx, |state, cx| {
             state.servers[0].channels = vec![text_channel("general", "General", false)];
@@ -15950,19 +16894,26 @@ mod dm_tests {
                 },
                 cx,
             );
-            assert!(
-                state
-                    .channel_reads
-                    .get(&ShellState::channel_read_key(&origin, "general"))
-                    .is_none()
-            );
         });
+        let mut marked = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(changed, _, text::Command::Request { request, .. }) = command
+                && changed == origin
+                && matches!(request, TextRequest::MarkRead { .. })
+            {
+                marked = true;
+            }
+        }
+        assert!(
+            !marked,
+            "a history response for a closed DM must not mark read"
+        );
     }
 
     #[gpui::test]
     fn dm_list_view_without_open_dm_does_not_mark_channel_read(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+        let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
         let origin = state.read_with(cx, |state, _cx| state.servers[0].origin.clone());
         state.update(cx, |state, cx| {
             state.servers[0].channels = vec![text_channel("general", "General", false)];
@@ -15981,6 +16932,9 @@ mod dm_tests {
                     channel_id: "general".into(),
                     latest_message_id: Some(10),
                     latest_mention_id: Some(10),
+                    last_read_message_id: None,
+                    unread_count: 1,
+                    mention_count: 1,
                 },
             )]);
             state.open_dm_view(cx);
@@ -15998,32 +16952,35 @@ mod dm_tests {
                 },
                 cx,
             );
-            assert!(
-                state
-                    .channel_reads
-                    .get(&ShellState::channel_read_key(&origin, "general"))
-                    .is_none()
-            );
             state.apply_text_event(
                 0,
                 TextEvent::ChannelActivity {
                     channel_id: "general".into(),
                     message_id: 11,
                     mentions_caller: false,
+                    unread_count: 1,
+                    mention_count: 1,
                 },
                 cx,
-            );
-            assert!(
-                state
-                    .channel_reads
-                    .get(&ShellState::channel_read_key(&origin, "general"))
-                    .is_none()
             );
             assert_eq!(
                 state.channel_marker(0, "general"),
                 Some(ChannelMarker::Mention)
             );
         });
+        let mut marked = false;
+        while let Ok(command) = receiver.try_recv() {
+            if let Command::Text(changed, _, text::Command::Request { request, .. }) = command
+                && changed == origin
+                && matches!(request, TextRequest::MarkRead { .. })
+            {
+                marked = true;
+            }
+        }
+        assert!(
+            !marked,
+            "a channel outside the active DM view must not mark read"
+        );
     }
 
     use std::io::Cursor;
@@ -16263,6 +17220,7 @@ mod dm_tests {
                 theme: None,
                 upload_max_bytes: 1000,
                 emotes: Vec::new(),
+                channel_summaries: Vec::new(),
             };
             state.upsert_home(
                 origin,
@@ -16651,8 +17609,7 @@ mod dm_tests {
                     .as_ref()
                     .is_some_and(|message| message.attachments.len() == 1)
             );
-            let rows =
-                aggregate_direct_rows(&state.servers, &HashMap::new(), &HashMap::new(), None);
+            let rows = aggregate_direct_rows(&state.servers, &HashMap::new(), None);
             assert_eq!(rows[0].preview, "1 attachment");
         });
     }
@@ -17975,8 +18932,7 @@ mod dm_tests {
                     .and_then(|message| message.preview.as_ref()),
                 Some(&preview)
             );
-            let rows =
-                aggregate_direct_rows(&state.servers, &state.thumbnails, &state.dm_reads, None);
+            let rows = aggregate_direct_rows(&state.servers, &state.thumbnails, None);
             assert_eq!(rows[0].preview, "example.com · Example title");
             state.select_dm(0, "c-bob".into(), cx);
             state.apply_text_event(

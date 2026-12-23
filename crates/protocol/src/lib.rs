@@ -44,6 +44,8 @@ pub struct Home {
     pub upload_max_bytes: u64,
     #[serde(default)]
     pub emotes: Vec<Emote>,
+    #[serde(default)]
+    pub channel_summaries: Vec<ChannelSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,6 +127,12 @@ pub struct ChannelSummary {
     pub channel_id: String,
     pub latest_message_id: Option<i64>,
     pub latest_mention_id: Option<i64>,
+    #[serde(default)]
+    pub last_read_message_id: Option<i64>,
+    #[serde(default)]
+    pub unread_count: u32,
+    #[serde(default)]
+    pub mention_count: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -226,6 +234,12 @@ pub struct DirectConversation {
     /// False once the other participant has been removed.
     pub available: bool,
     pub last_message: Option<DirectMessage>,
+    #[serde(default)]
+    pub last_read_message_id: Option<i64>,
+    #[serde(default)]
+    pub unread_count: u32,
+    #[serde(default)]
+    pub mention_count: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -291,6 +305,24 @@ pub enum TextRequest {
         message_id: i64,
         request_id: String,
     },
+    MarkRead {
+        channel_id: String,
+        #[serde(default)]
+        message_id: Option<i64>,
+    },
+    MarkUnread {
+        channel_id: String,
+        message_id: i64,
+    },
+    DirectMarkRead {
+        conversation_id: String,
+        #[serde(default)]
+        message_id: Option<i64>,
+    },
+    DirectMarkUnread {
+        conversation_id: String,
+        message_id: i64,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -317,6 +349,11 @@ pub enum TextEvent {
         send_id: Option<String>,
         message: String,
     },
+    ReadMarkerRejected {
+        channel_id: Option<String>,
+        conversation_id: Option<String>,
+        message: String,
+    },
     Channels {
         channels: Vec<Channel>,
     },
@@ -327,6 +364,10 @@ pub enum TextEvent {
         channel_id: String,
         message_id: i64,
         mentions_caller: bool,
+        #[serde(default)]
+        unread_count: u32,
+        #[serde(default)]
+        mention_count: u32,
     },
     VoicePresence {
         rooms: Vec<VoiceRoomPresence>,
@@ -339,6 +380,9 @@ pub enum TextEvent {
     },
     DirectConversations {
         conversations: Vec<DirectConversation>,
+    },
+    DirectConversationUpdated {
+        conversation: DirectConversation,
     },
     DirectHistory {
         conversation_id: String,
@@ -383,6 +427,8 @@ pub enum TextEvent {
     MessageDeleted {
         channel_id: String,
         message_id: i64,
+        #[serde(default)]
+        summary: Option<ChannelSummary>,
     },
     ChannelSummaryUpdated {
         summary: ChannelSummary,
@@ -394,6 +440,12 @@ pub enum TextEvent {
         conversation_id: String,
         message_id: i64,
         last_message: Option<DirectMessage>,
+        #[serde(default)]
+        last_read_message_id: Option<i64>,
+        #[serde(default)]
+        unread_count: u32,
+        #[serde(default)]
+        mention_count: u32,
     },
     MembershipRemoved,
 }

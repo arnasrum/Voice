@@ -242,7 +242,7 @@ fn rendered_live_changes_preserve_the_visible_message_position(cx: &mut gpui::Te
     view.run_until_parked();
     assert!((view.debug_bounds("message-0-9").unwrap().top() - before).abs() <= px(1.));
     state.update(cx, |state, cx| state.apply_text_event(0, TextEvent::MessageDeleted {
-        channel_id: "general".into(), message_id: 1,
+        channel_id: "general".into(), message_id: 1, summary: None,
     }, cx));
     view.run_until_parked();
     assert!(view.debug_bounds("message-0-1").is_none());
@@ -585,6 +585,9 @@ fn rendered_direct_edit_and_delete_handle_errors_attachments_and_quotes(
                 conversation_id: "c-bob".into(),
                 message_id: 1,
                 last_message: Some(reply),
+                last_read_message_id: None,
+                unread_count: 0,
+                mention_count: 0,
             },
             cx,
         );
@@ -1031,7 +1034,7 @@ fn live_channel_mutations_replace_content_clear_quotes_and_drop_expired_controls
         assert_eq!(messages[&1].message.preview.as_ref(), Some(&updated));
         assert_eq!(messages[&1].expires_at, expires);
         assert_eq!(messages[&2].message.reply_to.as_ref().unwrap().excerpt, "New https://new.example");
-        assert!(state.channel_reads.is_empty(), "editing must not advance unread cursors");
+        assert_eq!(state.channel_marker(0, "general"), None);
 
         state.start_message_edit(state.current_message_target(0, 1).unwrap(), cx);
         state.servers[0].channels[0].archived = true;
@@ -1039,7 +1042,7 @@ fn live_channel_mutations_replace_content_clear_quotes_and_drop_expired_controls
         assert!(state.editing.is_none());
         state.servers[0].channels[0].archived = false;
         state.start_message_edit(state.current_message_target(0, 1).unwrap(), cx);
-        state.apply_text_event(0, TextEvent::MessageDeleted { channel_id: "general".into(), message_id: 1 }, cx);
+        state.apply_text_event(0, TextEvent::MessageDeleted { channel_id: "general".into(), message_id: 1, summary: None }, cx);
         let messages = &state.servers[0].chat.conversation.as_ref().unwrap().messages;
         assert!(!messages.contains_key(&1));
         assert!(messages[&2].message.reply_to.is_none());
@@ -1064,16 +1067,16 @@ fn live_direct_mutations_update_preview_unread_and_deletion_without_new_messages
         let mut last = message(2, "c-bob", "bob", "Bob", "Old", 20);
         last.reply_to = Some(ReplyPreview { id: first.id, author_id: first.author_id.clone(), author_name: first.author_name.clone(), excerpt: first.body.clone(), sent_at_unix_ms: first.sent_at_unix_ms });
         let direct = &mut state.servers[0].chat.direct;
-        direct.conversations = vec![conversation("c-bob", member("bob", "Bob"), true, Some(last.clone()))];
+        let mut conversation = conversation("c-bob", member("bob", "Bob"), true, Some(last.clone()));
+        conversation.unread_count = 1;
+        direct.conversations = vec![conversation];
         let mut open = DirectChat::new("c-bob".into());
         open.loaded = true;
         open.messages.insert(1, first.clone().into());
         open.messages.insert(2, last.clone().into());
         direct.open = Some(open);
         state.dm_view = true;
-        let origin = state.servers[0].origin.clone();
-        state.dm_reads.insert(ShellState::dm_read_key(&origin, "c-bob"), 10);
-        let rows = |state: &ShellState| aggregate_direct_rows(&state.servers, &state.thumbnails, &state.dm_reads, None);
+        let rows = |state: &ShellState| aggregate_direct_rows(&state.servers, &state.thumbnails, None);
         assert!(rows(state)[0].unread);
 
         last.edited_at_unix_ms = Some(30);
@@ -1081,8 +1084,14 @@ fn live_direct_mutations_update_preview_unread_and_deletion_without_new_messages
         state.apply_text_event(0, TextEvent::DirectMessageEdited { message: last }, cx);
         assert_eq!(rows(state)[0].preview, "Edited DM");
         assert!(rows(state)[0].unread);
-        assert_eq!(state.dm_reads[&ShellState::dm_read_key(&origin, "c-bob")], 10);
-        state.apply_text_event(0, TextEvent::DirectMessageDeleted { conversation_id: "c-bob".into(), message_id: 2, last_message: Some(first) }, cx);
+        state.apply_text_event(0, TextEvent::DirectMessageDeleted {
+            conversation_id: "c-bob".into(),
+            message_id: 2,
+            last_message: Some(first),
+            last_read_message_id: None,
+            unread_count: 0,
+            mention_count: 0,
+        }, cx);
         assert_eq!(rows(state)[0].preview, "Fallback");
         assert!(!rows(state)[0].unread);
         assert_eq!(state.servers[0].chat.direct.open.as_ref().unwrap().messages.len(), 1);
@@ -1094,7 +1103,14 @@ fn live_direct_mutations_update_preview_unread_and_deletion_without_new_messages
             _ => panic!("expected confirmed DirectDelete"),
         };
         state.apply_text_event(0, TextEvent::DirectDeleteAccepted { request_id, conversation_id: "c-bob".into(), message_id: 1 }, cx);
-        state.apply_text_event(0, TextEvent::DirectMessageDeleted { conversation_id: "c-bob".into(), message_id: 1, last_message: None }, cx);
+        state.apply_text_event(0, TextEvent::DirectMessageDeleted {
+            conversation_id: "c-bob".into(),
+            message_id: 1,
+            last_message: None,
+            last_read_message_id: None,
+            unread_count: 0,
+            mention_count: 0,
+        }, cx);
         assert!(state.servers[0].chat.direct.conversations[0].last_message.is_none());
         assert!(state.servers[0].chat.direct.open.as_ref().unwrap().messages.is_empty());
         assert!(state.deleting.is_none());
@@ -1102,13 +1118,13 @@ fn live_direct_mutations_update_preview_unread_and_deletion_without_new_messages
         // An edit can be the first event revealing a newer message than the cached list last.
         state.servers[0].chat.direct.conversations[0].last_message =
             Some(message(1, "c-bob", "bob", "Bob", "Stale preview", 10));
+        state.servers[0].chat.direct.conversations[0].unread_count = 1;
         let mut newer = message(30, "c-bob", "bob", "Bob", "Newest edited", 30);
         newer.edited_at_unix_ms = Some(40);
         state.apply_text_event(0, TextEvent::DirectMessageEdited { message: newer.clone() }, cx);
         assert_eq!(rows(state)[0].preview, "Newest edited");
         assert!(rows(state)[0].unread, "a newly promoted incoming last can be unread");
         assert!(!state.servers[0].chat.direct.open.as_ref().unwrap().messages.contains_key(&30));
-        assert_eq!(state.dm_reads[&ShellState::dm_read_key(&origin, "c-bob")], 10);
         let mut stale = newer;
         stale.body = "Stale edit".into();
         stale.edited_at_unix_ms = Some(35);
@@ -2017,6 +2033,7 @@ fn emote_home(emotes: Vec<Emote>) -> Home {
         theme: None,
         upload_max_bytes: 100 * 1024 * 1024,
         emotes,
+        channel_summaries: Vec::new(),
     }
 }
 

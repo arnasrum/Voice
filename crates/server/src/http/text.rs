@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -93,6 +96,14 @@ impl TextState {
     }
 }
 
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+enum MarkerTarget {
+    Channel(Uuid),
+    Direct(Uuid),
+}
+
 #[derive(Clone)]
 enum LiveEvent {
     Message {
@@ -114,6 +125,11 @@ enum LiveEvent {
         message_id: i64,
         participants: [Uuid; 2],
         deleted: bool,
+    },
+    ReadMarker {
+        member_id: Uuid,
+        origin_session: u64,
+        target: MarkerTarget,
     },
     Reload,
 }
@@ -244,8 +260,13 @@ pub(super) async fn prune_periodically(state: Arc<AppState>, retention_days: i32
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        if let Err(error) = state.store.prune_text(retention_days).await {
-            eprintln!("Could not prune expired text: {error}");
+        match state.store.prune_text(retention_days).await {
+            Ok(true) => {
+                // Pruning can change unread/mention counts and remove marker targets.
+                let _ = state.text.live.send(LiveEvent::Reload);
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("Could not prune expired text: {error}"),
         }
     }
 }
@@ -256,8 +277,9 @@ async fn session(
     member_id: Uuid,
     digest: crate::secret::Digest,
 ) {
+    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     state.text.connect_member(member_id);
-    let result = session_events(&mut socket, &state, member_id, &digest).await;
+    let result = session_events(&mut socket, &state, member_id, &digest, session_id).await;
     state.text.disconnect_member(member_id);
     match result {
         Ok(()) | Err(SessionEnd::Disconnected) => {}
@@ -274,6 +296,7 @@ async fn session_events(
     state: &AppState,
     member_id: Uuid,
     digest: &crate::secret::Digest,
+    session_id: u64,
 ) -> Result<(), SessionEnd> {
     let mut live = state.text.live.subscribe();
     let mut presence = state.text.presence.subscribe();
@@ -312,16 +335,31 @@ async fn session_events(
                 refresh_channels(socket, state, member_id, &mut published_channels).await?;
             }
             frame = socket.recv() => {
-                let event = match frame {
+                let (event, marker) = match frame {
                     Some(Ok(Message::Text(json))) => match serde_json::from_str(json.as_str()) {
-                        Ok(request) => handle_request(state, member_id, &mut selection, request).await?,
-                        Err(_) => invalid_request(state, member_id).await?,
+                        Ok(request) => {
+                            let marker = marker_target(&request);
+                            (handle_request(state, member_id, &mut selection, request).await?, marker)
+                        }
+                        Err(_) => (invalid_request(state, member_id).await?, None),
                     },
-                    Some(Ok(Message::Binary(_))) => invalid_request(state, member_id).await?,
+                    Some(Ok(Message::Binary(_))) => (invalid_request(state, member_id).await?, None),
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
                 };
+                let accepted = matches!(
+                    &event,
+                    TextEvent::ChannelSummaryUpdated { .. }
+                        | TextEvent::DirectConversationUpdated { .. }
+                );
                 write_event(socket, &event).await?;
+                if accepted && let Some(target) = marker {
+                    let _ = state.text.live.send(LiveEvent::ReadMarker {
+                        member_id,
+                        origin_session: session_id,
+                        target,
+                    });
+                }
             }
             notification = live.recv() => {
                 match notification {
@@ -347,11 +385,13 @@ async fn session_events(
                             match state.store
                                 .live_text_activity(member_id, id, state.text.retention_days).await
                             {
-                                Ok(Some(mentions_caller)) => {
+                                Ok(Some(activity)) => {
                                     write_event(socket, &TextEvent::ChannelActivity {
                                         channel_id: channel_id.to_string(),
                                         message_id: id,
-                                        mentions_caller,
+                                        mentions_caller: activity.mentions_caller,
+                                        unread_count: activity.unread_count,
+                                        mention_count: activity.mention_count,
                                     })
                                     .await?;
                                 }
@@ -407,6 +447,50 @@ async fn session_events(
                             event,
                         ).await? {
                             write_event(socket, &event).await?;
+                        }
+                    }
+                    Ok(LiveEvent::ReadMarker {
+                        member_id: target_member,
+                        origin_session,
+                        target,
+                    }) => {
+                        if target_member != member_id || origin_session == session_id {
+                            continue;
+                        }
+                        match target {
+                            MarkerTarget::Channel(channel_id) => {
+                                let summary = state
+                                    .store
+                                    .channel_summary(
+                                        member_id,
+                                        channel_id,
+                                        state.text.retention_days(),
+                                    )
+                                    .await
+                                    .map_err(live_error)?
+                                    .ok_or(SessionEnd::Disconnected)?;
+                                write_event(
+                                    socket,
+                                    &TextEvent::ChannelSummaryUpdated { summary },
+                                )
+                                .await?;
+                            }
+                            MarkerTarget::Direct(conversation_id) => {
+                                let conversation = state
+                                    .store
+                                    .direct_conversation(
+                                        member_id,
+                                        &conversation_id.to_string(),
+                                        state.text.retention_days(),
+                                    )
+                                    .await
+                                    .map_err(live_error)?;
+                                write_event(
+                                    socket,
+                                    &TextEvent::DirectConversationUpdated { conversation },
+                                )
+                                .await?;
+                            }
                         }
                     }
                     Err(_) | Ok(LiveEvent::Reload) => {
@@ -467,9 +551,15 @@ async fn mutation_event(
                     {
                         return Err(SessionEnd::MembershipRemoved);
                     }
+                    let summary = state
+                        .store
+                        .channel_summary(member_id, channel_id, retention)
+                        .await
+                        .map_err(live_error)?;
                     Some(TextEvent::MessageDeleted {
                         channel_id: channel_id.to_string(),
                         message_id,
+                        summary,
                     })
                 } else {
                     state
@@ -480,9 +570,10 @@ async fn mutation_event(
                         .map(|message| TextEvent::MessageEdited { message })
                 }
             } else {
-                let latest_may_change = deleted_author.is_some_and(|author| author != member_id);
-                let mention_may_change = mentions_changed.contains(&member_id);
-                if !latest_may_change && !mention_may_change {
+                let deletion_changes_counts =
+                    deleted_author.is_some_and(|author| author != member_id);
+                let mention_changes_counts = mentions_changed.contains(&member_id);
+                if !deletion_changes_counts && !mention_changes_counts {
                     return Ok(None);
                 }
                 let summary = state
@@ -490,14 +581,7 @@ async fn mutation_event(
                     .channel_summary(member_id, channel_id, retention)
                     .await
                     .map_err(live_error)?;
-                summary
-                    .filter(|summary| {
-                        (latest_may_change
-                            && summary.latest_message_id.is_none_or(|id| id < message_id))
-                            || (mention_may_change
-                                && summary.latest_mention_id.is_none_or(|id| id <= message_id))
-                    })
-                    .map(|summary| TextEvent::ChannelSummaryUpdated { summary })
+                summary.map(|summary| TextEvent::ChannelSummaryUpdated { summary })
             }
         }
         LiveEvent::DirectMutation {
@@ -510,16 +594,29 @@ async fn mutation_event(
                 return Ok(None);
             }
             if deleted {
-                state
+                match state
                     .store
                     .live_direct_last_message(member_id, conversation_id, retention)
                     .await
                     .map_err(live_error)?
-                    .map(|last_message| TextEvent::DirectMessageDeleted {
-                        conversation_id: conversation_id.to_string(),
-                        message_id,
-                        last_message,
-                    })
+                {
+                    Some(last_message) => {
+                        let conversation = state
+                            .store
+                            .direct_conversation(member_id, &conversation_id.to_string(), retention)
+                            .await
+                            .map_err(live_error)?;
+                        Some(TextEvent::DirectMessageDeleted {
+                            conversation_id: conversation_id.to_string(),
+                            message_id,
+                            last_message,
+                            last_read_message_id: conversation.last_read_message_id,
+                            unread_count: conversation.unread_count,
+                            mention_count: conversation.mention_count,
+                        })
+                    }
+                    None => None,
+                }
             } else {
                 state
                     .store
@@ -532,6 +629,23 @@ async fn mutation_event(
         _ => unreachable!(),
     };
     Ok(event)
+}
+
+fn marker_target(request: &TextRequest) -> Option<MarkerTarget> {
+    match request {
+        TextRequest::MarkRead { channel_id, .. } | TextRequest::MarkUnread { channel_id, .. } => {
+            Uuid::parse_str(channel_id).ok().map(MarkerTarget::Channel)
+        }
+        TextRequest::DirectMarkRead {
+            conversation_id, ..
+        }
+        | TextRequest::DirectMarkUnread {
+            conversation_id, ..
+        } => Uuid::parse_str(conversation_id)
+            .ok()
+            .map(MarkerTarget::Direct),
+        _ => None,
+    }
 }
 
 fn live_error(error: TextError) -> SessionEnd {
@@ -799,6 +913,65 @@ async fn handle_request(
             }),
             Err(error) => mutation_error(error, request_id),
         },
+        TextRequest::MarkRead {
+            channel_id,
+            message_id,
+        } => match state
+            .store
+            .mark_channel_read(member_id, &channel_id, message_id, retention)
+            .await
+        {
+            Ok(summary) => Ok(TextEvent::ChannelSummaryUpdated { summary }),
+            Err(error) => marker_error(error, Some(channel_id), None),
+        },
+        TextRequest::MarkUnread {
+            channel_id,
+            message_id,
+        } => match state
+            .store
+            .mark_channel_unread(member_id, &channel_id, message_id, retention)
+            .await
+        {
+            Ok(summary) => Ok(TextEvent::ChannelSummaryUpdated { summary }),
+            Err(error) => marker_error(error, Some(channel_id), None),
+        },
+        TextRequest::DirectMarkRead {
+            conversation_id,
+            message_id,
+        } => match state
+            .store
+            .mark_direct_read(member_id, &conversation_id, message_id, retention)
+            .await
+        {
+            Ok(conversation) => Ok(TextEvent::DirectConversationUpdated { conversation }),
+            Err(error) => marker_error(error, None, Some(conversation_id)),
+        },
+        TextRequest::DirectMarkUnread {
+            conversation_id,
+            message_id,
+        } => match state
+            .store
+            .mark_direct_unread(member_id, &conversation_id, message_id, retention)
+            .await
+        {
+            Ok(conversation) => Ok(TextEvent::DirectConversationUpdated { conversation }),
+            Err(error) => marker_error(error, None, Some(conversation_id)),
+        },
+    }
+}
+
+fn marker_error(
+    error: TextError,
+    channel_id: Option<String>,
+    conversation_id: Option<String>,
+) -> Result<TextEvent, SessionEnd> {
+    match error {
+        TextError::Rejected(message) => Ok(TextEvent::ReadMarkerRejected {
+            channel_id,
+            conversation_id,
+            message: message.to_owned(),
+        }),
+        error => Err(live_error(error)),
     }
 }
 
@@ -1549,6 +1722,7 @@ mod tests {
                 channel_id,
                 message_id,
                 mentions_caller,
+                ..
             } => {
                 assert_eq!(channel_id, channel.id);
                 assert_eq!(message_id, original.id);
@@ -1622,6 +1796,7 @@ mod tests {
                 channel_id,
                 message_id,
                 mentions_caller,
+                ..
             } => {
                 assert_eq!(channel_id, channel.id);
                 assert_ne!(message_id, reply_message.id);
@@ -2543,5 +2718,330 @@ mod tests {
         drop(c_socket);
         server.abort();
         forwarding.abort();
+    }
+
+    #[tokio::test]
+    async fn mutation_event_refreshes_unselected_summary_counts_for_older_changes() {
+        use voice_protocol::ChannelKind;
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let Ok(store) = crate::store::Store::connect(&url).await else {
+            return;
+        };
+        let state = Arc::new(AppState {
+            store,
+            server_name: "test".to_owned(),
+            text: TextState::new(None, broadcast::channel(64).0),
+            voice: None,
+            attachments: std::sync::RwLock::new(crate::http::AttachmentLimits::default()),
+            previews: crate::previews::PreviewConfig::network(false),
+            hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            dummy_hash: crate::http::hash_password("voice-dummy-password-for-timing")
+                .map(|_| String::new())
+                .unwrap_or_default(),
+        });
+        let author = member(&state, "muta").await;
+        let reader = member(&state, "mutb").await;
+        let channel = state
+            .store
+            .create_channel(&tag("mut"), ChannelKind::Text)
+            .await
+            .unwrap();
+        let channel_id = Uuid::parse_str(&channel.id).unwrap();
+        let first = state
+            .store
+            .send_text(
+                author,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                "older".into(),
+                None,
+                &[reader.to_string()],
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .store
+            .send_text(
+                author,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                "newer".into(),
+                None,
+                &[],
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .store
+            .delete_text(author, &channel.id, first.id, None)
+            .await
+            .unwrap();
+        let event = mutation_event(
+            &state,
+            reader,
+            None,
+            LiveEvent::ChannelMutation {
+                channel_id,
+                message_id: first.id,
+                deleted_author: Some(author),
+                mentions_changed: Arc::from([]),
+            },
+        )
+        .await
+        .ok()
+        .expect("mutation event")
+        .expect("summary update");
+        match event {
+            TextEvent::ChannelSummaryUpdated { summary } => {
+                assert_eq!(summary.channel_id, channel.id);
+                assert_eq!(summary.unread_count, 1);
+                assert_eq!(summary.mention_count, 0);
+            }
+            other => panic!("expected summary update, got {other:?}"),
+        }
+        let renamed = mutation_event(
+            &state,
+            reader,
+            None,
+            LiveEvent::ChannelMutation {
+                channel_id,
+                message_id: first.id,
+                deleted_author: None,
+                mentions_changed: Arc::from([reader]),
+            },
+        )
+        .await
+        .ok()
+        .expect("mention mutation event");
+        assert!(matches!(
+            renamed,
+            Some(TextEvent::ChannelSummaryUpdated { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_markers_sync_same_membership_sessions_and_isolate_other_members() {
+        use voice_protocol::ChannelKind;
+
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let Ok(store) = crate::store::Store::connect(&url).await else {
+            return;
+        };
+        let state = Arc::new(AppState {
+            store,
+            server_name: "test".to_owned(),
+            text: TextState::new(None, broadcast::channel(64).0),
+            voice: None,
+            attachments: std::sync::RwLock::new(crate::http::AttachmentLimits::default()),
+            previews: crate::previews::PreviewConfig::network(false),
+            hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            dummy_hash: crate::http::hash_password("voice-dummy-password-for-timing")
+                .map(|_| String::new())
+                .unwrap_or_default(),
+        });
+        let app = axum::Router::new()
+            .route("/v1/text", axum::routing::get(upgrade))
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (a, a_token) = member_with_token(&state, "marka").await;
+        let (b, b_token) = member_with_token(&state, "markb").await;
+        let channel = state
+            .store
+            .create_channel(&tag("mark"), ChannelKind::Text)
+            .await
+            .unwrap();
+        let message = state
+            .store
+            .send_text(
+                b,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                "hello a".into(),
+                None,
+                &[a.to_string()],
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("message");
+
+        let mut a_one = ws_connect(addr, &a_token).await;
+        let mut a_two = ws_connect(addr, &a_token).await;
+        let mut b_socket = ws_connect(addr, &b_token).await;
+        wait_ws_event(&mut a_one, |event| {
+            matches!(event, TextEvent::ChannelSummaries { .. })
+        })
+        .await;
+        wait_ws_event(&mut a_two, |event| {
+            matches!(event, TextEvent::ChannelSummaries { .. })
+        })
+        .await;
+        wait_ws_event(&mut b_socket, |event| {
+            matches!(event, TextEvent::ChannelSummaries { .. })
+        })
+        .await;
+
+        send_ws(
+            &mut a_one,
+            &TextRequest::MarkRead {
+                channel_id: channel.id.clone(),
+                message_id: Some(message.id),
+            },
+        )
+        .await;
+        let expected = |event: &TextEvent| {
+            matches!(
+                event,
+                TextEvent::ChannelSummaryUpdated { summary }
+                    if summary.channel_id == channel.id
+                        && summary.last_read_message_id == Some(message.id)
+                        && summary.unread_count == 0
+                        && summary.mention_count == 0
+            )
+        };
+        wait_ws_event(&mut a_one, expected).await;
+        wait_ws_event(&mut a_two, expected).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        loop {
+            match tokio::time::timeout_at(deadline, next_ws_event(&mut b_socket)).await {
+                Ok(event) => assert!(
+                    !matches!(
+                        event,
+                        TextEvent::ChannelSummaryUpdated { .. }
+                            | TextEvent::DirectConversationUpdated { .. }
+                    ),
+                    "other members must not receive private read markers"
+                ),
+                Err(_) => break,
+            }
+        }
+        let b_summary = state
+            .store
+            .channel_summaries(b, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.channel_id == channel.id)
+            .unwrap();
+        assert_eq!(b_summary.last_read_message_id, None);
+
+        send_ws(
+            &mut a_one,
+            &TextRequest::MarkUnread {
+                channel_id: channel.id.clone(),
+                message_id: message.id,
+            },
+        )
+        .await;
+        let expected_unread = |event: &TextEvent| {
+            matches!(
+                event,
+                TextEvent::ChannelSummaryUpdated { summary }
+                    if summary.channel_id == channel.id
+                        && summary.last_read_message_id == None
+                        && summary.unread_count == 1
+                        && summary.mention_count == 1
+            )
+        };
+        wait_ws_event(&mut a_one, expected_unread).await;
+        wait_ws_event(&mut a_two, expected_unread).await;
+
+        let conversation = state
+            .store
+            .open_direct_conversation(a, &b.to_string(), None)
+            .await
+            .unwrap();
+        let direct = state
+            .store
+            .send_direct(
+                b,
+                &conversation.id,
+                &Uuid::new_v4().to_string(),
+                "hello dm".into(),
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("direct message");
+        send_ws(
+            &mut a_one,
+            &TextRequest::DirectMarkRead {
+                conversation_id: conversation.id.clone(),
+                message_id: Some(direct.id),
+            },
+        )
+        .await;
+        let expected_direct = |event: &TextEvent| {
+            matches!(
+                event,
+                TextEvent::DirectConversationUpdated { conversation: updated }
+                    if updated.id == conversation.id
+                        && updated.last_read_message_id == Some(direct.id)
+                        && updated.unread_count == 0
+            )
+        };
+        wait_ws_event(&mut a_one, expected_direct).await;
+        wait_ws_event(&mut a_two, expected_direct).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        loop {
+            match tokio::time::timeout_at(deadline, next_ws_event(&mut b_socket)).await {
+                Ok(event) => assert!(
+                    !matches!(event, TextEvent::DirectConversationUpdated { .. }),
+                    "the other direct participant must not receive this marker"
+                ),
+                Err(_) => break,
+            }
+        }
+        let b_conversation = state
+            .store
+            .direct_conversation(b, &conversation.id, None)
+            .await
+            .unwrap();
+        assert_eq!(b_conversation.last_read_message_id, None);
+
+        send_ws(
+            &mut a_one,
+            &TextRequest::DirectMarkUnread {
+                conversation_id: conversation.id.clone(),
+                message_id: direct.id,
+            },
+        )
+        .await;
+        let expected_direct_unread = |event: &TextEvent| {
+            matches!(
+                event,
+                TextEvent::DirectConversationUpdated { conversation: updated }
+                    if updated.id == conversation.id
+                        && updated.last_read_message_id == None
+                        && updated.unread_count == 1
+            )
+        };
+        wait_ws_event(&mut a_one, expected_direct_unread).await;
+        wait_ws_event(&mut a_two, expected_direct_unread).await;
+
+        drop(a_one);
+        drop(a_two);
+        drop(b_socket);
+        server.abort();
     }
 }

@@ -53,16 +53,37 @@ impl ShellState {
             TextEvent::MessageDeleted {
                 channel_id,
                 message_id,
+                summary,
             } => {
                 self.remove_channel_message(index, &channel_id, message_id);
+                if let Some(summary) = summary {
+                    self.servers[index]
+                        .chat
+                        .channel_summaries
+                        .insert(summary.channel_id.clone(), summary);
+                }
             }
             TextEvent::DirectMessageEdited { message } => self.edit_direct_message(index, message),
             TextEvent::DirectMessageDeleted {
                 conversation_id,
                 message_id,
                 last_message,
+                last_read_message_id,
+                unread_count,
+                mention_count,
             } => {
                 self.remove_direct_message(index, &conversation_id, message_id, Some(last_message));
+                if let Some(conversation) = self.servers[index]
+                    .chat
+                    .direct
+                    .conversations
+                    .iter_mut()
+                    .find(|conversation| conversation.id == conversation_id)
+                {
+                    conversation.last_read_message_id = last_read_message_id;
+                    conversation.unread_count = unread_count;
+                    conversation.mention_count = mention_count;
+                }
             }
             _ => unreachable!("expected a message mutation event"),
         }

@@ -72,8 +72,16 @@ pub(crate) struct MediaSettings {
 }
 
 impl AppState {
-    fn home(&self, contents: HomeContents) -> Home {
-        Home {
+    async fn home(&self, contents: HomeContents) -> Result<Home, DatabaseError> {
+        let channel_summaries = match uuid::Uuid::parse_str(&contents.membership.id) {
+            Ok(member_id) => self
+                .store
+                .channel_summaries(member_id, self.text.retention_days())
+                .await?
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        Ok(Home {
             server_name: self.server_name.clone(),
             membership: contents.membership,
             members: contents.members,
@@ -82,7 +90,8 @@ impl AppState {
             theme: contents.theme,
             upload_max_bytes: self.attachments.read().unwrap().upload_max_bytes,
             emotes: contents.emotes,
-        }
+            channel_summaries,
+        })
     }
 }
 
@@ -336,7 +345,12 @@ async fn signup(
     Ok((
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(state.home(contents)),
+        Json(
+            state
+                .home(contents)
+                .await
+                .map_err(|error| ApiError::database("load home", error))?,
+        ),
     ))
 }
 
@@ -422,7 +436,12 @@ async fn signin(
         .await
         .map_err(|error| ApiError::database("load home", error))?;
     let contents = ApiError::require_membership(contents).map_err(|_| INVALID)?;
-    Ok(Json(state.home(contents)))
+    Ok(Json(
+        state
+            .home(contents)
+            .await
+            .map_err(|error| ApiError::database("load home", error))?,
+    ))
 }
 
 fn verify_password(password: &str, hash: &str) -> bool {
@@ -529,7 +548,12 @@ async fn upgrade_account(
     )?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(state.home(contents)),
+        Json(
+            state
+                .home(contents)
+                .await
+                .map_err(|error| ApiError::database("load home", error))?,
+        ),
     ))
 }
 
@@ -592,7 +616,12 @@ async fn change_display_name(
     )?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(state.home(contents)),
+        Json(
+            state
+                .home(contents)
+                .await
+                .map_err(|error| ApiError::database("load home", error))?,
+        ),
     ))
 }
 
@@ -651,7 +680,12 @@ async fn reset_password(
         .await
         .map_err(|error| ApiError::database("reset a password", error))?
     {
-        ResetOutcome::Reset(contents) => Ok(Json(state.home(contents))),
+        ResetOutcome::Reset(contents) => Ok(Json(
+            state
+                .home(contents)
+                .await
+                .map_err(|error| ApiError::database("load home", error))?,
+        )),
         ResetOutcome::Invalid => Err(INVALID),
     }
 }
@@ -785,7 +819,12 @@ async fn home(
     )?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(state.home(contents)),
+        Json(
+            state
+                .home(contents)
+                .await
+                .map_err(|error| ApiError::database("load home", error))?,
+        ),
     ))
 }
 
@@ -1077,5 +1116,151 @@ mod tests {
             StatusCode::GONE
         );
         let _ = (alice, bob);
+    }
+
+    #[tokio::test]
+    async fn home_payload_exposes_caller_read_counts_and_positions() {
+        use std::sync::Arc;
+
+        use axum::{extract::State, http::StatusCode, response::IntoResponse};
+        use tokio::sync::broadcast;
+
+        use crate::{
+            http::{AppState, hash_password, text::TextState},
+            secret::provided_digest,
+            store::Store,
+        };
+        use voice_protocol::{ChannelKind, Home};
+
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            return;
+        };
+        let Some(store) = Store::connect(&url).await.ok() else {
+            return;
+        };
+        let state = Arc::new(AppState {
+            store,
+            server_name: "test".to_owned(),
+            text: TextState::new(None, broadcast::channel(64).0),
+            voice: None,
+            attachments: std::sync::RwLock::new(crate::http::AttachmentLimits::default()),
+            previews: crate::previews::PreviewConfig::disabled(),
+            hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            dummy_hash: hash_password("voice-dummy-password-for-timing")
+                .map(|_| String::new())
+                .unwrap_or_default(),
+        });
+
+        async fn signup_member(state: &Arc<AppState>, tag: &str) -> (uuid::Uuid, String) {
+            let invite = test_code();
+            let token = test_code();
+            let username = test_name(tag);
+            let display = test_name(tag);
+            state
+                .store
+                .create_invite(&provided_digest(&invite).unwrap(), 24)
+                .await
+                .unwrap();
+            let home = state
+                .store
+                .signup(
+                    &provided_digest(&invite).unwrap(),
+                    &provided_digest(&token).unwrap(),
+                    display.clone(),
+                    &test_key(&display),
+                    username.clone(),
+                    &test_key(&username),
+                    "$argon2id$test-hash".to_owned(),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("signup {tag}"));
+            (home.membership.id.parse().unwrap(), token)
+        }
+
+        let (alice, alice_token) = signup_member(&state, "homealice").await;
+        let (bob, bob_token) = signup_member(&state, "homebob").await;
+        let channel = state
+            .store
+            .create_channel(&test_name("home"), ChannelKind::Text)
+            .await
+            .unwrap();
+        let first = state
+            .store
+            .send_text(
+                bob,
+                &channel.id,
+                &uuid::Uuid::new_v4().to_string(),
+                "ping".into(),
+                None,
+                &[alice.to_string()],
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let _second = state
+            .store
+            .send_text(
+                bob,
+                &channel.id,
+                &uuid::Uuid::new_v4().to_string(),
+                "again".into(),
+                None,
+                &[],
+                &[],
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let fetch_home = |token: String| {
+            let state = Arc::clone(&state);
+            async move {
+                let response = super::home(State(state), test_bearer(&token))
+                    .await
+                    .unwrap()
+                    .into_response();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Home>(&body).unwrap()
+            }
+        };
+        let alice_home = fetch_home(alice_token.clone()).await;
+        let summary = alice_home
+            .channel_summaries
+            .iter()
+            .find(|summary| summary.channel_id == channel.id)
+            .expect("channel summary in Home");
+        assert_eq!(summary.last_read_message_id, None);
+        assert_eq!(summary.unread_count, 2);
+        assert_eq!(summary.mention_count, 1);
+
+        let bob_home = fetch_home(bob_token.clone()).await;
+        let bob_summary = bob_home
+            .channel_summaries
+            .iter()
+            .find(|summary| summary.channel_id == channel.id)
+            .unwrap();
+        assert_eq!(bob_summary.unread_count, 0, "own messages are excluded");
+        assert_eq!(bob_summary.mention_count, 0);
+
+        state
+            .store
+            .mark_channel_read(alice, &channel.id, Some(first.id), None)
+            .await
+            .unwrap();
+        let updated = fetch_home(alice_token).await;
+        let summary = updated
+            .channel_summaries
+            .iter()
+            .find(|summary| summary.channel_id == channel.id)
+            .unwrap();
+        assert_eq!(summary.last_read_message_id, Some(first.id));
+        assert_eq!(summary.unread_count, 1);
+        assert_eq!(summary.mention_count, 0);
     }
 }

@@ -484,7 +484,7 @@ mod tests {
             MembershipAccess::Active(contents) => contents,
             _ => panic!("active home"),
         };
-        let home = state.home(contents);
+        let home = state.home(contents).await.unwrap();
         assert_eq!(
             home.emotes
                 .iter()

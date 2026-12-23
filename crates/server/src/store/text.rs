@@ -21,6 +21,13 @@ pub(crate) struct HistoryPage {
     pub(crate) has_more: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TextActivity {
+    pub(crate) mentions_caller: bool,
+    pub(crate) unread_count: u32,
+    pub(crate) mention_count: u32,
+}
+
 #[derive(Debug)]
 pub(crate) enum TextError {
     MembershipRemoved,
@@ -406,6 +413,7 @@ impl Store {
             .bind(id)
             .execute(&mut *transaction)
             .await?;
+        retarget_channel_markers(&mut transaction, channel_id, id, retention_days).await?;
         sqlx::query(
             "SELECT pg_notify($1, format('delete:%s:%s:%s:%s', $2::uuid, $3::bigint,
                      $4::uuid, array_to_string($5::uuid[], ',')))",
@@ -482,10 +490,10 @@ impl Store {
         member_id: Uuid,
         message_id: i64,
         retention_days: Option<i32>,
-    ) -> Result<Option<bool>, TextError> {
+    ) -> Result<Option<TextActivity>, TextError> {
         let mut connection = self.0.acquire().await?;
-        let (active, retained, authored_by_caller, mentions_caller) =
-            sqlx::query_as::<_, (bool, bool, bool, bool)>(
+        let (active, retained, authored_by_caller, mentions_caller, channel_id) =
+            sqlx::query_as::<_, (bool, bool, bool, bool, Option<Uuid>)>(
                 "SELECT
                      EXISTS (SELECT 1 FROM memberships WHERE id = $1 AND removed_at IS NULL),
                      EXISTS (SELECT 1 FROM text_messages m
@@ -497,7 +505,10 @@ impl Store {
                              JOIN text_messages m ON m.id = tm.message_id
                              WHERE tm.message_id = $2 AND tm.membership_id = $1
                                AND m.author_id <> $1
-                               AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz))",
+                               AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)),
+                     (SELECT m.channel_id FROM text_messages m
+                      WHERE m.id = $2
+                        AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz))",
             )
             .bind(member_id)
             .bind(message_id)
@@ -510,27 +521,254 @@ impl Store {
         if !retained || authored_by_caller {
             return Ok(None);
         }
-        Ok(Some(mentions_caller))
+        let Some(channel_id) = channel_id else {
+            return Ok(None);
+        };
+        let summary = channel_summary_query(member_id, retention_days, Some(channel_id))
+            .fetch_one(&mut *connection)
+            .await?
+            .into_summary();
+        Ok(Some(TextActivity {
+            mentions_caller,
+            unread_count: summary.unread_count,
+            mention_count: summary.mention_count,
+        }))
     }
 
-    pub(crate) async fn prune_text(&self, retention_days: i32) -> Result<(), DatabaseError> {
+    pub(crate) async fn mark_channel_read(
+        &self,
+        member_id: Uuid,
+        channel_id: &str,
+        message_id: Option<i64>,
+        retention_days: Option<i32>,
+    ) -> Result<ChannelSummary, TextError> {
         let mut transaction = self.0.begin().await?;
-        sqlx::query(
+        lock_active_member_for_update(&mut transaction, member_id).await?;
+        let channel_id = parse_channel_id(channel_id)?;
+        require_text_channel(&mut transaction, channel_id).await?;
+        let target = match message_id {
+            Some(id) => {
+                if id <= 0 {
+                    return Err(TextError::Rejected("The read marker is invalid."));
+                }
+                let exists = sqlx::query_scalar::<_, i64>(
+                    "SELECT id FROM text_messages
+                     WHERE id = $1 AND channel_id = $2
+                       AND created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
+                                                 '-infinity'::timestamptz)
+                     FOR KEY SHARE",
+                )
+                .bind(id)
+                .bind(channel_id)
+                .bind(retention_days)
+                .fetch_optional(&mut *transaction)
+                .await?;
+                if exists.is_none() {
+                    return Err(TextError::Rejected(
+                        "The read marker is no longer available in this channel.",
+                    ));
+                }
+                Some(id)
+            }
+            None => {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT id FROM text_messages
+                     WHERE channel_id = $1
+                       AND created_at > COALESCE(statement_timestamp() - make_interval(days => $2),
+                                                 '-infinity'::timestamptz)
+                     ORDER BY id DESC LIMIT 1
+                     FOR KEY SHARE",
+                )
+                .bind(channel_id)
+                .bind(retention_days)
+                .fetch_optional(&mut *transaction)
+                .await?
+            }
+        };
+        if let Some(id) = target {
+            sqlx::query(
+                "INSERT INTO channel_read_markers (membership_id, channel_id, last_read_message_id)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (membership_id, channel_id) DO UPDATE SET
+                     last_read_message_id = GREATEST(
+                         channel_read_markers.last_read_message_id,
+                         EXCLUDED.last_read_message_id
+                     ),
+                     updated_at = statement_timestamp()",
+            )
+            .bind(member_id)
+            .bind(channel_id)
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        let summary = channel_summary_query(member_id, retention_days, Some(channel_id))
+            .fetch_one(&mut *transaction)
+            .await?
+            .into_summary();
+        transaction.commit().await?;
+        Ok(summary)
+    }
+
+    pub(crate) async fn mark_channel_unread(
+        &self,
+        member_id: Uuid,
+        channel_id: &str,
+        message_id: i64,
+        retention_days: Option<i32>,
+    ) -> Result<ChannelSummary, TextError> {
+        let mut transaction = self.0.begin().await?;
+        lock_active_member_for_update(&mut transaction, member_id).await?;
+        let channel_id = parse_channel_id(channel_id)?;
+        require_text_channel(&mut transaction, channel_id).await?;
+        if message_id <= 0 {
+            return Err(TextError::Rejected("The unread marker is invalid."));
+        }
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM text_messages
+             WHERE id = $1 AND channel_id = $2
+               AND created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
+                                         '-infinity'::timestamptz)
+             FOR KEY SHARE",
+        )
+        .bind(message_id)
+        .bind(channel_id)
+        .bind(retention_days)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if exists.is_none() {
+            return Err(TextError::Rejected(
+                "The unread marker is no longer available in this channel.",
+            ));
+        }
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT last_read_message_id FROM channel_read_markers
+             WHERE membership_id = $1 AND channel_id = $2
+             FOR UPDATE",
+        )
+        .bind(member_id)
+        .bind(channel_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if let Some(current) = current
+            && current >= message_id
+        {
+            let previous = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM text_messages
+                 WHERE channel_id = $1 AND id < $2
+                   AND created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
+                                             '-infinity'::timestamptz)
+                 ORDER BY id DESC LIMIT 1
+                 FOR KEY SHARE",
+            )
+            .bind(channel_id)
+            .bind(message_id)
+            .bind(retention_days)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            match previous {
+                Some(previous) => {
+                    sqlx::query(
+                        "UPDATE channel_read_markers
+                         SET last_read_message_id = $3, updated_at = statement_timestamp()
+                         WHERE membership_id = $1 AND channel_id = $2",
+                    )
+                    .bind(member_id)
+                    .bind(channel_id)
+                    .bind(previous)
+                    .execute(&mut *transaction)
+                    .await?;
+                }
+                None => {
+                    sqlx::query(
+                        "DELETE FROM channel_read_markers
+                         WHERE membership_id = $1 AND channel_id = $2",
+                    )
+                    .bind(member_id)
+                    .bind(channel_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                }
+            }
+        }
+        let summary = channel_summary_query(member_id, retention_days, Some(channel_id))
+            .fetch_one(&mut *transaction)
+            .await?
+            .into_summary();
+        transaction.commit().await?;
+        Ok(summary)
+    }
+
+    pub(crate) async fn prune_text(&self, retention_days: i32) -> Result<bool, DatabaseError> {
+        let mut transaction = self.0.begin().await?;
+        let text_deleted = sqlx::query(
             "DELETE FROM text_messages
              WHERE created_at <= statement_timestamp() - make_interval(days => $1)",
         )
         .bind(retention_days)
         .execute(&mut *transaction)
-        .await?;
-        sqlx::query(
+        .await?
+        .rows_affected()
+            > 0;
+        let direct_deleted = sqlx::query(
             "DELETE FROM direct_messages
              WHERE created_at <= statement_timestamp() - make_interval(days => $1)",
         )
         .bind(retention_days)
         .execute(&mut *transaction)
-        .await?;
+        .await?
+        .rows_affected()
+            > 0;
+        if text_deleted || direct_deleted {
+            sqlx::query(
+                "DELETE FROM channel_read_markers m
+                 WHERE NOT EXISTS (SELECT 1 FROM text_messages t WHERE t.id = m.last_read_message_id)
+                   AND NOT EXISTS (SELECT 1 FROM text_messages t
+                                   WHERE t.channel_id = m.channel_id
+                                     AND t.id < m.last_read_message_id)",
+            )
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query(
+                "UPDATE channel_read_markers m
+                 SET last_read_message_id = (
+                         SELECT max(t.id) FROM text_messages t
+                         WHERE t.channel_id = m.channel_id AND t.id < m.last_read_message_id
+                     ),
+                     updated_at = statement_timestamp()
+                 WHERE NOT EXISTS (SELECT 1 FROM text_messages t WHERE t.id = m.last_read_message_id)
+                   AND EXISTS (SELECT 1 FROM text_messages t
+                               WHERE t.channel_id = m.channel_id
+                                 AND t.id < m.last_read_message_id)",
+            )
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query(
+                "DELETE FROM direct_read_markers m
+                 WHERE NOT EXISTS (SELECT 1 FROM direct_messages d WHERE d.id = m.last_read_message_id)
+                   AND NOT EXISTS (SELECT 1 FROM direct_messages d
+                                   WHERE d.conversation_id = m.conversation_id
+                                     AND d.id < m.last_read_message_id)",
+            )
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query(
+                "UPDATE direct_read_markers m
+                 SET last_read_message_id = (
+                         SELECT max(d.id) FROM direct_messages d
+                         WHERE d.conversation_id = m.conversation_id AND d.id < m.last_read_message_id
+                     ),
+                     updated_at = statement_timestamp()
+                 WHERE NOT EXISTS (SELECT 1 FROM direct_messages d WHERE d.id = m.last_read_message_id)
+                   AND EXISTS (SELECT 1 FROM direct_messages d
+                               WHERE d.conversation_id = m.conversation_id
+                                 AND d.id < m.last_read_message_id)",
+            )
+            .execute(&mut *transaction)
+            .await?;
+        }
         transaction.commit().await?;
-        Ok(())
+        Ok(text_deleted || direct_deleted)
     }
 }
 
@@ -542,12 +780,17 @@ fn channel_summary_query(
     sqlx::query_as(
         "SELECT c.id AS channel_id,
                 lm.id AS latest_message_id,
-                mm.id AS latest_mention_id
+                mm.id AS latest_mention_id,
+                rm.last_read_message_id,
+                counts.unread_count,
+                counts.mention_count
          FROM (
              SELECT id, name FROM channels WHERE kind = 'text' AND $3::uuid IS NULL
              UNION ALL
              SELECT id, name FROM channels WHERE kind = 'text' AND id = $3
          ) c
+         LEFT JOIN channel_read_markers rm
+           ON rm.membership_id = $1 AND rm.channel_id = c.id
          LEFT JOIN LATERAL (
              SELECT t.id
              FROM text_messages t
@@ -568,12 +811,86 @@ fn channel_summary_query(
              ORDER BY t.id DESC
              LIMIT 1
          ) mm ON true
+         LEFT JOIN LATERAL (
+             SELECT count(*)::bigint AS unread_count,
+                    count(*) FILTER (WHERE EXISTS (
+                        SELECT 1 FROM text_message_mentions tm
+                        WHERE tm.message_id = t.id AND tm.membership_id = $1
+                    ))::bigint AS mention_count
+             FROM text_messages t
+             WHERE t.channel_id = c.id
+               AND t.author_id <> $1
+               AND t.id > COALESCE(rm.last_read_message_id, 0)
+               AND t.created_at > COALESCE(statement_timestamp() - make_interval(days => $2), '-infinity'::timestamptz)
+         ) counts ON true
          WHERE EXISTS (SELECT 1 FROM memberships WHERE id = $1 AND removed_at IS NULL)
          ORDER BY c.name, c.id",
     )
     .bind(member_id)
     .bind(retention_days)
     .bind(channel_id)
+}
+
+async fn retarget_channel_markers(
+    connection: &mut PgConnection,
+    channel_id: Uuid,
+    deleted_id: i64,
+    retention_days: Option<i32>,
+) -> Result<(), sqlx::Error> {
+    let previous = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM text_messages
+         WHERE channel_id = $1 AND id < $2
+           AND created_at > COALESCE(statement_timestamp() - make_interval(days => $3),
+                                     '-infinity'::timestamptz)
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(channel_id)
+    .bind(deleted_id)
+    .bind(retention_days)
+    .fetch_optional(&mut *connection)
+    .await?;
+    match previous {
+        Some(previous) => {
+            sqlx::query(
+                "UPDATE channel_read_markers
+                 SET last_read_message_id = $3, updated_at = statement_timestamp()
+                 WHERE channel_id = $1 AND last_read_message_id = $2",
+            )
+            .bind(channel_id)
+            .bind(deleted_id)
+            .bind(previous)
+            .execute(connection)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                "DELETE FROM channel_read_markers
+                 WHERE channel_id = $1 AND last_read_message_id = $2",
+            )
+            .bind(channel_id)
+            .bind(deleted_id)
+            .execute(connection)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn require_text_channel(
+    connection: &mut PgConnection,
+    channel_id: Uuid,
+) -> Result<(), TextError> {
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM channels WHERE id = $1 AND kind = 'text')",
+    )
+    .bind(channel_id)
+    .fetch_one(connection)
+    .await?;
+    if exists {
+        Ok(())
+    } else {
+        Err(TextError::Rejected("No text channel has that ID."))
+    }
 }
 
 async fn lock_text_channel(
@@ -662,6 +979,20 @@ pub(super) async fn lock_active_member(
 ) -> Result<(), TextError> {
     sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM memberships WHERE id = $1 AND removed_at IS NULL FOR SHARE",
+    )
+    .bind(member_id)
+    .fetch_optional(connection)
+    .await?
+    .ok_or(TextError::MembershipRemoved)?;
+    Ok(())
+}
+
+pub(super) async fn lock_active_member_for_update(
+    connection: &mut PgConnection,
+    member_id: Uuid,
+) -> Result<(), TextError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM memberships WHERE id = $1 AND removed_at IS NULL FOR UPDATE",
     )
     .bind(member_id)
     .fetch_optional(connection)
@@ -843,6 +1174,9 @@ struct ChannelSummaryRow {
     channel_id: Uuid,
     latest_message_id: Option<i64>,
     latest_mention_id: Option<i64>,
+    last_read_message_id: Option<i64>,
+    unread_count: i64,
+    mention_count: i64,
 }
 
 impl ChannelSummaryRow {
@@ -851,6 +1185,9 @@ impl ChannelSummaryRow {
             channel_id: self.channel_id.to_string(),
             latest_message_id: self.latest_message_id,
             latest_mention_id: self.latest_mention_id,
+            last_read_message_id: self.last_read_message_id,
+            unread_count: u32::try_from(self.unread_count).unwrap_or(u32::MAX),
+            mention_count: u32::try_from(self.mention_count).unwrap_or(u32::MAX),
         }
     }
 }
