@@ -1,0 +1,15 @@
+#!/bin/sh
+# Pre-update backup for the local PostgreSQL service created by
+# scripts/setup-server. Accepts the backup file path as its argument.
+set -eu
+
+output=${1:?usage: scripts/backup-postgres <file>}
+if docker compose version >/dev/null 2>&1; then
+    compose() { docker compose "$@"; }
+else
+    compose() { docker-compose "$@"; }
+fi
+umask 077
+compose exec -T postgres sh -c \
+    'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h 127.0.0.1 -U voice --format=custom voice' \
+    > "$output"

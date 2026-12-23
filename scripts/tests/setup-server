@@ -1,0 +1,179 @@
+#!/bin/sh
+set -eu
+
+unset DATABASE_URL VOICE_HOSTNAME VOICE_SERVER_NAME VOICE_MEDIA_IP VOICE_MEDIA_PORT
+unset VOICE_DB_PASSWORD VOICE_BACKUP_COMMAND VOICE_SERVER_IMAGE VOICE_AUTO_UPDATE_INTERVAL
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+script="$root/scripts/setup-server"
+work=$(mktemp -d "${TMPDIR:-/tmp}/voice-setup-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    failures=$((failures + 1))
+}
+
+pass() {
+    printf 'ok: %s\n' "$1"
+}
+
+make_stubs() {
+    dir=$1
+    mkdir -p "$dir"
+    cat > "$dir/id" <<'EOF'
+#!/bin/sh
+printf '0\n'
+EOF
+    cat > "$dir/curl" <<'EOF'
+#!/bin/sh
+case "$*" in
+    *api.ipify.org*|*ifconfig.me*) printf '203.0.113.5\n' ;;
+    *%{http_code}*) printf '401' ;;
+esac
+EOF
+    cat > "$dir/getent" <<'EOF'
+#!/bin/sh
+printf '203.0.113.5 STREAM %s\n' "$2"
+EOF
+    cat > "$dir/ufw" <<'EOF'
+#!/bin/sh
+printf 'ufw %s\n' "$*" >> "$STUB_LOG"
+EOF
+    cat > "$dir/docker" <<'EOF'
+#!/bin/sh
+printf 'docker %s\n' "$*" >> "$STUB_LOG"
+cmd=$1
+shift
+case "$cmd" in
+    compose)
+        sub=$1
+        shift
+        case "$sub" in
+            version) exit 0 ;;
+            up) exit "${STUB_UP_EXIT:-0}" ;;
+            pull) exit 0 ;;
+            ps) printf 'cid-123\n' ;;
+            run)
+                case "$*" in
+                    *"channel list"*)
+                        if [ -f "$STUB_STATE/channel" ]; then printf '[{"id":"c1"}]\n'; else printf '[]\n'; fi
+                        ;;
+                    *"channel create"*)
+                        : > "$STUB_STATE/channel"
+                        printf '{"id":"c1","name":"General"}\n'
+                        ;;
+                    *"member list"*)
+                        if [ -f "$STUB_STATE/members" ]; then printf '[{"id":"m1"}]\n'; else printf '[]\n'; fi
+                        ;;
+                    *"invite create"*)
+                        : > "$STUB_STATE/members"
+                        printf '{"id":"i1","code":"invitecode123"}\n'
+                        ;;
+                esac
+                ;;
+        esac
+        ;;
+    inspect)
+        case "$2" in
+            *Health*) printf '%s\n' "${STUB_HEALTH:-healthy}" ;;
+        esac
+        ;;
+esac
+EOF
+    chmod +x "$dir/id" "$dir/curl" "$dir/getent" "$dir/ufw" "$dir/docker"
+}
+
+reset_case() {
+    case_dir=$work/$1
+    rm -rf "$case_dir"
+    mkdir -p "$case_dir/scripts" "$case_dir/state"
+    cp "$script" "$case_dir/scripts/setup-server"
+    chmod +x "$case_dir/scripts/setup-server"
+    : > "$case_dir/compose.yaml"
+    : > "$case_dir/Caddyfile"
+    STUB_LOG="$case_dir/log"
+    STUB_STATE="$case_dir/state"
+    export STUB_LOG STUB_STATE
+    make_stubs "$case_dir/bin"
+    PATH="$case_dir/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    export PATH
+}
+
+run_setup() {
+    case_dir=$1
+    shift
+    (cd "$case_dir" && "$case_dir/scripts/setup-server" "$@") > "$case_dir/out" 2> "$case_dir/err"
+}
+
+# Fresh local-Postgres setup.
+reset_case fresh
+if run_setup "$case_dir" --hostname voice.example.com; then
+    if grep -q "^VOICE_HOSTNAME='voice.example.com'$" "$case_dir/.env" &&
+        grep -q "^VOICE_SERVER_NAME='Voice'$" "$case_dir/.env" &&
+        grep -q "^VOICE_MEDIA_IP='203.0.113.5'$" "$case_dir/.env" &&
+        grep -q '^DATABASE_URL='"'"'postgresql://voice:[0-9a-f]\{32\}@postgres/voice?sslmode=disable'"'"'$' "$case_dir/.env" &&
+        grep -q "^VOICE_BACKUP_COMMAND='scripts/backup-postgres'$" "$case_dir/.env" &&
+        grep -q '^  postgres:' "$case_dir/compose.override.yaml" &&
+        grep -q '^  postgres-data:' "$case_dir/compose.override.yaml" &&
+        grep -q 'docker compose up -d --build' "$case_dir/log" &&
+        grep -q 'docker compose .*channel create General' "$case_dir/log" &&
+        grep -q 'docker compose .*invite create' "$case_dir/log" &&
+        grep -q 'ufw allow 443/tcp' "$case_dir/log" &&
+        grep -q 'ufw allow 8444/udp' "$case_dir/log" &&
+        grep -q 'Invite code: invitecode123' "$case_dir/out" &&
+        grep -q 'URL: https://voice.example.com' "$case_dir/out"
+    then
+        pass 'fresh setup writes env/override, starts stack, firewall, channel, and invite'
+    else
+        fail 'fresh setup output did not match expectations'
+        cat "$case_dir/.env" "$case_dir/compose.override.yaml" "$case_dir/log" "$case_dir/out" "$case_dir/err" >&2
+    fi
+else
+    fail 'fresh setup exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+# Rerun preserves .env, does not recreate channel or issue another invite.
+cp "$case_dir/.env" "$case_dir/env.before"
+: > "$case_dir/log"
+if run_setup "$case_dir"; then
+    if cmp -s "$case_dir/.env" "$case_dir/env.before" &&
+        ! grep -q 'channel create' "$case_dir/log" &&
+        ! grep -q 'invite create' "$case_dir/log" &&
+        grep -q 'Create another invite' "$case_dir/out"
+    then
+        pass 'rerun keeps env and skips channel and invite creation'
+    else
+        fail 'rerun changed state or duplicated setup'
+        cat "$case_dir/log" "$case_dir/out" "$case_dir/err" >&2
+    fi
+else
+    fail 'rerun exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+# External database skips local Postgres and firewall opt-out.
+reset_case external
+if run_setup "$case_dir" --hostname voice.example.com --media-ip 198.51.100.7 \
+    --database-url 'postgresql://voice:pw@db.example.com/voice' --no-firewall; then
+    if [ ! -f "$case_dir/compose.override.yaml" ] &&
+        grep -q "^DATABASE_URL='postgresql://voice:pw@db.example.com/voice'$" "$case_dir/.env" &&
+        ! grep -q 'VOICE_DB_PASSWORD' "$case_dir/.env" &&
+        ! grep -q 'ufw' "$case_dir/log"
+    then
+        pass 'external database and --no-firewall skip local Postgres and firewall'
+    else
+        fail 'external database setup did not match expectations'
+        cat "$case_dir/.env" "$case_dir/log" "$case_dir/err" >&2
+    fi
+else
+    fail 'external database setup exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+if [ "$failures" -ne 0 ]; then
+    printf '%s setup-server test(s) failed\n' "$failures" >&2
+    exit 1
+fi
+printf 'all setup-server tests passed\n'

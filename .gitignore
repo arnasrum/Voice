@@ -1,4 +1,5 @@
 /target/
 /.env
+/compose.override.yaml
 /.dev/
 .DS_Store

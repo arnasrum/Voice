@@ -10,6 +10,20 @@ To test on your own machine without a public hostname, use the [local developmen
 
 ## Start the server
 
+### Automated setup on one VPS
+
+On a fresh Linux VPS with the repository checked out, run:
+
+```sh
+sudo ./scripts/setup-server --hostname voice.example.com
+```
+
+The script installs Docker and the Compose plugin if needed, creates `.env` and a `compose.override.yaml` with a local PostgreSQL container (`postgres-data` volume), allows TCP 80/443 and UDP 8444 in `ufw` or `firewalld` when present, starts the stack, waits for `/healthz` and HTTPS, creates a `General` text channel when none exists, and prints the first invite code. It accepts `--server-name` (default `Voice`), `--media-ip` (default detected public IPv4), and `--media-port` (default 8444). Rerunning preserves existing `.env` values and does not issue another invite once a member exists.
+
+Point the hostname's DNS record at the VPS before running. If DNS is not ready the script warns and finishes; Caddy obtains the certificate later once DNS resolves. Use `--database-url` (or a pre-set `DATABASE_URL` in `.env`) for an external PostgreSQL database, and `--no-firewall` when the firewall is managed outside the host. With the local database, the script sets `VOICE_BACKUP_COMMAND=scripts/backup-postgres` so `scripts/update-server` can dump it without a host `pg_dump`.
+
+### Manual setup
+
 From the repository root, create a private `.env` file with your connection string and public hostname:
 
 ```dotenv
@@ -119,6 +133,23 @@ To verify or recover a backup, point a separate libpq service called `voice-rest
 
 ```sh
 pg_restore --exit-on-error --no-owner --no-acl --dbname=service=voice-restore voice.dump
+```
+
+For the local `postgres` service created by `scripts/setup-server`, the PostgreSQL tools (`psql`, `pg_dump`, `pg_restore`) live inside the container and port 5432 is not published, so the VPS host needs no PostgreSQL client package. `scripts/update-server` calls `scripts/backup-postgres` to dump into `backups/`. Inspect the database with:
+
+```sh
+docker compose exec postgres psql -U voice -d voice
+```
+
+To restore one of those dumps, stop only the server, recreate an empty database, restore, and start the server again:
+
+```sh
+docker compose stop server
+docker compose exec postgres psql -U voice -d postgres \
+    -c 'DROP DATABASE voice' -c 'CREATE DATABASE voice OWNER voice'
+docker compose cp backups/voice-YYYYMMDDTHHMMSSZ.dump postgres:/tmp/voice.dump
+docker compose exec postgres pg_restore --exit-on-error --no-owner --no-acl -U voice -d voice /tmp/voice.dump
+docker compose start server
 ```
 
 ## Join from the desktop client

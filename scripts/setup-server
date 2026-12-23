@@ -1,0 +1,391 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/setup-server [OPTIONS]
+
+Configures a Linux VPS for hosting this project and starts it. Run from the
+repository as root (for example: sudo ./scripts/setup-server). Installs Docker
+and the Compose plugin if needed, creates .env with a local PostgreSQL service
+(unless --database-url or DATABASE_URL is set), opens the required ports in
+ufw or firewalld when present, starts the stack, waits for HTTPS, and prints
+the first invite code.
+
+Point the hostname's DNS record at this VPS before running; HTTPS certificate
+issuance waits for DNS, and the script warns if DNS is not ready yet.
+
+  --hostname HOST      Public DNS name pointing at this host
+  --server-name NAME   Displayed server name (default: Voice)
+  --media-ip IP        Public IP that receives voice UDP (default: detected)
+  --media-port PORT    Public UDP port for voice (default: 8444)
+  --database-url URL   Use an existing PostgreSQL database instead of a local
+                       container
+  --no-firewall        Do not configure ufw or firewalld
+  -h, --help           Show this help
+EOF
+}
+
+hostname_flag=
+server_name_flag=
+media_ip_flag=
+media_port_flag=
+database_url_flag=
+firewall=1
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --hostname)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            hostname_flag=$2
+            shift 2
+            ;;
+        --server-name)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            server_name_flag=$2
+            shift 2
+            ;;
+        --media-ip)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            media_ip_flag=$2
+            shift 2
+            ;;
+        --media-port)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            media_port_flag=$2
+            shift 2
+            ;;
+        --database-url)
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            database_url_flag=$2
+            shift 2
+            ;;
+        --no-firewall)
+            firewall=0
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+    self=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")
+    if command -v sudo >/dev/null 2>&1; then
+        if [ -n "${SSH_CONNECTION-}" ]; then
+            exec sudo -- env SSH_CONNECTION="$SSH_CONNECTION" "$self" "$@"
+        fi
+        exec sudo -- "$self" "$@"
+    fi
+    printf 'Run as root (for example: sudo %s).\n' "$self" >&2
+    exit 1
+fi
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+if [ ! -f compose.yaml ]; then
+    printf 'Could not find compose.yaml in %s.\n' "$root" >&2
+    exit 1
+fi
+
+dotenv_get() {
+    key=$1
+    eval "is_set=\${$key+x}"
+    if [ -n "${is_set-}" ]; then
+        eval "printf '%s\n' \"\${$key}\""
+        return 0
+    fi
+    [ -f .env ] || return 0
+    sed -n "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*//p" .env |
+        tail -n 1 |
+        tr -d '\r' |
+        sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
+}
+
+set_env() {
+    key=$1
+    value=$2
+    case "$value" in
+        *\'*|*'
+'*)
+            printf 'Value for %s cannot contain quotes or newlines.\n' "$key" >&2
+            exit 2
+            ;;
+    esac
+    tmp=".env.tmp.$$"
+    rm -f "$tmp"
+    (
+        umask 077
+        SET_ENV_VALUE="'$value'" awk -v key="$key" '
+            BEGIN { value = ENVIRON["SET_ENV_VALUE"]; done = 0 }
+            index($0, key "=") == 1 {
+                if (!done) { print key "=" value; done = 1 }
+                next
+            }
+            { print }
+            END { if (!done) print key "=" value }
+        ' .env > "$tmp"
+    )
+    mv "$tmp" .env
+}
+
+ensure_env() {
+    if [ -z "$(dotenv_get "$1")" ]; then
+        set_env "$1" "$2"
+    fi
+}
+
+if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+    if ! command -v curl >/dev/null 2>&1; then
+        if command -v apt-get >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y curl
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y curl
+        elif command -v yum >/dev/null 2>&1; then
+            yum install -y curl
+        else
+            printf 'curl is required to install Docker.\n' >&2
+            exit 1
+        fi
+    fi
+    printf 'Installing Docker...\n'
+    curl -fsSL https://get.docker.com | sh
+fi
+systemctl enable --now docker >/dev/null 2>&1 || true
+
+if docker compose version >/dev/null 2>&1; then
+    compose() { docker compose "$@"; }
+elif command -v docker-compose >/dev/null 2>&1; then
+    compose() { docker-compose "$@"; }
+else
+    printf 'Docker Compose is required (docker compose or docker-compose).\n' >&2
+    exit 1
+fi
+
+if [ ! -f .env ]; then
+    (umask 077; : > .env)
+fi
+
+if [ -n "$hostname_flag" ]; then
+    set_env VOICE_HOSTNAME "$hostname_flag"
+fi
+hostname=$(dotenv_get VOICE_HOSTNAME)
+if [ -z "$hostname" ]; then
+    if [ -t 0 ]; then
+        printf 'Public hostname (for example voice.example.com): '
+        read -r hostname || true
+    fi
+    [ -n "$hostname" ] || {
+        printf 'Set --hostname (or VOICE_HOSTNAME in .env).\n' >&2
+        exit 2
+    }
+    set_env VOICE_HOSTNAME "$hostname"
+fi
+
+if [ -n "$server_name_flag" ]; then
+    set_env VOICE_SERVER_NAME "$server_name_flag"
+fi
+ensure_env VOICE_SERVER_NAME Voice
+
+if [ -n "$media_ip_flag" ]; then
+    set_env VOICE_MEDIA_IP "$media_ip_flag"
+fi
+media_ip=$(dotenv_get VOICE_MEDIA_IP)
+if [ -z "$media_ip" ]; then
+    media_ip=$(
+        curl -4fsS --max-time 5 https://api.ipify.org 2>/dev/null ||
+            curl -4fsS --max-time 5 https://ifconfig.me/ip 2>/dev/null ||
+            true
+    )
+    media_ip=$(printf '%s' "$media_ip" | tr -d '[:space:]')
+    [ -n "$media_ip" ] || {
+        printf 'Could not detect the public IP; pass --media-ip.\n' >&2
+        exit 1
+    }
+    set_env VOICE_MEDIA_IP "$media_ip"
+fi
+
+if [ -n "$media_port_flag" ]; then
+    case "$media_port_flag" in
+        ''|*[!0-9]*)
+            printf '--media-port must be a whole number.\n' >&2
+            exit 2
+            ;;
+    esac
+    set_env VOICE_MEDIA_PORT "$media_port_flag"
+fi
+media_port=$(dotenv_get VOICE_MEDIA_PORT)
+[ -n "$media_port" ] || media_port=8444
+
+local_db=0
+if [ -n "$database_url_flag" ]; then
+    set_env DATABASE_URL "$database_url_flag"
+fi
+if [ -z "$(dotenv_get DATABASE_URL)" ]; then
+    local_db=1
+    db_password=$(dotenv_get VOICE_DB_PASSWORD)
+    if [ -z "$db_password" ]; then
+        db_password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+        set_env VOICE_DB_PASSWORD "$db_password"
+    fi
+    set_env DATABASE_URL "postgresql://voice:$db_password@postgres/voice?sslmode=disable"
+    ensure_env VOICE_BACKUP_COMMAND scripts/backup-postgres
+
+    if [ -f compose.override.yaml ]; then
+        if ! grep -q '^  postgres:' compose.override.yaml; then
+            printf 'compose.override.yaml exists without a postgres service. Add PostgreSQL yourself, pass --database-url, or move the file aside and rerun.\n' >&2
+            exit 1
+        fi
+    else
+        cat > compose.override.yaml <<'EOF'
+# Generated by scripts/setup-server.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: voice
+      POSTGRES_USER: voice
+      POSTGRES_PASSWORD: ${VOICE_DB_PASSWORD:?set VOICE_DB_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, voice, -d, voice]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  server:
+    depends_on:
+      postgres:
+        condition: service_healthy
+volumes:
+  postgres-data:
+EOF
+        printf 'Wrote compose.override.yaml with a local PostgreSQL service.\n'
+    fi
+fi
+chmod 600 .env
+
+if command -v getent >/dev/null 2>&1; then
+    resolved=$(getent ahostsv4 "$hostname" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)
+    if [ -z "$(printf '%s' "$resolved" | tr -d '[:space:]')" ]; then
+        printf 'Warning: %s does not resolve yet; HTTPS will not be ready until DNS points at %s.\n' "$hostname" "$media_ip" >&2
+    else
+        case " $resolved " in
+            *" $media_ip "*)
+                ;;
+            *)
+                printf 'Warning: %s resolves to %s, not %s; HTTPS will not be ready until DNS points at this server.\n' \
+                    "$hostname" "$resolved" "$media_ip" >&2
+                ;;
+        esac
+    fi
+fi
+
+if [ "$firewall" -eq 1 ]; then
+    ssh_port=22
+    if [ -n "${SSH_CONNECTION-}" ]; then
+        # shellcheck disable=SC2086
+        set -- $SSH_CONNECTION
+        ssh_port=$4
+    fi
+    if command -v ufw >/dev/null 2>&1; then
+        ufw allow "$ssh_port/tcp" >/dev/null
+        ufw allow 80/tcp >/dev/null
+        ufw allow 443/tcp >/dev/null
+        ufw allow "$media_port/udp" >/dev/null
+        ufw --force enable >/dev/null
+        printf 'ufw: allowed TCP %s, 80, 443 and UDP %s.\n' "$ssh_port" "$media_port"
+    elif command -v firewall-cmd >/dev/null 2>&1; then
+        firewall-cmd --permanent --add-service=ssh >/dev/null 2>&1 || true
+        [ "$ssh_port" = 22 ] || firewall-cmd --permanent --add-port="$ssh_port/tcp" >/dev/null
+        firewall-cmd --permanent --add-port=80/tcp --add-port=443/tcp --add-port="$media_port/udp" >/dev/null
+        firewall-cmd --reload >/dev/null
+        printf 'firewalld: allowed TCP %s, 80, 443 and UDP %s.\n' "$ssh_port" "$media_port"
+    else
+        printf 'No ufw or firewalld found; allow inbound TCP 80, 443 and UDP %s manually.\n' "$media_port" >&2
+    fi
+fi
+
+printf 'Starting Voice server...\n'
+if [ -n "$(dotenv_get VOICE_SERVER_IMAGE)" ]; then
+    if ! compose pull server || ! compose up -d; then
+        compose logs --tail=50 server >&2 || true
+        exit 1
+    fi
+else
+    if ! compose up -d --build; then
+        compose logs --tail=50 server >&2 || true
+        exit 1
+    fi
+fi
+
+waited=0
+healthy=0
+while [ "$waited" -lt 90 ]; do
+    cid=$(compose ps -q server 2>/dev/null | head -n 1 || true)
+    if [ -n "$cid" ]; then
+        status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || printf 'unknown')
+        case "$status" in
+            healthy)
+                healthy=1
+                break
+                ;;
+            unhealthy|exited|dead)
+                break
+                ;;
+        esac
+    fi
+    sleep 1
+    waited=$((waited + 1))
+done
+if [ "$healthy" -ne 1 ]; then
+    printf 'Server did not become healthy.\n' >&2
+    compose ps >&2 || true
+    compose logs --tail=50 server >&2 || true
+    exit 1
+fi
+
+tls_ready=0
+waited=0
+while [ "$waited" -lt 30 ]; do
+    status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "https://$hostname/v1/home" 2>/dev/null || true)
+    if [ "$status" = 401 ]; then
+        tls_ready=1
+        break
+    fi
+    sleep 2
+    waited=$((waited + 1))
+done
+if [ "$tls_ready" -ne 1 ]; then
+    printf 'Warning: https://%s is not serving yet. Check that DNS points at this server and ports 80/443 are open, then inspect: docker compose logs caddy server\n' "$hostname" >&2
+fi
+
+channels=$(compose run --rm --no-deps server channel list 2>/dev/null || true)
+if [ "$channels" = "[]" ]; then
+    compose run --rm --no-deps server channel create General >/dev/null
+    printf 'Created the General text channel.\n'
+fi
+
+printf '\nVoice is running.\n'
+printf '  URL: https://%s\n' "$hostname"
+printf '  Voice: UDP %s on %s\n' "$media_port" "$media_ip"
+members=$(compose run --rm --no-deps server member list 2>/dev/null || true)
+if [ "$members" = "[]" ]; then
+    invite=$(compose run --rm --no-deps server invite create)
+    code=$(printf '%s\n' "$invite" | sed -n 's/.*"code":"\([^"]*\)".*/\1/p')
+    if [ -n "$code" ]; then
+        printf '  Invite code: %s\n' "$code"
+    else
+        printf '  Invite: %s\n' "$invite"
+    fi
+else
+    printf 'Create another invite with: docker compose run --rm --no-deps server invite create\n'
+fi
