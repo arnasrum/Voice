@@ -46,6 +46,7 @@ use crate::{
     },
 };
 
+mod composer;
 mod emotes;
 mod markdown;
 mod media_viewer;
@@ -54,6 +55,11 @@ mod message_updates;
 mod profile;
 mod ui;
 
+use composer::{
+    DRAFT_SAVE_DEBOUNCE, DraftTarget, InlineEmoteOption, InlineTrigger, InlineTriggerKind,
+    detect_inline_trigger, inline_emote_options, load_drafts, mention_options, parse_draft_key,
+    save_drafts,
+};
 use emotes::{
     emote_picker_element, filter_builtin_emoji, filter_custom_emotes, valid_emote_asset_url,
     valid_emote_name,
@@ -361,6 +367,31 @@ struct PasteImage(Image);
 
 impl EventEmitter<PasteImage> for TextInput {}
 
+struct Edited;
+
+impl EventEmitter<Edited> for TextInput {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InlineAutocomplete {
+    kind: InlineTriggerKind,
+    start: usize,
+    end: usize,
+    query: String,
+    selected: usize,
+}
+
+impl InlineAutocomplete {
+    fn from_trigger(trigger: InlineTrigger, selected: usize) -> Self {
+        Self {
+            kind: trigger.kind,
+            start: trigger.start,
+            end: trigger.end,
+            query: trigger.query,
+            selected,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct MultilineMetrics {
     width: Pixels,
@@ -527,6 +558,19 @@ impl TextInput {
     }
 
     fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.replace_selection(text);
+        self.keep_caret_visible(None);
+        cx.notify();
+    }
+
+    fn replace_range(&mut self, start: usize, end: usize, text: &str, cx: &mut Context<Self>) {
+        let start = start.min(self.content.len());
+        let end = end.min(self.content.len()).max(start);
+        if !self.content.is_char_boundary(start) || !self.content.is_char_boundary(end) {
+            return;
+        }
+        self.anchor = Some(start);
+        self.cursor = end;
         self.replace_selection(text);
         self.keep_caret_visible(None);
         cx.notify();
@@ -895,6 +939,7 @@ impl TextInput {
             }
         }
         self.keep_caret_visible(window);
+        cx.emit(Edited);
         cx.notify();
     }
 }
@@ -2276,6 +2321,10 @@ struct ShellState {
     download_paths: HashMap<String, PathBuf>,
     download_errors: HashMap<String, String>,
     drafts: HashMap<String, String>,
+    draft_save_due: Option<Instant>,
+    draft_observed: Option<(Option<String>, String)>,
+    pending_drafts: HashMap<String, (String, String)>,
+    inline_autocomplete: Option<InlineAutocomplete>,
     focus_composer: bool,
     voice: VoiceBar,
     call_devices: Option<(String, String)>,
@@ -2366,6 +2415,7 @@ impl ShellState {
         let open_settings = std::env::var("VOICE_GPUI_OPEN_SETTINGS").ok();
         let open_dms = std::env::var_os("VOICE_GPUI_OPEN_DMS").is_some();
         let legacy_channel_reads = load_channel_reads(&profile_dir);
+        let drafts = load_drafts(&profile_dir);
         let member_gains = Profile::new(profile_dir.clone())
             .load_member_gains()
             .unwrap_or_default();
@@ -2390,13 +2440,19 @@ impl ShellState {
             this.edit_last_message(cx);
         })
         .detach();
+        cx.subscribe(&composer, |this, _input, _event: &Edited, cx| {
+            this.refresh_inline_autocomplete(cx);
+        })
+        .detach();
         cx.subscribe(&composer, |this, _input, event: &PasteImage, cx| {
             this.paste_image(event.0.clone(), cx);
         })
         .detach();
         cx.observe(&composer, |this, input, cx| {
-            this.composer_non_empty = !input.read(cx).content.trim().is_empty();
+            let content = input.read(cx).content.clone();
+            this.composer_non_empty = !content.trim().is_empty();
             this.refresh_typing();
+            this.note_draft_content(content);
             cx.notify();
         })
         .detach();
@@ -2553,7 +2609,11 @@ impl ShellState {
             download_pending: HashSet::new(),
             download_paths: HashMap::new(),
             download_errors: HashMap::new(),
-            drafts: HashMap::new(),
+            drafts,
+            draft_save_due: None,
+            draft_observed: None,
+            pending_drafts: HashMap::new(),
+            inline_autocomplete: None,
             focus_composer: false,
             voice: VoiceBar::default(),
             call_devices: None,
@@ -2929,6 +2989,211 @@ impl ShellState {
 
     fn dm_draft_key(origin: &Origin, conversation_id: &str) -> String {
         format!("{}|dm|{}", origin.as_str(), conversation_id)
+    }
+
+    fn draft_key_for_active(&self) -> Option<String> {
+        let index = self.selected?;
+        let server = self.servers.get(index)?;
+        if let Some(open) = server.chat.direct.open.as_ref() {
+            if server.chat.direct.list_loaded
+                && !server
+                    .chat
+                    .direct
+                    .conversations
+                    .iter()
+                    .any(|conversation| conversation.id == open.conversation_id)
+            {
+                return None;
+            }
+            return Some(Self::dm_draft_key(&server.origin, &open.conversation_id));
+        }
+        if self.dm_view {
+            return None;
+        }
+        let conversation = server.chat.conversation.as_ref()?;
+        if !server.channels.is_empty()
+            && !server
+                .channels
+                .iter()
+                .any(|channel| channel.id == conversation.channel_id)
+        {
+            return None;
+        }
+        Some(Self::draft_key(&server.origin, &conversation.channel_id))
+    }
+
+    fn schedule_draft_save(&mut self) {
+        if !self.profile_dir.as_os_str().is_empty() {
+            self.draft_save_due = Some(Instant::now() + DRAFT_SAVE_DEBOUNCE);
+        }
+    }
+
+    fn note_draft_content(&mut self, content: String) {
+        if self.profile_dir.as_os_str().is_empty() {
+            return;
+        }
+        if !content.is_empty()
+            && let Some(key) = self.draft_key_for_active()
+        {
+            self.pending_drafts.remove(&key);
+        }
+        let state = (self.draft_key_for_active(), content);
+        if self.draft_observed.as_ref() != Some(&state) {
+            self.draft_observed = Some(state);
+            self.schedule_draft_save();
+        }
+    }
+
+    fn remove_pending_draft_for_send(&mut self, send_id: &str) -> bool {
+        let Some(key) = self
+            .pending_drafts
+            .iter()
+            .find(|(_, (pending_id, _))| pending_id == send_id)
+            .map(|(key, _)| key.clone())
+        else {
+            return false;
+        };
+        self.pending_drafts.remove(&key);
+        true
+    }
+
+    fn draft_snapshot(&self, current: &str) -> HashMap<String, String> {
+        let mut snapshot = self.drafts.clone();
+        if let Some(key) = self.draft_key_for_active() {
+            if current.is_empty() {
+                snapshot.remove(&key);
+            } else {
+                snapshot.insert(key, current.to_owned());
+            }
+        }
+        for (key, (_, body)) in &self.pending_drafts {
+            snapshot.entry(key.clone()).or_insert_with(|| body.clone());
+        }
+        snapshot.retain(|_, value| !value.is_empty());
+        snapshot
+    }
+
+    fn flush_drafts(&mut self, cx: &mut Context<Self>) {
+        if self.profile_dir.as_os_str().is_empty() {
+            self.draft_save_due = None;
+            return;
+        }
+        let current = self.composer.read(cx).content.clone();
+        let snapshot = self.draft_snapshot(&current);
+        if save_drafts(&self.profile_dir, &snapshot).is_ok() {
+            self.draft_save_due = None;
+        } else {
+            self.draft_save_due = Some(Instant::now() + DRAFT_SAVE_DEBOUNCE);
+        }
+    }
+
+    fn clear_confirmed_drafts(&mut self, send_ids: &[String], cx: &mut Context<Self>) {
+        let current_key = self.draft_key_for_active();
+        let current = self.composer.read(cx).content.clone();
+        let mut changed = false;
+        for send_id in send_ids {
+            let Some(key) = self
+                .pending_drafts
+                .iter()
+                .find(|(_, (pending_id, _))| pending_id == send_id)
+                .map(|(key, _)| key.clone())
+            else {
+                continue;
+            };
+            let (_, body) = self.pending_drafts.remove(&key).unwrap();
+            let active_same = current_key.as_deref() == Some(key.as_str());
+            let still_draft = if active_same {
+                !current.is_empty() && current != body
+            } else {
+                self.drafts.get(&key).is_some_and(|draft| draft != &body)
+            };
+            if !still_draft {
+                self.drafts.remove(&key);
+                changed = true;
+            }
+        }
+        if changed {
+            self.flush_drafts(cx);
+        }
+    }
+
+    fn prune_channel_drafts(&mut self, origin: &Origin, channels: &[Channel]) {
+        let origin = origin.as_str();
+        let valid: HashSet<&str> = channels.iter().map(|channel| channel.id.as_str()).collect();
+        let before_drafts = self.drafts.len();
+        let before_pending = self.pending_drafts.len();
+        self.drafts.retain(|key, _| {
+            let Some((key_origin, DraftTarget::Channel(channel_id))) = parse_draft_key(key) else {
+                return true;
+            };
+            key_origin != origin || valid.contains(channel_id)
+        });
+        self.pending_drafts.retain(|key, _| {
+            let Some((key_origin, DraftTarget::Channel(channel_id))) = parse_draft_key(key) else {
+                return true;
+            };
+            key_origin != origin || valid.contains(channel_id)
+        });
+        if self.drafts.len() != before_drafts || self.pending_drafts.len() != before_pending {
+            self.schedule_draft_save();
+        }
+    }
+
+    fn prune_direct_drafts(&mut self, origin: &Origin, conversations: &[DirectConversation]) {
+        let origin = origin.as_str();
+        let valid: HashSet<&str> = conversations
+            .iter()
+            .map(|conversation| conversation.id.as_str())
+            .collect();
+        let before_drafts = self.drafts.len();
+        let before_pending = self.pending_drafts.len();
+        self.drafts.retain(|key, _| {
+            let Some((key_origin, DraftTarget::Direct(conversation_id))) = parse_draft_key(key)
+            else {
+                return true;
+            };
+            key_origin != origin || valid.contains(conversation_id)
+        });
+        self.pending_drafts.retain(|key, _| {
+            let Some((key_origin, DraftTarget::Direct(conversation_id))) = parse_draft_key(key)
+            else {
+                return true;
+            };
+            key_origin != origin || valid.contains(conversation_id)
+        });
+        if self.drafts.len() != before_drafts || self.pending_drafts.len() != before_pending {
+            self.schedule_draft_save();
+        }
+    }
+
+    fn prune_origin_drafts(&mut self, origin: &Origin) {
+        let origin = origin.as_str();
+        let before_drafts = self.drafts.len();
+        let before_pending = self.pending_drafts.len();
+        self.drafts.retain(|key, _| {
+            parse_draft_key(key).is_some_and(|(key_origin, _)| key_origin != origin)
+        });
+        self.pending_drafts.retain(|key, _| {
+            parse_draft_key(key).is_some_and(|(key_origin, _)| key_origin != origin)
+        });
+        if self.drafts.len() != before_drafts || self.pending_drafts.len() != before_pending {
+            self.schedule_draft_save();
+        }
+    }
+
+    fn prune_missing_server_drafts(&mut self, origins: &[Origin]) {
+        let known: HashSet<&str> = origins.iter().map(|origin| origin.as_str()).collect();
+        let before_drafts = self.drafts.len();
+        let before_pending = self.pending_drafts.len();
+        self.drafts.retain(|key, _| {
+            parse_draft_key(key).is_some_and(|(origin, _)| known.contains(origin))
+        });
+        self.pending_drafts.retain(|key, _| {
+            parse_draft_key(key).is_some_and(|(origin, _)| known.contains(origin))
+        });
+        if self.drafts.len() != before_drafts || self.pending_drafts.len() != before_pending {
+            self.schedule_draft_save();
+        }
     }
 
     fn dm_read_key(origin: &Origin, conversation_id: &str) -> String {
@@ -4054,6 +4319,7 @@ impl ShellState {
         self.pending_mentions.clear();
         self.mention_picker_open = false;
         self.emote_picker_open = false;
+        self.inline_autocomplete = None;
         self.staged_attachments.clear();
         self.attachment_error = None;
         self.attachment_picking = false;
@@ -4095,6 +4361,7 @@ impl ShellState {
         });
         self.mention_picker_open = false;
         self.emote_picker_open = false;
+        self.inline_autocomplete = None;
         true
     }
 
@@ -4114,12 +4381,14 @@ impl ShellState {
         let Some(server) = self.servers.get(index) else {
             return;
         };
-        if server.chat.direct.open.is_some()
+        if !matches!(server.chat.connection, Conn::Online(_))
+            || server.chat.direct.open.is_some()
             || server.selected_channel_archived()
             || server.chat.conversation.is_none()
         {
             return;
         }
+        self.inline_autocomplete = None;
         self.mention_picker_open = !self.mention_picker_open;
         if self.mention_picker_open {
             self.emote_picker_open = false;
@@ -4130,16 +4399,33 @@ impl ShellState {
         let Some(server) = self.servers.get(index) else {
             return false;
         };
+        if !matches!(server.chat.connection, Conn::Online(_)) {
+            return false;
+        }
         if server.chat.direct.open.is_some() {
-            return true;
+            return self.direct_available(index);
         }
         !server.selected_channel_archived() && server.chat.conversation.is_some()
+    }
+
+    fn composer_inline_editable(&self, index: usize) -> bool {
+        let Some(server) = self.servers.get(index) else {
+            return false;
+        };
+        if !matches!(server.chat.connection, Conn::Online(_)) {
+            return false;
+        }
+        if server.chat.direct.open.is_some() {
+            return self.direct_available(index);
+        }
+        !self.dm_view && server.chat.conversation.is_some() && !server.selected_channel_archived()
     }
 
     fn toggle_emote_picker(&mut self, index: usize, cx: &mut Context<Self>) {
         if !self.composer_supports_emotes(index) {
             return;
         }
+        self.inline_autocomplete = None;
         self.emote_picker_open = !self.emote_picker_open;
         self.mention_picker_open = false;
         if self.emote_picker_open {
@@ -4161,10 +4447,32 @@ impl ShellState {
     }
 
     fn insert_emote_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.composer_input()
-            .update(cx, |input, cx| input.insert_text(text, cx));
+        self.insert_emote_text_at(text, None, cx);
+    }
+
+    fn insert_emote_text_at(
+        &mut self,
+        text: &str,
+        replace: Option<(usize, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.selected
+            && !self.composer_supports_emotes(index)
+        {
+            self.inline_autocomplete = None;
+            cx.notify();
+            return;
+        }
+        self.composer_input().update(cx, |input, cx| {
+            if let Some((start, end)) = replace {
+                input.replace_range(start, end, text, cx);
+            } else {
+                input.insert_text(text, cx);
+            }
+        });
         self.emote_picker_open = false;
         self.emote_search.update(cx, |input, cx| input.clear(cx));
+        self.inline_autocomplete = None;
         self.focus_composer = true;
         cx.notify();
     }
@@ -4199,10 +4507,23 @@ impl ShellState {
     }
 
     fn add_mention(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
+        self.add_mention_replacing(index, member_id, None, cx);
+    }
+
+    fn add_mention_replacing(
+        &mut self,
+        index: usize,
+        member_id: String,
+        replace: Option<(usize, usize)>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(server) = self.servers.get(index) else {
             return;
         };
-        if server.chat.direct.open.is_some() || server.selected_channel_archived() {
+        if !matches!(server.chat.connection, Conn::Online(_))
+            || server.chat.direct.open.is_some()
+            || server.selected_channel_archived()
+        {
             return;
         }
         let Some(member) = server
@@ -4212,28 +4533,85 @@ impl ShellState {
         else {
             return;
         };
-        if self.edit_in_flight()
-            || self.active_mentions().len() >= MAX_MENTIONS
-            || self
-                .active_mentions()
-                .iter()
-                .any(|chip| chip.id == member.id)
+        if self.edit_in_flight() {
+            return;
+        }
+        let (replaced_text, suffix_space) = if let Some((start, end)) = replace {
+            let input = self.composer_input().clone();
+            let content = input.read(cx).content.clone();
+            let old = content.get(start..end).unwrap_or("").to_owned();
+            let suffix_space = content
+                .get(end..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(char::is_whitespace);
+            (Some(old), suffix_space)
+        } else {
+            (None, false)
+        };
+        let leaving: Vec<String> = replaced_text
+            .as_deref()
+            .and_then(|old| old.strip_prefix('@'))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                self.active_mentions()
+                    .iter()
+                    .filter(|chip| chip.display_name.starts_with(name))
+                    .map(|chip| chip.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let already = self
+            .active_mentions()
+            .iter()
+            .any(|chip| chip.id == member.id);
+        if (already && !leaving.contains(&member.id))
+            || (!already && self.active_mentions().len() >= MAX_MENTIONS)
         {
             return;
+        }
+        if !leaving.is_empty() {
+            if let Some(edit) = self.editing.as_mut() {
+                edit.mentions.retain(|chip| !leaving.contains(&chip.id));
+            } else {
+                self.pending_mentions
+                    .retain(|chip| !leaving.contains(&chip.id));
+            }
         }
         let chip = MentionChip {
             id: member.id.clone(),
             display_name: member.display_name.clone(),
         };
-        let text = format!("@{} ", chip.display_name);
+        let text = if suffix_space {
+            format!("@{}", chip.display_name)
+        } else {
+            format!("@{} ", chip.display_name)
+        };
         if let Some(edit) = self.editing.as_mut() {
             edit.mentions.push(chip);
         } else {
             self.pending_mentions.push(chip);
         }
         self.mention_picker_open = false;
-        self.composer_input()
-            .update(cx, |input, cx| input.insert_text(&text, cx));
+        self.inline_autocomplete = None;
+        self.composer_input().update(cx, |input, cx| {
+            if let Some((start, end)) = replace {
+                input.replace_range(start, end, &text, cx);
+            } else {
+                input.insert_text(&text, cx);
+            }
+        });
+        if replace.is_some() {
+            let content = self.composer_input().read(cx).content.clone();
+            let reconcile = |chips: &mut Vec<MentionChip>| {
+                chips.retain(|chip| content.contains(&format!("@{}", chip.display_name)));
+            };
+            if let Some(edit) = self.editing.as_mut() {
+                reconcile(&mut edit.mentions);
+            } else {
+                reconcile(&mut self.pending_mentions);
+            }
+        }
         self.focus_composer = true;
         cx.notify();
     }
@@ -4246,6 +4624,431 @@ impl ShellState {
             edit.mentions.retain(|chip| chip.id != member_id);
         } else {
             self.pending_mentions.retain(|chip| chip.id != member_id);
+        }
+    }
+
+    fn inline_candidate_count(&self, index: usize, kind: InlineTriggerKind, query: &str) -> usize {
+        let Some(server) = self.servers.get(index) else {
+            return 0;
+        };
+        match kind {
+            InlineTriggerKind::Mention => {
+                mention_options(&server.members, &server.self_id, query).len()
+            }
+            InlineTriggerKind::Emote => inline_emote_options(&server.emotes, query).len(),
+        }
+    }
+
+    fn refresh_inline_autocomplete(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected {
+            let (content, cursor, selection) = {
+                let input = self.composer.read(cx);
+                (input.content.clone(), input.cursor, input.selected_range())
+            };
+            if self.editing.is_none()
+                && self.composer_inline_editable(index)
+                && selection.0 == selection.1
+                && let Some(trigger) = detect_inline_trigger(&content, cursor)
+            {
+                let allowed = match trigger.kind {
+                    InlineTriggerKind::Mention => self
+                        .servers
+                        .get(index)
+                        .is_some_and(|server| server.chat.direct.open.is_none()),
+                    InlineTriggerKind::Emote => self.composer_supports_emotes(index),
+                };
+                if allowed {
+                    let count = self.inline_candidate_count(index, trigger.kind, &trigger.query);
+                    if count > 0 {
+                        let previous = self
+                            .inline_autocomplete
+                            .as_ref()
+                            .filter(|inline| {
+                                inline.kind == trigger.kind
+                                    && inline.start == trigger.start
+                                    && inline.query == trigger.query
+                            })
+                            .map_or(0, |inline| inline.selected);
+                        let new =
+                            InlineAutocomplete::from_trigger(trigger, previous.min(count - 1));
+                        if self.inline_autocomplete.as_ref() != Some(&new) {
+                            self.inline_autocomplete = Some(new);
+                            self.mention_picker_open = false;
+                            self.emote_picker_open = false;
+                            cx.notify();
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if self.inline_autocomplete.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn move_inline_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(index) = self.selected else {
+            self.inline_autocomplete = None;
+            cx.notify();
+            return;
+        };
+        let Some((kind, query)) = self
+            .inline_autocomplete
+            .as_ref()
+            .map(|inline| (inline.kind, inline.query.clone()))
+        else {
+            return;
+        };
+        let count = self.inline_candidate_count(index, kind, &query);
+        if count == 0 {
+            self.inline_autocomplete = None;
+        } else if let Some(inline) = self.inline_autocomplete.as_mut() {
+            inline.selected =
+                ((inline.selected as isize + delta).rem_euclid(count as isize)) as usize;
+        }
+        cx.notify();
+    }
+
+    fn select_inline_autocomplete(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.selected else {
+            self.inline_autocomplete = None;
+            return;
+        };
+        let allowed = self.composer_inline_editable(index)
+            && match self.inline_autocomplete.as_ref().map(|inline| inline.kind) {
+                Some(InlineTriggerKind::Mention) => self
+                    .servers
+                    .get(index)
+                    .is_some_and(|server| server.chat.direct.open.is_none()),
+                Some(InlineTriggerKind::Emote) => self.composer_supports_emotes(index),
+                None => false,
+            };
+        if !allowed {
+            self.inline_autocomplete = None;
+            cx.notify();
+            return;
+        }
+        let Some(inline) = self.inline_autocomplete.take() else {
+            return;
+        };
+        match inline.kind {
+            InlineTriggerKind::Mention => {
+                let options = self
+                    .servers
+                    .get(index)
+                    .map(|server| mention_options(&server.members, &server.self_id, &inline.query))
+                    .unwrap_or_default();
+                if let Some(chip) = options.get(inline.selected).cloned() {
+                    self.add_mention_replacing(
+                        index,
+                        chip.id,
+                        Some((inline.start, inline.end)),
+                        cx,
+                    );
+                    return;
+                }
+            }
+            InlineTriggerKind::Emote => {
+                let options = self
+                    .servers
+                    .get(index)
+                    .map(|server| inline_emote_options(&server.emotes, &inline.query))
+                    .unwrap_or_default();
+                if let Some(option) = options.get(inline.selected).cloned() {
+                    let suffix_space = self
+                        .composer
+                        .read(cx)
+                        .content
+                        .get(inline.end..)
+                        .and_then(|rest| rest.chars().next())
+                        .is_some_and(char::is_whitespace);
+                    let text = match option {
+                        InlineEmoteOption::Builtin { glyph, .. } => glyph.to_owned(),
+                        InlineEmoteOption::Custom { name, .. } => {
+                            if suffix_space {
+                                format!(":{name}:")
+                            } else {
+                                format!(":{name}: ")
+                            }
+                        }
+                    };
+                    self.insert_emote_text_at(&text, Some((inline.start, inline.end)), cx);
+                    return;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn choose_inline_mention(&mut self, index: usize, member_id: String, cx: &mut Context<Self>) {
+        if self
+            .inline_autocomplete
+            .as_ref()
+            .is_none_or(|inline| inline.kind != InlineTriggerKind::Mention)
+        {
+            return;
+        }
+        if let Some(inline) = self.inline_autocomplete.take() {
+            self.add_mention_replacing(index, member_id, Some((inline.start, inline.end)), cx);
+        }
+    }
+
+    fn choose_inline_emote(&mut self, option_index: usize, cx: &mut Context<Self>) {
+        if self
+            .inline_autocomplete
+            .as_ref()
+            .is_none_or(|inline| inline.kind != InlineTriggerKind::Emote)
+        {
+            return;
+        }
+        if let Some(inline) = self.inline_autocomplete.as_mut() {
+            inline.selected = option_index;
+        }
+        self.select_inline_autocomplete(cx);
+    }
+
+    fn handle_inline_autocomplete_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.selected else {
+            self.inline_autocomplete = None;
+            return false;
+        };
+        let Some(inline) = self.inline_autocomplete.as_ref() else {
+            return false;
+        };
+        let valid = self.composer_inline_editable(index)
+            && match inline.kind {
+                InlineTriggerKind::Mention => self
+                    .servers
+                    .get(index)
+                    .is_some_and(|server| server.chat.direct.open.is_none()),
+                InlineTriggerKind::Emote => self.composer_supports_emotes(index),
+            };
+        if !valid {
+            self.inline_autocomplete = None;
+            cx.notify();
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            return false;
+        }
+        if key == "escape" {
+            self.inline_autocomplete = None;
+            cx.notify();
+            return true;
+        }
+        if modifiers.shift && matches!(key, "up" | "down") {
+            self.inline_autocomplete = None;
+            cx.notify();
+            return false;
+        }
+        if key == "up" || (key == "tab" && modifiers.shift) {
+            self.move_inline_selection(-1, cx);
+            return true;
+        }
+        if key == "down" {
+            self.move_inline_selection(1, cx);
+            return true;
+        }
+        if (key == "enter" && !modifiers.shift) || (key == "tab" && !modifiers.shift) {
+            self.select_inline_autocomplete(cx);
+            return true;
+        }
+        if key == "enter" {
+            self.inline_autocomplete = None;
+            cx.notify();
+            return false;
+        }
+        false
+    }
+
+    fn inline_autocomplete_element(
+        &self,
+        palette: Palette,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let inline = self.inline_autocomplete.as_ref()?;
+        let server = self.servers.get(index)?;
+        if !self.composer_inline_editable(index) {
+            return None;
+        }
+        if inline.kind == InlineTriggerKind::Mention && server.chat.direct.open.is_some() {
+            return None;
+        }
+        if inline.kind == InlineTriggerKind::Emote && !self.composer_supports_emotes(index) {
+            return None;
+        }
+        match inline.kind {
+            InlineTriggerKind::Mention => {
+                let options = mention_options(&server.members, &server.self_id, &inline.query);
+                if options.is_empty() {
+                    return None;
+                }
+                let mut panel = div()
+                    .id("inline-mention-picker")
+                    .debug_selector(|| "inline-mention-picker".into())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .max_h(px(180.0))
+                    .overflow_y_scroll()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.surface))
+                    .p_1()
+                    .aria_label("Mention suggestions");
+                for (option_index, chip) in options.iter().enumerate() {
+                    let selected = option_index == inline.selected;
+                    let member_id = chip.id.clone();
+                    let debug_id = chip.id.clone();
+                    panel = panel.child(
+                        div()
+                            .id(format!("inline-mention-option-{}", chip.id))
+                            .debug_selector(move || format!("inline-mention-option-{debug_id}"))
+                            .aria_label(format!(
+                                "{}mention @{}",
+                                if selected { "Selected " } else { "" },
+                                chip.display_name
+                            ))
+                            .cursor_pointer()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(col(if selected {
+                                palette.accent
+                            } else {
+                                palette.hairline()
+                            }))
+                            .bg(col(if selected {
+                                palette.selection_fill()
+                            } else {
+                                palette.surface
+                            }))
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .text_color(col(palette.text))
+                            .hover(|style| style.bg(col(palette.hover())))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.choose_inline_mention(index, member_id.clone(), cx);
+                            }))
+                            .child(format!(
+                                "{}@{}",
+                                if selected { "› " } else { "  " },
+                                chip.display_name
+                            )),
+                    );
+                }
+                Some(panel.into_any_element())
+            }
+            InlineTriggerKind::Emote => {
+                let options = inline_emote_options(&server.emotes, &inline.query);
+                if options.is_empty() {
+                    return None;
+                }
+                let mut panel = div()
+                    .id("inline-emote-picker")
+                    .debug_selector(|| "inline-emote-picker".into())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .max_h(px(200.0))
+                    .overflow_y_scroll()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.surface))
+                    .p_1()
+                    .aria_label("Emote suggestions");
+                for (option_index, option) in options.iter().enumerate() {
+                    let selected = option_index == inline.selected;
+                    let (debug_id, label, preview) = match option {
+                        InlineEmoteOption::Builtin { name, glyph } => (
+                            format!("builtin-{name}"),
+                            format!(":{name}:"),
+                            div().w(px(24.0)).text_lg().child(*glyph).into_any_element(),
+                        ),
+                        InlineEmoteOption::Custom { name, url } => {
+                            let preview = self
+                                .thumbnails
+                                .get(url)
+                                .map(|image| {
+                                    img(image.clone())
+                                        .size(px(20.0))
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element()
+                                })
+                                .unwrap_or_else(|| {
+                                    div()
+                                        .size(px(20.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(col(palette.hairline()))
+                                        .into_any_element()
+                                });
+                            (format!("custom-{name}"), format!(":{name}:"), preview)
+                        }
+                    };
+                    panel = panel.child(
+                        div()
+                            .id(format!("inline-emote-option-{debug_id}"))
+                            .debug_selector({
+                                let debug_id = debug_id.clone();
+                                move || format!("inline-emote-option-{debug_id}")
+                            })
+                            .aria_label(format!(
+                                "{}emote {label}",
+                                if selected { "Selected " } else { "" }
+                            ))
+                            .cursor_pointer()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(col(if selected {
+                                palette.accent
+                            } else {
+                                palette.hairline()
+                            }))
+                            .bg(col(if selected {
+                                palette.selection_fill()
+                            } else {
+                                palette.surface
+                            }))
+                            .px_2()
+                            .py_1()
+                            .hover(|style| style.bg(col(palette.hover())))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.choose_inline_emote(option_index, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .text_color(col(if selected {
+                                                palette.accent
+                                            } else {
+                                                palette.muted()
+                                            }))
+                                            .child(if selected { "›" } else { "" }),
+                                    )
+                                    .child(preview)
+                                    .child(div().text_xs().child(label)),
+                            ),
+                    );
+                }
+                Some(panel.into_any_element())
+            }
         }
     }
 
@@ -4443,6 +5246,26 @@ impl ShellState {
             return;
         }
         if let Some(index) = self.selected {
+            let origin = self.servers[index].origin.clone();
+            let current = self.composer.read(cx).content.clone();
+            let saved_key = if let Some(open) = self.servers[index].chat.direct.open.as_ref() {
+                Some(Self::dm_draft_key(&origin, &open.conversation_id))
+            } else if !self.dm_view {
+                self.servers[index]
+                    .chat
+                    .conversation
+                    .as_ref()
+                    .map(|conversation| Self::draft_key(&origin, &conversation.channel_id))
+            } else {
+                None
+            };
+            if let Some(key) = saved_key {
+                if current.is_empty() {
+                    self.drafts.remove(&key);
+                } else {
+                    self.drafts.insert(key, current);
+                }
+            }
             self.clear_server_channel_selection(index);
         }
         self.clear_composer_context();
@@ -4469,7 +5292,14 @@ impl ShellState {
             let current = self.composer.read(cx).content.clone();
             if let Some(open) = self.servers[index].chat.direct.open.as_ref() {
                 let key = Self::dm_draft_key(&origin, &open.conversation_id);
-                if current.is_empty() {
+                let exists = !self.servers[index].chat.direct.list_loaded
+                    || self.servers[index]
+                        .chat
+                        .direct
+                        .conversations
+                        .iter()
+                        .any(|conversation| conversation.id == open.conversation_id);
+                if current.is_empty() || !exists {
                     self.drafts.remove(&key);
                 } else {
                     self.drafts.insert(key, current);
@@ -4571,6 +5401,19 @@ impl ShellState {
     }
 
     fn retry_direct_pending(&mut self, index: usize, send_id: &str) {
+        if let Some((conversation_id, body)) = self.servers[index]
+            .chat
+            .direct
+            .pending
+            .iter()
+            .find(|item| item.id == send_id)
+            .map(|item| (item.conversation_id.clone(), item.body.clone()))
+            .filter(|(_, body)| !body.is_empty())
+        {
+            let key = Self::dm_draft_key(&self.servers[index].origin, &conversation_id);
+            self.pending_drafts.insert(key, (send_id.to_owned(), body));
+            self.schedule_draft_save();
+        }
         let all_uploaded = self.servers[index]
             .chat
             .direct
@@ -4715,6 +5558,9 @@ impl ShellState {
         channels: Vec<Channel>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let origin = self.servers[index].origin.clone();
+        self.inline_autocomplete = None;
+        self.prune_channel_drafts(&origin, &channels);
         self.servers[index].channels = channels;
         let selected_id = self.servers[index]
             .chat
@@ -4753,10 +5599,16 @@ impl ShellState {
             .channel_name(&channel_id)
             .unwrap_or_default()
             .to_owned();
-        let draft = self
-            .drafts
-            .remove(&Self::draft_key(&origin, &channel_id))
-            .unwrap_or_default();
+        let restore_channel = self.selected == Some(index)
+            && self.servers[index].chat.direct.open.is_none()
+            && !self.dm_view;
+        let draft = if restore_channel {
+            self.drafts
+                .remove(&Self::draft_key(&origin, &channel_id))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let read_marker = self.servers[index]
             .chat
             .channel_summaries
@@ -4769,7 +5621,7 @@ impl ShellState {
         conversation.begin_visit(read_marker);
         self.servers[index].chat.conversation = Some(conversation);
         self.prune_media_state();
-        if self.selected == Some(index) && self.servers[index].chat.direct.open.is_none() {
+        if restore_channel {
             self.composer.update(cx, |input, cx| {
                 input.set_content(draft, format!("Message #{name}"), cx)
             });
@@ -5450,6 +6302,13 @@ impl ShellState {
                 },
             };
             let send_id = item.id.clone();
+            if !body.is_empty()
+                && let Some(key) = self.draft_key_for_active()
+            {
+                self.pending_drafts
+                    .insert(key, (send_id.clone(), body.clone()));
+            }
+            self.inline_autocomplete = None;
             if !has_attachments {
                 let _ = self.commands.send(Command::Text(
                     origin,
@@ -5530,6 +6389,13 @@ impl ShellState {
             },
         };
         let send_id = item.id.clone();
+        if !body.is_empty()
+            && let Some(key) = self.draft_key_for_active()
+        {
+            self.pending_drafts
+                .insert(key, (send_id.clone(), body.clone()));
+        }
+        self.inline_autocomplete = None;
         if !has_attachments {
             let _ = self.commands.send(Command::Text(
                 origin,
@@ -5564,6 +6430,18 @@ impl ShellState {
     }
 
     fn retry_pending(&mut self, index: usize, send_id: &str) {
+        if let Some((channel_id, body)) = self.servers[index]
+            .chat
+            .pending
+            .iter()
+            .find(|item| item.id == send_id)
+            .map(|item| (item.channel_id.clone(), item.body.clone()))
+            .filter(|(_, body)| !body.is_empty())
+        {
+            let key = Self::draft_key(&self.servers[index].origin, &channel_id);
+            self.pending_drafts.insert(key, (send_id.to_owned(), body));
+            self.schedule_draft_save();
+        }
         let all_uploaded = self.servers[index]
             .chat
             .pending
@@ -5708,6 +6586,7 @@ impl ShellState {
             text::Update::Connected { epoch, channels } => {
                 self.message_menu = None;
                 self.profile_popup = None;
+                self.inline_autocomplete = None;
                 let server = &mut self.servers[index];
                 server.chat.connection = Conn::Online(epoch);
                 server.chat.warning = None;
@@ -5775,6 +6654,7 @@ impl ShellState {
             text::Update::Disconnected(message) => {
                 self.message_menu = None;
                 self.profile_popup = None;
+                self.inline_autocomplete = None;
                 self.fail_unconfirmed_mutations(Some(index), Instant::now());
                 let origin = self.servers[index].origin.clone();
                 let channel_prefix = format!("channel|{}|", origin.as_str());
@@ -5936,6 +6816,7 @@ impl ShellState {
                 self.note_selected_channel_message(index, &channel_id, message_id);
             }
             TextEvent::Accepted { send_id, message } => {
+                let cleared_send_id = send_id.clone();
                 let removed = self.servers[index]
                     .chat
                     .pending
@@ -5959,9 +6840,11 @@ impl ShellState {
                     self.insert_message(index, message);
                     self.note_selected_channel_message(index, &channel_id, message_id);
                 }
+                self.clear_confirmed_drafts(&[cleared_send_id], cx);
             }
             TextEvent::Reconciled { confirmed } => {
                 self.servers[index].chat.expected.pop_front();
+                let confirmed_ids = confirmed.clone();
                 let confirmed: std::collections::HashSet<&str> =
                     confirmed.iter().map(String::as_str).collect();
                 self.servers[index]
@@ -5973,6 +6856,7 @@ impl ShellState {
                     .direct
                     .pending
                     .retain(|item| !confirmed.contains(item.id.as_str()));
+                self.clear_confirmed_drafts(&confirmed_ids, cx);
             }
             TextEvent::Rejected {
                 send_id: Some(id),
@@ -5993,6 +6877,9 @@ impl ShellState {
                     .find(|item| item.id == id)
                 {
                     item.status = SendStatus::Failed(message);
+                }
+                if self.remove_pending_draft_for_send(&id) {
+                    self.schedule_draft_save();
                 }
             }
             TextEvent::Rejected {
@@ -6156,6 +7043,8 @@ impl ShellState {
                 ) {
                     self.servers[index].chat.expected.pop_front();
                 }
+                let origin = self.servers[index].origin.clone();
+                self.prune_direct_drafts(&origin, &conversations);
                 let read_target = {
                     let server = &mut self.servers[index];
                     server.chat.direct.list_awaiting = false;
@@ -6349,6 +7238,7 @@ impl ShellState {
                 }
             }
             TextEvent::DirectAccepted { send_id, message } => {
+                let cleared_send_id = send_id.clone();
                 let removed = self.servers[index]
                     .chat
                     .direct
@@ -6420,6 +7310,7 @@ impl ShellState {
                         self.mark_dm_read(index, &conversation_id, Some(message_id));
                     }
                 }
+                self.clear_confirmed_drafts(&[cleared_send_id], cx);
             }
             event @ (TextEvent::EditAccepted { .. }
             | TextEvent::DeleteAccepted { .. }
@@ -6485,6 +7376,7 @@ impl ShellState {
             emotes,
             channel_summaries,
         } = ready.home;
+        self.prune_channel_drafts(&origin, &channels);
         let self_id = membership.id.clone();
         // A refresh proves the server is reachable again; allow one retry
         // for thumbnails that failed while it was offline or unreachable.
@@ -7089,6 +7981,7 @@ impl ShellState {
             return;
         };
         self.servers.remove(index);
+        self.prune_origin_drafts(origin);
         self.prune_thumbnails();
         self.prune_media_state();
         match self.selected {
@@ -7318,8 +8211,13 @@ impl ShellState {
 
     /// Periodic work folded into one 100 ms tick: pending expiry,
     /// mic level meter, mic-test error, playback completion.
-    fn periodic_tick(&mut self) -> bool {
+    fn periodic_tick(&mut self, cx: &mut Context<Self>) -> bool {
         self.tick_count += 1;
+        let current = self.composer.read(cx).content.clone();
+        self.note_draft_content(current);
+        if self.draft_save_due.is_some_and(|due| Instant::now() >= due) {
+            self.flush_drafts(cx);
+        }
         let mut changed = false;
         let mut audio_finished = false;
         let mut audio_failure = None;
@@ -9797,6 +10695,7 @@ impl ShellState {
                 origins,
                 signed_out,
             } => {
+                let known_origins = origins.clone();
                 self.servers = origins
                     .into_iter()
                     .map(|origin| {
@@ -9825,6 +10724,7 @@ impl ShellState {
                 self.focus_join = self.show_join.then_some(JoinField::Origin);
                 self.profile_error = None;
                 self.loaded = true;
+                self.prune_missing_server_drafts(&known_origins);
             }
             Reply::ProfileReadFailed(error) => {
                 self.profile_error = Some(error);
@@ -10272,6 +11172,7 @@ impl ShellState {
                     server.generation = 0;
                     server.chat = ChatData::default();
                 }
+                self.prune_origin_drafts(&origin);
                 self.prune_thumbnails();
                 self.prune_media_state();
             }
@@ -10303,6 +11204,7 @@ impl ShellState {
                         self.admin_members.clear();
                         self.admin_token = None;
                     }
+                    self.prune_origin_drafts(&origin);
                     if self.display_name_origin.as_ref() == Some(&origin) {
                         self.display_name_origin = None;
                         self.display_name_error = None;
@@ -12713,6 +13615,8 @@ fn composer_extras(
     if can_mention && mention_picker_open {
         let mut picker = div()
             .id("mention-picker")
+            .debug_selector(|| "mention-picker".into())
+            .aria_label("Mention suggestions")
             .flex()
             .flex_col()
             .max_h(px(160.0))
@@ -12736,9 +13640,16 @@ fn composer_extras(
         } else {
             for member in mention_members {
                 let member_id = member.id.clone();
+                let debug_id = member.id.clone();
+                let key_member_id = member.id.clone();
                 picker = picker.child(
                     div()
                         .id(format!("mention-option-{}", member.id))
+                        .debug_selector(move || format!("mention-option-{debug_id}"))
+                        .aria_label(format!("Mention @{}", member.display_name))
+                        .role(gpui::Role::Button)
+                        .focusable()
+                        .tab_stop(true)
                         .cursor_pointer()
                         .rounded(px(6.0))
                         .px_2()
@@ -12746,8 +13657,22 @@ fn composer_extras(
                         .text_sm()
                         .text_color(col(palette.secondary_text()))
                         .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
+                        .focus(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.add_mention(index, member_id.clone(), cx);
+                        }))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                            let key = event.keystroke.key.as_str();
+                            let modifiers = &event.keystroke.modifiers;
+                            if (key == "enter" || key == "space")
+                                && !modifiers.control
+                                && !modifiers.platform
+                                && !modifiers.alt
+                                && !modifiers.shift
+                            {
+                                this.add_mention(index, key_member_id.clone(), cx);
+                                cx.stop_propagation();
+                            }
                         }))
                         .child(format!("@{}", member.display_name)),
                 );
@@ -13678,6 +14603,9 @@ impl Render for ShellState {
                         ) {
                             composer_block = composer_block.child(extra);
                         }
+                        if let Some(extra) = self.inline_autocomplete_element(palette, index, cx) {
+                            composer_block = composer_block.child(extra);
+                        }
                         let composer_focused = self.composer.read(cx).is_focused(window);
                         let dm_attach_button = ui::icon_button(
                             palette,
@@ -13721,7 +14649,19 @@ impl Render for ShellState {
                             .pl_3()
                             .pr_1()
                             .py_1()
-                            .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _window, cx| {
+                                            if this.handle_inline_autocomplete_key(event, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .child(self.composer.clone()),
+                            )
                             .child(dm_attach_button)
                             .child(dm_emote_button);
                         composer_block = composer_block.child(
@@ -14271,6 +15211,9 @@ impl Render for ShellState {
                         ) {
                             composer_block = composer_block.child(extra);
                         }
+                        if let Some(extra) = self.inline_autocomplete_element(palette, index, cx) {
+                            composer_block = composer_block.child(extra);
+                        }
                         let composer_focused = self.composer.read(cx).is_focused(window);
                         let attach_button = ui::icon_button(
                             palette,
@@ -14326,7 +15269,19 @@ impl Render for ShellState {
                             .pl_3()
                             .pr_1()
                             .py_1()
-                            .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .capture_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _window, cx| {
+                                            if this.handle_inline_autocomplete_key(event, cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .child(self.composer.clone()),
+                            )
                             .child(attach_button)
                             .child(mention_button)
                             .child(emote_button);
@@ -15884,6 +16839,19 @@ impl Render for ShellState {
                     cx.stop_propagation();
                     return;
                 }
+                if event.keystroke.key == "escape" && this.inline_autocomplete.is_some() {
+                    this.inline_autocomplete = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape" && this.mention_picker_open {
+                    this.mention_picker_open = false;
+                    this.focus_composer = true;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && this.emote_picker_open {
                     this.emote_picker_open = false;
                     this.emote_search.update(cx, |input, cx| input.clear(cx));
@@ -16055,7 +17023,7 @@ pub fn run(profile: Profile) -> Result<(), String> {
                                 .update(
                                     cx,
                                     |view: &mut ShellState, cx: &mut Context<ShellState>| {
-                                        let changed = view.periodic_tick();
+                                        let changed = view.periodic_tick(cx);
                                         view.maybe_auto_check_update(cx);
                                         if changed {
                                             cx.notify();
@@ -17674,7 +18642,7 @@ mod dm_tests {
             );
             assert_eq!(state.composer.read(cx).placeholder, "Message to Eve");
             state.tick_count = 19;
-            state.periodic_tick();
+            state.periodic_tick(cx);
         });
         let mut requests = Vec::new();
         let mut read_requested = false;
@@ -20489,7 +21457,7 @@ mod dm_tests {
                 0.5
             );
             assert!(
-                state.periodic_tick(),
+                state.periodic_tick(cx),
                 "playing audio must keep redrawing the time slider"
             );
             state.seek_attachment_audio(&origin, "slider-a", 0.5, cx);
@@ -21267,7 +22235,7 @@ mod dm_tests {
         state.update(cx, |state, cx| {
             state.toggle_attachment_audio(origin.clone(), audio.clone(), cx);
             assert!(state.audio_playback.is_some());
-            assert!(state.periodic_tick());
+            assert!(state.periodic_tick(cx));
             assert!(state.audio_playback.is_none());
             assert_eq!(
                 state

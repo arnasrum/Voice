@@ -4098,11 +4098,11 @@ fn client_typing_updates_throttle_and_clear_on_changes(cx: &mut gpui::TestAppCon
     }
     assert!(throttled.is_empty());
 
-    state.update(cx, |state, _cx| {
+    state.update(cx, |state, cx| {
         let (target, _) = state.servers[0].chat.typing_sent.clone().unwrap();
         state.servers[0].chat.typing_sent =
             Some((target, Instant::now() - Duration::from_secs(3)));
-        state.periodic_tick();
+        state.periodic_tick(cx);
     });
     let mut refreshed = Vec::new();
     while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
@@ -4240,7 +4240,7 @@ fn client_typing_peers_show_for_selected_channel_and_clear(cx: &mut gpui::TestAp
             .get_mut("bob")
             .unwrap()
             .expires_at = Instant::now() - Duration::from_secs(1);
-        state.periodic_tick();
+        state.periodic_tick(cx);
         assert!(state.servers[0].chat.typing_peers.is_empty());
 
         state.apply_text_event(
@@ -4340,4 +4340,500 @@ fn rendered_typing_indicator_shows_and_clears(cx: &mut gpui::TestAppContext) {
     });
     view.run_until_parked();
     expect_controls(&mut view, &[], &["typing-indicator"]);
+}
+
+fn type_composer_text(
+    state: &Entity<ShellState>,
+    cx: &mut gpui::TestAppContext,
+    text: &str,
+) {
+    for character in text.chars() {
+        let key = if character == ' ' {
+            "space".to_owned()
+        } else {
+            character.to_string()
+        };
+        let character = character.to_string();
+        state.update(cx, |state, cx| {
+            let event = KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    modifiers: gpui::Modifiers::default(),
+                    key: key.into(),
+                    key_char: Some(character.into()),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            };
+            state
+                .composer
+                .update(cx, |input, cx| input.handle_key(&event, None, cx));
+        });
+    }
+}
+
+#[gpui::test]
+fn rendered_inline_autocomplete_filters_selects_and_gates_offline_archived(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let party = test_emote("e1", "party", "abcdef");
+    state.update(cx, |state, cx| {
+        state.servers[0].emotes = vec![party.clone()];
+        state.thumbnails = emote_images(&party);
+        show_channel(state, BTreeMap::new(), cx);
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    click(&mut view, "composer-input");
+
+    type_composer_text(&state, cx, "hi @");
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "inline-mention-picker",
+            "inline-mention-option-bob",
+            "inline-mention-option-carol",
+            "inline-mention-option-dave",
+        ],
+        &["inline-mention-option-me"],
+    );
+    type_composer_text(&state, cx, "c");
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["inline-mention-option-carol"],
+        &[
+            "inline-mention-option-bob",
+            "inline-mention-option-dave",
+        ],
+    );
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "hi @Carol ");
+        assert_eq!(
+            state
+                .pending_mentions
+                .iter()
+                .map(|chip| chip.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["carol"]
+        );
+        assert!(state.inline_autocomplete.is_none());
+    });
+    expect_controls(&mut view, &[], &["inline-mention-picker"]);
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        state.pending_mentions.clear();
+        cx.notify();
+    });
+    type_composer_text(&state, cx, "hello @b");
+    view.run_until_parked();
+    expect_controls(&mut view, &["inline-mention-picker"], &[]);
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "hello @b");
+        assert!(state.inline_autocomplete.is_none());
+    });
+    expect_controls(&mut view, &[], &["inline-mention-picker"]);
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    });
+    type_composer_text(&state, cx, "@c");
+    view.run_until_parked();
+    click(&mut view, "inline-mention-option-carol");
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "@Carol ");
+        assert_eq!(
+            state
+                .pending_mentions
+                .iter()
+                .map(|chip| chip.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["carol"]
+        );
+    });
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        state.pending_mentions.clear();
+        cx.notify();
+    });
+    type_composer_text(&state, cx, "hi :par");
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["inline-emote-picker", "inline-emote-option-custom-party"],
+        &["inline-emote-option-builtin-smile"],
+    );
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "hi :party: ");
+        assert!(state.inline_autocomplete.is_none());
+    });
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    });
+    type_composer_text(&state, cx, "hi :smi");
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["inline-emote-option-builtin-smile"],
+        &["inline-emote-option-custom-party"],
+    );
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "hi 😄");
+    });
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    });
+    type_composer_text(&state, cx, ":zzzz");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(state.inline_autocomplete.is_none());
+    });
+    expect_controls(&mut view, &[], &["inline-emote-picker"]);
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    });
+    click(&mut view, "mention-btn");
+    expect_controls(&mut view, &["mention-picker"], &[]);
+    click(&mut view, "mention-option-dave");
+    state.read_with(cx, |state, app| {
+        assert_eq!(state.composer.read(app).content, "@Dave ");
+        assert_eq!(state.pending_mentions[0].id, "dave");
+    });
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        state.pending_mentions.clear();
+        cx.notify();
+    });
+    type_composer_text(&state, cx, "hi :par");
+    view.run_until_parked();
+    expect_controls(&mut view, &["inline-emote-picker"], &[]);
+    state.update(cx, |state, cx| {
+        state.apply_text_update(0, text::Update::Disconnected("Offline".into()), cx);
+        cx.notify();
+    });
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(state.inline_autocomplete.is_none());
+    });
+    expect_controls(&mut view, &[], &["inline-emote-picker"]);
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    });
+    type_composer_text(&state, cx, ":sm");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(state.inline_autocomplete.is_none());
+    });
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        state.servers[0].chat.connection = Conn::Online(7);
+        state.servers[0].channels[0].archived = true;
+        cx.notify();
+    });
+    type_composer_text(&state, cx, "@b");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(state.inline_autocomplete.is_none());
+    });
+}
+
+#[gpui::test]
+fn drafts_persist_debounced_restore_and_clear_only_on_confirmed_send(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let key = ShellState::draft_key(&origin, "general");
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        state.composer.update(cx, |input, cx| {
+            input.set_content("persisted draft".into(), "Message #General".into(), cx)
+        });
+        state.note_draft_content("persisted draft".into());
+        state.periodic_tick(cx);
+    });
+    assert!(!dir.path().join("drafts.json").exists());
+    state.update(cx, |state, cx| {
+        state.draft_save_due = Some(Instant::now() - Duration::from_millis(1));
+        state.periodic_tick(cx);
+    });
+    let stored: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert_eq!(stored.get(&key).map(String::as_str), Some("persisted draft"));
+
+    let (restored, _restored_commands) = state_with_server(cx, dir.path(), HashMap::new());
+    restored.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        assert_eq!(state.composer.read(cx).content, "persisted draft");
+    });
+
+    restored.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("send me".into(), "Message #General".into(), cx)
+        });
+        state.note_draft_content("send me".into());
+        state.flush_drafts(cx);
+        state.submit_composer(cx);
+        assert!(state.composer.read(cx).content.is_empty());
+        state.flush_drafts(cx);
+    });
+    let stored: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert_eq!(stored.get(&key).map(String::as_str), Some("send me"));
+
+    let send_id = restored.read_with(cx, |state, _| state.servers[0].chat.pending[0].id.clone());
+    restored.update(cx, |state, cx| {
+        state.apply_text_event(
+            0,
+            TextEvent::Accepted {
+                send_id,
+                message: None,
+            },
+            cx,
+        );
+        state.flush_drafts(cx);
+    });
+    let stored: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert!(!stored.contains_key(&key));
+
+    state.update(cx, |state, cx| {
+        state.composer.update(cx, |input, cx| {
+            input.set_content("discard me".into(), "Message #General".into(), cx)
+        });
+        state.note_draft_content("discard me".into());
+        state.flush_drafts(cx);
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        state.note_draft_content(String::new());
+        state.flush_drafts(cx);
+    });
+    let stored: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert!(!stored.contains_key(&key));
+}
+
+#[gpui::test]
+fn draft_cleanup_removes_stale_channels_directs_and_servers(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let general = ShellState::draft_key(&origin, "general");
+    let stale_channel = ShellState::draft_key(&origin, "old-channel");
+    let stale_dm = ShellState::dm_draft_key(&origin, "c-old");
+    let stale_server = "https://removed.example|general".to_owned();
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        state.drafts.insert(general.clone(), "keep".into());
+        state.drafts.insert(stale_channel.clone(), "gone channel".into());
+        state.drafts.insert(stale_dm.clone(), "gone dm".into());
+        state.drafts.insert(stale_server.clone(), "gone server".into());
+        state.apply_text_event(
+            0,
+            TextEvent::Channels {
+                channels: vec![text_channel("general", "General", false)],
+            },
+            cx,
+        );
+        assert!(state.drafts.contains_key(&general));
+        assert!(!state.drafts.contains_key(&stale_channel));
+        assert!(state.drafts.contains_key(&stale_dm));
+        state.apply_text_event(
+            0,
+            TextEvent::DirectConversations {
+                conversations: vec![conversation(
+                    "c-bob",
+                    member("bob", "Bob"),
+                    true,
+                    None,
+                )],
+            },
+            cx,
+        );
+        assert!(!state.drafts.contains_key(&stale_dm));
+        state.apply(
+            Reply::ProfileOpened {
+                origins: vec![origin.clone()],
+                signed_out: Vec::new(),
+            },
+            cx,
+        );
+        assert!(state.drafts.contains_key(&general));
+        assert!(!state.drafts.contains_key(&stale_server));
+        state.flush_drafts(cx);
+    });
+    let stored: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert_eq!(stored.get(&general).map(String::as_str), Some("keep"));
+    assert!(!stored.contains_key(&stale_channel));
+    assert!(!stored.contains_key(&stale_dm));
+    assert!(!stored.contains_key(&stale_server));
+}
+
+#[gpui::test]
+fn drafts_survive_server_switches_and_dm_view(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let second_origin = Origin::parse("https://second.example").unwrap();
+    let second_key = ShellState::draft_key(&second_origin, "general");
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        state.composer.update(cx, |input, cx| {
+            input.set_content("first draft".into(), "Message #General".into(), cx)
+        });
+        state.note_draft_content("first draft".into());
+        state.drafts.insert(second_key.clone(), "second draft".into());
+        let mut second = server(&Options {
+            origin: second_origin.clone(),
+        });
+        second.chat.connection = Conn::Online(8);
+        state.servers.push(second);
+        state.set_channels(
+            1,
+            vec![text_channel("general", "General", false)],
+            cx,
+        );
+        assert_eq!(
+            state.drafts.get(&second_key).map(String::as_str),
+            Some("second draft")
+        );
+        state.switch_server(1, cx);
+        assert_eq!(state.composer.read(cx).content, "second draft");
+        state.switch_server(0, cx);
+        assert_eq!(state.composer.read(cx).content, "first draft");
+        state.open_dm_view(cx);
+        assert_eq!(
+            state.drafts.get(&ShellState::draft_key(&origin, "general")).map(String::as_str),
+            Some("first draft")
+        );
+        state.leave_dm_view(cx);
+        assert_eq!(state.composer.read(cx).content, "first draft");
+        state.flush_drafts(cx);
+    });
+    let stored: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert_eq!(
+        stored
+            .get(&ShellState::draft_key(&origin, "general"))
+            .map(String::as_str),
+        Some("first draft")
+    );
+    assert_eq!(stored.get(&second_key).map(String::as_str), Some("second draft"));
+}
+
+#[gpui::test]
+fn rejected_send_does_not_resurrect_or_block_draft_discard(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let key = ShellState::draft_key(&origin, "general");
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        state.composer.update(cx, |input, cx| {
+            input.set_content("failed body".into(), "Message #General".into(), cx)
+        });
+        state.note_draft_content("failed body".into());
+        state.flush_drafts(cx);
+        state.submit_composer(cx);
+        state.flush_drafts(cx);
+    });
+    let stored: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert_eq!(stored.get(&key).map(String::as_str), Some("failed body"));
+    let send_id = state.read_with(cx, |state, _| state.servers[0].chat.pending[0].id.clone());
+    state.update(cx, |state, cx| {
+        state.apply_text_event(
+            0,
+            TextEvent::Rejected {
+                send_id: Some(send_id.clone()),
+                message: "refused".into(),
+            },
+            cx,
+        );
+        state.flush_drafts(cx);
+    });
+    let stored: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert!(!stored.contains_key(&key));
+    state.update(cx, |state, cx| {
+        state.retry_pending(0, &send_id);
+        state.composer.update(cx, |input, cx| {
+            input.set_content("new draft".into(), "Message #General".into(), cx)
+        });
+        state.note_draft_content("new draft".into());
+        state.composer.update(cx, |input, cx| input.clear(cx));
+        state.note_draft_content(String::new());
+        state.flush_drafts(cx);
+    });
+    let stored: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert!(!stored.contains_key(&key));
+}
+
+#[gpui::test]
+fn inline_mention_replacement_reconciles_chips_and_spaces(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        state.composer.update(cx, |input, cx| {
+            input.set_content("@Carol".into(), "Message #General".into(), cx)
+        });
+        state.pending_mentions.push(MentionChip {
+            id: "carol".into(),
+            display_name: "Carol".into(),
+        });
+        state.add_mention_replacing(0, "dave".into(), Some((0, 6)), cx);
+        assert_eq!(state.composer.read(cx).content, "@Dave ");
+        assert_eq!(
+            state
+                .pending_mentions
+                .iter()
+                .map(|chip| chip.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dave"]
+        );
+        state.composer.update(cx, |input, cx| {
+            input.set_content("@Car ".into(), "Message #General".into(), cx)
+        });
+        state.pending_mentions.push(MentionChip {
+            id: "carol".into(),
+            display_name: "Carol".into(),
+        });
+        state.add_mention_replacing(0, "carol".into(), Some((0, 4)), cx);
+        assert_eq!(state.composer.read(cx).content, "@Carol ");
+        assert_eq!(
+            state
+                .pending_mentions
+                .iter()
+                .map(|chip| chip.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["carol"]
+        );
+    });
 }
