@@ -270,10 +270,11 @@ pub(crate) async fn run() -> Result<()> {
             }
             ChannelCommand::Rename { id, name } => {
                 let name = channel_name(&name)?;
-                if !store
+                if store
                     .rename_channel(id, &name)
                     .await
                     .context("Could not rename the channel")?
+                    .is_none()
                 {
                     bail!("No channel has that ID.");
                 }
@@ -405,10 +406,11 @@ fn channel_name(input: &str) -> Result<String> {
 
 async fn set_archived(store: &Store, id: Uuid, archived: bool) -> Result<()> {
     let operation = if archived { "archive" } else { "restore" };
-    if !store
+    if store
         .set_channel_archived(id, archived)
         .await
         .with_context(|| format!("Could not {operation} the channel"))?
+        .is_none()
     {
         bail!("No channel has that ID.");
     }

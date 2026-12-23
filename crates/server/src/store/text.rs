@@ -26,6 +26,9 @@ pub(crate) struct TextActivity {
     pub(crate) mentions_caller: bool,
     pub(crate) unread_count: u32,
     pub(crate) mention_count: u32,
+    pub(crate) author_id: String,
+    pub(crate) author_name: String,
+    pub(crate) body: String,
 }
 
 #[derive(Debug)]
@@ -520,9 +523,29 @@ impl Store {
         retention_days: Option<i32>,
     ) -> Result<Option<TextActivity>, TextError> {
         let mut connection = self.0.acquire().await?;
-        let (active, retained, authored_by_caller, mentions_caller, channel_id) =
-            sqlx::query_as::<_, (bool, bool, bool, bool, Option<Uuid>)>(
-                "SELECT
+        let (
+            active,
+            retained,
+            authored_by_caller,
+            mentions_caller,
+            channel_id,
+            author_id,
+            author_name,
+            body,
+        ) = sqlx::query_as::<
+            _,
+            (
+                bool,
+                bool,
+                bool,
+                bool,
+                Option<Uuid>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ),
+        >(
+            "SELECT
                      EXISTS (SELECT 1 FROM memberships WHERE id = $1 AND removed_at IS NULL),
                      EXISTS (SELECT 1 FROM text_messages m
                              WHERE m.id = $2
@@ -535,6 +558,15 @@ impl Store {
                                AND m.author_id <> $1
                                AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)),
                      (SELECT m.channel_id FROM text_messages m
+                      WHERE m.id = $2
+                        AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)),
+                     (SELECT m.author_id::text FROM text_messages m
+                      WHERE m.id = $2
+                        AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)),
+                     (SELECT m.author_name FROM text_messages m
+                      WHERE m.id = $2
+                        AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz)),
+                     (SELECT m.body FROM text_messages m
                       WHERE m.id = $2
                         AND m.created_at > COALESCE(statement_timestamp() - make_interval(days => $3), '-infinity'::timestamptz))",
             )
@@ -549,7 +581,9 @@ impl Store {
         if !retained || authored_by_caller {
             return Ok(None);
         }
-        let Some(channel_id) = channel_id else {
+        let (Some(channel_id), Some(author_id), Some(author_name), Some(body)) =
+            (channel_id, author_id, author_name, body)
+        else {
             return Ok(None);
         };
         let summary = channel_summary_query(member_id, retention_days, Some(channel_id))
@@ -560,6 +594,9 @@ impl Store {
             mentions_caller,
             unread_count: summary.unread_count,
             mention_count: summary.mention_count,
+            author_id,
+            author_name,
+            body,
         }))
     }
 

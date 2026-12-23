@@ -25,6 +25,7 @@ use gpui::{
 use gpui_platform::application;
 use time::{Date, OffsetDateTime, UtcOffset};
 use tokio::sync::mpsc::UnboundedSender;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 use voice_protocol::{
     Attachment, AttachmentDraft, AttachmentKind, AttachmentSettings, Channel, ChannelKind,
@@ -34,11 +35,16 @@ use voice_protocol::{
 };
 
 use crate::{
-    api::{ApiError, AttachmentError, ORIGIN_ERROR, Origin, UploadTarget},
+    api::{ApiError, AttachmentError, ChannelError, ORIGIN_ERROR, Origin, UploadTarget},
     audio::{self, AudioSettings, DeviceChoice, DeviceLists, LocalPlayback, MicTest, SampleState},
     call::{VoiceBar, VoiceChannel},
     media,
-    profile::{Profile, ProfileError},
+    notifications::{
+        BadgeState, ConversationTarget as NotificationTarget, FocusRequest, IncomingNotification,
+        NotificationContext, NotificationLevel, NotificationManager, NotificationPermission,
+        UnreadCounts, apply_badge_state, focus_request_from_response,
+    },
+    profile::{Profile, ProfileError, save_notification_preferences_in},
     text, update, video, voice,
     worker::{
         AdminAction, AdminData, AppearanceAction, AppearanceKind, AppearanceResult, Command,
@@ -2302,6 +2308,14 @@ struct FocusedMessage {
     id: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelAdminRequest {
+    Create,
+    Rename,
+    Archive,
+    Restore,
+}
+
 struct ShellState {
     servers: Vec<ShellServer>,
     selected: Option<usize>,
@@ -2348,6 +2362,18 @@ struct ShellState {
     admin_emote_error: Option<String>,
     admin_emote_notice: Option<String>,
     admin_emote_delete_confirm: Option<String>,
+    admin_channels: Vec<Channel>,
+    admin_channels_loaded: bool,
+    admin_channel_create_name: Entity<TextInput>,
+    admin_channel_create_kind: ChannelKind,
+    admin_channel_rename_input: Entity<TextInput>,
+    admin_channel_renaming: Option<String>,
+    admin_channel_archive_confirm: Option<String>,
+    admin_channel_busy: Option<Origin>,
+    admin_channel_pending: Option<ChannelAdminRequest>,
+    admin_channel_error: Option<String>,
+    admin_channel_notice: Option<String>,
+    focus_admin_channel_rename: bool,
     admin_denied_origin: Option<Origin>,
     form_palette: Palette,
     commands: UnboundedSender<Command>,
@@ -2420,6 +2446,12 @@ struct ShellState {
     theme_background: Entity<TextInput>,
     theme_surface: Entity<TextInput>,
     theme_text: Entity<TextInput>,
+    notifications: NotificationManager,
+    last_notification_permission: NotificationPermission,
+    dm_notification_last: HashMap<(Origin, String), i64>,
+    app_active: bool,
+    last_badge_state: Option<BadgeState>,
+    notification_save_error: Option<String>,
     profile_dir: PathBuf,
     legacy_dm_reads: HashMap<String, i64>,
     legacy_channel_reads: HashMap<String, i64>,
@@ -2476,6 +2508,16 @@ impl ShellState {
         let open_dms = std::env::var_os("VOICE_GPUI_OPEN_DMS").is_some();
         let legacy_channel_reads = load_channel_reads(&profile_dir);
         let drafts = load_drafts(&profile_dir);
+        let notification_preferences = if profile_dir.as_os_str().is_empty() {
+            Default::default()
+        } else {
+            Profile::new(profile_dir.clone())
+                .load_notification_preferences()
+                .unwrap_or_default()
+        };
+        let notifications = NotificationManager::new(notification_preferences);
+        notifications.refresh_permission();
+        let last_notification_permission = notifications.permission();
         let member_gains = Profile::new(profile_dir.clone())
             .load_member_gains()
             .unwrap_or_default();
@@ -2548,6 +2590,14 @@ impl ShellState {
         admin_emote_name.update(cx, |input, _cx| {
             input.set_element_id("admin-emote-name-input")
         });
+        let admin_channel_create_name = input(cx, false, "New channel name");
+        admin_channel_create_name.update(cx, |input, _cx| {
+            input.set_element_id("admin-channel-name-input")
+        });
+        let admin_channel_rename_input = input(cx, false, "Channel name");
+        admin_channel_rename_input.update(cx, |input, _cx| {
+            input.set_element_id("admin-channel-rename-input")
+        });
         let emote_search = cx.new(|cx| {
             let mut input = TextInput::new(cx);
             input.set_frameless();
@@ -2618,6 +2668,28 @@ impl ShellState {
             cx.notify();
         })
         .detach();
+        cx.subscribe(
+            &admin_channel_create_name,
+            |this, _input, _event: &Submit, cx| {
+                this.submit_admin_channel_create(cx);
+            },
+        )
+        .detach();
+        cx.observe(&admin_channel_create_name, |_this, _input, cx| {
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(
+            &admin_channel_rename_input,
+            |this, _input, _event: &Submit, cx| {
+                this.submit_admin_channel_rename(cx);
+            },
+        )
+        .detach();
+        cx.observe(&admin_channel_rename_input, |_this, _input, cx| {
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&emote_search, |this, _input, _event: &Submit, cx| {
             this.choose_first_emote_match(cx);
         })
@@ -2676,6 +2748,18 @@ impl ShellState {
             admin_emote_error: None,
             admin_emote_notice: None,
             admin_emote_delete_confirm: None,
+            admin_channels: Vec::new(),
+            admin_channels_loaded: false,
+            admin_channel_create_name,
+            admin_channel_create_kind: ChannelKind::Text,
+            admin_channel_rename_input,
+            admin_channel_renaming: None,
+            admin_channel_archive_confirm: None,
+            admin_channel_busy: None,
+            admin_channel_pending: None,
+            admin_channel_error: None,
+            admin_channel_notice: None,
+            focus_admin_channel_rename: false,
             admin_denied_origin: None,
             form_palette: Palette::DEFAULT,
             commands,
@@ -2761,6 +2845,12 @@ impl ShellState {
             theme_background,
             theme_surface,
             theme_text,
+            notifications,
+            last_notification_permission,
+            dm_notification_last: HashMap::new(),
+            app_active: true,
+            last_badge_state: None,
+            notification_save_error: None,
             profile_dir,
             legacy_dm_reads,
             legacy_channel_reads,
@@ -2804,6 +2894,15 @@ impl ShellState {
             composer_non_empty: false,
         };
         state.sync_theme_form(cx);
+        let entity = cx.entity();
+        cx.on_system_notification_response(move |response, app| {
+            if let Some(request) = focus_request_from_response(&response) {
+                app.activate(true);
+                let _ = entity.update(app, |state, cx| {
+                    state.navigate_to_notification(request, cx);
+                });
+            }
+        });
         state
     }
 
@@ -7972,6 +8071,7 @@ impl ShellState {
             TextEvent::Message { message } => {
                 let channel_id = message.channel_id.clone();
                 let message_id = message.id;
+                self.notify_channel_message(index, &message, cx);
                 self.insert_message(index, message);
                 self.note_selected_channel_message(index, &channel_id, message_id);
             }
@@ -8096,7 +8196,24 @@ impl ShellState {
                 None => {}
             },
             TextEvent::Channels { channels } => {
+                let admin_sync = self.admin_origin.as_ref() == Some(&self.servers[index].origin);
+                let admin_channels = admin_sync.then(|| channels.clone());
                 let changed = self.set_channels(index, channels, cx);
+                if let Some(channels) = admin_channels {
+                    self.admin_channels = channels;
+                    self.admin_channels_loaded = true;
+                    self.admin_channel_error = None;
+                    self.sort_admin_channels();
+                    if self
+                        .admin_channel_archive_confirm
+                        .as_ref()
+                        .is_some_and(|id| {
+                            !self.admin_channels.iter().any(|channel| &channel.id == id)
+                        })
+                    {
+                        self.admin_channel_archive_confirm = None;
+                    }
+                }
                 self.prune_message_actions();
                 if changed
                     && self.selected == Some(index)
@@ -8142,6 +8259,9 @@ impl ShellState {
                 mentions_caller,
                 unread_count,
                 mention_count,
+                author_id,
+                author_name,
+                body,
             } => {
                 {
                     let server = &mut self.servers[index];
@@ -8174,6 +8294,16 @@ impl ShellState {
                     summary.mention_count = mention_count;
                 }
                 self.note_selected_channel_message(index, &channel_id, message_id);
+                self.notify_channel_activity(
+                    index,
+                    &channel_id,
+                    message_id,
+                    author_id,
+                    author_name,
+                    body,
+                    mentions_caller,
+                    cx,
+                );
             }
             TextEvent::VoicePresence { rooms } => {
                 self.servers[index].chat.voice_presence = Some(
@@ -8209,6 +8339,13 @@ impl ShellState {
                     self.servers[index].chat.expected.pop_front();
                 }
                 let origin = self.servers[index].origin.clone();
+                let list_was_loaded = self.servers[index].chat.direct.list_loaded;
+                let mut notify_conversations = Vec::new();
+                for conversation in &conversations {
+                    if self.observe_direct_last_message(index, conversation, list_was_loaded) {
+                        notify_conversations.push(conversation.clone());
+                    }
+                }
                 self.prune_direct_drafts(&origin, &conversations);
                 let read_target = {
                     let server = &mut self.servers[index];
@@ -8271,10 +8408,16 @@ impl ShellState {
                     self.mark_dm_read(index, &conversation_id, Some(message_id));
                 }
                 self.migrate_dm_reads(index);
+                for conversation in notify_conversations {
+                    self.notify_direct_conversation(index, &conversation, cx);
+                }
             }
             TextEvent::DirectConversationUpdated { conversation } => {
                 let origin = self.servers[index].origin.clone();
                 let conversation_id = conversation.id.clone();
+                if self.observe_direct_last_message(index, &conversation, false) {
+                    self.notify_direct_conversation(index, &conversation, cx);
+                }
                 self.read_marker_rollbacks.remove(&Self::read_rollback_key(
                     &origin,
                     "direct",
@@ -9025,6 +9168,225 @@ impl ShellState {
         cx.notify();
     }
 
+    fn admin_channels_allowed(&self, origin: &Origin) -> bool {
+        self.admin_origin.as_ref() == Some(origin)
+            && self
+                .servers
+                .iter()
+                .find(|server| &server.origin == origin)
+                .and_then(|server| server.membership.as_ref())
+                .is_some_and(|membership| membership.is_admin)
+    }
+
+    fn fail_admin_channel_request(&mut self, message: String) {
+        self.admin_channel_busy = None;
+        self.admin_channel_pending = None;
+        self.admin_channel_error = Some(message);
+    }
+
+    fn admin_channel_locked(&self) -> bool {
+        self.admin_channel_busy.is_some() || !self.admin_channels_loaded
+    }
+
+    fn sort_admin_channels(&mut self) {
+        self.admin_channels.sort_by(|left, right| {
+            let left_kind = match left.kind {
+                ChannelKind::Text => 0,
+                ChannelKind::Voice => 1,
+            };
+            let right_kind = match right.kind {
+                ChannelKind::Text => 0,
+                ChannelKind::Voice => 1,
+            };
+            left_kind
+                .cmp(&right_kind)
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+    }
+
+    fn set_admin_channel_create_kind(&mut self, kind: ChannelKind, cx: &mut Context<Self>) {
+        if self.admin_channel_locked() {
+            return;
+        }
+        self.admin_channel_create_kind = kind;
+        cx.notify();
+    }
+
+    fn retry_admin_channels(&mut self, cx: &mut Context<Self>) {
+        let Some(origin) = self.admin_origin.clone() else {
+            return;
+        };
+        if self.admin_channels_loaded
+            || self.admin_channel_busy.is_some()
+            || !self.admin_channels_allowed(&origin)
+        {
+            return;
+        }
+        self.admin_channel_error = None;
+        self.admin_channel_notice = None;
+        if self
+            .commands
+            .send(Command::Admin(origin, AdminAction::Channels))
+            .is_err()
+        {
+            self.admin_channel_error = Some("The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn submit_admin_channel_create(&mut self, cx: &mut Context<Self>) {
+        let Some(origin) = self.admin_origin.clone() else {
+            return;
+        };
+        if self.admin_channel_locked() || !self.admin_channels_allowed(&origin) {
+            return;
+        }
+        let raw = self.admin_channel_create_name.read(cx).value().to_owned();
+        let name = match validate_channel_name(&raw) {
+            Ok(name) => name,
+            Err(message) => {
+                self.admin_channel_error = Some(message.to_owned());
+                self.admin_channel_notice = None;
+                cx.notify();
+                return;
+            }
+        };
+        self.admin_channel_error = None;
+        self.admin_channel_notice = None;
+        self.admin_channel_busy = Some(origin.clone());
+        self.admin_channel_pending = Some(ChannelAdminRequest::Create);
+        let kind = self.admin_channel_create_kind.clone();
+        if self
+            .commands
+            .send(Command::Admin(
+                origin,
+                AdminAction::CreateChannel { name, kind },
+            ))
+            .is_err()
+        {
+            self.fail_admin_channel_request("The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn begin_admin_channel_rename(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.admin_channel_locked() {
+            return;
+        }
+        let Some(channel) = self
+            .admin_channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.admin_channel_renaming = Some(channel.id.clone());
+        self.admin_channel_rename_input.update(cx, |input, cx| {
+            input.set_content(channel.name, String::new(), cx)
+        });
+        self.admin_channel_archive_confirm = None;
+        self.admin_channel_error = None;
+        self.admin_channel_notice = None;
+        self.focus_admin_channel_rename = true;
+        cx.notify();
+    }
+
+    fn cancel_admin_channel_rename(&mut self, cx: &mut Context<Self>) {
+        if self.admin_channel_busy.is_some() {
+            return;
+        }
+        self.admin_channel_renaming = None;
+        self.admin_channel_rename_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.admin_channel_error = None;
+        cx.notify();
+    }
+
+    fn submit_admin_channel_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(origin) = self.admin_origin.clone() else {
+            return;
+        };
+        let Some(id) = self.admin_channel_renaming.clone() else {
+            return;
+        };
+        if self.admin_channel_locked() || !self.admin_channels_allowed(&origin) {
+            return;
+        }
+        let raw = self.admin_channel_rename_input.read(cx).value().to_owned();
+        let name = match validate_channel_name(&raw) {
+            Ok(name) => name,
+            Err(message) => {
+                self.admin_channel_error = Some(message.to_owned());
+                self.admin_channel_notice = None;
+                cx.notify();
+                return;
+            }
+        };
+        self.admin_channel_error = None;
+        self.admin_channel_notice = None;
+        self.admin_channel_busy = Some(origin.clone());
+        self.admin_channel_pending = Some(ChannelAdminRequest::Rename);
+        if self
+            .commands
+            .send(Command::Admin(
+                origin,
+                AdminAction::RenameChannel { id, name },
+            ))
+            .is_err()
+        {
+            self.fail_admin_channel_request("The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn set_admin_channel_archive_confirm(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.admin_channel_busy.is_some() {
+            return;
+        }
+        self.admin_channel_archive_confirm = id;
+        self.admin_channel_error = None;
+        cx.notify();
+    }
+
+    fn archive_admin_channel(&mut self, origin: Origin, id: String, cx: &mut Context<Self>) {
+        if self.admin_channel_locked() || !self.admin_channels_allowed(&origin) {
+            return;
+        }
+        self.admin_channel_error = None;
+        self.admin_channel_notice = None;
+        self.admin_channel_archive_confirm = None;
+        self.admin_channel_busy = Some(origin.clone());
+        self.admin_channel_pending = Some(ChannelAdminRequest::Archive);
+        if self
+            .commands
+            .send(Command::Admin(origin, AdminAction::ArchiveChannel(id)))
+            .is_err()
+        {
+            self.fail_admin_channel_request("The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn restore_admin_channel(&mut self, origin: Origin, id: String, cx: &mut Context<Self>) {
+        if self.admin_channel_locked() || !self.admin_channels_allowed(&origin) {
+            return;
+        }
+        self.admin_channel_error = None;
+        self.admin_channel_notice = None;
+        self.admin_channel_busy = Some(origin.clone());
+        self.admin_channel_pending = Some(ChannelAdminRequest::Restore);
+        if self
+            .commands
+            .send(Command::Admin(origin, AdminAction::RestoreChannel(id)))
+            .is_err()
+        {
+            self.fail_admin_channel_request("The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
     fn account_ensure(&mut self, cx: &mut Context<Self>) {
         let selected = self
             .selected
@@ -9061,6 +9423,18 @@ impl ShellState {
                 self.admin_emote_notice = None;
                 self.admin_emote_delete_confirm = None;
                 self.admin_remove_confirm = None;
+                self.admin_channels.clear();
+                self.admin_channels_loaded = false;
+                self.admin_channel_renaming = None;
+                self.admin_channel_archive_confirm = None;
+                self.admin_channel_busy = None;
+                self.admin_channel_pending = None;
+                self.admin_channel_error = None;
+                self.admin_channel_notice = None;
+                self.admin_channel_create_name
+                    .update(cx, |input, cx| input.clear(cx));
+                self.admin_channel_rename_input
+                    .update(cx, |input, cx| input.clear(cx));
             }
             self.display_name_origin = None;
             self.display_name_error = None;
@@ -9120,6 +9494,18 @@ impl ShellState {
             self.admin_emote_notice = None;
             self.admin_emote_delete_confirm = None;
             self.admin_remove_confirm = None;
+            self.admin_channels.clear();
+            self.admin_channels_loaded = false;
+            self.admin_channel_renaming = None;
+            self.admin_channel_archive_confirm = None;
+            self.admin_channel_busy = None;
+            self.admin_channel_pending = None;
+            self.admin_channel_error = None;
+            self.admin_channel_notice = None;
+            self.admin_channel_create_name
+                .update(cx, |input, cx| input.clear(cx));
+            self.admin_channel_rename_input
+                .update(cx, |input, cx| input.clear(cx));
             if admin_should.is_some() {
                 let _ = self
                     .commands
@@ -9128,6 +9514,9 @@ impl ShellState {
                     origin.clone(),
                     AdminAction::AttachmentLimits,
                 ));
+                let _ = self
+                    .commands
+                    .send(Command::Admin(origin.clone(), AdminAction::Channels));
             }
         }
         match username {
@@ -9374,6 +9763,7 @@ impl ShellState {
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.settings_return_focus = restore;
         self.focus_settings = true;
+        self.notifications.refresh_permission();
         self.show_join = false;
         self.account_checked_origin = None;
         self.device_lists = Some(audio::list_devices());
@@ -9420,6 +9810,14 @@ impl ShellState {
             self.flush_drafts(cx);
         }
         let mut changed = false;
+        if self.tick_count % 20 == 0 {
+            self.notifications.refresh_permission();
+        }
+        let permission = self.notifications.permission();
+        if permission != self.last_notification_permission {
+            self.last_notification_permission = permission;
+            changed = true;
+        }
         let mut audio_finished = false;
         let mut audio_failure = None;
         if let Some(active) = self.audio_playback.as_mut() {
@@ -10046,17 +10444,283 @@ impl ShellState {
         content.into_any_element()
     }
 
+    fn save_notification_preferences(&mut self) {
+        if self.profile_dir.as_os_str().is_empty() {
+            return;
+        }
+        let preferences = self.notifications.preferences().clone();
+        self.notification_save_error =
+            save_notification_preferences_in(&self.profile_dir, &preferences)
+                .err()
+                .map(|_| "Could not save notification preferences.".to_owned());
+    }
+
+    fn set_server_notification_level(
+        &mut self,
+        origin: Origin,
+        level: NotificationLevel,
+        cx: &mut Context<Self>,
+    ) {
+        let mut preferences = self.notifications.preferences().clone();
+        preferences.set_server_level(&origin, level);
+        self.notifications.set_preferences(preferences);
+        self.save_notification_preferences();
+        cx.notify();
+    }
+
+    fn set_conversation_notification_level(
+        &mut self,
+        origin: Origin,
+        target: NotificationTarget,
+        level: Option<NotificationLevel>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut preferences = self.notifications.preferences().clone();
+        if let Some(level) = level {
+            preferences.set_conversation_level(&origin, &target, level);
+        } else {
+            preferences.clear_conversation_level(&origin, &target);
+        }
+        self.notifications.set_preferences(preferences);
+        self.save_notification_preferences();
+        cx.notify();
+    }
+
+    fn notification_badge_state(&self) -> BadgeState {
+        let counts = UnreadCounts::total(self.servers.iter().map(|server| {
+            let summaries = server
+                .text_channels()
+                .filter_map(|channel| server.chat.channel_summaries.get(&channel.id));
+            UnreadCounts::from_summaries(summaries, &server.chat.direct.conversations)
+        }));
+        counts.badge_state()
+    }
+
+    fn notify_channel_message(
+        &mut self,
+        index: usize,
+        message: &TextMessage,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        let mentions_self = message.mentions.iter().any(|id| id == &server.self_id);
+        self.notify_channel_activity(
+            index,
+            &message.channel_id,
+            message.id,
+            message.author_id.clone(),
+            message.author_name.clone(),
+            message.body.clone(),
+            mentions_self,
+            cx,
+        );
+    }
+
+    fn notify_channel_activity(
+        &mut self,
+        index: usize,
+        channel_id: &str,
+        message_id: i64,
+        author_id: String,
+        author_name: String,
+        body: String,
+        mentions_self: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        let self_id = server.self_id.clone();
+        let channel = server
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id);
+        let target_available = channel.is_some_and(|channel| channel.kind == ChannelKind::Text);
+        let channel_archived = channel.is_some_and(|channel| channel.archived);
+        let conversation_name = channel
+            .map(|channel| channel.name.clone())
+            .unwrap_or_default();
+        let selected = if self.selected == Some(index)
+            && !self.dm_view
+            && server.chat.direct.open.is_none()
+            && server
+                .chat
+                .conversation
+                .as_ref()
+                .is_some_and(|conversation| conversation.channel_id == channel_id)
+        {
+            Some(NotificationTarget::Channel(channel_id.to_owned()))
+        } else {
+            None
+        };
+        let membership_active = server.membership.is_some()
+            && server.removed.is_none()
+            && !server.signed_out
+            && server.unavailable.is_none();
+        let incoming = IncomingNotification {
+            origin: server.origin.as_str().to_owned(),
+            server_name: server_display_label(server),
+            target: NotificationTarget::Channel(channel_id.to_owned()),
+            conversation_name,
+            message_id,
+            author_id,
+            author_name,
+            body,
+            mentions_self,
+        };
+        let context = NotificationContext {
+            self_id,
+            app_active: self.app_active && cx.active_window().is_some(),
+            selected,
+            membership_active,
+            target_available,
+            channel_archived,
+        };
+        let _ = self.notifications.deliver(cx, &incoming, &context);
+    }
+
+    fn observe_direct_last_message(
+        &mut self,
+        index: usize,
+        conversation: &DirectConversation,
+        allow_new_conversation: bool,
+    ) -> bool {
+        let Some(origin) = self.servers.get(index).map(|server| server.origin.clone()) else {
+            return false;
+        };
+        let key = (origin, conversation.id.clone());
+        let last_id = conversation.last_message.as_ref().map(|message| message.id);
+        let previous = self.dm_notification_last.get(&key).copied();
+        match (previous, last_id) {
+            (Some(previous), Some(id)) => {
+                if id > previous {
+                    self.dm_notification_last.insert(key, id);
+                    true
+                } else {
+                    false
+                }
+            }
+            (Some(_), None) => false,
+            (None, Some(id)) => {
+                self.dm_notification_last.insert(key, id);
+                allow_new_conversation
+            }
+            (None, None) => {
+                self.dm_notification_last.insert(key, 0);
+                false
+            }
+        }
+    }
+
+    fn notify_direct_conversation(
+        &mut self,
+        index: usize,
+        conversation: &DirectConversation,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(message) = conversation.last_message.as_ref() else {
+            return;
+        };
+        let Some(server) = self.servers.get(index) else {
+            return;
+        };
+        let selected = if self.selected == Some(index)
+            && server
+                .chat
+                .direct
+                .open
+                .as_ref()
+                .is_some_and(|open| open.conversation_id == conversation.id)
+        {
+            Some(NotificationTarget::Direct(conversation.id.clone()))
+        } else {
+            None
+        };
+        let membership_active = server.membership.is_some()
+            && server.removed.is_none()
+            && !server.signed_out
+            && server.unavailable.is_none();
+        let incoming = IncomingNotification {
+            origin: server.origin.as_str().to_owned(),
+            server_name: server_display_label(server),
+            target: NotificationTarget::Direct(conversation.id.clone()),
+            conversation_name: conversation.member.display_name.clone(),
+            message_id: message.id,
+            author_id: message.author_id.clone(),
+            author_name: message.author_name.clone(),
+            body: message.body.clone(),
+            mentions_self: false,
+        };
+        let context = NotificationContext {
+            self_id: server.self_id.clone(),
+            app_active: self.app_active && cx.active_window().is_some(),
+            selected,
+            membership_active,
+            target_available: conversation.available,
+            channel_archived: false,
+        };
+        let _ = self.notifications.deliver(cx, &incoming, &context);
+    }
+
+    fn request_notification_permission(&mut self, cx: &mut Context<Self>) {
+        self.notifications.request_permission();
+        cx.notify();
+    }
+
+    fn navigate_to_notification(&mut self, request: FocusRequest, cx: &mut Context<Self>) {
+        self.dismiss_quick_switcher(cx);
+        self.dismiss_settings();
+        self.show_join = false;
+        self.image_modal = None;
+        self.message_menu = None;
+        self.profile_popup = None;
+        self.conversation_menu = None;
+        let Some(index) = self
+            .servers
+            .iter()
+            .position(|server| server.origin.as_str() == request.origin)
+        else {
+            return;
+        };
+        match request.target {
+            NotificationTarget::Channel(channel_id) => {
+                if self.dm_view {
+                    self.leave_dm_view(cx);
+                }
+                if self.selected != Some(index) {
+                    self.switch_server(index, cx);
+                }
+                self.select_channel(channel_id, cx);
+            }
+            NotificationTarget::Direct(conversation_id) => {
+                self.open_aggregate_dm(index, conversation_id, cx);
+            }
+        }
+        self.focus_composer = true;
+        cx.notify();
+    }
+
     fn notifications_panel(
         &mut self,
         palette: Palette,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        div()
+        let permission = self.notifications.permission();
+        let permission_text = match permission {
+            NotificationPermission::NotDetermined => "Not requested",
+            NotificationPermission::Authorized => "Allowed",
+            NotificationPermission::Provisional => "Provisional",
+            NotificationPermission::Denied => "Denied — enable notifications in System Settings",
+            NotificationPermission::Unavailable => "Unavailable on this system",
+        };
+        let mut panel = div()
             .id("settings-notifications")
             .debug_selector(|| "settings-notifications".into())
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .w_full()
             .child(
                 div()
@@ -10066,24 +10730,272 @@ impl ShellState {
             )
             .child(
                 div()
-                    .text_sm()
-                    .text_color(col(palette.muted()))
-                    .child("Desktop notification preferences"),
-            )
-            .child(
-                div()
-                    .id("notifications-pending")
-                    .debug_selector(|| "notifications-pending".into())
-                    .rounded(px(12.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(10.0))
                     .border_1()
                     .border_color(col(palette.hairline()))
                     .bg(col(palette.window_fill()))
-                    .p_4()
+                    .px_3()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(col(palette.secondary_text()))
+                            .child(format!("Desktop notifications: {permission_text}")),
+                    )
+                    .child(
+                        ui::focusable_button(
+                            palette,
+                            "notifications-request-permission",
+                            "Request permission",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.request_notification_permission(cx);
+                            },
+                        )),
+                    ),
+            );
+        if let Some(error) = &self.notification_save_error {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        panel = panel.child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("Server levels"),
+        );
+        let servers: Vec<(usize, Origin, String, NotificationLevel)> = self
+            .servers
+            .iter()
+            .enumerate()
+            .map(|(index, server)| {
+                let origin = server.origin.clone();
+                let level = self.notifications.preferences().server_level(&origin);
+                (index, origin, server_display_label(server), level)
+            })
+            .collect();
+        for (index, origin, name, current) in servers {
+            let row = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.window_fill()))
+                .p_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(col(palette.text))
+                        .child(name.clone()),
+                );
+            let mut buttons = div().flex().flex_row().flex_wrap().gap_2();
+            for level in [
+                NotificationLevel::All,
+                NotificationLevel::MentionsAndDms,
+                NotificationLevel::Muted,
+            ] {
+                let origin = origin.clone();
+                let active = current == level;
+                let level_slug = match level {
+                    NotificationLevel::All => "all",
+                    NotificationLevel::MentionsAndDms => "mentions-dms",
+                    NotificationLevel::Muted => "muted",
+                };
+                buttons = buttons.child(
+                    ui::focusable_button(
+                        palette,
+                        format!("notifications-server-{index}-{level_slug}"),
+                        level.label(),
+                        if active {
+                            ui::ButtonKind::Primary
+                        } else {
+                            ui::ButtonKind::Secondary
+                        },
+                    )
+                    .aria_label(format!("{} server notifications: {}", name, level.label()))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_server_notification_level(origin.clone(), level, cx);
+                    })),
+                );
+            }
+            panel = panel.child(row.child(buttons));
+        }
+        if let Some(index) = self.selected
+            && let Some(server) = self.servers.get(index)
+        {
+            let origin = server.origin.clone();
+            let server_name = server_display_label(server);
+            let mut overrides = div().flex().flex_col().gap_2().child(
+                div()
                     .text_sm()
-                    .text_color(col(palette.secondary_text()))
-                    .child("Per-server notification levels, mention and direct-message alerts, and unread badges will appear here."),
-            )
-            .into_any_element()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(format!("Channel and DM overrides · {server_name}")),
+            );
+            for channel in server
+                .channels
+                .iter()
+                .filter(|channel| channel.kind == ChannelKind::Text)
+            {
+                let target = NotificationTarget::Channel(channel.id.clone());
+                let current = self
+                    .notifications
+                    .preferences()
+                    .conversation_override(&origin, &target);
+                let mut buttons = div().flex().flex_row().flex_wrap().gap_1();
+                for (slug, label, value) in [
+                    ("default", "Default".to_owned(), None),
+                    (
+                        "all",
+                        NotificationLevel::All.label().to_owned(),
+                        Some(NotificationLevel::All),
+                    ),
+                    (
+                        "mentions-dms",
+                        NotificationLevel::MentionsAndDms.label().to_owned(),
+                        Some(NotificationLevel::MentionsAndDms),
+                    ),
+                    (
+                        "muted",
+                        NotificationLevel::Muted.label().to_owned(),
+                        Some(NotificationLevel::Muted),
+                    ),
+                ] {
+                    let origin = origin.clone();
+                    let target = target.clone();
+                    let active = current == value;
+                    let accessible = format!("# {} notifications: {}", channel.name, label);
+                    buttons = buttons.child(
+                        ui::focusable_button(
+                            palette,
+                            format!("notifications-channel-{}-{slug}", channel.id),
+                            label,
+                            if active {
+                                ui::ButtonKind::Primary
+                            } else {
+                                ui::ButtonKind::Secondary
+                            },
+                        )
+                        .aria_label(accessible)
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.set_conversation_notification_level(
+                                    origin.clone(),
+                                    target.clone(),
+                                    value,
+                                    cx,
+                                );
+                            },
+                        )),
+                    );
+                }
+                overrides = overrides.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(col(palette.hairline()))
+                        .p_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(col(palette.secondary_text()))
+                                .child(format!("# {}", channel.name)),
+                        )
+                        .child(buttons),
+                );
+            }
+            for conversation in &server.chat.direct.conversations {
+                let target = NotificationTarget::Direct(conversation.id.clone());
+                let current = self
+                    .notifications
+                    .preferences()
+                    .conversation_override(&origin, &target);
+                let mut buttons = div().flex().flex_row().flex_wrap().gap_1();
+                for (slug, label, value) in [
+                    ("default", "Default".to_owned(), None),
+                    (
+                        "all",
+                        NotificationLevel::All.label().to_owned(),
+                        Some(NotificationLevel::All),
+                    ),
+                    (
+                        "mentions-dms",
+                        NotificationLevel::MentionsAndDms.label().to_owned(),
+                        Some(NotificationLevel::MentionsAndDms),
+                    ),
+                    (
+                        "muted",
+                        NotificationLevel::Muted.label().to_owned(),
+                        Some(NotificationLevel::Muted),
+                    ),
+                ] {
+                    let origin = origin.clone();
+                    let target = target.clone();
+                    let active = current == value;
+                    let accessible = format!(
+                        "{} direct message notifications: {}",
+                        conversation.member.display_name, label
+                    );
+                    buttons = buttons.child(
+                        ui::focusable_button(
+                            palette,
+                            format!("notifications-dm-{}-{slug}", conversation.id),
+                            label,
+                            if active {
+                                ui::ButtonKind::Primary
+                            } else {
+                                ui::ButtonKind::Secondary
+                            },
+                        )
+                        .aria_label(accessible)
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.set_conversation_notification_level(
+                                    origin.clone(),
+                                    target.clone(),
+                                    value,
+                                    cx,
+                                );
+                            },
+                        )),
+                    );
+                }
+                overrides = overrides.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(col(palette.hairline()))
+                        .p_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(col(palette.secondary_text()))
+                                .child(conversation.member.display_name.clone()),
+                        )
+                        .child(buttons),
+                );
+            }
+            panel = panel.child(overrides);
+        }
+        panel.into_any_element()
     }
 
     fn shortcuts_panel(&self, palette: Palette) -> gpui::AnyElement {
@@ -10936,20 +11848,11 @@ impl ShellState {
                                 .as_deref()
                                 .and_then(|url| self.thumbnails.get(url))
                                 .cloned(),
-                            server.channels.clone(),
                         )
                     })
                 })
             });
-        let Some((
-            origin,
-            server_label,
-            selected_emotes,
-            icon_label,
-            icon_image,
-            selected_channels,
-        )) = selected
-        else {
+        let Some((origin, server_label, selected_emotes, icon_label, icon_image)) = selected else {
             return div().into_any_element();
         };
         let label = |text: &'static str| ui::section_label(palette.muted(), text).px_0().pt_0();
@@ -11239,59 +12142,339 @@ impl ShellState {
         );
         panel = panel.child(limits);
 
+        let admin_channel_busy = self.admin_channel_busy.is_some();
+        let admin_channel_locked = self.admin_channel_locked();
+        let admin_channels_frozen = self.admin_channels.clone();
         let mut channels_section = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .w_full()
             .rounded(px(12.0))
             .border_1()
             .border_color(col(palette.hairline()))
             .bg(col(palette.window_fill()))
             .p_4()
-            .child(label("Channels"))
+            .child(label("Channels"));
+        let mut create_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
             .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.admin_channel_create_name.clone()),
+            );
+        for (kind, slug, title) in [
+            (ChannelKind::Text, "text", "Text"),
+            (ChannelKind::Voice, "voice", "Voice"),
+        ] {
+            let selected_kind = self.admin_channel_create_kind == kind;
+            create_row = create_row.child(
+                ui::focusable_button(
+                    palette,
+                    format!("admin-channel-kind-{slug}"),
+                    title,
+                    if selected_kind {
+                        ui::ButtonKind::Primary
+                    } else {
+                        ui::ButtonKind::Secondary
+                    },
+                )
+                .aria_label(format!("Create a {title} channel"))
+                .when(admin_channel_locked, |this| ui::disabled(this, palette))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.set_admin_channel_create_kind(kind, cx);
+                })),
+            );
+        }
+        create_row = create_row.child(
+            ui::focusable_button(
+                palette,
+                "admin-channel-create",
+                "Create channel",
+                ui::ButtonKind::Primary,
+            )
+            .when(admin_channel_locked, |this| ui::disabled(this, palette))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.submit_admin_channel_create(cx);
+            })),
+        );
+        channels_section = channels_section.child(create_row);
+        if admin_channel_busy {
+            channels_section = channels_section.child(
                 div()
                     .text_sm()
                     .text_color(col(palette.muted()))
-                    .child("Channel management is currently available from the host CLI."),
+                    .child("Updating channels…"),
             );
-        if selected_channels.is_empty() {
+        }
+        if let Some(error) = &self.admin_channel_error {
+            channels_section = channels_section.child(
+                div()
+                    .id("admin-channel-error")
+                    .debug_selector(|| "admin-channel-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        if let Some(notice) = &self.admin_channel_notice {
+            channels_section = channels_section.child(
+                div()
+                    .id("admin-channel-notice")
+                    .debug_selector(|| "admin-channel-notice".into())
+                    .text_sm()
+                    .text_color(col(palette.success()))
+                    .child(notice.clone()),
+            );
+        }
+        if !self.admin_channels_loaded {
+            channels_section =
+                channels_section.child(div().flex().flex_row().items_center().gap_2().child(
+                    div().text_sm().text_color(col(palette.muted())).child(
+                        if self.admin_channel_error.is_some() {
+                            "Channels could not be loaded."
+                        } else {
+                            "Loading channels…"
+                        },
+                    ),
+                ));
+            if self.admin_channel_error.is_some() {
+                channels_section = channels_section.child(
+                    ui::focusable_button(
+                        palette,
+                        "admin-channel-retry",
+                        "Retry",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.retry_admin_channels(cx);
+                    })),
+                );
+            }
+        } else if admin_channels_frozen.is_empty() {
             channels_section = channels_section.child(
                 div()
                     .text_sm()
                     .text_color(col(palette.muted()))
                     .child("No channels."),
             );
-        }
-        for channel in &selected_channels {
-            let kind = match channel.kind {
-                ChannelKind::Text => "Text",
-                ChannelKind::Voice => "Voice",
-            };
-            channels_section = channels_section.child(
-                div()
+        } else {
+            let mut list = div().flex().flex_col().gap_2().w_full();
+            for channel in &admin_channels_frozen {
+                let kind = match channel.kind {
+                    ChannelKind::Text => "Text",
+                    ChannelKind::Voice => "Voice",
+                };
+                let renaming = self.admin_channel_renaming.as_deref() == Some(channel.id.as_str());
+                let confirming =
+                    self.admin_channel_archive_confirm.as_deref() == Some(channel.id.as_str());
+                let mut row = div()
                     .id(format!("admin-channel-row-{}", channel.id))
                     .debug_selector({
                         let id = channel.id.clone();
                         move || format!("admin-channel-row-{id}")
                     })
                     .flex()
-                    .flex_row()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
-                    .text_sm()
-                    .child(div().child(channel.name.clone()))
-                    .child(
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .p_2();
+                if renaming {
+                    row = row.child(
                         div()
-                            .text_xs()
-                            .text_color(col(palette.muted()))
-                            .child(format!(
-                                "{kind}{}",
-                                if channel.archived { " · Archived" } else { "" }
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.admin_channel_rename_input.clone()),
+                            )
+                            .child(
+                                ui::focusable_button(
+                                    palette,
+                                    "admin-channel-rename-save",
+                                    "Save",
+                                    ui::ButtonKind::Primary,
+                                )
+                                .when(admin_channel_locked, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.submit_admin_channel_rename(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::focusable_button(
+                                    palette,
+                                    "admin-channel-rename-cancel",
+                                    "Cancel",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .when(admin_channel_locked, |this| ui::disabled(this, palette))
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.cancel_admin_channel_rename(cx);
+                                    },
+                                )),
+                            ),
+                    );
+                } else {
+                    let restore_origin = origin.clone();
+                    let restore_id = channel.id.clone();
+                    let archive_confirm_id = channel.id.clone();
+                    let rename_id = channel.id.clone();
+                    let mut buttons = div().flex().flex_row().flex_wrap().gap_2();
+                    buttons = buttons.child(
+                        ui::focusable_button(
+                            palette,
+                            format!("admin-channel-rename-{rename_id}"),
+                            "Rename",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .aria_label(format!("Rename {}", channel.name))
+                        .when(admin_channel_locked, |this| ui::disabled(this, palette))
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.begin_admin_channel_rename(rename_id.clone(), cx);
+                            },
+                        )),
+                    );
+                    if channel.archived {
+                        buttons = buttons.child(
+                            ui::focusable_button(
+                                palette,
+                                format!("admin-channel-restore-{restore_id}"),
+                                "Restore",
+                                ui::ButtonKind::Secondary,
+                            )
+                            .aria_label(format!("Restore {}", channel.name))
+                            .when(admin_channel_locked, |this| ui::disabled(this, palette))
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    this.restore_admin_channel(
+                                        restore_origin.clone(),
+                                        restore_id.clone(),
+                                        cx,
+                                    );
+                                },
                             )),
-                    ),
-            );
+                        );
+                    } else if !confirming {
+                        buttons = buttons.child(
+                            ui::focusable_button(
+                                palette,
+                                format!("admin-channel-archive-{archive_confirm_id}"),
+                                "Archive",
+                                ui::ButtonKind::Secondary,
+                            )
+                            .aria_label(format!("Archive {}", channel.name))
+                            .when(admin_channel_locked, |this| ui::disabled(this, palette))
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    this.set_admin_channel_archive_confirm(
+                                        Some(archive_confirm_id.clone()),
+                                        cx,
+                                    );
+                                },
+                            )),
+                        );
+                    }
+                    row = row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(div().text_sm().child(channel.name.clone()))
+                                    .child(div().text_xs().text_color(col(palette.muted())).child(
+                                        format!(
+                                            "{kind}{}",
+                                            if channel.archived { " · Archived" } else { "" }
+                                        ),
+                                    )),
+                            )
+                            .child(buttons),
+                    );
+                    if confirming {
+                        let confirm_origin = origin.clone();
+                        let confirm_id = channel.id.clone();
+                        let cancel_id = channel.id.clone();
+                        row = row.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_sm()
+                                        .text_color(col(palette.muted()))
+                                        .child(format!(
+                                            "Archive #{}? Active voice sessions will end.",
+                                            channel.name
+                                        )),
+                                )
+                                .child(
+                                    ui::focusable_button(
+                                        palette,
+                                        format!("admin-channel-archive-confirm-{confirm_id}"),
+                                        "Confirm archive",
+                                        ui::ButtonKind::Danger,
+                                    )
+                                    .when(admin_channel_locked, |this| ui::disabled(this, palette))
+                                    .on_click(cx.listener(
+                                        move |this, _event, _window, cx| {
+                                            this.archive_admin_channel(
+                                                confirm_origin.clone(),
+                                                confirm_id.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    ui::focusable_button(
+                                        palette,
+                                        format!("admin-channel-archive-cancel-{cancel_id}"),
+                                        "Cancel",
+                                        ui::ButtonKind::Secondary,
+                                    )
+                                    .when(admin_channel_locked, |this| ui::disabled(this, palette))
+                                    .on_click(cx.listener(
+                                        |this, _event, _window, cx| {
+                                            this.set_admin_channel_archive_confirm(None, cx);
+                                        },
+                                    )),
+                                ),
+                        );
+                    }
+                }
+                list = list.child(row);
+            }
+            channels_section = channels_section.child(list);
         }
         panel = panel.child(channels_section);
 
@@ -12009,6 +13192,7 @@ impl ShellState {
                         }
                     })
                     .collect();
+                self.dm_notification_last.clear();
                 self.selected = (!self.servers.is_empty()).then_some(0);
                 self.show_join = self.selected.is_none();
                 self.focus_join = self.show_join.then_some(JoinField::Origin);
@@ -12122,6 +13306,71 @@ impl ShellState {
                         AdminData::Removed(id) => {
                             self.admin_members.retain(|member| member.id != id);
                         }
+                        AdminData::Channels(channels) => {
+                            self.admin_channels_loaded = true;
+                            if self.admin_channel_busy.is_none() {
+                                self.admin_channels = channels;
+                                self.sort_admin_channels();
+                                self.admin_channel_error = None;
+                            }
+                        }
+                        AdminData::Channel(channel) => {
+                            self.admin_channels_loaded = true;
+                            let pending = self.admin_channel_pending.take();
+                            let existing = self
+                                .admin_channels
+                                .iter()
+                                .position(|existing| existing.id == channel.id);
+                            let created = existing.is_none();
+                            match existing {
+                                Some(position) => self.admin_channels[position] = channel.clone(),
+                                None => self.admin_channels.push(channel.clone()),
+                            }
+                            self.sort_admin_channels();
+                            let create_value = self
+                                .admin_channel_create_name
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_owned();
+                            if pending == Some(ChannelAdminRequest::Create)
+                                || (pending.is_none()
+                                    && created
+                                    && validate_channel_name(&create_value).ok().as_deref()
+                                        == Some(channel.name.as_str()))
+                            {
+                                self.admin_channel_create_name
+                                    .update(cx, |input, cx| input.clear(cx));
+                            }
+                            if pending == Some(ChannelAdminRequest::Rename)
+                                || self.admin_channel_renaming.as_deref()
+                                    == Some(channel.id.as_str())
+                            {
+                                self.admin_channel_renaming = None;
+                                self.admin_channel_rename_input
+                                    .update(cx, |input, cx| input.clear(cx));
+                            }
+                            if matches!(
+                                pending,
+                                Some(ChannelAdminRequest::Archive | ChannelAdminRequest::Restore)
+                            ) || self.admin_channel_archive_confirm.as_deref()
+                                == Some(channel.id.as_str())
+                            {
+                                self.admin_channel_archive_confirm = None;
+                            }
+                            self.admin_channel_busy = None;
+                            self.admin_channel_error = None;
+                            self.admin_channel_notice = Some(
+                                match pending {
+                                    Some(ChannelAdminRequest::Create) => "Channel created.",
+                                    Some(ChannelAdminRequest::Rename) => "Channel renamed.",
+                                    Some(ChannelAdminRequest::Archive) => "Channel archived.",
+                                    Some(ChannelAdminRequest::Restore) => "Channel restored.",
+                                    None => "Channel updated.",
+                                }
+                                .to_owned(),
+                            );
+                        }
                         AdminData::AttachmentLimits(settings) => {
                             let saved = self.admin_attachment_saved_request;
                             self.admin_attachment_saved_request = false;
@@ -12160,6 +13409,33 @@ impl ShellState {
                         self.admin_attachment_notice = None;
                         self.admin_denied_origin = Some(origin.clone());
                         let _ = self.commands.send(Command::FetchHome(origin));
+                    }
+                }
+            }
+            Reply::AdminChannelFailed { origin, error } => {
+                if self.admin_origin.as_ref() == Some(&origin) {
+                    self.admin_channel_busy = None;
+                    self.admin_channel_pending = None;
+                    self.admin_channel_notice = None;
+                    self.admin_channel_error = Some(error.message().to_owned());
+                    if error.needs_refresh() {
+                        let admin_required =
+                            matches!(error, ChannelError::Api(ApiError::AdminRequired));
+                        self.admin_origin = None;
+                        self.admin_token = None;
+                        self.admin_members.clear();
+                        self.admin_attachment_limits_for = None;
+                        self.admin_attachment_notice = None;
+                        self.admin_channels.clear();
+                        self.admin_channels_loaded = false;
+                        self.admin_channel_renaming = None;
+                        self.admin_channel_archive_confirm = None;
+                        self.admin_channel_busy = None;
+                        self.admin_channel_pending = None;
+                        self.admin_channel_notice = None;
+                        if admin_required {
+                            self.admin_denied_origin = Some(origin.clone());
+                        }
                     }
                 }
             }
@@ -13577,6 +14853,17 @@ fn validate_display_name(value: &str) -> Result<(), &'static str> {
         return Err("Display names cannot contain control characters.");
     }
     Ok(())
+}
+
+fn validate_channel_name(value: &str) -> Result<String, &'static str> {
+    let normalized: String = value.trim().nfc().collect();
+    if normalized.is_empty() || normalized.chars().count() > 64 {
+        return Err("Enter a channel name between 1 and 64 characters.");
+    }
+    if normalized.chars().any(char::is_control) {
+        return Err("Channel names cannot contain control characters.");
+    }
+    Ok(normalized)
 }
 
 /// Update this server's cached message/roster data after a member's
@@ -15439,6 +16726,12 @@ impl ShellState {
 
 impl Render for ShellState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.app_active = window.is_window_active();
+        let badge = self.notification_badge_state();
+        if self.last_badge_state.as_ref() != Some(&badge) {
+            apply_badge_state(window, &badge);
+            self.last_badge_state = Some(badge);
+        }
         if self.focus_settings {
             self.focus_settings = false;
             if self.show_settings {
@@ -15509,6 +16802,15 @@ impl Render for ShellState {
         if self.focus_display_name {
             self.focus_display_name = false;
             window.focus(&self.display_name_input.read(cx).focus_handle(cx), cx);
+        }
+        if self.focus_admin_channel_rename {
+            self.focus_admin_channel_rename = false;
+            if self.admin_channel_renaming.is_some() {
+                window.focus(
+                    &self.admin_channel_rename_input.read(cx).focus_handle(cx),
+                    cx,
+                );
+            }
         }
         self.ensure_thumbnails();
         self.ensure_attachment_images();
@@ -18876,6 +20178,7 @@ pub fn run(profile: Profile) -> Result<(), String> {
     let replies = worker.replies;
 
     application().run(move |cx: &mut App| {
+        cx.set_app_identity("local.voice.desktop", "Voice");
         cx.set_quit_mode(QuitMode::LastWindowClosed);
         let bounds = Bounds::centered(None, size(px(1100.0), px(750.0)), cx);
         cx.open_window(
@@ -21629,6 +22932,9 @@ mod dm_tests {
                     mentions_caller: false,
                     unread_count: 1,
                     mention_count: 0,
+                    author_id: "bob".into(),
+                    author_name: "Bob".into(),
+                    body: "hello".into(),
                 },
                 cx,
             );
@@ -21644,6 +22950,9 @@ mod dm_tests {
                     mentions_caller: true,
                     unread_count: 2,
                     mention_count: 1,
+                    author_id: "bob".into(),
+                    author_name: "Bob".into(),
+                    body: "hey me".into(),
                 },
                 cx,
             );
@@ -21659,6 +22968,9 @@ mod dm_tests {
                     mentions_caller: false,
                     unread_count: 3,
                     mention_count: 1,
+                    author_id: "bob".into(),
+                    author_name: "Bob".into(),
+                    body: "more".into(),
                 },
                 cx,
             );
@@ -22592,6 +23904,9 @@ mod dm_tests {
                     mentions_caller: false,
                     unread_count: 1,
                     mention_count: 1,
+                    author_id: "bob".into(),
+                    author_name: "Bob".into(),
+                    body: "hello".into(),
                 },
                 cx,
             );

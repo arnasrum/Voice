@@ -92,6 +92,17 @@ pub struct ChangeDisplayNameRequest {
     pub display_name: String,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct CreateChannelRequest {
+    pub name: String,
+    pub kind: ChannelKind,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RenameChannelRequest {
+    pub name: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Channel {
     pub id: String,
@@ -376,6 +387,12 @@ pub enum TextEvent {
         unread_count: u32,
         #[serde(default)]
         mention_count: u32,
+        #[serde(default)]
+        author_id: String,
+        #[serde(default)]
+        author_name: String,
+        #[serde(default)]
+        body: String,
     },
     Typing {
         channel_id: String,

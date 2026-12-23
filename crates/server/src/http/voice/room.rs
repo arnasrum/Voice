@@ -66,6 +66,24 @@ impl Rooms {
         snapshot(&self.registry.lock().unwrap())
     }
 
+    /// Stop every active session in a channel that has just been archived.
+    pub(crate) fn archive_channel(&self, channel_id: Uuid) {
+        let changed = {
+            let registry = self.registry.lock().unwrap();
+            let mut changed = false;
+            for ((room_channel, _), room) in &registry.rooms {
+                if *room_channel == channel_id && !room.archived.is_cancelled() {
+                    room.archived.cancel();
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            publish(&self.presence);
+        }
+    }
+
     /// Update the roster name for a member who is currently in (or joining) a
     /// voice room; publishes a presence change so text sessions refresh.
     pub(crate) fn rename(&self, member_id: Uuid, display_name: &str) {
@@ -351,6 +369,36 @@ mod tests {
         ann_new.activate();
         assert_eq!(names(&rooms.presence_snapshot()), vec![vec![("Ann", true)]]);
         assert_ne!(rooms.presence_snapshot()[0].channel_id, room.0.to_string());
+    }
+
+    #[test]
+    fn archive_channel_stops_only_sessions_in_that_channel() {
+        let (presence_tx, mut presence_rx) = broadcast::channel(8);
+        let rooms = Rooms::new(presence_tx);
+        let archived_room = (Uuid::new_v4(), 1);
+        let other_room = (Uuid::new_v4(), 1);
+        let ann = rooms.join(Uuid::new_v4(), "Ann".to_owned(), archived_room);
+        let bob = rooms.join(Uuid::new_v4(), "Bob".to_owned(), archived_room);
+        let carol = rooms.join(Uuid::new_v4(), "Carol".to_owned(), other_room);
+        ann.activate();
+        bob.activate();
+        carol.activate();
+        while presence_rx.try_recv().is_ok() {}
+
+        rooms.archive_channel(archived_room.0);
+        assert!(ann.archived.is_cancelled());
+        assert!(bob.archived.is_cancelled());
+        assert!(ann.source.stopped.is_cancelled());
+        assert!(!carol.archived.is_cancelled());
+        assert!(presence_rx.try_recv().is_ok());
+        assert_eq!(
+            names(&rooms.presence_snapshot()),
+            vec![vec![("Carol", true)]]
+        );
+
+        // A repeated archive call is a no-op.
+        rooms.archive_channel(archived_room.0);
+        assert!(presence_rx.try_recv().is_err());
     }
 
     #[test]

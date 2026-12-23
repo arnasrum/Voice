@@ -12,6 +12,7 @@ use tempfile::NamedTempFile;
 use crate::{
     api::Origin,
     audio::{AudioSettings, clamp_gain},
+    notifications::NotificationPreferences,
 };
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -210,6 +211,28 @@ impl Profile {
         Ok(())
     }
 
+    pub fn load_notification_preferences(&self) -> Result<NotificationPreferences, ProfileError> {
+        let file = match File::open(self.directory.join("notifications.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(NotificationPreferences::default());
+            }
+            Err(_) => return Err(ProfileError::Read),
+        };
+        serde_json::from_reader(BufReader::new(file)).map_err(|_| ProfileError::Invalid)
+    }
+
+    #[cfg(test)]
+    pub fn save_notification_preferences(
+        &self,
+        preferences: &NotificationPreferences,
+    ) -> io::Result<()> {
+        if !self.loaded {
+            return Err(io::Error::other("Profile must be loaded before saving"));
+        }
+        save_notification_preferences_in(&self.directory, preferences)
+    }
+
     pub fn load_member_gains(&self) -> Result<HashMap<String, f32>, ProfileError> {
         let file = match File::open(self.directory.join("member-gains.json")) {
             Ok(file) => file,
@@ -242,11 +265,25 @@ impl Profile {
     }
 }
 
+pub fn save_notification_preferences_in(
+    directory: &std::path::Path,
+    preferences: &NotificationPreferences,
+) -> io::Result<()> {
+    let mut file = NamedTempFile::new_in(directory)?;
+    file.as_file()
+        .set_permissions(Permissions::from_mode(0o600))?;
+    serde_json::to_writer(file.as_file_mut(), preferences)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join("notifications.json"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use super::*;
+    use crate::notifications::{ConversationTarget, NotificationLevel};
 
     #[test]
     fn reads_legacy_membership_as_joined() {
@@ -421,5 +458,72 @@ mod tests {
             .unwrap_or_else(|error| panic!("{}", error.message()));
         assert_eq!(clamped["https://a.example|low"], 0.0);
         assert_eq!(clamped["https://a.example|high"], 2.0);
+    }
+
+    #[test]
+    fn notification_preferences_default_when_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::new(directory.path().to_owned());
+        assert_eq!(
+            profile.load_notification_preferences().unwrap_or_default(),
+            NotificationPreferences::default()
+        );
+    }
+
+    #[test]
+    fn notification_preferences_survive_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(directory.path().to_owned());
+        assert!(profile.load().is_ok());
+        let origin = Origin::parse("https://voice.example").unwrap();
+        let channel = ConversationTarget::Channel("general".to_owned());
+        let direct = ConversationTarget::Direct("dm-1".to_owned());
+        let mut preferences = NotificationPreferences::default();
+        preferences.set_server_level(&origin, NotificationLevel::All);
+        preferences.set_conversation_level(&origin, &channel, NotificationLevel::Muted);
+        preferences.set_conversation_level(&origin, &direct, NotificationLevel::MentionsAndDms);
+        profile.save_notification_preferences(&preferences).unwrap();
+        drop(profile);
+
+        let reopened = Profile::new(directory.path().to_owned());
+        let loaded = reopened
+            .load_notification_preferences()
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        assert_eq!(loaded, preferences);
+        assert_eq!(loaded.server_level(&origin), NotificationLevel::All);
+        assert_eq!(
+            loaded.conversation_override(&origin, &channel),
+            Some(NotificationLevel::Muted)
+        );
+        assert_eq!(
+            loaded.effective_level(&origin, &direct),
+            NotificationLevel::MentionsAndDms
+        );
+    }
+
+    #[test]
+    fn invalid_notification_preferences_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("notifications.json"),
+            r#"{"servers":{"https://voice.example/":{"level":"loud"}}}"#,
+        )
+        .unwrap();
+        let profile = Profile::new(directory.path().to_owned());
+        assert!(matches!(
+            profile.load_notification_preferences(),
+            Err(ProfileError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn notification_preferences_require_loaded_profile_to_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::new(directory.path().to_owned());
+        assert!(
+            profile
+                .save_notification_preferences(&NotificationPreferences::default())
+                .is_err()
+        );
     }
 }

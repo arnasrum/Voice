@@ -6,6 +6,7 @@ mod call;
 mod creds;
 mod gpui_shell;
 mod media;
+mod notifications;
 mod profile;
 mod text;
 mod update;

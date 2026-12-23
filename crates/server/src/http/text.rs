@@ -193,6 +193,10 @@ impl TextState {
         self.clear_typing(member_id, None);
     }
 
+    pub(super) fn notify_channels_changed(&self) {
+        let _ = self.live.send(LiveEvent::ChannelsChanged);
+    }
+
     fn clear_typing(&self, member_id: Uuid, target: Option<TypingTarget>) {
         let now = Instant::now();
         let events = {
@@ -311,6 +315,7 @@ enum LiveEvent {
         member_name: String,
         typing: bool,
     },
+    ChannelsChanged,
     Reload,
 }
 
@@ -585,6 +590,9 @@ async fn session_events(
                                         mentions_caller: activity.mentions_caller,
                                         unread_count: activity.unread_count,
                                         mention_count: activity.mention_count,
+                                        author_id: activity.author_id,
+                                        author_name: activity.author_name,
+                                        body: activity.body,
                                     })
                                     .await?;
                                 }
@@ -707,6 +715,15 @@ async fn session_events(
                                 }
                             }
                         }
+                    }
+                    Ok(LiveEvent::ChannelsChanged) => {
+                        refresh_channels(
+                            socket,
+                            state,
+                            member_id,
+                            &mut published_channels,
+                        )
+                        .await?;
                     }
                     Ok(LiveEvent::ReadMarker {
                         member_id: target_member,
@@ -2330,7 +2347,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let (_, a_token) = member_with_token(&state, "liva").await;
+        let (a, a_token) = member_with_token(&state, "liva").await;
         let (b, b_token) = member_with_token(&state, "livb").await;
         let channel = state
             .store
@@ -2443,17 +2460,23 @@ mod tests {
         }
         let activity = next_ws_event(&mut b_socket).await;
         let activity_json = serde_json::to_string(&activity).unwrap();
-        assert!(!activity_json.contains("\"body\""));
+        assert!(activity_json.contains("\"body\":\"hello\""));
         match activity {
             TextEvent::ChannelActivity {
                 channel_id,
                 message_id,
                 mentions_caller,
+                author_id,
+                author_name,
+                body,
                 ..
             } => {
                 assert_eq!(channel_id, channel.id);
                 assert_eq!(message_id, original.id);
                 assert!(mentions_caller);
+                assert_eq!(author_id, a.to_string());
+                assert!(!author_name.is_empty());
+                assert_eq!(body, "hello");
             }
             other => panic!("unselected channel expected activity, got {other:?}"),
         }

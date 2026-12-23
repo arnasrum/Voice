@@ -23,12 +23,16 @@ use tokio::{
 use uuid::Uuid;
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AttachmentDraft, AttachmentKind, AttachmentSettings,
-    ChangeDisplayNameRequest, Emote, Home, JoinRequest, Membership, ResetPasswordRequest,
-    ServerTheme, SignInRequest, UpgradeRequest,
+    ChangeDisplayNameRequest, Channel, ChannelKind, CreateChannelRequest, Emote, Home, JoinRequest,
+    Membership, RenameChannelRequest, ResetPasswordRequest, ServerTheme, SignInRequest,
+    UpgradeRequest,
 };
 
 use crate::{
-    api::{Api, ApiError, AppearanceError, AttachmentError, EmoteError, Origin, UploadTarget},
+    api::{
+        Api, ApiError, AppearanceError, AttachmentError, ChannelError, EmoteError, Origin,
+        UploadTarget,
+    },
     audio::{self, AudioSettings},
     creds::{CredentialStore, KeyringStore},
     profile::{Profile, ProfileError, SavedMembership},
@@ -42,6 +46,11 @@ pub enum AdminAction {
     Remove(String),
     AttachmentLimits,
     SetAttachmentLimits(AttachmentSettings),
+    Channels,
+    CreateChannel { name: String, kind: ChannelKind },
+    RenameChannel { id: String, name: String },
+    ArchiveChannel(String),
+    RestoreChannel(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +91,8 @@ pub enum AdminData {
     Changed(String, bool),
     Removed(String),
     AttachmentLimits(AttachmentSettings),
+    Channels(Vec<Channel>),
+    Channel(Channel),
 }
 
 pub enum Command {
@@ -169,6 +180,10 @@ pub enum Reply {
     AttachmentLimitsFailed {
         origin: Origin,
         error: ApiError,
+    },
+    AdminChannelFailed {
+        origin: Origin,
+        error: ChannelError,
     },
     AccountUpgraded {
         origin: Origin,
@@ -451,6 +466,9 @@ impl Worker {
                                             result,
                                         );
                                     }
+                                    NetworkReply::AdminChannel { origin, result } => {
+                                        state.admin_channel_result(origin, result);
+                                    }
                                     NetworkReply::Thumbnail { url, result } => {
                                         state.reply(Reply::Thumbnail { url, result });
                                     }
@@ -628,6 +646,10 @@ enum NetworkReply {
         members_request: bool,
         settings_request: bool,
         result: Result<AdminData, ApiError>,
+    },
+    AdminChannel {
+        origin: Origin,
+        result: Result<AdminData, ChannelError>,
     },
     Thumbnail {
         url: String,
@@ -1537,16 +1559,80 @@ impl State {
             action,
             AdminAction::AttachmentLimits | AdminAction::SetAttachmentLimits(_)
         );
+        let channel_request = matches!(
+            action,
+            AdminAction::Channels
+                | AdminAction::CreateChannel { .. }
+                | AdminAction::RenameChannel { .. }
+                | AdminAction::ArchiveChannel(_)
+                | AdminAction::RestoreChannel(_)
+        );
         let Some(saved) = self.membership(&origin).cloned() else {
-            return self.admin_failure(settings_request, origin, ApiError::MembershipUnknown);
+            return self.admin_failure(
+                settings_request,
+                channel_request,
+                origin,
+                ApiError::MembershipUnknown,
+            );
         };
         let api = match self.api() {
             Ok(api) => api,
-            Err(error) => return self.admin_failure(settings_request, origin, error),
+            Err(error) => {
+                return self.admin_failure(settings_request, channel_request, origin, error);
+            }
         };
         let Some(token) = saved.token.clone() else {
-            return self.admin_failure(settings_request, origin, ApiError::MembershipUnknown);
+            return self.admin_failure(
+                settings_request,
+                channel_request,
+                origin,
+                ApiError::MembershipUnknown,
+            );
         };
+        if channel_request {
+            self.network.spawn(async move {
+                let result = match &action {
+                    AdminAction::Channels => api
+                        .admin_channels(&saved.origin, &token)
+                        .await
+                        .map(AdminData::Channels),
+                    AdminAction::CreateChannel { name, kind } => api
+                        .create_channel(
+                            &saved.origin,
+                            &token,
+                            &CreateChannelRequest {
+                                name: name.clone(),
+                                kind: *kind,
+                            },
+                        )
+                        .await
+                        .map(AdminData::Channel),
+                    AdminAction::RenameChannel { id, name } => api
+                        .rename_channel(
+                            &saved.origin,
+                            &token,
+                            id,
+                            &RenameChannelRequest { name: name.clone() },
+                        )
+                        .await
+                        .map(AdminData::Channel),
+                    AdminAction::ArchiveChannel(id) => api
+                        .archive_channel(&saved.origin, &token, id)
+                        .await
+                        .map(AdminData::Channel),
+                    AdminAction::RestoreChannel(id) => api
+                        .restore_channel(&saved.origin, &token, id)
+                        .await
+                        .map(AdminData::Channel),
+                    _ => unreachable!("channel action checked above"),
+                };
+                NetworkReply::AdminChannel {
+                    origin: saved.origin,
+                    result,
+                }
+            });
+            return;
+        }
         self.network.spawn(async move {
             let result = match &action {
                 AdminAction::Members => api
@@ -1586,6 +1672,7 @@ impl State {
                     .set_attachment_limits(&saved.origin, &token, settings)
                     .await
                     .map(AdminData::AttachmentLimits),
+                _ => unreachable!("channel action checked above"),
             };
             NetworkReply::Admin {
                 origin: saved.origin,
@@ -1596,8 +1683,19 @@ impl State {
         });
     }
 
-    fn admin_failure(&self, settings_request: bool, origin: Origin, error: ApiError) {
-        if settings_request {
+    fn admin_failure(
+        &self,
+        settings_request: bool,
+        channel_request: bool,
+        origin: Origin,
+        error: ApiError,
+    ) {
+        if channel_request {
+            self.reply(Reply::AdminChannelFailed {
+                origin,
+                error: ChannelError::Api(error),
+            });
+        } else if settings_request {
             self.reply(Reply::AttachmentLimitsFailed { origin, error });
         } else {
             self.reply(Reply::AdminFailed { origin, error });
@@ -1614,10 +1712,25 @@ impl State {
         match result {
             Ok(data) => self.reply(Reply::AdminUpdated { origin, data }),
             Err(error) => {
-                self.admin_failure(settings_request, origin.clone(), error);
+                self.admin_failure(settings_request, false, origin.clone(), error);
                 if !members_request {
                     self.admin(origin, AdminAction::Members);
                 }
+            }
+        }
+    }
+
+    fn admin_channel_result(&mut self, origin: Origin, result: Result<AdminData, ChannelError>) {
+        match result {
+            Ok(data) => self.reply(Reply::AdminUpdated { origin, data }),
+            Err(error) => {
+                if error.needs_refresh() {
+                    self.refresh_home_now(origin.clone());
+                }
+                self.reply(Reply::AdminChannelFailed {
+                    origin: origin.clone(),
+                    error,
+                });
             }
         }
     }
@@ -2234,6 +2347,31 @@ mod tests {
             Err(_) => panic!("profile should load after failed sign out"),
         };
         assert_eq!(loaded.memberships[0].token.as_deref(), Some("plain-token"));
+    }
+
+    #[test]
+    fn channel_admin_command_plumbs_without_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Worker::start(
+            Profile::new(dir.path().to_path_buf()),
+            AudioSettings::default(),
+        )
+        .unwrap();
+        let origin = Origin::parse("https://channels.example").unwrap();
+        worker
+            .commands
+            .send(Command::Admin(origin.clone(), AdminAction::Channels))
+            .unwrap();
+        match worker.replies.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Reply::AdminChannelFailed {
+                origin: replied_origin,
+                error,
+            } => {
+                assert!(replied_origin == origin);
+                assert_eq!(error.message(), ApiError::MembershipUnknown.message());
+            }
+            _ => panic!("expected admin channel failure"),
+        }
     }
 
     #[test]

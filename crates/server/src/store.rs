@@ -842,6 +842,11 @@ impl Store {
         .collect())
     }
 
+    pub(crate) async fn list_all_channels(&self) -> Result<Vec<Channel>, DatabaseError> {
+        let mut connection = self.0.acquire().await?;
+        Ok(channels(&mut connection).await?)
+    }
+
     pub(crate) async fn create_channel(
         &self,
         name: &str,
@@ -858,26 +863,36 @@ impl Store {
         .into())
     }
 
-    pub(crate) async fn rename_channel(&self, id: Uuid, name: &str) -> Result<bool, DatabaseError> {
-        let result = sqlx::query("UPDATE channels SET name = $2 WHERE id = $1")
-            .bind(id)
-            .bind(name)
-            .execute(&self.0)
-            .await?;
-        Ok(result.rows_affected() != 0)
+    pub(crate) async fn rename_channel(
+        &self,
+        id: Uuid,
+        name: &str,
+    ) -> Result<Option<Channel>, DatabaseError> {
+        Ok(sqlx::query_as::<_, ChannelRow>(
+            "UPDATE channels SET name = $2 WHERE id = $1
+             RETURNING id, name, kind, archived",
+        )
+        .bind(id)
+        .bind(name)
+        .fetch_optional(&self.0)
+        .await?
+        .map(Channel::from))
     }
 
     pub(crate) async fn set_channel_archived(
         &self,
         id: Uuid,
         archived: bool,
-    ) -> Result<bool, DatabaseError> {
-        let result = sqlx::query("UPDATE channels SET archived = $2 WHERE id = $1")
-            .bind(id)
-            .bind(archived)
-            .execute(&self.0)
-            .await?;
-        Ok(result.rows_affected() != 0)
+    ) -> Result<Option<Channel>, DatabaseError> {
+        Ok(sqlx::query_as::<_, ChannelRow>(
+            "UPDATE channels SET archived = $2 WHERE id = $1
+             RETURNING id, name, kind, archived",
+        )
+        .bind(id)
+        .bind(archived)
+        .fetch_optional(&self.0)
+        .await?
+        .map(Channel::from))
     }
 
     pub(crate) async fn admit_voice<T>(
@@ -2852,6 +2867,7 @@ mod tests {
                 .set_channel_archived(channel_uuid, true)
                 .await
                 .unwrap()
+                .is_some()
         );
         let archived = rejected_message(
             store
@@ -3915,6 +3931,7 @@ mod tests {
                 .set_channel_archived(Uuid::parse_str(&channel_one.id).unwrap(), true)
                 .await
                 .unwrap()
+                .is_some()
         );
         assert!(matches!(
             store

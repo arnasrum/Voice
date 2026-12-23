@@ -5,8 +5,9 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, AttachmentDraft,
-    AttachmentSettings, ChangeDisplayNameRequest, Emote, ErrorResponse, Home, JoinRequest,
-    Membership, ResetPasswordRequest, ServerTheme, SignInRequest, UpgradeRequest,
+    AttachmentSettings, ChangeDisplayNameRequest, Channel, CreateChannelRequest, Emote,
+    ErrorResponse, Home, JoinRequest, Membership, RenameChannelRequest, ResetPasswordRequest,
+    ServerTheme, SignInRequest, UpgradeRequest,
 };
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
@@ -109,6 +110,31 @@ impl<'de> Deserialize<'de> for Origin {
 pub enum AppearanceError {
     Api(ApiError),
     Rejected(String),
+}
+
+/// Channel admin operations can fail validation with a server-authored
+/// message (length or control characters) that should be shown verbatim.
+pub enum ChannelError {
+    Api(ApiError),
+    Rejected(String),
+}
+
+impl ChannelError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Api(error) => error.message(),
+            Self::Rejected(message) => message,
+        }
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        matches!(
+            self,
+            Self::Api(
+                ApiError::MembershipUnknown | ApiError::MembershipLost | ApiError::AdminRequired
+            )
+        )
+    }
 }
 
 pub enum EmoteError {
@@ -431,6 +457,110 @@ impl Api {
             StatusCode::UNAUTHORIZED => ApiError::MembershipUnknown,
             StatusCode::GONE => ApiError::MembershipLost,
             _ => ApiError::UnexpectedResponse,
+        })
+    }
+
+    pub async fn admin_channels(
+        &self,
+        origin: &Origin,
+        token: &str,
+    ) -> Result<Vec<Channel>, ChannelError> {
+        let response = self
+            .0
+            .get(origin.endpoint("/v1/admin/channels"))
+            .bearer_auth(token)
+            .send()
+            .await;
+        Self::channel_result(response, StatusCode::OK).await
+    }
+
+    pub async fn create_channel(
+        &self,
+        origin: &Origin,
+        token: &str,
+        request: &CreateChannelRequest,
+    ) -> Result<Channel, ChannelError> {
+        let response = self
+            .0
+            .post(origin.endpoint("/v1/admin/channels"))
+            .bearer_auth(token)
+            .json(request)
+            .send()
+            .await;
+        Self::channel_result(response, StatusCode::CREATED).await
+    }
+
+    pub async fn rename_channel(
+        &self,
+        origin: &Origin,
+        token: &str,
+        id: &str,
+        request: &RenameChannelRequest,
+    ) -> Result<Channel, ChannelError> {
+        let response = self
+            .0
+            .patch(origin.endpoint(&format!("/v1/admin/channels/{id}")))
+            .bearer_auth(token)
+            .json(request)
+            .send()
+            .await;
+        Self::channel_result(response, StatusCode::OK).await
+    }
+
+    pub async fn archive_channel(
+        &self,
+        origin: &Origin,
+        token: &str,
+        id: &str,
+    ) -> Result<Channel, ChannelError> {
+        let response = self
+            .0
+            .post(origin.endpoint(&format!("/v1/admin/channels/{id}/archive")))
+            .bearer_auth(token)
+            .send()
+            .await;
+        Self::channel_result(response, StatusCode::OK).await
+    }
+
+    pub async fn restore_channel(
+        &self,
+        origin: &Origin,
+        token: &str,
+        id: &str,
+    ) -> Result<Channel, ChannelError> {
+        let response = self
+            .0
+            .post(origin.endpoint(&format!("/v1/admin/channels/{id}/restore")))
+            .bearer_auth(token)
+            .send()
+            .await;
+        Self::channel_result(response, StatusCode::OK).await
+    }
+
+    async fn channel_result<T: DeserializeOwned>(
+        response: Result<Response, reqwest::Error>,
+        expected: StatusCode,
+    ) -> Result<T, ChannelError> {
+        let response = response.map_err(|error| ChannelError::Api(ApiError::transport(error)))?;
+        let status = response.status();
+        if status == expected {
+            return response
+                .json::<T>()
+                .await
+                .map_err(|_| ChannelError::Api(ApiError::UnexpectedResponse));
+        }
+        let message = response
+            .json::<ErrorResponse>()
+            .await
+            .ok()
+            .map(|error| error.message)
+            .unwrap_or_default();
+        Err(match status {
+            StatusCode::UNAUTHORIZED => ChannelError::Api(ApiError::MembershipUnknown),
+            StatusCode::FORBIDDEN => ChannelError::Api(ApiError::AdminRequired),
+            StatusCode::GONE => ChannelError::Api(ApiError::MembershipLost),
+            _ if !message.is_empty() => ChannelError::Rejected(message),
+            _ => ChannelError::Api(ApiError::UnexpectedResponse),
         })
     }
 
@@ -943,6 +1073,21 @@ mod tests {
         assert!(!rejected.needs_refresh());
         assert!(AttachmentError::Api(ApiError::MembershipUnknown).needs_refresh());
         assert!(AttachmentError::Api(ApiError::MembershipLost).needs_refresh());
+    }
+
+    #[test]
+    fn channel_errors_keep_server_messages() {
+        let rejected =
+            ChannelError::Rejected("Channel names cannot contain control characters.".into());
+        assert_eq!(
+            rejected.message(),
+            "Channel names cannot contain control characters."
+        );
+        assert!(!rejected.needs_refresh());
+        assert!(ChannelError::Api(ApiError::MembershipUnknown).needs_refresh());
+        assert!(ChannelError::Api(ApiError::MembershipLost).needs_refresh());
+        assert!(ChannelError::Api(ApiError::AdminRequired).needs_refresh());
+        assert!(!ChannelError::Api(ApiError::UnexpectedResponse).needs_refresh());
     }
 
     #[tokio::test]

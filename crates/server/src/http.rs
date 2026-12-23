@@ -1,5 +1,6 @@
 mod appearance;
 mod attachments;
+mod channels;
 mod emotes;
 mod text;
 mod voice;
@@ -178,6 +179,18 @@ pub(crate) async fn serve(
             post(admin_set).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route("/v1/admin/members/{id}", delete(admin_remove))
+        .route(
+            "/v1/admin/channels",
+            get(channels::list)
+                .post(channels::create)
+                .layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
+        .route(
+            "/v1/admin/channels/{id}",
+            patch(channels::rename).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
+        .route("/v1/admin/channels/{id}/archive", post(channels::archive))
+        .route("/v1/admin/channels/{id}/restore", post(channels::restore))
         .route(
             "/v1/avatar",
             put(appearance::put_avatar)

@@ -1205,6 +1205,7 @@ mod tests {
                 .set_channel_archived(Uuid::parse_str(&channel.id).unwrap(), true)
                 .await
                 .unwrap()
+                .is_some()
         );
         assert_eq!(
             error_status(

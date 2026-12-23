@@ -69,6 +69,38 @@ pub(super) struct VoiceState {
     pub(super) rooms: Rooms,
 }
 
+#[cfg(test)]
+pub(super) struct TestVoiceSession<'a>(room::Participation<'a>);
+
+#[cfg(test)]
+impl TestVoiceSession<'_> {
+    pub(super) fn is_archived(&self) -> bool {
+        self.0.archived.is_cancelled()
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn test_voice_state(presence: broadcast::Sender<()>) -> VoiceState {
+    VoiceState::start(
+        MediaSettings {
+            listen: "127.0.0.1:0".parse().expect("loopback address"),
+            advertise: None,
+        },
+        presence,
+    )
+    .await
+    .expect("test voice state")
+}
+
+#[cfg(test)]
+pub(super) fn test_voice_session<'a>(
+    voice: &'a VoiceState,
+    member_id: Uuid,
+    channel_id: Uuid,
+) -> TestVoiceSession<'a> {
+    TestVoiceSession(voice.rooms.join(member_id, "Test".into(), (channel_id, 1)))
+}
+
 impl VoiceState {
     pub(super) async fn start(
         settings: MediaSettings,
