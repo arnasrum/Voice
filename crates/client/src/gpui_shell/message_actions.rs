@@ -505,6 +505,141 @@ impl ShellState {
         self.start_message_edit(target, cx);
     }
 
+    fn focus_message_ids(&self, index: usize) -> Option<Vec<i64>> {
+        if self.selected != Some(index) {
+            return None;
+        }
+        let server = self.servers.get(index)?;
+        if let Some(open) = server.chat.direct.open.as_ref() {
+            Some(open.messages.keys().copied().collect())
+        } else if !self.dm_view {
+            Some(
+                server
+                    .chat
+                    .conversation
+                    .as_ref()?
+                    .messages
+                    .keys()
+                    .copied()
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn focus_adjacent_message(
+        &mut self,
+        index: usize,
+        current_id: i64,
+        direction: isize,
+    ) -> Option<i64> {
+        let ids = self.focus_message_ids(index)?;
+        let position = ids.iter().position(|id| *id == current_id)?;
+        let next = if direction < 0 {
+            position.checked_sub(1).and_then(|at| ids.get(at).copied())
+        } else {
+            ids.get(position + 1).copied()
+        }?;
+        self.focused_message = Some(FocusedMessage { index, id: next });
+        self.focus_message_row = true;
+        Some(next)
+    }
+
+    pub(super) fn handle_message_row_key(
+        &mut self,
+        index: usize,
+        id: i64,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<i64> {
+        if window.focused(cx) != Some(self.message_focus.clone()) {
+            return None;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        let plain = !modifiers.control && !modifiers.platform && !modifiers.alt && !modifiers.shift;
+        if plain && (key == "up" || key == "down") {
+            let next = self.focus_adjacent_message(index, id, if key == "up" { -1 } else { 1 });
+            if next.is_some() {
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return next;
+        }
+        let context_menu_key = (key == "f10"
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.platform
+            && !modifiers.alt)
+            || (matches!(key, "menu" | "contextmenu" | "context_menu")
+                && !modifiers.control
+                && !modifiers.platform
+                && !modifiers.alt);
+        if context_menu_key {
+            let position = self
+                .message_bounds
+                .borrow()
+                .get(&(index, id))
+                .map(|bounds| gpui::point(bounds.origin.x + px(16.0), bounds.origin.y + px(16.0)))
+                .unwrap_or_else(|| window.mouse_position());
+            self.open_message_menu(index, id, position, cx);
+            cx.stop_propagation();
+        }
+        None
+    }
+
+    pub(super) fn handle_message_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.message_menu.is_none() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        let no_command = !modifiers.control && !modifiers.platform && !modifiers.alt;
+        let plain = no_command && !modifiers.shift;
+        if key == "escape" {
+            if let Some(menu) = self.message_menu.take() {
+                self.focused_message = Some(FocusedMessage {
+                    index: menu.index,
+                    id: menu.id,
+                });
+                self.focus_message_row = true;
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if (plain && matches!(key, "down" | "up")) || (no_command && key == "tab") {
+            let count = self
+                .message_menu_item_count
+                .min(self.message_menu_item_focuses.len());
+            if count == 0 {
+                cx.stop_propagation();
+                return;
+            }
+            let forward = key == "down" || (key == "tab" && !modifiers.shift);
+            let focused = window.focused(cx);
+            let current = self.message_menu_item_focuses[..count]
+                .iter()
+                .position(|handle| Some(handle.clone()) == focused);
+            let next = match current {
+                Some(index) if forward => (index + 1) % count,
+                Some(index) => (index + count - 1) % count,
+                None if forward => 0,
+                None => count - 1,
+            };
+            let handle = self.message_menu_item_focuses[next].clone();
+            window.focus(&handle, cx);
+            cx.stop_propagation();
+        }
+    }
+
     pub(super) fn open_message_menu(
         &mut self,
         index: usize,
@@ -531,6 +666,9 @@ impl ShellState {
             id,
             position,
         });
+        self.focused_message = Some(FocusedMessage { index, id });
+        self.focus_message_row = false;
+        self.focus_message_menu = true;
         cx.notify();
     }
 
@@ -600,6 +738,7 @@ impl ShellState {
 
 fn menu_item(
     palette: Palette,
+    focus: &FocusHandle,
     id: impl Into<gpui::SharedString>,
     label: impl Into<gpui::SharedString>,
     icon: &'static [u8],
@@ -611,9 +750,9 @@ fn menu_item(
     div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
-        .focusable()
+        .track_focus(focus)
         .tab_stop(true)
-        .role(gpui::Role::Button)
+        .role(gpui::Role::MenuItem)
         .aria_label(label.clone())
         .cursor_pointer()
         .w_full()
@@ -627,9 +766,18 @@ fn menu_item(
         .text_sm()
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(col(palette.text))
-        .hover(|this| this.bg(col(palette.hover())))
+        .hover(|this| {
+            this.bg(col(palette.hover())).shadow(vec![
+                gpui::BoxShadow::new(px(0.0), px(0.0), col(palette.outline()))
+                    .spread_radius(px(1.0)),
+            ])
+        })
         .focus(|this| {
             this.bg(col(palette.selection_fill()))
+                .shadow(vec![
+                    gpui::BoxShadow::new(px(0.0), px(0.0), col(palette.accent))
+                        .spread_radius(px(1.5)),
+                ])
                 .text_color(col(palette.text))
         })
         .on_click(cx.listener(move |this, _, _, cx| activate(this, cx)))
@@ -688,13 +836,14 @@ impl ShellState {
         id: i64,
         palette: Palette,
         cx: &mut Context<Self>,
-    ) -> Vec<gpui::AnyElement> {
+    ) -> (Vec<gpui::AnyElement>, usize) {
         let mut buttons = Vec::new();
+        let mut item_focuses = 0usize;
         if !matches!(self.servers[index].chat.connection, Conn::Online(_)) {
-            return buttons;
+            return (buttons, item_focuses);
         }
         let Some(message) = self.action_message(index, id) else {
-            return buttons;
+            return (buttons, item_focuses);
         };
         let body = message.body.to_owned();
         let author_name = message.author_name.to_owned();
@@ -720,14 +869,18 @@ impl ShellState {
             };
         if can_reply {
             let reply_body = body.clone();
+            let focus = &self.message_menu_item_focuses[item_focuses];
+            item_focuses += 1;
             buttons.push(
                 menu_item(
                     palette,
+                    focus,
                     format!("reply-menu-{index}-{id}"),
                     "Reply",
                     include_bytes!("../../assets/reply.svg"),
                     move |this, cx| {
                         this.message_menu = None;
+                        this.focus_message_row = true;
                         if this.start_reply(index, id, author_name.clone(), &reply_body) {
                             this.focus_composer = true;
                         }
@@ -749,14 +902,18 @@ impl ShellState {
             };
             let download_origin = self.servers[index].origin.clone();
             let download_attachment = attachment.clone();
+            let focus = &self.message_menu_item_focuses[item_focuses];
+            item_focuses += 1;
             buttons.push(
                 menu_item(
                     palette,
+                    focus,
                     format!("download-{index}-{id}-{}", attachment.id),
                     label,
                     include_bytes!("../../assets/download.svg"),
                     move |this, cx| {
                         this.message_menu = None;
+                        this.focus_message_row = true;
                         this.download_attachment(
                             download_origin.clone(),
                             download_attachment.clone(),
@@ -774,9 +931,12 @@ impl ShellState {
             && !self.attachment_picking
             && let Some(target) = self.current_message_target(index, id)
         {
+            let focus = &self.message_menu_item_focuses[item_focuses];
+            item_focuses += 1;
             buttons.push(
                 menu_item(
                     palette,
+                    focus,
                     format!("edit-{index}-{id}"),
                     "Edit",
                     include_bytes!("../../assets/pencil.svg"),
@@ -790,15 +950,19 @@ impl ShellState {
         }
         if !body.is_empty() {
             let clipboard_body = body.clone();
+            let focus = &self.message_menu_item_focuses[item_focuses];
+            item_focuses += 1;
             buttons.push(
                 menu_item(
                     palette,
+                    focus,
                     format!("copy-{index}-{id}"),
                     "Copy Text",
                     include_bytes!("../../assets/copy.svg"),
                     move |this, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(clipboard_body.clone()));
                         this.message_menu = None;
+                        this.focus_message_row = true;
                         cx.notify();
                     },
                     cx,
@@ -823,13 +987,18 @@ impl ShellState {
                         .into_any_element(),
                 );
             }
+            let focus = &self.message_menu_item_focuses[item_focuses];
+            item_focuses += 1;
             buttons.push(
                 menu_item(
                     palette,
+                    focus,
                     format!("delete-{index}-{id}"),
                     "Delete",
                     include_bytes!("../../assets/trash-2.svg"),
                     move |this, cx| {
+                        this.message_menu = None;
+                        this.focus_message_row = true;
                         this.start_message_delete(target.clone());
                         cx.notify();
                     },
@@ -838,7 +1007,7 @@ impl ShellState {
                 .into_any_element(),
             );
         }
-        buttons
+        (buttons, item_focuses)
     }
 
     pub(super) fn delete_prompt(

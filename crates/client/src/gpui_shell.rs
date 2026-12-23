@@ -1711,6 +1711,12 @@ enum UpdateUi {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FocusedMessage {
+    index: usize,
+    id: i64,
+}
+
 struct ShellState {
     servers: Vec<ShellServer>,
     selected: Option<usize>,
@@ -1768,6 +1774,14 @@ struct ShellState {
     image_modal: Option<ImageModal>,
     image_modal_focus: FocusHandle,
     image_modal_focused: bool,
+    message_focus: FocusHandle,
+    message_menu_focus: FocusHandle,
+    message_menu_item_focuses: Vec<FocusHandle>,
+    message_menu_item_count: usize,
+    message_bounds: Rc<RefCell<HashMap<(usize, i64), Bounds<Pixels>>>>,
+    focused_message: Option<FocusedMessage>,
+    focus_message_row: bool,
+    focus_message_menu: bool,
     download_pending: HashSet<String>,
     download_paths: HashMap<String, PathBuf>,
     download_errors: HashMap<String, String>,
@@ -2026,6 +2040,14 @@ impl ShellState {
             image_modal: None,
             image_modal_focus: cx.focus_handle(),
             image_modal_focused: false,
+            message_focus: cx.focus_handle().tab_stop(true),
+            message_menu_focus: cx.focus_handle(),
+            message_menu_item_focuses: (0..16).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            message_menu_item_count: 0,
+            message_bounds: Rc::new(RefCell::new(HashMap::new())),
+            focused_message: None,
+            focus_message_row: false,
+            focus_message_menu: false,
             download_pending: HashSet::new(),
             download_paths: HashMap::new(),
             download_errors: HashMap::new(),
@@ -3401,6 +3423,9 @@ impl ShellState {
         self.attachment_picking = false;
         self.attachment_pick_serial = self.attachment_pick_serial.wrapping_add(1);
         self.highlight_message = None;
+        self.focused_message = None;
+        self.focus_message_row = false;
+        self.focus_message_menu = false;
     }
 
     fn message_is_loaded(&self, index: usize, message_id: i64) -> bool {
@@ -10149,7 +10174,6 @@ fn timestamp_element(
         .id(format!("timestamp-{index}-{id}"))
         .debug_selector(|| format!("timestamp-{index}-{id}"))
         .focusable()
-        .tab_stop(true)
         .role(gpui::Role::Label)
         .text_xs()
         .text_color(col(meta_color))
@@ -10167,16 +10191,88 @@ fn timestamp_element(
     timestamp.into_any_element()
 }
 
+fn row_action_button(
+    palette: Palette,
+    id: String,
+    label: &'static str,
+    aria_label: String,
+    keyboard_focusable: bool,
+    activate: impl Fn(&mut ShellState, Point<Pixels>, &mut Context<ShellState>) + 'static,
+    cx: &mut Context<ShellState>,
+) -> gpui::Stateful<Div> {
+    let debug_id = id.clone();
+    let activate = Rc::new(activate);
+    let click_activate = Rc::clone(&activate);
+    let key_activate = Rc::clone(&activate);
+    div()
+        .id(id)
+        .debug_selector(move || debug_id.clone())
+        .when(keyboard_focusable, |this| this.focusable().tab_stop(true))
+        .role(gpui::Role::Button)
+        .aria_label(aria_label)
+        .cursor_pointer()
+        .h(px(24.0))
+        .px_2()
+        .flex()
+        .items_center()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(col(palette.outline()))
+        .bg(col(palette.surface))
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(col(palette.text))
+        .hover(|style| {
+            style
+                .bg(col(palette.hover()))
+                .border_color(col(palette.outline()))
+                .shadow(vec![
+                    gpui::BoxShadow::new(px(0.0), px(0.0), col(palette.outline()))
+                        .spread_radius(px(1.0)),
+                ])
+        })
+        .focus(|style| {
+            style
+                .bg(col(palette.selection_fill()))
+                .border_color(col(palette.accent))
+                .shadow(vec![
+                    gpui::BoxShadow::new(px(0.0), px(0.0), col(palette.accent))
+                        .spread_radius(px(1.5)),
+                ])
+        })
+        .on_click(
+            cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
+                click_activate(this, event.position(), cx);
+            }),
+        )
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            let modifiers = &event.keystroke.modifiers;
+            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                && !modifiers.control
+                && !modifiers.platform
+                && !modifiers.alt
+                && !modifiers.shift
+            {
+                key_activate(this, window.mouse_position(), cx);
+                cx.stop_propagation();
+            }
+        }))
+        .child(label)
+}
+
 fn message_row(
     state: &ShellState,
     palette: Palette,
     index: usize,
     row: MessageRowSnapshot,
     anchor: Option<ScrollAnchor>,
-    anchors: &HashMap<i64, ScrollAnchor>,
+    anchors: &Rc<HashMap<i64, ScrollAnchor>>,
     can_reply: bool,
     highlighted: bool,
     group_start: bool,
+    tab_stop: bool,
+    keyboard_focused: bool,
+    actions_enabled: bool,
     cx: &mut Context<ShellState>,
 ) -> gpui::AnyElement {
     let MessageRowSnapshot {
@@ -10271,39 +10367,76 @@ fn message_row(
                 .child("edited"),
         );
     }
-    header = header.child(div().flex_1());
-    if can_reply && state.editing.is_none() {
-        let reply_target = id;
-        let reply_author = author_name.clone();
-        let reply_body = body.clone();
-        header = header.child(
-            div()
-                .id(format!("reply-{index}-{id}"))
-                .debug_selector(|| format!("reply-{index}-{id}"))
-                .cursor_pointer()
-                .rounded(px(6.0))
-                .px_2()
-                .py_1()
-                .text_xs()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(col(meta_color))
-                .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
-                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    if this.start_reply(index, reply_target, reply_author.clone(), &reply_body) {
+    let header_has_content = group_start || edited;
+    let row_group = format!("message-row-{index}-{id}");
+    let can_reply_action = can_reply && state.editing.is_none();
+    let action_bar = (can_reply_action || actions_enabled).then(|| {
+        let mut bar = div()
+            .id(format!("message-actions-{index}-{id}"))
+            .absolute()
+            .top(px(5.0))
+            .right(px(8.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(col(palette.outline()))
+            .bg(col(palette.surface))
+            .shadow_sm()
+            .invisible()
+            .when(keyboard_focused, |this| this.visible())
+            .group_hover(row_group.clone(), |style| style.visible());
+        if can_reply_action {
+            let reply_author = author_name.clone();
+            let reply_body = body.clone();
+            bar = bar.child(row_action_button(
+                palette,
+                format!("reply-{index}-{id}"),
+                "Reply",
+                format!("Reply to {author_name}"),
+                keyboard_focused,
+                move |this, _position, cx| {
+                    if this.start_reply(index, id, reply_author.clone(), &reply_body) {
                         this.focus_composer = true;
                     }
                     cx.notify();
-                }))
-                .child("Reply"),
-        );
-    }
+                },
+                cx,
+            ));
+        }
+        if actions_enabled {
+            bar = bar.child(row_action_button(
+                palette,
+                format!("more-{index}-{id}"),
+                "More",
+                format!("More actions for message from {author_name}"),
+                keyboard_focused,
+                move |this, position, cx| {
+                    let position = this
+                        .message_bounds
+                        .borrow()
+                        .get(&(index, id))
+                        .map(|bounds| {
+                            gpui::point(bounds.origin.x + px(16.0), bounds.origin.y + px(16.0))
+                        })
+                        .unwrap_or(position);
+                    this.open_message_menu(index, id, position, cx);
+                },
+                cx,
+            ));
+        }
+        bar
+    });
     let mut inner = div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
         .gap_1()
-        .child(header);
+        .when(header_has_content, |this| this.child(header));
     if let Some(prompt) = state.delete_prompt(index, id, palette, cx) {
         inner = inner.child(prompt);
     }
@@ -10372,6 +10505,8 @@ fn message_row(
     }
     let avatar_origin = origin.clone();
     let avatar_member = author_id.clone();
+    let key_anchors = Rc::clone(anchors);
+    let row_bounds = Rc::clone(&state.message_bounds);
     let avatar = if group_start {
         div()
             .id(format!("message-avatar-{index}-{id}"))
@@ -10406,6 +10541,10 @@ fn message_row(
     div()
         .id(format!("message-{index}-{id}"))
         .debug_selector(|| format!("message-{index}-{id}"))
+        .role(gpui::Role::ListItem)
+        .aria_label(format!("Message from {author_name}"))
+        .group(row_group)
+        .relative()
         .flex()
         .flex_row()
         .gap_3()
@@ -10415,7 +10554,29 @@ fn message_row(
         .rounded(px(10.0))
         .border_b_1()
         .border_color(col(palette.hairline()))
-        .hover(|style| style.bg(col(palette.row_hover())))
+        .hover(|style| {
+            style.bg(col(palette.row_hover())).shadow(vec![
+                gpui::BoxShadow::new(px(0.0), px(0.0), col(palette.outline()))
+                    .spread_radius(px(1.0)),
+            ])
+        })
+        .when(tab_stop, |this| {
+            this.track_focus(&state.message_focus)
+                .tab_stop(true)
+                .focus(|style| {
+                    style.bg(col(palette.selection_fill())).shadow(vec![
+                        gpui::BoxShadow::new(px(0.0), px(0.0), col(palette.accent))
+                            .spread_radius(px(2.0)),
+                    ])
+                })
+                .on_key_down(cx.listener(move |this, event, window, cx| {
+                    if let Some(target) = this.handle_message_row_key(index, id, event, window, cx)
+                        && let Some(anchor) = key_anchors.get(&target)
+                    {
+                        anchor.scroll_to(window, cx);
+                    }
+                }))
+        })
         .when(highlighted, |this| {
             this.bg(col(palette.selection_fill()))
                 .border_l_2()
@@ -10429,6 +10590,19 @@ fn message_row(
                 this.open_message_menu(index, id, event.position, cx);
             }),
         )
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, _, _| {
+                    row_bounds.borrow_mut().insert((index, id), bounds);
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+        .when_some(action_bar, |this, bar| this.child(bar))
         .child(avatar)
         .child(inner)
         .into_any_element()
@@ -10677,6 +10851,16 @@ impl Render for ShellState {
         if self.image_modal_focused {
             self.image_modal_focused = false;
             window.focus(&self.image_modal_focus, cx);
+        }
+        if self.focus_message_row {
+            self.focus_message_row = false;
+            window.focus(&self.message_focus, cx);
+        }
+        if self.focus_message_menu {
+            self.focus_message_menu = false;
+            if self.message_menu.is_some() {
+                window.focus(&self.message_menu_focus, cx);
+            }
         }
         if self.focus_emote_search {
             self.focus_emote_search = false;
@@ -11261,11 +11445,12 @@ impl Render for ShellState {
                     let today = local_today();
                     let presentations = row_presentations(&visible, open.unread_divider, today);
                     let at_bottom = open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
-                    let anchors: HashMap<i64, ScrollAnchor> = open
-                        .messages
-                        .keys()
-                        .map(|id| (*id, ScrollAnchor::for_handle(open.scroll.clone())))
-                        .collect();
+                    let anchors: Rc<HashMap<i64, ScrollAnchor>> = Rc::new(
+                        open.messages
+                            .keys()
+                            .map(|id| (*id, ScrollAnchor::for_handle(open.scroll.clone())))
+                            .collect(),
+                    );
                     let pending_rows: Vec<(String, String, Vec<(String, u64)>, String, bool)> =
                         server
                             .chat
@@ -11365,8 +11550,20 @@ impl Render for ShellState {
                             "Send a direct message below to start the conversation.",
                         ));
                     }
+                    let active_message_id = self
+                        .focused_message
+                        .filter(|focus| {
+                            focus.index == index && visible.iter().any(|row| row.id == focus.id)
+                        })
+                        .map(|focus| focus.id)
+                        .or_else(|| visible.last().map(|row| row.id));
+                    let keyboard_message_focus = self.message_focus.contains_focused(window, cx);
+                    let actions_enabled =
+                        online && self.editing.is_none() && !self.attachment_picking;
                     for (row, presentation) in visible.into_iter().zip(presentations) {
                         let id = row.id;
+                        let tab_stop = active_message_id == Some(id);
+                        let keyboard_focused = tab_stop && keyboard_message_focus;
                         let mut wrapped = div().flex().flex_col();
                         if let Some(label) = presentation.day_label {
                             wrapped = wrapped.child(day_separator_element(palette, id, label));
@@ -11384,6 +11581,9 @@ impl Render for ShellState {
                             available,
                             self.highlight_message == Some(id),
                             presentation.group_start,
+                            tab_stop,
+                            keyboard_focused,
+                            actions_enabled,
                             cx,
                         ));
                         messages_column =
@@ -11811,11 +12011,13 @@ impl Render for ShellState {
                         row_presentations(&visible, conversation.unread_divider, today);
                     let at_bottom = server.chat.scroll.offset().y
                         <= -server.chat.scroll.max_offset().y + px(2.0);
-                    let anchors: HashMap<i64, ScrollAnchor> = conversation
-                        .messages
-                        .keys()
-                        .map(|id| (*id, ScrollAnchor::for_handle(server.chat.scroll.clone())))
-                        .collect();
+                    let anchors: Rc<HashMap<i64, ScrollAnchor>> = Rc::new(
+                        conversation
+                            .messages
+                            .keys()
+                            .map(|id| (*id, ScrollAnchor::for_handle(server.chat.scroll.clone())))
+                            .collect(),
+                    );
                     let pending_rows: Vec<(String, String, Vec<(String, u64)>, String, bool)> =
                         server
                             .chat
@@ -11916,8 +12118,20 @@ impl Render for ShellState {
                             "Send the first message below to start the conversation.",
                         ));
                     }
+                    let active_message_id = self
+                        .focused_message
+                        .filter(|focus| {
+                            focus.index == index && visible.iter().any(|row| row.id == focus.id)
+                        })
+                        .map(|focus| focus.id)
+                        .or_else(|| visible.last().map(|row| row.id));
+                    let keyboard_message_focus = self.message_focus.contains_focused(window, cx);
+                    let actions_enabled =
+                        online && self.editing.is_none() && !self.attachment_picking;
                     for (row, presentation) in visible.into_iter().zip(presentations) {
                         let id = row.id;
+                        let tab_stop = active_message_id == Some(id);
+                        let keyboard_focused = tab_stop && keyboard_message_focus;
                         let mut wrapped = div().flex().flex_col();
                         if let Some(label) = presentation.day_label {
                             wrapped = wrapped.child(day_separator_element(palette, id, label));
@@ -11935,6 +12149,9 @@ impl Render for ShellState {
                             !archived,
                             self.highlight_message == Some(id),
                             presentation.group_start,
+                            tab_stop,
+                            keyboard_focused,
+                            actions_enabled,
                             cx,
                         ));
                         messages_column =
@@ -14022,14 +14239,21 @@ impl Render for ShellState {
         if let Some(menu) = self.message_menu.clone()
             && menu.index < self.servers.len()
         {
-            let buttons = self.message_buttons(menu.index, menu.id, palette, cx);
+            let (buttons, item_count) = self.message_buttons(menu.index, menu.id, palette, cx);
+            self.message_menu_item_count = item_count;
             if buttons.is_empty() {
                 self.message_menu = None;
             } else {
                 let menu_view = div()
                     .id("message-menu")
                     .debug_selector(|| "message-menu".into())
+                    .role(gpui::Role::MenuListPopup)
                     .aria_label("Message actions")
+                    .track_focus(&self.message_menu_focus)
+                    .focus(|this| this.border_color(col(palette.accent)))
+                    .on_key_down(cx.listener(|this, event, window, cx| {
+                        this.handle_message_menu_key(event, window, cx);
+                    }))
                     .flex()
                     .flex_col()
                     .min_w(px(216.0))
@@ -14103,11 +14327,17 @@ impl Render for ShellState {
                         || this.profile_popup.is_some()
                         || this.image_modal.is_some())
                 {
+                    let closed_menu = this.message_menu.take();
                     let had_modal = this.image_modal.take().is_some();
-                    this.message_menu = None;
                     this.profile_popup = None;
                     if had_modal {
                         this.focus_composer = true;
+                    } else if let Some(menu) = closed_menu {
+                        this.focused_message = Some(FocusedMessage {
+                            index: menu.index,
+                            id: menu.id,
+                        });
+                        this.focus_message_row = true;
                     }
                     cx.notify();
                     cx.stop_propagation();

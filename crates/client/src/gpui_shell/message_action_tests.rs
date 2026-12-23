@@ -2604,7 +2604,6 @@ fn rendered_history_groups_messages_and_marks_days_and_unread(cx: &mut gpui::Tes
             "message-0-2",
             "message-author-0-1",
             "timestamp-0-1",
-            "reply-0-2",
             "message-author-0-3",
             "timestamp-0-3",
             "message-author-0-4",
@@ -2767,7 +2766,6 @@ fn rendered_direct_history_groups_messages_and_marks_days_and_unread(
             "message-0-3",
             "message-author-0-1",
             "timestamp-0-1",
-            "reply-0-2",
             "message-author-0-3",
             "timestamp-0-3",
             "day-separator-1",
@@ -2923,4 +2921,216 @@ fn rendered_jump_to_present_tracks_new_messages_while_scrolled_away(
         assert!(scroll.offset().y <= -scroll.max_offset().y + px(2.0));
     });
     assert!(view.debug_bounds("jump-present-btn").is_none());
+}
+
+#[gpui::test]
+fn rendered_hover_action_bar_preserves_layout_and_menu_permissions(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([
+                (1, channel_message(1, "general", "bob", "Bob", "His message", None)),
+                (2, channel_message(2, "general", "me", "Me", "My message", None)),
+            ]),
+            cx,
+        );
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[],
+        &["reply-0-1", "more-0-1", "reply-0-2", "more-0-2"],
+    );
+    let before = view.debug_bounds("message-0-1").unwrap();
+    let center = before.center();
+    view.simulate_mouse_move(center, None, gpui::Modifiers::none());
+    view.run_until_parked();
+    expect_controls(&mut view, &["reply-0-1", "more-0-1"], &["reply-0-2", "more-0-2"]);
+    let after = view.debug_bounds("message-0-1").unwrap();
+    assert_eq!(before.origin, after.origin);
+    assert_eq!(before.size, after.size);
+
+    click(&mut view, "more-0-1");
+    expect_controls(
+        &mut view,
+        &["message-menu", "reply-menu-0-1", "copy-0-1"],
+        &["edit-0-1", "delete-0-1"],
+    );
+    let menu = view.debug_bounds("message-menu").unwrap();
+    assert!(menu.size.width >= px(216.0));
+    assert!(menu.left() >= px(0.0) && menu.top() >= px(0.0));
+    assert!(menu.right() <= px(1100.0) && menu.bottom() <= px(750.0));
+    view.simulate_keystrokes("escape");
+    view.simulate_mouse_move(gpui::point(px(2.0), px(2.0)), None, gpui::Modifiers::none());
+    view.run_until_parked();
+    expect_controls(&mut view, &["reply-0-1", "more-0-1"], &["message-menu"]);
+    view.update(|window, cx| {
+        let expected = state.read(cx).message_focus.clone();
+        assert_eq!(window.focused(cx), Some(expected));
+    });
+
+    click(&mut view, "reply-0-1");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.pending_reply.as_ref().map(|reply| reply.id), Some(1));
+    });
+    expect_controls(&mut view, &["reply-preview"], &["message-menu"]);
+
+    let row = view.debug_bounds("message-0-2").unwrap();
+    view.simulate_mouse_move(row.center(), None, gpui::Modifiers::none());
+    view.run_until_parked();
+    click(&mut view, "more-0-2");
+    expect_controls(
+        &mut view,
+        &[
+            "message-menu",
+            "reply-menu-0-2",
+            "edit-0-2",
+            "copy-0-2",
+            "delete-0-2",
+        ],
+        &[],
+    );
+}
+
+#[gpui::test]
+fn rendered_message_rows_use_roving_focus_and_keyboard_context_menu(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([
+                (1, channel_message(1, "general", "bob", "Bob", "One", None)),
+                (2, channel_message(2, "general", "me", "Me", "Two", None)),
+                (3, channel_message(3, "general", "bob", "Bob", "Three", None)),
+            ]),
+            cx,
+        );
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    state.read_with(cx, |state, _| assert!(state.message_focus.tab_stop));
+    view.simulate_keystrokes("tab");
+    view.run_until_parked();
+    view.update(|window, cx| {
+        let expected = state.read(cx).message_focus.clone();
+        assert_eq!(window.focused(cx), Some(expected));
+    });
+    expect_controls(
+        &mut view,
+        &["reply-0-3", "more-0-3"],
+        &["reply-0-2", "more-0-2", "reply-0-1", "more-0-1"],
+    );
+
+    view.simulate_keystrokes("up");
+    state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.focused_message,
+            Some(FocusedMessage { index: 0, id: 2 })
+        );
+    });
+    expect_controls(
+        &mut view,
+        &["reply-0-2", "more-0-2"],
+        &["reply-0-3", "more-0-3", "reply-0-1", "more-0-1"],
+    );
+    view.simulate_keystrokes("up");
+    expect_controls(
+        &mut view,
+        &["reply-0-1", "more-0-1"],
+        &["reply-0-2", "more-0-2"],
+    );
+    view.simulate_keystrokes("down");
+    expect_controls(
+        &mut view,
+        &["reply-0-2", "more-0-2"],
+        &["reply-0-1", "more-0-1"],
+    );
+
+    view.simulate_keystrokes("shift-f10");
+    expect_controls(
+        &mut view,
+        &["message-menu", "reply-menu-0-2", "edit-0-2", "copy-0-2", "delete-0-2"],
+        &[],
+    );
+    let row = view.debug_bounds("message-0-2").unwrap();
+    let menu = view.debug_bounds("message-menu").unwrap();
+    assert!(menu.left() >= row.left());
+    assert!(menu.top() >= row.top() && menu.top() <= row.bottom() + px(24.0));
+    view.update(|window, cx| {
+        let expected = state.read(cx).message_menu_focus.clone();
+        assert_eq!(window.focused(cx), Some(expected));
+    });
+    let (item_count, item_focuses) = state.read_with(cx, |state, _| {
+        (
+            state.message_menu_item_count,
+            state.message_menu_item_focuses.clone(),
+        )
+    });
+    assert!(item_count >= 2);
+    view.simulate_keystrokes("up");
+    view.update(|window, cx| {
+        assert_eq!(window.focused(cx), Some(item_focuses[item_count - 1].clone()));
+    });
+    view.simulate_keystrokes("down");
+    view.update(|window, cx| {
+        assert_eq!(window.focused(cx), Some(item_focuses[0].clone()));
+    });
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["reply-0-2", "more-0-2"],
+        &["message-menu"],
+    );
+    view.update(|window, cx| {
+        let expected = state.read(cx).message_focus.clone();
+        assert_eq!(window.focused(cx), Some(expected));
+    });
+
+    view.simulate_keystrokes("tab tab enter");
+    view.run_until_parked();
+    expect_controls(&mut view, &["message-menu"], &[]);
+    let menu = view.debug_bounds("message-menu").unwrap();
+    let row = view.debug_bounds("message-0-2").unwrap();
+    assert!(menu.left() >= row.left());
+    assert!(menu.top() >= row.top() && menu.top() <= row.bottom() + px(24.0));
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    view.update(|window, cx| {
+        let expected = state.read(cx).message_focus.clone();
+        assert_eq!(window.focused(cx), Some(expected));
+    });
+
+    view.simulate_keystrokes("tab");
+    view.run_until_parked();
+    expect_controls(&mut view, &["reply-0-2", "more-0-2"], &[]);
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.pending_reply.as_ref().map(|reply| reply.id), Some(2));
+    });
+    expect_controls(&mut view, &["reply-preview"], &["message-menu"]);
+    view.simulate_keystrokes("down");
+    state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.focused_message,
+            Some(FocusedMessage { index: 0, id: 2 })
+        );
+    });
+    expect_controls(&mut view, &[], &["reply-0-2", "more-0-2"]);
 }
