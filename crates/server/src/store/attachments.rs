@@ -392,6 +392,7 @@ fn kind_str(kind: AttachmentKind) -> &'static str {
         AttachmentKind::Image => "image",
         AttachmentKind::Audio => "audio",
         AttachmentKind::Video => "video",
+        AttachmentKind::File => "file",
     }
 }
 
@@ -399,6 +400,7 @@ fn kind_from_str(kind: &str) -> AttachmentKind {
     match kind {
         "audio" => AttachmentKind::Audio,
         "video" => AttachmentKind::Video,
+        "file" => AttachmentKind::File,
         _ => AttachmentKind::Image,
     }
 }

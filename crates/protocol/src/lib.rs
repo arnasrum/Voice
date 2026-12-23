@@ -124,6 +124,13 @@ pub enum AttachmentKind {
     Image,
     Audio,
     Video,
+    File,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AttachmentSettings {
+    pub upload_max_bytes: u64,
+    pub storage_max_bytes: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -2,18 +2,21 @@ use std::{io::Cursor, sync::Arc, time::Duration};
 
 use axum::{
     Json,
-    body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use bytes::Bytes;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::time::{self, Instant, MissedTickBehavior};
 use uuid::Uuid;
-use voice_protocol::AttachmentKind;
+use voice_protocol::{AttachmentKind, AttachmentSettings};
 
-use super::{ApiError, AppState, bearer_digest};
+use super::{
+    ApiError, AppState, AttachmentLimits, MAX_STORAGE_MAX_BYTES, MAX_UPLOAD_MAX_BYTES,
+    MIN_UPLOAD_MAX_BYTES, bearer_digest, require_admin,
+};
 use crate::store::{AttachmentFile, AttachmentTarget, UploadError};
 
 const MAX_IMAGE_DIMENSION: u32 = 4096;
@@ -73,6 +76,7 @@ fn normalize_declared(value: &str) -> Option<&'static str> {
         "audio/flac" | "audio/x-flac" => Some("audio/flac"),
         "video/mp4" => Some("video/mp4"),
         "video/webm" => Some("video/webm"),
+        "application/zip" | "application/x-zip-compressed" => Some("application/zip"),
         _ => None,
     }
 }
@@ -212,6 +216,12 @@ fn detect_media(bytes: &[u8]) -> Option<(AttachmentKind, &'static str)> {
         Some((AttachmentKind::Video, "video/mp4"))
     } else if is_webm(bytes) {
         Some((AttachmentKind::Video, "video/webm"))
+    } else if bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x06\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+    {
+        Some((AttachmentKind::File, "application/zip"))
     } else {
         None
     }
@@ -272,7 +282,7 @@ fn validate_upload(
     let Some((kind, detected_media_type)) = detect_media(bytes) else {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "That file is not a supported image, audio, or video.",
+            "That file is not a supported image, audio, video, or ZIP archive.",
         ));
     };
     let Some(declared_media_type) = declared.and_then(normalize_declared) else {
@@ -306,14 +316,16 @@ fn validate_upload(
                 content_hash,
             })
         }
-        AttachmentKind::Audio | AttachmentKind::Video => Ok(ValidatedUpload {
-            kind,
-            media_type: detected_media_type,
-            bytes: bytes.to_vec(),
-            width: None,
-            height: None,
-            content_hash: sha256_hex(bytes),
-        }),
+        AttachmentKind::Audio | AttachmentKind::Video | AttachmentKind::File => {
+            Ok(ValidatedUpload {
+                kind,
+                media_type: detected_media_type,
+                bytes: bytes.to_vec(),
+                width: None,
+                height: None,
+                content_hash: sha256_hex(bytes),
+            })
+        }
     }
 }
 
@@ -363,18 +375,44 @@ fn upload_error(error: UploadError) -> ApiError {
     }
 }
 
+async fn read_upload_body(body: axum::body::Body, max_bytes: u64) -> Result<Bytes, ApiError> {
+    use futures_util::StreamExt as _;
+
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "Could not read the upload request body.",
+            )
+        })?;
+        let next_len = (bytes.len() as u64).saturating_add(chunk.len() as u64);
+        if next_len > max_bytes {
+            return Err(ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "That file exceeds the server's upload size limit.",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(bytes))
+}
+
 async fn upload(
     state: Arc<AppState>,
     headers: HeaderMap,
     target: AttachmentTarget,
     query: UploadQuery,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Result<impl IntoResponse, ApiError> {
     let member_id = authenticate(&state, &headers).await?;
     let declared = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
-    let validated = validate_upload(&body, declared, state.attachments.upload_max_bytes)?;
+    let limits = *state.attachments.read().unwrap();
+    let body = read_upload_body(body, limits.upload_max_bytes).await?;
+    let validated = validate_upload(&body, declared, limits.upload_max_bytes)?;
     let draft = state
         .store
         .create_attachment_draft(
@@ -389,7 +427,7 @@ async fn upload(
                 height: validated.height,
                 content_hash: validated.content_hash,
             },
-            state.attachments.storage_max_bytes,
+            limits.storage_max_bytes,
         )
         .await
         .map_err(upload_error)?;
@@ -401,7 +439,7 @@ pub(crate) async fn upload_channel(
     headers: HeaderMap,
     Path(channel_id): Path<String>,
     Query(query): Query<UploadQuery>,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Result<impl IntoResponse, ApiError> {
     upload(
         state,
@@ -418,7 +456,7 @@ pub(crate) async fn upload_direct(
     headers: HeaderMap,
     Path(conversation_id): Path<String>,
     Query(query): Query<UploadQuery>,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> Result<impl IntoResponse, ApiError> {
     upload(
         state,
@@ -428,6 +466,64 @@ pub(crate) async fn upload_direct(
         body,
     )
     .await
+}
+
+fn validate_attachment_settings(
+    settings: AttachmentSettings,
+) -> Result<AttachmentSettings, ApiError> {
+    if !(MIN_UPLOAD_MAX_BYTES..=MAX_UPLOAD_MAX_BYTES).contains(&settings.upload_max_bytes) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "The per-file upload limit must be between 1024 and 67108864 bytes.",
+        ));
+    }
+    if settings.storage_max_bytes > MAX_STORAGE_MAX_BYTES {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "The attachment storage limit must be between 0 and 1099511627776 bytes.",
+        ));
+    }
+    Ok(settings)
+}
+
+pub(crate) async fn get_attachment_limits(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<AttachmentSettings>, ApiError> {
+    require_admin(&state, &headers).await?;
+    let limits = *state.attachments.read().unwrap();
+    Ok(Json(AttachmentSettings {
+        upload_max_bytes: limits.upload_max_bytes,
+        storage_max_bytes: limits.storage_max_bytes,
+    }))
+}
+
+pub(crate) async fn put_attachment_limits(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    request: Result<Json<AttachmentSettings>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<AttachmentSettings>, ApiError> {
+    require_admin(&state, &headers).await?;
+    let Json(settings) = request.map_err(|_| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "Send upload_max_bytes and storage_max_bytes as JSON.",
+        )
+    })?;
+    let settings = validate_attachment_settings(settings)?;
+    state
+        .store
+        .set_attachment_settings(&settings)
+        .await
+        .map_err(|error| ApiError::database("store the attachment limits", error))?;
+    {
+        let mut limits = state.attachments.write().unwrap();
+        *limits = AttachmentLimits {
+            upload_max_bytes: settings.upload_max_bytes,
+            storage_max_bytes: settings.storage_max_bytes,
+        };
+    }
+    Ok(Json(settings))
 }
 
 pub(crate) async fn get_attachment(
@@ -635,6 +731,72 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn live_upload_body_limit_stops_oversized_chunks() {
+        let accepted = read_upload_body(axum::body::Body::from(vec![1_u8; 1024]), 1024)
+            .await
+            .unwrap();
+        assert_eq!(accepted.len(), 1024);
+        assert_eq!(
+            error_status(read_upload_body(axum::body::Body::from(vec![1_u8; 1025]), 1024).await),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn accepts_zip_archives_and_validates_admin_attachment_limits() {
+        for declared in ["application/zip", "application/x-zip-compressed"] {
+            let bytes = b"PK\x03\x04zip-payload";
+            let validated = validate_upload(bytes, Some(declared), 1024)
+                .ok()
+                .expect("valid zip");
+            assert_eq!(validated.kind, AttachmentKind::File);
+            assert_eq!(validated.media_type, "application/zip");
+            assert_eq!(validated.bytes, bytes);
+            assert_eq!(validated.width, None);
+            assert_eq!(validated.height, None);
+        }
+        assert_eq!(
+            validate_upload(b"PK\x03\x04zip", Some("image/png"), 1024)
+                .err()
+                .expect("mismatch")
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            validate_upload(b"PK\x03\x04zip", Some("application/zip"), 4)
+                .err()
+                .expect("too big")
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let valid = AttachmentSettings {
+            upload_max_bytes: 64 * 1024 * 1024,
+            storage_max_bytes: 1024 * 1024 * 1024 * 1024,
+        };
+        assert_eq!(validate_attachment_settings(valid).unwrap(), valid);
+        for invalid in [
+            AttachmentSettings {
+                upload_max_bytes: 1023,
+                storage_max_bytes: 0,
+            },
+            AttachmentSettings {
+                upload_max_bytes: 64 * 1024 * 1024 + 1,
+                storage_max_bytes: 0,
+            },
+            AttachmentSettings {
+                upload_max_bytes: 1024,
+                storage_max_bytes: 1024 * 1024 * 1024 * 1024 + 1,
+            },
+        ] {
+            assert_eq!(
+                error_status(validate_attachment_settings(invalid)),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
     #[test]
     fn enforces_image_size_limits_and_sanitizes_filenames() {
         assert_eq!(
@@ -746,10 +908,10 @@ mod tests {
             server_name: "test".to_owned(),
             text: TextState::new(None, broadcast::channel(64).0),
             voice: None,
-            attachments: crate::http::AttachmentLimits {
+            attachments: std::sync::RwLock::new(crate::http::AttachmentLimits {
                 upload_max_bytes: 1024,
                 storage_max_bytes: 1 << 40,
-            },
+            }),
             previews: crate::previews::PreviewConfig::disabled(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             dummy_hash: hash_password("voice-dummy-password-for-timing")
@@ -794,12 +956,61 @@ mod tests {
 
         assert_eq!(
             error_status(
+                get_attachment_limits(
+                    State(state.clone()),
+                    request_headers(Some(&bob_token), None),
+                )
+                .await,
+            ),
+            StatusCode::FORBIDDEN
+        );
+        state.store.set_admin_by_id(alice, true).await.unwrap();
+        let updated = AttachmentSettings {
+            upload_max_bytes: 2048,
+            storage_max_bytes: 4096,
+        };
+        assert_eq!(
+            put_attachment_limits(
+                State(state.clone()),
+                request_headers(Some(&alice_token), Some("application/json")),
+                Ok(Json(updated)),
+            )
+            .await
+            .unwrap()
+            .0,
+            updated
+        );
+        assert_eq!(
+            get_attachment_limits(
+                State(state.clone()),
+                request_headers(Some(&alice_token), None),
+            )
+            .await
+            .unwrap()
+            .0,
+            updated
+        );
+        assert_eq!(state.attachments.read().unwrap().upload_max_bytes, 2048);
+        assert_eq!(state.attachments.read().unwrap().storage_max_bytes, 4096);
+        let _ = put_attachment_limits(
+            State(state.clone()),
+            request_headers(Some(&alice_token), Some("application/json")),
+            Ok(Json(AttachmentSettings {
+                upload_max_bytes: 1024,
+                storage_max_bytes: 1 << 40,
+            })),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            error_status(
                 upload_channel(
                     State(state.clone()),
                     request_headers(None, Some("image/png")),
                     Path(channel.id.clone()),
                     Query(UploadQuery { name: None }),
-                    Bytes::from(png(2, 2)),
+                    axum::body::Body::from(png(2, 2)),
                 )
                 .await,
             ),
@@ -812,7 +1023,7 @@ mod tests {
                     request_headers(Some(&alice_token), None),
                     Path(channel.id.clone()),
                     Query(UploadQuery { name: None }),
-                    Bytes::from(png(2, 2)),
+                    axum::body::Body::from(png(2, 2)),
                 )
                 .await,
             ),
@@ -825,7 +1036,7 @@ mod tests {
                     request_headers(Some(&alice_token), Some("audio/ogg")),
                     Path(channel.id.clone()),
                     Query(UploadQuery { name: None }),
-                    Bytes::from(png(2, 2)),
+                    axum::body::Body::from(png(2, 2)),
                 )
                 .await,
             ),
@@ -838,7 +1049,7 @@ mod tests {
                     request_headers(Some(&alice_token), Some("image/png")),
                     Path(channel.id.clone()),
                     Query(UploadQuery { name: None }),
-                    Bytes::new(),
+                    axum::body::Body::empty(),
                 )
                 .await,
             ),
@@ -851,7 +1062,7 @@ mod tests {
                     request_headers(Some(&alice_token), Some("image/png")),
                     Path(channel.id.clone()),
                     Query(UploadQuery { name: None }),
-                    Bytes::from(vec![0_u8; 1025]),
+                    axum::body::Body::from(vec![0_u8; 1025]),
                 )
                 .await,
             ),
@@ -865,7 +1076,7 @@ mod tests {
             Query(UploadQuery {
                 name: Some("../../pic.png".into()),
             }),
-            Bytes::from(png(2, 2)),
+            axum::body::Body::from(png(2, 2)),
         )
         .await
         .unwrap()
@@ -937,6 +1148,57 @@ mod tests {
             .unwrap();
         assert!(fetched.starts_with(b"\x89PNG"));
 
+        let zip_bytes = b"PK\x03\x04zip-bytes".to_vec();
+        let response = upload_channel(
+            State(state.clone()),
+            request_headers(Some(&alice_token), Some("application/x-zip-compressed")),
+            Path(channel.id.clone()),
+            Query(UploadQuery {
+                name: Some("bundle.zip".into()),
+            }),
+            axum::body::Body::from(zip_bytes.clone()),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let zip_draft: AttachmentDraft = serde_json::from_slice(&body).unwrap();
+        assert_eq!(zip_draft.kind, voice_protocol::AttachmentKind::File);
+        assert_eq!(zip_draft.media_type, "application/zip");
+        assert_eq!(zip_draft.name, "bundle.zip");
+        state
+            .store
+            .send_text(
+                alice,
+                &channel.id,
+                &Uuid::new_v4().to_string(),
+                "zip upload".to_owned(),
+                None,
+                &[],
+                &[zip_draft.id.clone()],
+                None,
+            )
+            .await
+            .unwrap();
+        let zip_response = get_attachment(
+            State(state.clone()),
+            request_headers(Some(&bob_token), None),
+            Path(zip_draft.id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            zip_response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/zip"
+        );
+        let fetched_zip = axum::body::to_bytes(zip_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(fetched_zip.as_ref(), zip_bytes.as_slice());
+
         assert!(
             state
                 .store
@@ -951,7 +1213,7 @@ mod tests {
                     request_headers(Some(&alice_token), Some("image/png")),
                     Path(channel.id.clone()),
                     Query(UploadQuery { name: None }),
-                    Bytes::from(png(2, 2)),
+                    axum::body::Body::from(png(2, 2)),
                 )
                 .await,
             ),
@@ -978,7 +1240,7 @@ mod tests {
             Query(UploadQuery {
                 name: Some("dm.png".into()),
             }),
-            Bytes::from(png(1, 1)),
+            axum::body::Body::from(png(1, 1)),
         )
         .await
         .unwrap()

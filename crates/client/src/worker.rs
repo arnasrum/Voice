@@ -22,7 +22,7 @@ use tokio::{
 };
 use uuid::Uuid;
 use voice_protocol::{
-    AdminGrantRequest, AdminResetTokenRequest, AttachmentDraft, AttachmentKind,
+    AdminGrantRequest, AdminResetTokenRequest, AttachmentDraft, AttachmentKind, AttachmentSettings,
     ChangeDisplayNameRequest, Home, JoinRequest, Membership, ResetPasswordRequest, ServerTheme,
     SignInRequest, UpgradeRequest,
 };
@@ -40,6 +40,8 @@ pub enum AdminAction {
     ResetToken(String),
     SetAdmin(String, bool),
     Remove(String),
+    AttachmentLimits,
+    SetAttachmentLimits(AttachmentSettings),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +81,7 @@ pub enum AdminData {
     ResetToken(String),
     Changed(String, bool),
     Removed(String),
+    AttachmentLimits(AttachmentSettings),
 }
 
 pub enum Command {
@@ -150,6 +153,10 @@ pub enum Reply {
         data: AdminData,
     },
     AdminFailed {
+        origin: Origin,
+        error: ApiError,
+    },
+    AttachmentLimitsFailed {
         origin: Origin,
         error: ApiError,
     },
@@ -407,8 +414,18 @@ impl Worker {
                                         state.join = None;
                                         state.reset_result(origin, username, reset_token, password, result);
                                     }
-                                    NetworkReply::Admin { origin, members_request, result } => {
-                                        state.admin_result(origin, members_request, result);
+                                    NetworkReply::Admin {
+                                        origin,
+                                        members_request,
+                                        settings_request,
+                                        result,
+                                    } => {
+                                        state.admin_result(
+                                            origin,
+                                            members_request,
+                                            settings_request,
+                                            result,
+                                        );
                                     }
                                     NetworkReply::Thumbnail { url, result } => {
                                         state.reply(Reply::Thumbnail { url, result });
@@ -559,6 +576,7 @@ enum NetworkReply {
     Admin {
         origin: Origin,
         members_request: bool,
+        settings_request: bool,
         result: Result<AdminData, ApiError>,
     },
     Thumbnail {
@@ -1351,21 +1369,19 @@ impl State {
 
     fn admin(&mut self, origin: Origin, action: AdminAction) {
         let members_request = matches!(action, AdminAction::Members);
+        let settings_request = matches!(
+            action,
+            AdminAction::AttachmentLimits | AdminAction::SetAttachmentLimits(_)
+        );
         let Some(saved) = self.membership(&origin).cloned() else {
-            return self.reply(Reply::AdminFailed {
-                origin,
-                error: ApiError::MembershipUnknown,
-            });
+            return self.admin_failure(settings_request, origin, ApiError::MembershipUnknown);
         };
         let api = match self.api() {
             Ok(api) => api,
-            Err(error) => return self.reply(Reply::AdminFailed { origin, error }),
+            Err(error) => return self.admin_failure(settings_request, origin, error),
         };
         let Some(token) = saved.token.clone() else {
-            return self.reply(Reply::AdminFailed {
-                origin,
-                error: ApiError::MembershipUnknown,
-            });
+            return self.admin_failure(settings_request, origin, ApiError::MembershipUnknown);
         };
         self.network.spawn(async move {
             let result = match &action {
@@ -1398,28 +1414,43 @@ impl State {
                     .admin_remove(&saved.origin, &token, membership_id)
                     .await
                     .map(|_| AdminData::Removed(membership_id.clone())),
+                AdminAction::AttachmentLimits => api
+                    .attachment_limits(&saved.origin, &token)
+                    .await
+                    .map(AdminData::AttachmentLimits),
+                AdminAction::SetAttachmentLimits(settings) => api
+                    .set_attachment_limits(&saved.origin, &token, settings)
+                    .await
+                    .map(AdminData::AttachmentLimits),
             };
             NetworkReply::Admin {
                 origin: saved.origin,
                 members_request,
+                settings_request,
                 result,
             }
         });
+    }
+
+    fn admin_failure(&self, settings_request: bool, origin: Origin, error: ApiError) {
+        if settings_request {
+            self.reply(Reply::AttachmentLimitsFailed { origin, error });
+        } else {
+            self.reply(Reply::AdminFailed { origin, error });
+        }
     }
 
     fn admin_result(
         &mut self,
         origin: Origin,
         members_request: bool,
+        settings_request: bool,
         result: Result<AdminData, ApiError>,
     ) {
         match result {
             Ok(data) => self.reply(Reply::AdminUpdated { origin, data }),
             Err(error) => {
-                self.reply(Reply::AdminFailed {
-                    origin: origin.clone(),
-                    error,
-                });
+                self.admin_failure(settings_request, origin.clone(), error);
                 if !members_request {
                     self.admin(origin, AdminAction::Members);
                 }
@@ -1844,6 +1875,34 @@ mod tests {
         let end = corrupt.len().saturating_sub(16);
         corrupt[end..end + 8].fill(0xff);
         assert!(!validate_thumbnail(&corrupt));
+    }
+
+    #[test]
+    fn attachment_limit_admin_command_plumbs_without_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Worker::start(
+            Profile::new(dir.path().to_path_buf()),
+            AudioSettings::default(),
+        )
+        .unwrap();
+        let origin = Origin::parse("https://limits.example").unwrap();
+        worker
+            .commands
+            .send(Command::Admin(
+                origin.clone(),
+                AdminAction::AttachmentLimits,
+            ))
+            .unwrap();
+        match worker.replies.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Reply::AttachmentLimitsFailed {
+                origin: replied_origin,
+                error,
+            } => {
+                assert!(replied_origin == origin);
+                assert_eq!(error, ApiError::MembershipUnknown);
+            }
+            _ => panic!("expected admin attachment limit failure"),
+        }
     }
 
     #[test]

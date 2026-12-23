@@ -1876,6 +1876,71 @@ fn rendered_image_download_saves_exact_bytes_and_reports_errors(
 }
 
 #[gpui::test]
+fn rendered_zip_card_offers_download_of_exact_bytes(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let save_dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let attachment = test_attachment("archive", AttachmentKind::File);
+    let key = attachment_media_key(&origin, &attachment.id);
+    let zip_bytes = b"PK\x03\x04zip-payload".to_vec();
+    state.update(cx, |state, cx| {
+        show_channel(
+            state,
+            BTreeMap::from([(
+                1,
+                attached_text_message(1, "general", "", vec![attachment], None),
+            )]),
+            cx,
+        );
+    });
+    flush_commands(&mut commands);
+    let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["file-card-0-1-archive", "file-download-0-1-archive"],
+        &[],
+    );
+    click(&mut view, "file-download-0-1-archive");
+    view.run_until_parked();
+    assert!(cx.did_prompt_for_new_path());
+    state.read_with(cx, |state, _| assert!(state.download_pending.contains(&key)));
+    let destination = save_dir.path().join("archive.zip");
+    cx.simulate_new_path_selection(|_| Some(destination.clone()));
+    view.run_until_parked();
+    match commands.try_recv() {
+        Ok(Command::DownloadAttachment {
+            origin: command_origin,
+            attachment_id,
+            url,
+        }) => {
+            assert!(command_origin == origin);
+            assert_eq!(attachment_id, "archive");
+            assert_eq!(url, "/v1/attachments/archive");
+        }
+        _ => panic!("zip download must request exact attachment bytes"),
+    }
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AttachmentDownloaded {
+                origin: origin.clone(),
+                attachment_id: "archive".into(),
+                result: Ok(zip_bytes.clone()),
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    assert_eq!(std::fs::read(destination).unwrap(), zip_bytes);
+    state.read_with(cx, |state, _| {
+        assert!(!state.download_pending.contains(&key));
+        assert!(!state.download_errors.contains_key(&key));
+    });
+}
+
+#[gpui::test]
 fn rendered_video_card_offers_download_and_keeps_play_controls(
     cx: &mut gpui::TestAppContext,
 ) {

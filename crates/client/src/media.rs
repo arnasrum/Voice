@@ -353,6 +353,13 @@ pub(crate) fn attachment_content_type(name: &str, bytes: &[u8]) -> &'static str 
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return "image/webp";
     }
+    if bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x06\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+    {
+        return "application/zip";
+    }
     if bytes.starts_with(b"OggS") {
         return "audio/ogg";
     }
@@ -496,6 +503,14 @@ mod tests {
         assert_eq!(
             attachment_content_type("photo.webp", b"not magic"),
             "image/webp"
+        );
+        assert_eq!(
+            attachment_content_type("archive.zip", b"PK\x03\x04payload"),
+            "application/zip"
+        );
+        assert_eq!(
+            attachment_content_type("empty.zip", b"PK\x05\x06\0\0"),
+            "application/zip"
         );
         assert_eq!(
             attachment_content_type("unknown", b"data"),

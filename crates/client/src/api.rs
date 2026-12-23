@@ -5,8 +5,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, AttachmentDraft,
-    ChangeDisplayNameRequest, ErrorResponse, Home, JoinRequest, Membership, ResetPasswordRequest,
-    ServerTheme, SignInRequest, UpgradeRequest,
+    AttachmentSettings, ChangeDisplayNameRequest, ErrorResponse, Home, JoinRequest, Membership,
+    ResetPasswordRequest, ServerTheme, SignInRequest, UpgradeRequest,
 };
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
@@ -313,6 +313,36 @@ impl Api {
             .0
             .get(origin.endpoint("/v1/admin/members"))
             .bearer_auth(token)
+            .send()
+            .await;
+        Self::read(response, StatusCode::OK).await
+    }
+
+    pub async fn attachment_limits(
+        &self,
+        origin: &Origin,
+        token: &str,
+    ) -> Result<AttachmentSettings, ApiError> {
+        let response = self
+            .0
+            .get(origin.endpoint("/v1/admin/attachment-limits"))
+            .bearer_auth(token)
+            .send()
+            .await;
+        Self::read(response, StatusCode::OK).await
+    }
+
+    pub async fn set_attachment_limits(
+        &self,
+        origin: &Origin,
+        token: &str,
+        settings: &AttachmentSettings,
+    ) -> Result<AttachmentSettings, ApiError> {
+        let response = self
+            .0
+            .put(origin.endpoint("/v1/admin/attachment-limits"))
+            .bearer_auth(token)
+            .json(settings)
             .send()
             .await;
         Self::read(response, StatusCode::OK).await

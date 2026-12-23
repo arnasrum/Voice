@@ -10,7 +10,7 @@ use std::fmt;
 use anyhow::Context;
 use sqlx::{PgConnection, PgPool, migrate::MigrateError};
 use uuid::Uuid;
-use voice_protocol::{Channel, ChannelKind, Membership, ServerTheme};
+use voice_protocol::{AttachmentSettings, Channel, ChannelKind, Membership, ServerTheme};
 
 use crate::secret::Digest;
 
@@ -490,6 +490,41 @@ impl Store {
             "UPDATE server_appearance SET theme_accent = NULL, theme_background = NULL,
              theme_surface = NULL, theme_text = NULL WHERE id = true",
         )
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn attachment_settings(
+        &self,
+    ) -> Result<Option<AttachmentSettings>, DatabaseError> {
+        let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT upload_max_bytes, storage_max_bytes
+             FROM server_appearance WHERE id = true",
+        )
+        .fetch_optional(&self.0)
+        .await?;
+        Ok(row.and_then(|(upload, storage)| match (upload, storage) {
+            (Some(upload), Some(storage)) if upload > 0 && storage >= 0 => {
+                Some(AttachmentSettings {
+                    upload_max_bytes: upload as u64,
+                    storage_max_bytes: storage as u64,
+                })
+            }
+            _ => None,
+        }))
+    }
+
+    pub(crate) async fn set_attachment_settings(
+        &self,
+        settings: &AttachmentSettings,
+    ) -> Result<(), DatabaseError> {
+        sqlx::query(
+            "UPDATE server_appearance
+             SET upload_max_bytes = $1, storage_max_bytes = $2 WHERE id = true",
+        )
+        .bind(settings.upload_max_bytes as i64)
+        .bind(settings.storage_max_bytes as i64)
         .execute(&self.0)
         .await?;
         Ok(())
@@ -1814,6 +1849,12 @@ mod tests {
             text: "#eeeeee".to_owned(),
         };
         store.set_theme(&theme).await.unwrap();
+        let limits = voice_protocol::AttachmentSettings {
+            upload_max_bytes: 2 * 1024 * 1024,
+            storage_max_bytes: 4 * 1024 * 1024 * 1024,
+        };
+        store.set_attachment_settings(&limits).await.unwrap();
+        assert_eq!(store.attachment_settings().await.unwrap(), Some(limits));
         store
             .set_server_icon(b"icon-bytes", &"b".repeat(64))
             .await

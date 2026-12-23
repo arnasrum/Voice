@@ -27,10 +27,10 @@ use time::OffsetDateTime;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 use voice_protocol::{
-    Attachment, AttachmentDraft, AttachmentKind, Channel, ChannelKind, ChannelSummary,
-    DirectConversation, DirectMessage, Home, JoinRequest, LinkPreview, Membership, ReplyPreview,
-    ResetPasswordRequest, ServerTheme, SignInRequest, TextEvent, TextMessage, TextRequest,
-    UpgradeRequest, VoiceParticipant,
+    Attachment, AttachmentDraft, AttachmentKind, AttachmentSettings, Channel, ChannelKind,
+    ChannelSummary, DirectConversation, DirectMessage, Home, JoinRequest, LinkPreview, Membership,
+    ReplyPreview, ResetPasswordRequest, ServerTheme, SignInRequest, TextEvent, TextMessage,
+    TextRequest, UpgradeRequest, VoiceParticipant,
 };
 
 use crate::{
@@ -1346,6 +1346,40 @@ fn direct_list_preview(last: Option<&DirectMessage>) -> String {
 }
 
 const MAX_UPLOAD_BYTES: u64 = 2 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+const MIN_ADMIN_UPLOAD_BYTES: u64 = 1024;
+const MAX_ADMIN_UPLOAD_BYTES: u64 = 64 * MIB;
+const MAX_ADMIN_STORAGE_BYTES: u64 = 1024 * 1024 * MIB;
+
+fn parse_limit_mib(raw: &str) -> Result<u64, String> {
+    let value: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| "Enter a limit in MiB.".to_owned())?;
+    if !value.is_finite() || value < 0.0 {
+        return Err("Enter a non-negative limit in MiB.".to_owned());
+    }
+    let bytes = value * MIB as f64;
+    if bytes > u64::MAX as f64 {
+        return Err("That limit is too large.".to_owned());
+    }
+    Ok(bytes.round() as u64)
+}
+
+fn format_limit_mib(bytes: u64) -> String {
+    let mib = bytes as f64 / MIB as f64;
+    if (mib - mib.round()).abs() < 0.0000005 {
+        return format!("{:.0}", mib.round());
+    }
+    let mut formatted = format!("{mib:.6}");
+    while formatted.ends_with('0') {
+        formatted.pop();
+    }
+    if formatted.ends_with('.') {
+        formatted.pop();
+    }
+    formatted
+}
 
 /// Read a picked image on a background executor with the same 2 MiB cap
 /// the server enforces. Regular files only, and the read itself is
@@ -1526,6 +1560,12 @@ struct ShellState {
     admin_members: Vec<Membership>,
     admin_token: Option<String>,
     admin_error: Option<String>,
+    admin_attachment_error: Option<String>,
+    admin_attachment_notice: Option<String>,
+    admin_attachment_limits_for: Option<Origin>,
+    admin_attachment_saved_request: bool,
+    attachment_upload_limit: Entity<TextInput>,
+    attachment_storage_limit: Entity<TextInput>,
     admin_denied_origin: Option<Origin>,
     form_palette: Palette,
     commands: UnboundedSender<Command>,
@@ -1661,6 +1701,8 @@ impl ShellState {
         let theme_background = input(cx, false, "#rrggbb");
         let theme_surface = input(cx, false, "#rrggbb");
         let theme_text = input(cx, false, "#rrggbb");
+        let attachment_upload_limit = input(cx, false, "Upload limit (MiB)");
+        let attachment_storage_limit = input(cx, false, "Storage limit (MiB)");
         for entity in [
             &join_origin,
             &join_invite,
@@ -1729,6 +1771,12 @@ impl ShellState {
             admin_members: Vec::new(),
             admin_token: None,
             admin_error: None,
+            admin_attachment_error: None,
+            admin_attachment_notice: None,
+            admin_attachment_limits_for: None,
+            admin_attachment_saved_request: false,
+            attachment_upload_limit,
+            attachment_storage_limit,
             admin_denied_origin: None,
             form_palette: Palette::DEFAULT,
             commands,
@@ -3669,6 +3717,9 @@ impl ShellState {
                         }
                         self.media_errors.insert(key, message);
                     }
+                    AttachmentKind::File => {
+                        self.media_pending.remove(&key);
+                    }
                 }
                 cx.notify();
                 return;
@@ -3789,6 +3840,10 @@ impl ShellState {
                     });
                 })
                 .detach();
+            }
+            AttachmentKind::File => {
+                self.media_pending.remove(&key);
+                cx.notify();
             }
         }
     }
@@ -4833,6 +4888,59 @@ impl ShellState {
         cx.notify();
     }
 
+    fn submit_attachment_limits(&mut self, origin: Origin, cx: &mut Context<Self>) {
+        if self.admin_attachment_limits_for.as_ref() != Some(&origin) {
+            self.admin_attachment_error =
+                Some("Wait for the current attachment limits to load.".to_owned());
+            self.admin_attachment_notice = None;
+            cx.notify();
+            return;
+        }
+        let upload_raw = self.attachment_upload_limit.read(cx).value().to_owned();
+        let storage_raw = self.attachment_storage_limit.read(cx).value().to_owned();
+        let upload = match parse_limit_mib(&upload_raw) {
+            Ok(bytes) if (MIN_ADMIN_UPLOAD_BYTES..=MAX_ADMIN_UPLOAD_BYTES).contains(&bytes) => {
+                bytes
+            }
+            Ok(_) | Err(_) => {
+                self.admin_attachment_error =
+                    Some("Upload limit must be between 1024 bytes and 64 MiB.".to_owned());
+                self.admin_attachment_notice = None;
+                self.admin_attachment_saved_request = false;
+                cx.notify();
+                return;
+            }
+        };
+        let storage = match parse_limit_mib(&storage_raw) {
+            Ok(bytes) if bytes <= MAX_ADMIN_STORAGE_BYTES => bytes,
+            Ok(_) | Err(_) => {
+                self.admin_attachment_error =
+                    Some("Storage limit must be between 0 and 1 TiB.".to_owned());
+                self.admin_attachment_notice = None;
+                self.admin_attachment_saved_request = false;
+                cx.notify();
+                return;
+            }
+        };
+        self.admin_attachment_error = None;
+        self.admin_attachment_notice = None;
+        let sent = self
+            .commands
+            .send(Command::Admin(
+                origin,
+                AdminAction::SetAttachmentLimits(AttachmentSettings {
+                    upload_max_bytes: upload,
+                    storage_max_bytes: storage,
+                }),
+            ))
+            .is_ok();
+        self.admin_attachment_saved_request = sent;
+        if !sent {
+            self.admin_attachment_error = Some("The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
     fn account_ensure(&mut self, cx: &mut Context<Self>) {
         let selected = self
             .selected
@@ -4852,11 +4960,16 @@ impl ShellState {
                 || !self.admin_members.is_empty()
                 || self.admin_token.is_some()
                 || self.admin_error.is_some()
+                || self.admin_attachment_error.is_some()
             {
                 self.admin_origin = None;
                 self.admin_members.clear();
                 self.admin_token = None;
                 self.admin_error = None;
+                self.admin_attachment_error = None;
+                self.admin_attachment_notice = None;
+                self.admin_attachment_limits_for = None;
+                self.admin_attachment_saved_request = false;
             }
             self.display_name_origin = None;
             self.display_name_error = None;
@@ -4883,10 +4996,22 @@ impl ShellState {
             self.admin_members.clear();
             self.admin_token = None;
             self.admin_error = None;
+            self.admin_attachment_error = None;
+            self.admin_attachment_notice = None;
+            self.admin_attachment_limits_for = None;
+            self.admin_attachment_saved_request = false;
+            self.attachment_upload_limit
+                .update(cx, |input, cx| input.clear(cx));
+            self.attachment_storage_limit
+                .update(cx, |input, cx| input.clear(cx));
             if admin_should.is_some() {
                 let _ = self
                     .commands
                     .send(Command::Admin(origin.clone(), AdminAction::Members));
+                let _ = self.commands.send(Command::Admin(
+                    origin.clone(),
+                    AdminAction::AttachmentLimits,
+                ));
             }
         }
         match username {
@@ -5854,6 +5979,62 @@ impl ShellState {
                                 .child("Clear theme"),
                         ),
                 );
+                panel = panel
+                    .child(div().h(px(1.0)).w_full().bg(col(palette.outline())))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Attachment limits"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child("Limits are in MiB and apply to new uploads. ZIP archives are accepted; 0 storage disables uploads."),
+                    );
+                let limits_loaded = self.admin_attachment_limits_for.as_ref() == Some(&origin);
+                if let Some(error) = &self.admin_attachment_error {
+                    panel = panel.child(
+                        div()
+                            .id("attachment-limits-error")
+                            .debug_selector(|| "attachment-limits-error".into())
+                            .text_sm()
+                            .text_color(col(palette.danger()))
+                            .child(error.clone()),
+                    );
+                }
+                if let Some(notice) = &self.admin_attachment_notice {
+                    panel = panel.child(
+                        div()
+                            .id("attachment-limits-notice")
+                            .debug_selector(|| "attachment-limits-notice".into())
+                            .text_sm()
+                            .text_color(col(palette.success()))
+                            .child(notice.clone()),
+                    );
+                }
+                panel = panel
+                    .child(theme_field(
+                        "Per-file upload limit (MiB)",
+                        self.attachment_upload_limit.clone(),
+                    ))
+                    .child(theme_field(
+                        "Storage limit (MiB, 0 disables uploads)",
+                        self.attachment_storage_limit.clone(),
+                    ));
+                let limits_origin = origin.clone();
+                panel = panel.child(
+                    ui::button(
+                        palette,
+                        "attachment-limits-save",
+                        "Save limits",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .when(!limits_loaded, |this| ui::disabled(this, palette))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.submit_attachment_limits(limits_origin.clone(), cx);
+                    })),
+                );
                 if let Some(token) = &self.admin_token {
                     panel = panel
                         .child(
@@ -6401,6 +6582,29 @@ impl ShellState {
                         AdminData::Removed(id) => {
                             self.admin_members.retain(|member| member.id != id);
                         }
+                        AdminData::AttachmentLimits(settings) => {
+                            let saved = self.admin_attachment_saved_request;
+                            self.admin_attachment_saved_request = false;
+                            self.admin_attachment_error = None;
+                            self.admin_attachment_limits_for = Some(origin.clone());
+                            self.admin_attachment_notice =
+                                saved.then(|| "Attachment limits saved.".to_owned());
+                            let upload = format_limit_mib(settings.upload_max_bytes);
+                            let storage = format_limit_mib(settings.storage_max_bytes);
+                            self.attachment_upload_limit.update(cx, |input, cx| {
+                                input.set_content(upload, "Upload limit (MiB)".into(), cx)
+                            });
+                            self.attachment_storage_limit.update(cx, |input, cx| {
+                                input.set_content(storage, "Storage limit (MiB)".into(), cx)
+                            });
+                            if let Some(server) = self
+                                .servers
+                                .iter_mut()
+                                .find(|server| server.origin == origin)
+                            {
+                                server.upload_max_bytes = settings.upload_max_bytes;
+                            }
+                        }
                     }
                     self.admin_error = None;
                 }
@@ -6412,6 +6616,23 @@ impl ShellState {
                         self.admin_origin = None;
                         self.admin_token = None;
                         self.admin_members.clear();
+                        self.admin_attachment_limits_for = None;
+                        self.admin_attachment_notice = None;
+                        self.admin_denied_origin = Some(origin.clone());
+                        let _ = self.commands.send(Command::FetchHome(origin));
+                    }
+                }
+            }
+            Reply::AttachmentLimitsFailed { origin, error } => {
+                if self.admin_origin.as_ref() == Some(&origin) {
+                    self.admin_attachment_error = Some(error.message().to_owned());
+                    self.admin_attachment_notice = None;
+                    self.admin_attachment_saved_request = false;
+                    if error == ApiError::AdminRequired {
+                        self.admin_origin = None;
+                        self.admin_token = None;
+                        self.admin_members.clear();
+                        self.admin_attachment_limits_for = None;
                         self.admin_denied_origin = Some(origin.clone());
                         let _ = self.commands.send(Command::FetchHome(origin));
                     }
@@ -8240,6 +8461,60 @@ fn attachment_card(
             if let Some(error) = download_error_element(
                 palette,
                 format!("video-download-error-{position}-{suffix}"),
+                row.download_error,
+            ) {
+                card = card.child(error);
+            }
+            card.into_any_element()
+        }
+        AttachmentKind::File => {
+            let card_id = format!("file-card-{position}-{suffix}");
+            let card_debug = card_id.clone();
+            let mut card = div()
+                .id(card_id)
+                .debug_selector(move || card_debug.clone())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(col(palette.hairline()))
+                .bg(col(palette.surface))
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(col(palette.text))
+                                .child(format!("ZIP · {} · {}", attachment.name, size)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(col(palette.muted()))
+                                .child("ZIP archive"),
+                        ),
+                )
+                .child(download_button(
+                    palette,
+                    format!("file-download-{position}-{suffix}"),
+                    row.download_pending,
+                    origin,
+                    &attachment,
+                    cx,
+                ));
+            if let Some(error) = download_error_element(
+                palette,
+                format!("file-download-error-{position}-{suffix}"),
                 row.download_error,
             ) {
                 card = card.child(error);
@@ -12650,6 +12925,106 @@ mod appearance_tests {
     }
 
     #[gpui::test]
+    fn admin_attachment_limits_form_parses_and_emits_setting(cx: &mut gpui::TestAppContext) {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let state = cx.new(|cx| {
+            ShellState::new(
+                sender,
+                AudioSettings::default(),
+                false,
+                PathBuf::new(),
+                HashMap::new(),
+                cx,
+            )
+        });
+        let origin = Origin::parse("https://voice.example.com").unwrap();
+        state.update(cx, |state, cx| {
+            state.servers.push(ShellServer {
+                origin: origin.clone(),
+                name: Some("Server".into()),
+                theme: None,
+                server_icon: None,
+                channels: Vec::new(),
+                members: Vec::new(),
+                membership: Some(Membership {
+                    id: "me".into(),
+                    display_name: "Me".into(),
+                    username: Some("me".into()),
+                    is_admin: true,
+                    avatar: None,
+                }),
+                self_id: "me".into(),
+                generation: 0,
+                upload_max_bytes: 8 * MIB,
+                signed_out: false,
+                removed: None,
+                unavailable: None,
+                chat: ChatData::default(),
+            });
+            state.selected = Some(0);
+            state.admin_origin = Some(origin.clone());
+            state.apply(
+                Reply::AdminUpdated {
+                    origin: origin.clone(),
+                    data: AdminData::AttachmentLimits(AttachmentSettings {
+                        upload_max_bytes: 16 * MIB,
+                        storage_max_bytes: 512 * MIB,
+                    }),
+                },
+                cx,
+            );
+            assert_eq!(state.attachment_upload_limit.read(cx).value(), "16");
+            assert_eq!(state.attachment_storage_limit.read(cx).value(), "512");
+            assert_eq!(state.servers[0].upload_max_bytes, 16 * MIB);
+            assert!(state.admin_attachment_limits_for.as_ref() == Some(&origin));
+            assert!(state.admin_attachment_notice.is_none());
+            assert_eq!(format_limit_mib(1024 * 1024 + 512 * 1024), "1.5");
+            assert_eq!(parse_limit_mib("1.5"), Ok(1024 * 1024 + 512 * 1024));
+            state.attachment_upload_limit.update(cx, |input, cx| {
+                input.set_content("32".into(), String::new(), cx)
+            });
+            state.attachment_storage_limit.update(cx, |input, cx| {
+                input.set_content("1.5".into(), String::new(), cx)
+            });
+            state.submit_attachment_limits(origin.clone(), cx);
+        });
+        match receiver.try_recv() {
+            Ok(Command::Admin(command_origin, AdminAction::SetAttachmentLimits(settings))) => {
+                assert!(command_origin == origin);
+                assert_eq!(settings.upload_max_bytes, 32 * MIB);
+                assert_eq!(settings.storage_max_bytes, 1024 * 1024 + 512 * 1024);
+            }
+            _ => panic!("expected attachment limit update command"),
+        }
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::AdminUpdated {
+                    origin: origin.clone(),
+                    data: AdminData::AttachmentLimits(AttachmentSettings {
+                        upload_max_bytes: 32 * MIB,
+                        storage_max_bytes: MIB + MIB / 2,
+                    }),
+                },
+                cx,
+            );
+            assert_eq!(
+                state.admin_attachment_notice.as_deref(),
+                Some("Attachment limits saved.")
+            );
+            assert_eq!(state.servers[0].upload_max_bytes, 32 * MIB);
+            state.attachment_upload_limit.update(cx, |input, cx| {
+                input.set_content("0.0001".into(), String::new(), cx)
+            });
+            state.submit_attachment_limits(origin, cx);
+            assert_eq!(
+                state.admin_attachment_error.as_deref(),
+                Some("Upload limit must be between 1024 bytes and 64 MiB.")
+            );
+        });
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[gpui::test]
     fn applied_theme_updates_server_and_form_immediately(cx: &mut gpui::TestAppContext) {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let state = cx.new(|cx| {
@@ -15170,6 +15545,7 @@ mod dm_tests {
             AttachmentKind::Image => ("png", "image/png", Some(2), Some(2)),
             AttachmentKind::Audio => ("ogg", "audio/ogg", None, None),
             AttachmentKind::Video => ("webm", "video/webm", None, None),
+            AttachmentKind::File => ("zip", "application/zip", None, None),
         };
         Attachment {
             id: id.to_owned(),
@@ -15188,6 +15564,7 @@ mod dm_tests {
             AttachmentKind::Image => ("png", "image/png", Some(2), Some(2)),
             AttachmentKind::Audio => ("ogg", "audio/ogg", None, None),
             AttachmentKind::Video => ("mp4", "video/mp4", None, None),
+            AttachmentKind::File => ("zip", "application/zip", None, None),
         };
         AttachmentDraft {
             id: format!("uploaded-{id}"),

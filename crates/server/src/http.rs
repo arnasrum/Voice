@@ -5,7 +5,7 @@ mod voice;
 
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 use anyhow::Context;
@@ -35,13 +35,16 @@ use crate::{
 };
 
 const MAX_JOIN_BODY: usize = 4096;
+pub(crate) const MIN_UPLOAD_MAX_BYTES: u64 = 1024;
+pub(crate) const MAX_UPLOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_STORAGE_MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
 struct AppState {
     store: Store,
     server_name: String,
     text: text::TextState,
     voice: Option<voice::VoiceState>,
-    attachments: AttachmentLimits,
+    attachments: RwLock<AttachmentLimits>,
     previews: PreviewConfig,
     hash_slots: Arc<tokio::sync::Semaphore>,
     dummy_hash: String,
@@ -76,7 +79,7 @@ impl AppState {
             channels: contents.channels,
             server_icon: contents.server_icon,
             theme: contents.theme,
-            upload_max_bytes: self.attachments.upload_max_bytes,
+            upload_max_bytes: self.attachments.read().unwrap().upload_max_bytes,
         }
     }
 }
@@ -100,6 +103,16 @@ pub(crate) async fn serve(
         .prune_expired_attachment_drafts()
         .await
         .context("Could not prune expired attachment drafts at startup")?;
+    let persisted_limits = store
+        .attachment_settings()
+        .await
+        .context("Could not load stored attachment limits")?;
+    let attachment_limits = persisted_limits
+        .map(|settings| AttachmentLimits {
+            upload_max_bytes: settings.upload_max_bytes,
+            storage_max_bytes: settings.storage_max_bytes,
+        })
+        .unwrap_or(attachment_limits);
     let updates = store
         .listen_text()
         .await
@@ -117,7 +130,7 @@ pub(crate) async fn serve(
         server_name,
         text: text::TextState::new(retention_days, presence),
         voice,
-        attachments: attachment_limits,
+        attachments: RwLock::new(attachment_limits),
         previews: PreviewConfig::network(link_previews),
         hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         dummy_hash: hash_password("voice-dummy-password-for-timing")
@@ -174,22 +187,20 @@ pub(crate) async fn serve(
                 .delete(appearance::delete_server_theme)
                 .layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
+        .route(
+            "/v1/admin/attachment-limits",
+            get(attachments::get_attachment_limits)
+                .put(attachments::put_attachment_limits)
+                .layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
         .route("/v1/home", get(home))
         .route(
             "/v1/channels/{id}/attachments",
-            post(attachments::upload_channel).layer(DefaultBodyLimit::max(
-                usize::try_from(attachment_limits.upload_max_bytes)
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(4096),
-            )),
+            post(attachments::upload_channel),
         )
         .route(
             "/v1/direct/{id}/attachments",
-            post(attachments::upload_direct).layer(DefaultBodyLimit::max(
-                usize::try_from(attachment_limits.upload_max_bytes)
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(4096),
-            )),
+            post(attachments::upload_direct),
         )
         .route("/v1/attachments/{id}", get(attachments::get_attachment))
         .route("/v1/text", get(text::upgrade))
@@ -932,7 +943,7 @@ mod tests {
             server_name: "test".to_owned(),
             text: TextState::new(None, broadcast::channel(64).0),
             voice: None,
-            attachments: crate::http::AttachmentLimits::default(),
+            attachments: std::sync::RwLock::new(crate::http::AttachmentLimits::default()),
             previews: crate::previews::PreviewConfig::disabled(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             dummy_hash: hash_password("voice-dummy-password-for-timing")

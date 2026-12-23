@@ -380,7 +380,7 @@ mod tests {
             server_name: "test".to_owned(),
             text: TextState::new(None, broadcast::channel(64).0),
             voice: None,
-            attachments: crate::http::AttachmentLimits::default(),
+            attachments: std::sync::RwLock::new(crate::http::AttachmentLimits::default()),
             previews: crate::previews::PreviewConfig::disabled(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             dummy_hash: hash_password("voice-dummy-password-for-timing")
