@@ -10,7 +10,8 @@ join/account flow. Fix these before moving on to new feature work.
 Tickets: [01](issues/01-voice-bar-icon-controls.md),
 [02](issues/02-form-tab-traversal.md),
 [03](issues/03-text-editing-shortcuts.md),
-[04](issues/04-join-form-redesign.md).
+[04](issues/04-join-form-redesign.md),
+[05](issues/05-rail-logo-and-dm-entry.md).
 
 ## Decisions
 
@@ -32,6 +33,9 @@ Tickets: [01](issues/01-voice-bar-icon-controls.md),
   Replace the bare stacked join/sign-in/reset pane with a restrained centered
   card, clear hierarchy, deliberate spacing, strong submit action and readable
   error/loading states, while preserving all existing behavior and control ids.
+- **One rail rhythm and logo-as-DM entry.** The brand mark matches server tile
+  dimensions, and clicking the logo opens Direct Messages; the separate DM
+  tile is removed so the rail has a cleaner, uniform column.
 - **No new backend or product scope.** These tickets are interaction and visual
   polish only; no protocol/API changes or new account features.
 
