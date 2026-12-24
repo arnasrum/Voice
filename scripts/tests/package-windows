@@ -42,4 +42,13 @@ if python3 "$root/scripts/package-windows.py" \
     printf 'package-windows accepted a mismatched version\n' >&2
     exit 1
 fi
+if command -v makensis >/dev/null 2>&1; then
+    python3 "$root/scripts/package-windows.py" \
+        --binary "$work/voice-client.exe" \
+        --mpv-dll "$work/libmpv-2.dll" \
+        --version "$version" \
+        --output "$work/installer-dist" \
+        --installer >/dev/null
+    test -s "$work/installer-dist/Voice-$version-windows-x64-setup.exe"
+fi
 printf 'all package-windows tests passed\n'

@@ -84,10 +84,11 @@ Pushing a `vX.Y.Z` tag starts `.github/workflows/release.yml`:
    ad-hoc signs locally or Developer ID signs/notarizes when Apple credentials
    are configured, and uploads the app archive, zip, and DMG.
 4. **windows-client** builds and links the Windows x64 client with the pinned
-   libmpv package and uploads the standalone update executable and user zip.
-5. **linux-client** builds the x86_64 Linux client, runs
-   `scripts/package-linux`, and uploads `Voice-<version>-linux-x64.tar.gz` and
-   the standalone update executable.
+   libmpv package, creates the NSIS setup executable, and uploads the
+   standalone update executable, user zip, and installer.
+5. **linux-client** builds the x86_64 Linux client in the Debian 12 container,
+   packages the tarball, `.deb`, and AppImage, and uploads all three plus the
+   standalone update executable.
 6. **publish** generates release notes, `checksums.txt`, Ed25519-signed
    `voice-update.json`, EdDSA-signed Sparkle `appcast.xml`, and `releases.json`,
    then creates the GitHub Release with all artifacts.

@@ -42,4 +42,48 @@ if python3 "$root/scripts/package-linux" \
     printf 'package-linux accepted a mismatched version\n' >&2
     exit 1
 fi
+if command -v dpkg-deb >/dev/null 2>&1; then
+    python3 "$root/scripts/package-linux" \
+        --binary "$work/voice-client" \
+        --version "$version" \
+        --output "$work/deb-dist" \
+        --deb >/dev/null
+    deb="$work/deb-dist/Voice-$version-linux-amd64.deb"
+    test -s "$deb"
+    test "$(dpkg-deb -f "$deb" Package)" = voice
+    test "$(dpkg-deb -f "$deb" Version)" = "$version"
+    test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+    dpkg-deb -f "$deb" Depends | grep -q 'libmpv2'
+    dpkg-deb -c "$deb" | grep -q 'usr/bin/voice-client$'
+    dpkg-deb -c "$deb" | grep -q 'usr/share/applications/voice.desktop$'
+    dpkg-deb -c "$deb" | grep -q 'usr/share/icons/hicolor/512x512/apps/voice.png$'
+fi
+cat > "$work/linuxdeploy" <<'EOF'
+#!/bin/sh
+appdir=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--appdir" ]; then appdir=$2; shift 2; else shift; fi
+done
+test -x "$appdir/usr/bin/voice-client"
+test -s "$appdir/usr/share/applications/voice.desktop"
+test -s "$appdir/voice.png"
+printf '#!/bin/sh\nexec "$(dirname "$0")/usr/bin/voice-client" "$@"\n' > "$appdir/AppRun"
+chmod +x "$appdir/AppRun"
+EOF
+cat > "$work/appimagetool" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf 'fake-appimage\n' > "$last"
+EOF
+printf 'fake-runtime\n' > "$work/runtime"
+chmod +x "$work/linuxdeploy" "$work/appimagetool"
+python3 "$root/scripts/package-linux" \
+    --binary "$work/voice-client" \
+    --version "$version" \
+    --output "$work/appimage-dist" \
+    --appimage \
+    --linuxdeploy "$work/linuxdeploy" \
+    --appimagetool "$work/appimagetool" \
+    --appimage-runtime "$work/runtime" >/dev/null
+test -x "$work/appimage-dist/Voice-$version-linux-x86_64.AppImage"
 printf 'all package-linux tests passed\n'

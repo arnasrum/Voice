@@ -26,6 +26,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mpv-dll", default=os.environ.get("MPV_DLL", ""))
     parser.add_argument("--output", default="dist")
     parser.add_argument("--version", default="")
+    parser.add_argument(
+        "--installer",
+        action="store_true",
+        help="Also create an NSIS setup .exe (requires makensis)",
+    )
+    parser.add_argument("--makensis", default=os.environ.get("MAKENSIS", ""))
     args = parser.parse_args()
     args.version = args.version or workspace_version(root)
     if args.version != workspace_version(root):
@@ -59,6 +65,96 @@ def find_binary(root: Path, binary: str | None) -> Path:
     return path
 
 
+def find_makensis(value: str) -> Path:
+    if value:
+        path = Path(value)
+    else:
+        found = shutil.which("makensis")
+        if found:
+            path = Path(found)
+        else:
+            candidates = [
+                Path(os.environ.get("ProgramFiles(x86)", "")) / "NSIS" / "makensis.exe",
+                Path(os.environ.get("ProgramFiles", "")) / "NSIS" / "makensis.exe",
+            ]
+            path = next((item for item in candidates if item.is_file()), candidates[0])
+    if not path.is_file():
+        raise SystemExit("makensis is required for --installer (install NSIS).")
+    return path
+
+
+def build_installer(
+    output: Path, binary: Path, mpv_dll: Path, version: str, makensis: Path
+) -> Path:
+    installer = output / f"Voice-{version}-windows-x64-setup.exe"
+    script = output / f"Voice-{version}-windows-x64-setup.nsi"
+    source_dir = output / f"Voice-{version}-windows-x64-setup"
+    source_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(binary, source_dir / "voice-client.exe")
+    shutil.copyfile(mpv_dll, source_dir / mpv_dll.name)
+    binary_arg = (source_dir / "voice-client.exe").resolve()
+    mpv_arg = (source_dir / mpv_dll.name).resolve()
+
+    def nsis_path(path: Path) -> str:
+        return str(path).replace('"', "")
+
+    script.write_text(
+        f"""Unicode True
+Name "Voice"
+OutFile "{nsis_path(installer.resolve())}"
+InstallDir "$LOCALAPPDATA\\Programs\\Voice"
+InstallDirRegKey HKCU "Software\\Voice" "InstallDir"
+RequestExecutionLevel user
+!include "MUI2.nsh"
+!define MUI_ABORTWARNING
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+
+Section "Install"
+  SetOutPath "$INSTDIR"
+  File "{nsis_path(binary_arg)}"
+  File "{nsis_path(mpv_arg)}"
+  CreateShortcut "$DESKTOP\\Voice.lnk" "$INSTDIR\\voice-client.exe"
+  CreateDirectory "$SMPROGRAMS\\Voice"
+  CreateShortcut "$SMPROGRAMS\\Voice\\Voice.lnk" "$INSTDIR\\voice-client.exe"
+  CreateShortcut "$SMPROGRAMS\\Voice\\Uninstall Voice.lnk" "$INSTDIR\\uninstall.exe"
+  WriteUninstaller "$INSTDIR\\uninstall.exe"
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Voice" "DisplayName" "Voice"
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Voice" "DisplayVersion" "{version}"
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Voice" "Publisher" "Voice"
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Voice" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Voice" "DisplayIcon" "$INSTDIR\\voice-client.exe"
+  WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Voice" "UninstallString" '"$INSTDIR\\uninstall.exe"'
+  WriteRegStr HKCU "Software\\Voice" "InstallDir" "$INSTDIR"
+SectionEnd
+
+Section "Uninstall"
+  Delete "$INSTDIR\\voice-client.exe"
+  Delete "$INSTDIR\\{mpv_dll.name}"
+  Delete "$INSTDIR\\uninstall.exe"
+  RMDir "$INSTDIR"
+  Delete "$DESKTOP\\Voice.lnk"
+  Delete "$SMPROGRAMS\\Voice\\Voice.lnk"
+  Delete "$SMPROGRAMS\\Voice\\Uninstall Voice.lnk"
+  RMDir "$SMPROGRAMS\\Voice"
+  DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Voice"
+  DeleteRegKey HKCU "Software\\Voice"
+SectionEnd
+"""
+    )
+    installer.unlink(missing_ok=True)
+    result = subprocess.run([str(makensis), "-V2", str(script)], check=False)
+    script.unlink(missing_ok=True)
+    shutil.rmtree(source_dir, ignore_errors=True)
+    if result.returncode != 0 or not installer.is_file() or installer.stat().st_size == 0:
+        raise SystemExit(f"makensis failed to create {installer}")
+    print(f"Created {installer}")
+    return installer
+
+
 def main() -> None:
     args = parse_args()
     root = Path(__file__).resolve().parent.parent
@@ -79,6 +175,10 @@ def main() -> None:
         bundle.write(mpv_dll, mpv_dll.name)
     print(f"Created {asset}")
     print(f"Created {archive}")
+    if args.installer:
+        build_installer(
+            output, binary, mpv_dll, args.version, find_makensis(args.makensis)
+        )
 
 
 if __name__ == "__main__":

@@ -237,6 +237,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             git ca-certificates curl python3 build-essential binutils clang cmake pkg-config \
+            patchelf squashfs-tools file \
             libasound2-dev libclang-dev libdbus-1-dev libfontconfig1-dev \
             libfreetype6-dev libmpv-dev libopus-dev libpipewire-0.3-dev \
             libvpx-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
@@ -250,6 +251,27 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install AppImage tooling
+        run: |
+          mkdir -p /tmp/appimage-tools
+          download() {
+            curl -fsSL --retry 3 "$1" -o "$2"
+            printf '%s  %s\n' "$3" "$2" | sha256sum -c -
+            chmod +x "$2"
+          }
+          download \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage \
+            /tmp/appimage-tools/linuxdeploy-x86_64.AppImage \
+            c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+          download \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage \
+            /tmp/appimage-tools/appimagetool-x86_64.AppImage \
+            ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+          download \
+            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 \
+            /tmp/appimage-tools/runtime-x86_64 \
+            2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+
       - name: Build and package Linux client
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -261,9 +283,18 @@ jobs:
             printf '::error::Set repository variable VOICE_UPDATE_PUBLIC_KEY before releasing.\n' >&2
             exit 1
           fi
-          python3 scripts/package-linux --version "$VERSION" --output dist
+          python3 scripts/package-linux \
+            --version "$VERSION" \
+            --output dist \
+            --deb \
+            --appimage \
+            --linuxdeploy /tmp/appimage-tools/linuxdeploy-x86_64.AppImage \
+            --appimagetool /tmp/appimage-tools/appimagetool-x86_64.AppImage \
+            --appimage-runtime /tmp/appimage-tools/runtime-x86_64
 
       - name: Check Linux release baseline
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
           binary=dist/voice-client-x86_64-unknown-linux-gnu
           glibc=$(readelf --version-info "$binary" |
@@ -277,6 +308,9 @@ jobs:
             printf '::error::Linux binary still dynamically links libvpx.\n' >&2
             exit 1
           fi
+          test -s "dist/Voice-$VERSION-linux-amd64.deb"
+          test -s "dist/Voice-$VERSION-linux-x86_64.AppImage"
+          dpkg-deb --info "dist/Voice-$VERSION-linux-amd64.deb" >/dev/null
 
       - uses: actions/upload-artifact@v7
         with:
@@ -284,6 +318,8 @@ jobs:
           path: |
             dist/voice-client-x86_64-unknown-linux-gnu
             dist/Voice-*-linux-x64.tar.gz
+            dist/Voice-*-linux-amd64.deb
+            dist/Voice-*-linux-x86_64.AppImage
 
   windows-client:
     needs: verify
@@ -306,6 +342,10 @@ jobs:
         shell: pwsh
         run: ./scripts/get-windows-libvpx.ps1 -WriteEnvironment
 
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis --no-progress -y
+
       - name: Build and package Windows client
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -322,7 +362,8 @@ jobs:
             --binary target/release/voice-client.exe `
             --mpv-dll $env:MPV_DLL `
             --version $env:VERSION `
-            --output dist
+            --output dist `
+            --installer
 
       - uses: actions/upload-artifact@v7
         with:
@@ -330,6 +371,7 @@ jobs:
           path: |
             dist/voice-client-x86_64-pc-windows-msvc.exe
             dist/Voice-*-windows-x64.zip
+            dist/Voice-*-windows-x64-setup.exe
 
   publish:
     needs: [verify, server-image, macos-client, windows-client, linux-client]
@@ -390,8 +432,11 @@ jobs:
             --client-dmg "dist/Voice-$VERSION.dmg" \
             --windows-asset "dist/voice-client-x86_64-pc-windows-msvc.exe" \
             --windows-zip "dist/Voice-$VERSION-windows-x64.zip" \
+            --windows-installer "dist/Voice-$VERSION-windows-x64-setup.exe" \
             --linux-asset "dist/voice-client-x86_64-unknown-linux-gnu" \
             --linux-zip "dist/Voice-$VERSION-linux-x64.tar.gz" \
+            --linux-deb "dist/Voice-$VERSION-linux-amd64.deb" \
+            --linux-appimage "dist/Voice-$VERSION-linux-x86_64.AppImage" \
             --server-digest "$digest" \
             --notes-file "$notes" \
             --signing-key "$key" \
@@ -406,7 +451,10 @@ jobs:
             "dist/Voice-$VERSION.dmg" \
             "dist/Voice-$VERSION.zip" \
             "dist/Voice-$VERSION-windows-x64.zip" \
+            "dist/Voice-$VERSION-windows-x64-setup.exe" \
             "dist/Voice-$VERSION-linux-x64.tar.gz" \
+            "dist/Voice-$VERSION-linux-amd64.deb" \
+            "dist/Voice-$VERSION-linux-x86_64.AppImage" \
             "dist/voice-client-aarch64-apple-darwin.app.tar.gz" \
             "dist/voice-client-x86_64-pc-windows-msvc.exe" \
             "dist/voice-client-x86_64-unknown-linux-gnu" \

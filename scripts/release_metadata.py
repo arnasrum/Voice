@@ -45,8 +45,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--client-dmg", required=True)
     parser.add_argument("--windows-asset", default="")
     parser.add_argument("--windows-zip", default="")
+    parser.add_argument("--windows-installer", default="")
     parser.add_argument("--linux-asset", default="")
     parser.add_argument("--linux-zip", default="")
+    parser.add_argument("--linux-deb", default="")
+    parser.add_argument("--linux-appimage", default="")
     parser.add_argument("--server-image", default="")
     parser.add_argument("--server-digest", default="")
     parser.add_argument("--notes-file", default="")
@@ -100,6 +103,18 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit(f"Linux client asset not found: {args.linux_asset}")
     if args.linux_zip and not Path(args.linux_zip).is_file():
         raise SystemExit(f"Linux client archive not found: {args.linux_zip}")
+    if args.windows_installer and not args.windows_asset:
+        raise SystemExit("--windows-installer requires --windows-asset and --windows-zip.")
+    if args.linux_deb and not args.linux_asset:
+        raise SystemExit("--linux-deb requires --linux-asset and --linux-zip.")
+    if args.linux_appimage and not args.linux_asset:
+        raise SystemExit("--linux-appimage requires --linux-asset and --linux-zip.")
+    if args.windows_installer and not Path(args.windows_installer).is_file():
+        raise SystemExit(f"Windows installer not found: {args.windows_installer}")
+    if args.linux_deb and not Path(args.linux_deb).is_file():
+        raise SystemExit(f"Linux .deb not found: {args.linux_deb}")
+    if args.linux_appimage and not Path(args.linux_appimage).is_file():
+        raise SystemExit(f"Linux AppImage not found: {args.linux_appimage}")
     if args.date:
         try:
             args.released = datetime.fromisoformat(args.date.replace("Z", "+00:00"))
@@ -178,6 +193,11 @@ def main() -> None:
     windows_zip_name = f"Voice-{args.version}-windows-x64.zip"
     windows_asset = Path(args.windows_asset) if args.windows_asset else None
     windows_zip = Path(args.windows_zip) if args.windows_zip else None
+    windows_installer = (
+        Path(args.windows_installer) if args.windows_installer else None
+    )
+    linux_deb = Path(args.linux_deb) if args.linux_deb else None
+    linux_appimage = Path(args.linux_appimage) if args.linux_appimage else None
     if windows_asset is not None:
         if windows_asset.name != windows_asset_name:
             raise SystemExit(f"Windows client asset must be named {windows_asset_name}.")
@@ -188,6 +208,15 @@ def main() -> None:
         windows_asset_sha = sha256_file(windows_asset)
         windows_zip_sha = sha256_file(windows_zip)
         windows_zip_size = windows_zip.stat().st_size
+        windows_installer_name = f"Voice-{args.version}-windows-x64-setup.exe"
+        if windows_installer is not None:
+            if windows_installer.name != windows_installer_name:
+                raise SystemExit(
+                    f"Windows installer must be named {windows_installer_name}."
+                )
+            windows_installer_url = f"{release_base}/{windows_installer_name}"
+            windows_installer_sha = sha256_file(windows_installer)
+            windows_installer_size = windows_installer.stat().st_size
     linux_asset_name = "voice-client-x86_64-unknown-linux-gnu"
     linux_zip_name = f"Voice-{args.version}-linux-x64.tar.gz"
     linux_asset = Path(args.linux_asset) if args.linux_asset else None
@@ -202,6 +231,22 @@ def main() -> None:
         linux_asset_sha = sha256_file(linux_asset)
         linux_zip_sha = sha256_file(linux_zip)
         linux_zip_size = linux_zip.stat().st_size
+        linux_deb_name = f"Voice-{args.version}-linux-amd64.deb"
+        linux_appimage_name = f"Voice-{args.version}-linux-x86_64.AppImage"
+        if linux_deb is not None:
+            if linux_deb.name != linux_deb_name:
+                raise SystemExit(f"Linux .deb must be named {linux_deb_name}.")
+            linux_deb_url = f"{release_base}/{linux_deb_name}"
+            linux_deb_sha = sha256_file(linux_deb)
+            linux_deb_size = linux_deb.stat().st_size
+        if linux_appimage is not None:
+            if linux_appimage.name != linux_appimage_name:
+                raise SystemExit(
+                    f"Linux AppImage must be named {linux_appimage_name}."
+                )
+            linux_appimage_url = f"{release_base}/{linux_appimage_name}"
+            linux_appimage_sha = sha256_file(linux_appimage)
+            linux_appimage_size = linux_appimage.stat().st_size
     checksum_lines = [
         f"{asset_sha}  {asset_name}",
         f"{dmg_sha}  {dmg_name}",
@@ -213,6 +258,10 @@ def main() -> None:
                 f"{windows_zip_sha}  {windows_zip_name}",
             ]
         )
+        if windows_installer is not None:
+            checksum_lines.append(
+                f"{windows_installer_sha}  {windows_installer_name}"
+            )
     if linux_asset is not None:
         checksum_lines.extend(
             [
@@ -220,6 +269,12 @@ def main() -> None:
                 f"{linux_zip_sha}  {linux_zip_name}",
             ]
         )
+        if linux_deb is not None:
+            checksum_lines.append(f"{linux_deb_sha}  {linux_deb_name}")
+        if linux_appimage is not None:
+            checksum_lines.append(
+                f"{linux_appimage_sha}  {linux_appimage_name}"
+            )
     checksums = "\n".join(checksum_lines) + "\n"
     (output / "checksums.txt").write_text(checksums)
 
@@ -281,12 +336,20 @@ def main() -> None:
 """
     (output / "appcast.xml").write_text(appcast)
 
-    windows_download = (
-        f"\n- [Windows x64 ZIP]({windows_zip_url})" if windows_asset is not None else ""
-    )
-    linux_download = (
-        f"\n- [Linux x64 tarball]({linux_zip_url})" if linux_asset is not None else ""
-    )
+    windows_download = ""
+    if windows_asset is not None:
+        if windows_installer is not None:
+            windows_download += (
+                f"\n- [Windows x64 installer EXE]({windows_installer_url})"
+            )
+        windows_download += f"\n- [Windows x64 ZIP]({windows_zip_url})"
+    linux_download = ""
+    if linux_asset is not None:
+        if linux_deb is not None:
+            linux_download += f"\n- [Linux Debian package]({linux_deb_url})"
+        if linux_appimage is not None:
+            linux_download += f"\n- [Linux AppImage]({linux_appimage_url})"
+        linux_download += f"\n- [Linux x64 tarball]({linux_zip_url})"
     release_notes = f"""# Voice {args.version}
 
 Released {released_iso}
@@ -329,6 +392,12 @@ Released {released_iso}
                 "size_bytes": windows_zip_size,
             },
         }
+        if windows_installer is not None:
+            assets_manifest["x86_64-pc-windows-msvc"]["installer"] = {
+                "url": windows_installer_url,
+                "sha256": windows_installer_sha,
+                "size_bytes": windows_installer_size,
+            }
     if linux_asset is not None:
         assets_manifest["x86_64-unknown-linux-gnu"] = {
             "url": linux_asset_url,
@@ -340,6 +409,18 @@ Released {released_iso}
                 "size_bytes": linux_zip_size,
             },
         }
+        if linux_deb is not None:
+            assets_manifest["x86_64-unknown-linux-gnu"]["deb"] = {
+                "url": linux_deb_url,
+                "sha256": linux_deb_sha,
+                "size_bytes": linux_deb_size,
+            }
+        if linux_appimage is not None:
+            assets_manifest["x86_64-unknown-linux-gnu"]["appimage"] = {
+                "url": linux_appimage_url,
+                "sha256": linux_appimage_sha,
+                "size_bytes": linux_appimage_size,
+            }
     manifest = {
         "version": args.version,
         "tag": tag,

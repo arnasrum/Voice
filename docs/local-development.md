@@ -52,7 +52,7 @@ To package an x86_64 Linux release binary:
 python3 scripts/package-linux --output dist
 ```
 
-This runs `cargo build --locked --release -p voice-client` when `--binary` is omitted and creates `dist/Voice-<version>-linux-x64.tar.gz` (containing `voice-client`) plus the standalone update asset `dist/voice-client-x86_64-unknown-linux-gnu`. The release workflow builds this in a Debian 12 container. The packaged binary links statically to libvpx and dynamically to system libraries, so Linux users need the runtime packages above, including libmpv2, libopus0, libpipewire-0.3, and the desktop Wayland/X11/Vulkan libraries.
+This runs `cargo build --locked --release -p voice-client` when `--binary` is omitted and creates `dist/Voice-<version>-linux-x64.tar.gz` (containing `voice-client`) plus the standalone update asset `dist/voice-client-x86_64-unknown-linux-gnu`. Add `--deb` on Debian or Ubuntu (requires `dpkg-deb`) to create `Voice-<version>-linux-amd64.deb`, with the client, desktop entry, icon, and package dependencies. Add `--appimage --linuxdeploy PATH --appimagetool PATH --appimage-runtime PATH` (requires `patchelf` and `squashfs-tools`) to create a self-contained `Voice-<version>-linux-x86_64.AppImage`; the release workflow downloads pinned `linuxdeploy`, `appimagetool`, and type-2 runtime binaries and verifies their SHA-256 before packaging. AppImages require FUSE 2 on the host (or `--appimage-extract-and-run`). The release workflow builds these in a Debian 12 container. The packaged binary links statically to libvpx and dynamically to system libraries, so Linux users need the runtime packages above, including libmpv2, libopus0, libpipewire-0.3, and the desktop Wayland/X11/Vulkan libraries.
 
 On Windows, install the Rust stable **MSVC** toolchain, Visual Studio Build Tools with Desktop development with C++, and CMake. Voice links dynamically to libmpv. Fetch the pinned 64-bit libmpv development package and prepare its import library with:
 
@@ -75,7 +75,7 @@ cargo build --locked --release -p voice-client
 python scripts/package-windows.py --binary target\release\voice-client.exe --output dist
 ```
 
-The packaged zip contains `voice-client.exe` and `libmpv-2.dll`; the standalone `voice-client-x86_64-pc-windows-msvc.exe` is the update-feed asset. Windows CI builds and links the client; native Windows runtime, signing, and installer testing remain pending. Report platform failures with the build output.
+The packaged zip contains `voice-client.exe` and `libmpv-2.dll`; the standalone `voice-client-x86_64-pc-windows-msvc.exe` is the update-feed asset. Pass `--installer` (requires `makensis` from NSIS) to also create `Voice-<version>-windows-x64-setup.exe`, which installs the client and DLL under the user's profile with shortcuts and an uninstaller. Windows CI builds and links the client; native Windows runtime, signing, and installer testing remain pending. Report platform failures with the build output.
 
 Inline MP4 playback and watching screen shares use libmpv 2.x (mpv 0.35 or
 later) and its bundled FFmpeg VP8 decoder: install `mpv` with Homebrew on macOS,
