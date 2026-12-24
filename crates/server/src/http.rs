@@ -24,8 +24,9 @@ use tokio::{net::TcpListener, sync::broadcast};
 use unicode_normalization::UnicodeNormalization;
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, CLIENT_VERSION_HEADER,
-    ChangeDisplayNameRequest, Compatibility, ErrorResponse, Home, JoinRequest, PROTOCOL_HEADER,
-    ProtocolErrorResponse, ResetPasswordRequest, ServerVersion, SignInRequest, UpgradeRequest,
+    ChangeDisplayNameRequest, Compatibility, CompatibilityAction, ErrorResponse, Home, JoinRequest,
+    PROTOCOL_HEADER, ProtocolErrorResponse, ResetPasswordRequest, ServerVersion, SignInRequest,
+    UpgradeRequest,
 };
 
 use crate::{
@@ -303,18 +304,25 @@ pub(super) fn protocol_error(headers: &HeaderMap) -> Option<Response> {
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .and_then(|value| value.parse::<u32>().ok());
-    let message = match protocol {
+    let (message, action) = match protocol {
         Some(protocol) => match info.compatibility(protocol, client_version.as_deref()) {
             Compatibility::Compatible => return None,
-            Compatibility::ClientUpdateRequired(message)
-            | Compatibility::ServerUpdateRequired(message) => message,
+            Compatibility::ClientUpdateRequired(message) => {
+                (message, Some(CompatibilityAction::UpdateClient))
+            }
+            Compatibility::ServerUpdateRequired(message) => {
+                (message, Some(CompatibilityAction::UpdateServer))
+            }
         },
-        None => format!(
-            "This server is Voice {} (protocol {}) and requires Voice {} or newer (protocol {}+). This client did not send a supported protocol version. Update Voice before continuing.",
-            info.server_version,
-            info.protocol_version,
-            info.minimum_client_version,
-            info.minimum_client_protocol,
+        None => (
+            format!(
+                "This server is Voice {} (protocol {}) and requires Voice {} or newer (protocol {}+). This client did not send a supported protocol version. Update Voice before continuing.",
+                info.server_version,
+                info.protocol_version,
+                info.minimum_client_version,
+                info.minimum_client_protocol,
+            ),
+            Some(CompatibilityAction::UpdateClient),
         ),
     };
     let body = ProtocolErrorResponse {
@@ -326,6 +334,7 @@ pub(super) fn protocol_error(headers: &HeaderMap) -> Option<Response> {
         client_version,
         client_protocol: protocol,
         build: info.build,
+        action,
     };
     Some(
         (
@@ -1403,6 +1412,7 @@ mod protocol_tests {
         assert_eq!(error.server_version, "0.7.0");
         assert_eq!(error.client_version.as_deref(), Some("0.6.0"));
         assert_eq!(error.client_protocol, Some(0));
+        assert_eq!(error.action, Some(CompatibilityAction::UpdateClient));
     }
 
     #[tokio::test]
@@ -1414,6 +1424,9 @@ mod protocol_tests {
         assert!(error.message.contains("Update Voice"));
         assert!(error.client_protocol.is_none());
         assert!(error.client_version.is_none());
-        assert!(protocol_error(&headers(Some("2"), Some("0.8.0"))).is_some());
+        let rejected = protocol_error(&headers(Some("2"), Some("0.8.0"))).unwrap();
+        let body = to_bytes(rejected.into_body(), usize::MAX).await.unwrap();
+        let error: ProtocolErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error.action, Some(CompatibilityAction::UpdateServer));
     }
 }

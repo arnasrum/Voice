@@ -22,6 +22,33 @@ build identifier into the server and client binaries for support diagnostics.
 Settings → Account → About shows the client version, selected server version
 and build identifier when present.
 
+## Server update visibility
+
+The client fetches the small unsigned `releases.json` manifest from the sibling
+`releases.json` URL of `VOICE_UPDATE_URL` (for example
+`releases/latest/download/releases.json`) with a 5-second timeout and a
+512 KiB cap. Debug builds may override it with `VOICE_RELEASES_URL`. The URL
+must be HTTPS without credentials, and only a `User-Agent` header is sent;
+no profile or document content is included.
+
+The result is cached in the profile as `release-manifest.json`, loaded on
+startup without blocking the window, and refreshed once in the background.
+A failed refresh keeps the cached manifest and shows the error; **Refresh
+release manifest** in Settings → Server retries it. Non-admins never see the
+admin-only server release section.
+
+Administrators see the selected server's `/v1/version` alongside the latest
+published server version, clearly labelled **Update available**, **Up to date**,
+**newer than the latest published release**, or **Server version unavailable**.
+When an update is available, a button opens the server update instructions
+(`docs/self-hosting.md → Update the server`) when the manifest comes from a
+GitHub repository.
+
+Unsupported version pairings show an actionable update screen: members get a
+client-update instruction and guide link, while administrators get a
+server-update instruction and guide link; non-admin members are told to ask the
+host to update the server. The client never applies server updates itself.
+
 ## Enabling client updates
 
 Release builds read `VOICE_UPDATE_URL` and `VOICE_UPDATE_PUBLIC_KEY` at compile

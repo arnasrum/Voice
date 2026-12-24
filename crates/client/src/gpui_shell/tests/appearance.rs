@@ -388,9 +388,10 @@ fn compatibility_error_preserves_cached_server_data(cx: &mut gpui::TestAppContex
         state.apply(
             Reply::HomeLoaded {
                 origin,
-                result: Err(ApiError::Compatibility(
-                    "This server requires Voice 0.8.0. Update Voice.".into(),
-                )),
+                result: Err(ApiError::Compatibility {
+                    message: "This server requires Voice 0.8.0. Update Voice.".into(),
+                    action: CompatibilityAction::UpdateClient,
+                }),
             },
             cx,
         );

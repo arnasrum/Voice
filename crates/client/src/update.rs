@@ -26,13 +26,306 @@ use url::Url;
 
 pub const MAX_UPDATE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_RELEASE_MANIFEST_BYTES: usize = 512 * 1024;
+pub const RELEASE_MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const RELEASE_MANIFEST_FILE: &str = "release-manifest.json";
+const SERVER_UPDATE_DOC: &str = "self-hosting.md#update-the-server";
+const CLIENT_UPDATE_DOC: &str = "release-updates.md#enabling-client-updates";
 
 #[derive(Clone, Debug)]
 pub struct UpdateConfig {
     pub url: String,
     pub public_key: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseConfig {
+    pub url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseRelation {
+    Newer,
+    Same,
+    Older,
+}
+
+impl ReleaseConfig {
+    pub fn docs_url(&self, doc: &str) -> Option<String> {
+        docs_url_from_release_url(&self.url, doc)
+    }
+}
+
+/// Resolve the public `releases.json` URL from `VOICE_RELEASES_URL` or as the
+/// sibling of the update feed URL. The manifest is unsigned informational
+/// data; update feeds keep their own Ed25519 verification.
+pub fn release_config() -> Result<Option<ReleaseConfig>, String> {
+    let explicit = setting("VOICE_RELEASES_URL", option_env!("VOICE_RELEASES_URL"));
+    let raw = match explicit {
+        Some(url) => url,
+        None => {
+            let Some(feed) = setting("VOICE_UPDATE_URL", option_env!("VOICE_UPDATE_URL")) else {
+                return Ok(None);
+            };
+            release_manifest_sibling(&feed)?
+        }
+    };
+    let parsed = Url::parse(&raw).map_err(|_| "The release manifest URL is invalid.".to_owned())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(
+            "The release manifest URL must be an HTTPS URL without credentials.".to_owned(),
+        );
+    }
+    Ok(Some(ReleaseConfig { url: raw }))
+}
+
+fn release_manifest_sibling(feed_url: &str) -> Result<String, String> {
+    let mut url = Url::parse(feed_url).map_err(|_| "The update feed URL is invalid.".to_owned())?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err("The update feed URL must be an HTTPS URL without credentials.".to_owned());
+    }
+    let sibling = {
+        let mut segments = url.path_segments_mut().map_err(|_| {
+            "The update feed URL cannot be used to locate releases.json.".to_owned()
+        })?;
+        segments.pop();
+        segments.push("releases.json");
+        segments
+    };
+    drop(sibling);
+    Ok(url.to_string())
+}
+
+fn docs_url_from_release_url(raw: &str, doc: &str) -> Option<String> {
+    let parsed = Url::parse(raw).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let segments: Vec<_> = parsed.path_segments()?.collect();
+    let releases = segments.iter().position(|segment| *segment == "releases")?;
+    if releases < 2 {
+        return None;
+    }
+    let repo = segments[..releases].join("/");
+    Some(format!("https://github.com/{repo}/blob/main/docs/{doc}"))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReleaseManifest {
+    pub version: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub released_at: Option<String>,
+    #[serde(default)]
+    pub release_url: Option<String>,
+    #[serde(default)]
+    pub update: ReleaseLinks,
+    #[serde(default)]
+    pub server: ReleaseServer,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ReleaseLinks {
+    #[serde(default)]
+    pub feed_url: Option<String>,
+    #[serde(default)]
+    pub appcast_url: Option<String>,
+    #[serde(default)]
+    pub manifest_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ReleaseServer {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub minimum_client_protocol: Option<u32>,
+    #[serde(default)]
+    pub minimum_client_version: Option<String>,
+}
+
+impl ReleaseManifest {
+    pub fn server_version(&self) -> &str {
+        let version = self.server.version.trim();
+        if version.is_empty() {
+            self.version.trim()
+        } else {
+            version
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if parse_version(&self.version).is_none() {
+            return Err("The release manifest contains an invalid release version.".to_owned());
+        }
+        if parse_version(self.server_version()).is_none() {
+            return Err("The release manifest contains an invalid server version.".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn docs_url(&self, doc: &str) -> Option<String> {
+        self.release_url
+            .as_deref()
+            .and_then(|url| docs_url_from_release_url(url, doc))
+            .or_else(|| {
+                self.update
+                    .manifest_url
+                    .as_deref()
+                    .and_then(|url| docs_url_from_release_url(url, doc))
+            })
+            .or_else(|| {
+                self.update
+                    .feed_url
+                    .as_deref()
+                    .and_then(|url| docs_url_from_release_url(url, doc))
+            })
+    }
+}
+
+pub fn compare_release(latest: &str, current: &str) -> Result<ReleaseRelation, String> {
+    let latest =
+        parse_version(latest).ok_or("The latest release version is invalid.".to_owned())?;
+    let current =
+        parse_version(current).ok_or("The server version is unavailable or invalid.".to_owned())?;
+    Ok(if latest > current {
+        ReleaseRelation::Newer
+    } else if latest == current {
+        ReleaseRelation::Same
+    } else {
+        ReleaseRelation::Older
+    })
+}
+
+pub fn parse_release_manifest(document: &str) -> Result<ReleaseManifest, String> {
+    if document.len() > MAX_RELEASE_MANIFEST_BYTES {
+        return Err("The release manifest is too large.".to_owned());
+    }
+    let manifest: ReleaseManifest = serde_json::from_str(document)
+        .map_err(|_| "The release manifest is not valid.".to_owned())?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+pub fn fetch_release_manifest(
+    config: &ReleaseConfig,
+    timeout: Duration,
+) -> Result<ReleaseManifest, String> {
+    let parsed =
+        Url::parse(&config.url).map_err(|_| "The release manifest URL is invalid.".to_owned())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(
+            "The release manifest URL must be an HTTPS URL without credentials.".to_owned(),
+        );
+    }
+    let runtime = runtime()?;
+    runtime.block_on(async move {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|_| "Could not create the release check client.".to_owned())?;
+        let response = client
+            .get(&config.url)
+            .header(
+                reqwest::header::USER_AGENT,
+                format!("voice-client/{}", current_version()),
+            )
+            .send()
+            .await
+            .map_err(|_| "Could not reach the release manifest.".to_owned())?;
+        if !response.status().is_success() {
+            return Err("The release manifest returned an error.".to_owned());
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RELEASE_MANIFEST_BYTES as u64)
+        {
+            return Err("The release manifest is too large.".to_owned());
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| "Could not read the release manifest.".to_owned())?;
+        if bytes.len() > MAX_RELEASE_MANIFEST_BYTES {
+            return Err("The release manifest is too large.".to_owned());
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| "The release manifest is not valid UTF-8.".to_owned())?;
+        parse_release_manifest(text)
+    })
+}
+
+pub fn load_cached_release_manifest(profile_dir: &Path) -> Option<ReleaseManifest> {
+    if profile_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let path = profile_dir.join(RELEASE_MANIFEST_FILE);
+    let metadata = fs::metadata(&path).ok()?;
+    if metadata.len() > MAX_RELEASE_MANIFEST_BYTES as u64 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    parse_release_manifest(&text).ok()
+}
+
+pub fn save_cached_release_manifest(
+    profile_dir: &Path,
+    manifest: &ReleaseManifest,
+) -> Result<(), String> {
+    if profile_dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    manifest.validate()?;
+    fs::create_dir_all(profile_dir)
+        .map_err(|_| "Could not create the profile directory for the release cache.".to_owned())?;
+    let path = profile_dir.join(RELEASE_MANIFEST_FILE);
+    let temp = profile_dir.join(format!(
+        "{RELEASE_MANIFEST_FILE}.tmp-{}",
+        std::process::id()
+    ));
+    let text = serde_json::to_vec(manifest)
+        .map_err(|_| "Could not encode the release manifest.".to_owned())?;
+    fs::write(&temp, text).map_err(|_| "Could not cache the release manifest.".to_owned())?;
+    if fs::rename(&temp, &path).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err("Could not cache the release manifest.".to_owned());
+    }
+    Ok(())
+}
+
+pub fn server_update_docs_url(
+    config: Option<&ReleaseConfig>,
+    manifest: Option<&ReleaseManifest>,
+) -> Option<String> {
+    config
+        .and_then(|config| config.docs_url(SERVER_UPDATE_DOC))
+        .or_else(|| manifest.and_then(|manifest| manifest.docs_url(SERVER_UPDATE_DOC)))
+}
+
+pub fn client_update_docs_url(
+    config: Option<&ReleaseConfig>,
+    manifest: Option<&ReleaseManifest>,
+) -> Option<String> {
+    config
+        .and_then(|config| config.docs_url(CLIENT_UPDATE_DOC))
+        .or_else(|| manifest.and_then(|manifest| manifest.docs_url(CLIENT_UPDATE_DOC)))
 }
 
 pub fn current_version() -> &'static str {
@@ -658,6 +951,89 @@ mod tests {
             .unwrap();
         assert_eq!(update.version, "0.8.0");
         assert!(select_update(&manifest, "0.7.9", "x86_64-unknown-linux-gnu").is_err());
+    }
+
+    #[test]
+    fn release_manifest_compares_newer_current_and_older_versions() {
+        assert_eq!(
+            compare_release("0.8.0", "0.7.0").unwrap(),
+            ReleaseRelation::Newer
+        );
+        assert_eq!(
+            compare_release("0.7.0", "0.7.0").unwrap(),
+            ReleaseRelation::Same
+        );
+        assert_eq!(
+            compare_release("0.6.9", "0.7.0").unwrap(),
+            ReleaseRelation::Older
+        );
+        assert!(compare_release("0.8", "0.7.0").is_err());
+        assert!(compare_release("0.8.0", "invalid").is_err());
+    }
+
+    #[test]
+    fn parses_caches_and_validates_release_manifest() {
+        let document = r#"{
+            "version": "0.8.0",
+            "release_url": "https://github.com/owner/voice/releases/tag/v0.8.0",
+            "update": {
+                "manifest_url": "https://github.com/owner/voice/releases/latest/download/releases.json"
+            },
+            "server": {
+                "version": "0.8.0",
+                "minimum_client_protocol": 1,
+                "minimum_client_version": "0.7.0"
+            },
+            "client": { "version": "0.8.0" }
+        }"#;
+        let manifest = parse_release_manifest(document).unwrap();
+        assert_eq!(manifest.server_version(), "0.8.0");
+        assert_eq!(
+            manifest.docs_url(SERVER_UPDATE_DOC).as_deref(),
+            Some("https://github.com/owner/voice/blob/main/docs/self-hosting.md#update-the-server")
+        );
+
+        let dir = temp_dir();
+        save_cached_release_manifest(&dir, &manifest).unwrap();
+        let cached = load_cached_release_manifest(&dir).unwrap();
+        assert_eq!(cached.server_version(), "0.8.0");
+        fs::write(dir.join(RELEASE_MANIFEST_FILE), b"not json").unwrap();
+        assert!(load_cached_release_manifest(&dir).is_none());
+        fs::remove_dir_all(dir).unwrap();
+
+        assert!(parse_release_manifest(r#"{"version":"bad"}"#).is_err());
+        assert_eq!(
+            release_manifest_sibling(
+                "https://github.com/owner/voice/releases/latest/download/voice-update.json"
+            )
+            .unwrap(),
+            "https://github.com/owner/voice/releases/latest/download/releases.json"
+        );
+        assert!(release_manifest_sibling("http://example.com/feed.json").is_err());
+    }
+
+    #[test]
+    fn release_manifest_fetch_times_out_without_blocking() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(800));
+            }
+        });
+        let config = ReleaseConfig {
+            url: format!("https://127.0.0.1:{port}/releases.json"),
+        };
+        let start = std::time::Instant::now();
+        let error = fetch_release_manifest(&config, Duration::from_millis(150)).unwrap_err();
+        assert!(error.contains("Could not reach"), "{error}");
+        assert!(start.elapsed() < Duration::from_millis(700));
+        let _ = handle.join();
+
+        let insecure = ReleaseConfig {
+            url: "http://example.com/releases.json".to_owned(),
+        };
+        assert!(fetch_release_manifest(&insecure, Duration::from_millis(50)).is_err());
     }
 
     #[test]

@@ -74,6 +74,13 @@ impl ServerVersion {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompatibilityAction {
+    UpdateClient,
+    UpdateServer,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Compatibility {
     Compatible,
@@ -88,6 +95,14 @@ impl Compatibility {
             Self::ClientUpdateRequired(message) | Self::ServerUpdateRequired(message) => {
                 Some(message)
             }
+        }
+    }
+
+    pub fn action(&self) -> Option<CompatibilityAction> {
+        match self {
+            Self::Compatible => None,
+            Self::ClientUpdateRequired(_) => Some(CompatibilityAction::UpdateClient),
+            Self::ServerUpdateRequired(_) => Some(CompatibilityAction::UpdateServer),
         }
     }
 }
@@ -105,6 +120,8 @@ pub struct ProtocolErrorResponse {
     pub client_protocol: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<CompatibilityAction>,
 }
 
 fn client_version_supported(client_version: &str, minimum: &str) -> bool {

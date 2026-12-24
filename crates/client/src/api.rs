@@ -6,9 +6,9 @@ use url::{Host, Url};
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, AttachmentDraft,
     AttachmentSettings, CLIENT_VERSION_HEADER, ChangeDisplayNameRequest, Channel, Compatibility,
-    CreateChannelRequest, Emote, ErrorResponse, Home, JoinRequest, Membership, PROTOCOL_HEADER,
-    PROTOCOL_VERSION, RenameChannelRequest, ResetPasswordRequest, ServerTheme, ServerVersion,
-    SignInRequest, UpgradeRequest,
+    CompatibilityAction, CreateChannelRequest, Emote, ErrorResponse, Home, JoinRequest, Membership,
+    PROTOCOL_HEADER, PROTOCOL_VERSION, ProtocolErrorResponse, RenameChannelRequest,
+    ResetPasswordRequest, ServerTheme, ServerVersion, SignInRequest, UpgradeRequest,
 };
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
@@ -196,7 +196,10 @@ pub enum ApiError {
     AccountAlreadyUpgraded,
     InvalidPasswordReset,
     AdminRequired,
-    Compatibility(String),
+    Compatibility {
+        message: String,
+        action: CompatibilityAction,
+    },
     UnexpectedResponse,
 }
 
@@ -277,7 +280,7 @@ impl ApiError {
             Self::MembershipLost => {
                 "The host removed this membership. Ask for a new invite to join again."
             }
-            Self::Compatibility(message) => message,
+            Self::Compatibility { message, .. } => message,
             Self::UnexpectedResponse => "The server could not complete the request. Try again.",
         }
     }
@@ -351,27 +354,36 @@ impl Api {
                     }
                     Ok(version)
                 }
-                Compatibility::ClientUpdateRequired(message)
-                | Compatibility::ServerUpdateRequired(message) => {
-                    Err(ApiError::Compatibility(message))
-                }
+                Compatibility::ClientUpdateRequired(message) => Err(ApiError::Compatibility {
+                    message,
+                    action: CompatibilityAction::UpdateClient,
+                }),
+                Compatibility::ServerUpdateRequired(message) => Err(ApiError::Compatibility {
+                    message,
+                    action: CompatibilityAction::UpdateServer,
+                }),
             }
         } else if status == StatusCode::NOT_FOUND {
-            Err(ApiError::Compatibility(format!(
-                "This server is older than Voice {} and does not advertise a compatible version. Ask the host to update the server.",
-                env!("CARGO_PKG_VERSION")
-            )))
+            Err(ApiError::Compatibility {
+                message: format!(
+                    "This server is older than Voice {} and does not advertise a compatible version. Ask the host to update the server.",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                action: CompatibilityAction::UpdateServer,
+            })
         } else if status == StatusCode::UPGRADE_REQUIRED {
-            let message = response
-                .json::<ErrorResponse>()
-                .await
-                .ok()
-                .map(|error| error.message)
+            let error = response.json::<ProtocolErrorResponse>().await.ok();
+            let message = error
+                .as_ref()
+                .map(|error| error.message.clone())
                 .filter(|message| !message.is_empty())
                 .unwrap_or_else(|| {
                     "This server requires a different Voice version. Update Voice or ask the host to update the server.".to_owned()
                 });
-            Err(ApiError::Compatibility(message))
+            let action = error
+                .and_then(|error| error.action)
+                .unwrap_or(CompatibilityAction::UpdateClient);
+            Err(ApiError::Compatibility { message, action })
         } else {
             Err(ApiError::UnexpectedResponse)
         }
@@ -1028,18 +1040,25 @@ impl Api {
         if status == expected {
             return response.json().await.map_err(ApiError::transport);
         }
+        if status == StatusCode::UPGRADE_REQUIRED {
+            let error = response.json::<ProtocolErrorResponse>().await.ok();
+            let message = error
+                .as_ref()
+                .map(|error| error.message.clone())
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| {
+                    "This server requires a different Voice version. Update Voice or ask the host to update the server.".to_owned()
+                });
+            let action = error
+                .and_then(|error| error.action)
+                .unwrap_or(CompatibilityAction::UpdateClient);
+            return Err(ApiError::Compatibility { message, action });
+        }
         let message = response
             .json::<ErrorResponse>()
             .await
             .map(|error| error.message)
             .unwrap_or_default();
-        if status == StatusCode::UPGRADE_REQUIRED {
-            return Err(ApiError::Compatibility(if message.is_empty() {
-                "This server requires a different Voice version. Update Voice or ask the host to update the server.".to_owned()
-            } else {
-                message
-            }));
-        }
         Err(match (expected, status) {
             (StatusCode::CREATED, StatusCode::FORBIDDEN) => ApiError::InviteUnusable,
             (StatusCode::CREATED, StatusCode::CONFLICT) if message.contains("username") => {
@@ -1220,7 +1239,10 @@ mod protocol_tests {
 
     #[test]
     fn compatibility_errors_keep_the_server_message() {
-        let error = ApiError::Compatibility("This server requires Voice 0.7.0.".to_owned());
+        let error = ApiError::Compatibility {
+            message: "This server requires Voice 0.7.0.".to_owned(),
+            action: CompatibilityAction::UpdateClient,
+        };
         assert_eq!(error.message(), "This server requires Voice 0.7.0.");
     }
 }

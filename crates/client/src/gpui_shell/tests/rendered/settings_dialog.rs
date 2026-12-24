@@ -748,3 +748,291 @@ fn admin_channel_actions_wait_for_initial_load_and_apply_live_updates(
         ]
     );
 }
+
+fn release_manifest_fixture(version: &str) -> update::ReleaseManifest {
+    update::ReleaseManifest {
+        version: version.to_owned(),
+        tag: Some(format!("v{version}")),
+        released_at: Some("2026-12-24T12:00:00Z".to_owned()),
+        release_url: Some(format!(
+            "https://github.com/owner/voice/releases/tag/v{version}"
+        )),
+        update: update::ReleaseLinks {
+            feed_url: Some(
+                "https://github.com/owner/voice/releases/latest/download/voice-update.json".into(),
+            ),
+            appcast_url: Some(
+                "https://github.com/owner/voice/releases/latest/download/appcast.xml".into(),
+            ),
+            manifest_url: Some(
+                "https://github.com/owner/voice/releases/latest/download/releases.json".into(),
+            ),
+        },
+        server: update::ReleaseServer {
+            version: version.to_owned(),
+            image: Some("ghcr.io/owner/voice-server".into()),
+            minimum_client_protocol: Some(1),
+            minimum_client_version: Some("0.7.0".into()),
+        },
+    }
+}
+
+fn server_version_fixture(version: &str) -> ServerVersion {
+    ServerVersion {
+        server_version: version.to_owned(),
+        protocol_version: 1,
+        minimum_client_protocol: 1,
+        minimum_client_version: "0.7.0".into(),
+        build: Some("abc123".into()),
+    }
+}
+
+#[gpui::test]
+fn rendered_server_settings_shows_admin_release_status_and_updates(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    update::save_cached_release_manifest(dir.path(), &release_manifest_fixture("0.8.0")).unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state
+            .server_versions
+            .insert(origin.clone(), server_version_fixture("0.7.0"));
+        state.release_config = Some(update::ReleaseConfig {
+            url: "https://github.com/owner/voice/releases/latest/download/releases.json".into(),
+        });
+        assert_eq!(
+            state
+                .release_manifest
+                .as_ref()
+                .map(|manifest| manifest.server_version()),
+            Some("0.8.0")
+        );
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Server;
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "settings-server-release",
+            "settings-server-latest-release",
+            "server-release-update-available",
+            "server-release-refresh",
+            "server-update-guide",
+        ],
+        &["server-release-up-to-date", "server-release-error"],
+    );
+    click(&mut view, "server-update-guide");
+    assert_eq!(
+        view.cx.opened_url().as_deref(),
+        Some("https://github.com/owner/voice/blob/main/docs/self-hosting.md#update-the-server")
+    );
+
+    state.update(cx, |state, cx| {
+        state
+            .server_versions
+            .insert(origin.clone(), server_version_fixture("0.8.0"));
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["server-release-up-to-date"],
+        &["server-release-update-available", "server-update-guide"],
+    );
+
+    state.update(cx, |state, cx| {
+        state
+            .server_versions
+            .insert(origin.clone(), server_version_fixture("0.9.0"));
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["server-release-newer-than-latest"],
+        &["server-release-up-date", "server-release-up-to-date"],
+    );
+
+    state.update(cx, |state, cx| {
+        state.server_versions.remove(&origin);
+        state.release_manifest_error = Some("Could not reach the release manifest.".into());
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "server-release-unavailable",
+            "server-release-error",
+            "server-release-refresh",
+        ],
+        &["server-release-update-available"],
+    );
+
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = false;
+        state.settings_section = SettingsSection::Server;
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[],
+        &[
+            "settings-server-release",
+            "server-release-refresh",
+            "server-update-guide",
+            "settings-tab-Server",
+        ],
+    );
+}
+
+#[gpui::test]
+fn rendered_server_release_status_fits_compact_window(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    update::save_cached_release_manifest(dir.path(), &release_manifest_fixture("0.8.0")).unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state
+            .server_versions
+            .insert(origin, server_version_fixture("0.7.0"));
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Server;
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(700.0), px(600.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "settings-dialog",
+            "settings-server-release",
+            "server-release-update-available",
+        ],
+        &[],
+    );
+    let dialog = view.debug_bounds("settings-dialog").unwrap();
+    let release = view.debug_bounds("settings-server-release").unwrap();
+    assert!(release.left() >= dialog.left() && release.right() <= dialog.right());
+    assert!(release.top() >= dialog.top() && release.bottom() <= dialog.bottom());
+}
+
+#[gpui::test]
+fn rendered_compatibility_errors_offer_role_specific_update_guides(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.release_config = Some(update::ReleaseConfig {
+            url: "https://github.com/owner/voice/releases/latest/download/releases.json".into(),
+        });
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state.apply(
+            Reply::HomeLoaded {
+                origin: origin.clone(),
+                result: Err(ApiError::Compatibility {
+                    message: "This server is Voice 0.7.0, but this client is Voice 0.8.0 (protocol 2). Ask the host to update the server.".into(),
+                    action: CompatibilityAction::UpdateServer,
+                }),
+            },
+            cx,
+        );
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "server-unavailable-message",
+            "compatibility-server-instructions",
+            "compatibility-server-guide",
+        ],
+        &[
+            "compatibility-client-guide",
+            "compatibility-member-instructions",
+        ],
+    );
+    click(&mut view, "compatibility-server-guide");
+    assert_eq!(
+        view.cx.opened_url().as_deref(),
+        Some("https://github.com/owner/voice/blob/main/docs/self-hosting.md#update-the-server")
+    );
+
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = false;
+        state.apply(
+            Reply::HomeLoaded {
+                origin: origin.clone(),
+                result: Err(ApiError::Compatibility {
+                    message: "This server is Voice 0.7.0, but this client is Voice 0.8.0 (protocol 2). Ask the host to update the server.".into(),
+                    action: CompatibilityAction::UpdateServer,
+                }),
+            },
+            cx,
+        );
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["compatibility-member-instructions"],
+        &["compatibility-server-guide", "compatibility-client-guide"],
+    );
+
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state.apply(
+            Reply::HomeLoaded {
+                origin,
+                result: Err(ApiError::Compatibility {
+                    message:
+                        "This server requires Voice 0.8.0 or newer. Update Voice before continuing."
+                            .into(),
+                    action: CompatibilityAction::UpdateClient,
+                }),
+            },
+            cx,
+        );
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "compatibility-client-instructions",
+            "compatibility-client-guide",
+        ],
+        &[
+            "compatibility-server-guide",
+            "compatibility-member-instructions",
+        ],
+    );
+    click(&mut view, "compatibility-client-guide");
+    assert_eq!(
+        view.cx.opened_url().as_deref(),
+        Some(
+            "https://github.com/owner/voice/blob/main/docs/release-updates.md#enabling-client-updates"
+        )
+    );
+}

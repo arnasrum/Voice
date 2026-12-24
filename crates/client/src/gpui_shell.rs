@@ -29,9 +29,10 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 use voice_protocol::{
     Attachment, AttachmentDraft, AttachmentKind, AttachmentSettings, Channel, ChannelKind,
-    ChannelSummary, DirectConversation, DirectMessage, Emote, Home, JoinRequest, LinkPreview,
-    Membership, ReplyPreview, ResetPasswordRequest, ServerTheme, ServerVersion, SignInRequest,
-    TextEvent, TextMessage, TextRequest, UpgradeRequest, VoiceParticipant,
+    ChannelSummary, CompatibilityAction, DirectConversation, DirectMessage, Emote, Home,
+    JoinRequest, LinkPreview, Membership, ReplyPreview, ResetPasswordRequest, ServerTheme,
+    ServerVersion, SignInRequest, TextEvent, TextMessage, TextRequest, UpgradeRequest,
+    VoiceParticipant,
 };
 
 use crate::{
@@ -1485,6 +1486,13 @@ struct ShellState {
     update_status: UpdateUi,
     update_auto_checked: bool,
     update_serial: u64,
+    release_config: Option<update::ReleaseConfig>,
+    release_manifest: Option<update::ReleaseManifest>,
+    release_manifest_error: Option<String>,
+    release_manifest_loading: bool,
+    release_manifest_auto_checked: bool,
+    release_manifest_serial: u64,
+    compatibility_actions: HashMap<Origin, CompatibilityAction>,
     composer_non_empty: bool,
 }
 
@@ -1519,6 +1527,12 @@ impl ShellState {
             Ok(None) => (None, UpdateUi::Disabled),
             Err(error) => (None, UpdateUi::Failed(error)),
         };
+        let (release_config, release_manifest_error) = match update::release_config() {
+            Ok(Some(config)) => (Some(config), None),
+            Ok(None) => (None, None),
+            Err(error) => (None, Some(error)),
+        };
+        let release_manifest = update::load_cached_release_manifest(&profile_dir);
         let composer = cx.new(|cx| {
             let mut input = TextInput::new(cx);
             input.set_frameless();
@@ -1864,6 +1878,13 @@ impl ShellState {
             update_status,
             update_auto_checked: false,
             update_serial: 0,
+            release_config,
+            release_manifest,
+            release_manifest_error,
+            release_manifest_loading: false,
+            release_manifest_auto_checked: false,
+            release_manifest_serial: 0,
+            compatibility_actions: HashMap::new(),
             composer_non_empty: false,
         };
         state.sync_theme_form(cx);
@@ -1877,6 +1898,62 @@ impl ShellState {
             }
         });
         state
+    }
+
+    fn maybe_auto_check_release_manifest(&mut self, cx: &mut Context<Self>) {
+        if self.release_manifest_auto_checked {
+            return;
+        }
+        self.release_manifest_auto_checked = true;
+        if self.release_config.is_some() {
+            self.start_release_manifest_check(cx);
+        }
+    }
+
+    fn start_release_manifest_check(&mut self, cx: &mut Context<Self>) {
+        let Some(config) = self.release_config.clone() else {
+            return;
+        };
+        if self.release_manifest_loading {
+            return;
+        }
+        self.release_manifest_serial += 1;
+        let serial = self.release_manifest_serial;
+        self.release_manifest_loading = true;
+        self.release_manifest_error = None;
+        cx.notify();
+        let (sender, receiver) = futures_channel::oneshot::channel();
+        let _ = std::thread::Builder::new()
+            .name("voice-release-manifest".into())
+            .spawn(move || {
+                let _ = sender.send(update::fetch_release_manifest(
+                    &config,
+                    update::RELEASE_MANIFEST_TIMEOUT,
+                ));
+            });
+        cx.spawn(async move |this, cx| {
+            let result = receiver
+                .await
+                .unwrap_or_else(|_| Err("The release manifest check stopped.".to_owned()));
+            let _ = this.update(cx, |state, cx| {
+                if state.release_manifest_serial != serial {
+                    return;
+                }
+                state.release_manifest_loading = false;
+                match result {
+                    Ok(manifest) => {
+                        let _ = update::save_cached_release_manifest(&state.profile_dir, &manifest);
+                        state.release_manifest = Some(manifest);
+                        state.release_manifest_error = None;
+                    }
+                    Err(error) => {
+                        state.release_manifest_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn maybe_auto_check_update(&mut self, cx: &mut Context<Self>) {
@@ -8726,6 +8803,7 @@ impl ShellState {
                 origin,
                 result: Ok(server),
             } => {
+                self.compatibility_actions.remove(&origin);
                 let index = self.upsert_home(origin, server, cx);
                 if self.selected.is_none() {
                     self.selected = Some(index);
@@ -8738,10 +8816,15 @@ impl ShellState {
                 origin,
                 result: Err(error),
             } => {
+                let compatibility = match &error {
+                    ApiError::Compatibility { message, action } => Some((message.clone(), *action)),
+                    _ => None,
+                };
                 if error == ApiError::MembershipUnknown {
+                    self.compatibility_actions.remove(&origin);
                     self.remove_unrecognized(&origin, cx);
-                } else if matches!(error, ApiError::Compatibility(_)) {
-                    let message = error.message().to_owned();
+                } else if let Some((message, action)) = compatibility {
+                    self.compatibility_actions.insert(origin.clone(), action);
                     if let Some(index) = self.servers.iter().position(|s| s.origin == origin) {
                         self.servers[index].unavailable = Some(message);
                         self.servers[index].removed = None;
@@ -8766,6 +8849,7 @@ impl ShellState {
                         });
                     }
                 } else {
+                    self.compatibility_actions.remove(&origin);
                     let index =
                         if let Some(index) = self.servers.iter().position(|s| s.origin == origin) {
                             let server = &mut self.servers[index];
@@ -11505,6 +11589,18 @@ impl Render for ShellState {
                         .child("Loading memberships…"),
                 );
             } else if let Some(index) = self.selected {
+                let compatibility_action = self
+                    .compatibility_actions
+                    .get(&self.servers[index].origin)
+                    .copied();
+                let server_update_docs = update::server_update_docs_url(
+                    self.release_config.as_ref(),
+                    self.release_manifest.as_ref(),
+                );
+                let client_update_docs = update::client_update_docs_url(
+                    self.release_config.as_ref(),
+                    self.release_manifest.as_ref(),
+                );
                 let server = &self.servers[index];
                 let origin = server.origin.clone();
                 let address = origin.as_str().trim_end_matches('/').to_owned();
@@ -11612,60 +11708,148 @@ impl Render for ShellState {
                     );
                 } else if let Some(message) = &server.unavailable {
                     let retry_origin = origin.clone();
-                    column = column.child(
-                        div()
-                            .p_6()
-                            .flex()
-                            .flex_col()
-                            .items_start()
-                            .gap_2()
-                            .child(
+                    let admin = server
+                        .membership
+                        .as_ref()
+                        .is_some_and(|membership| membership.is_admin);
+                    let (title, reconnect) = match compatibility_action {
+                        Some(CompatibilityAction::UpdateClient) => (
+                            "Update Voice required",
+                            "Reconnecting is paused until the client is updated.",
+                        ),
+                        Some(CompatibilityAction::UpdateServer) => (
+                            "Server update required",
+                            "Reconnecting is paused until the server is updated.",
+                        ),
+                        None => ("Server unavailable", "Reconnecting automatically"),
+                    };
+                    let mut block = div()
+                        .p_6()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(col(palette.muted()))
+                                .child(address),
+                        )
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(col(palette.text))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child(reconnect),
+                        )
+                        .child(
+                            div()
+                                .id("server-unavailable-message")
+                                .debug_selector(|| "server-unavailable-message".into())
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(col(palette.hairline()))
+                                .bg(col(palette.surface))
+                                .px_3()
+                                .py_2()
+                                .text_sm()
+                                .text_color(col(palette.secondary_text()))
+                                .child(message.clone()),
+                        );
+                    match compatibility_action {
+                        Some(CompatibilityAction::UpdateClient) => {
+                            block = block.child(
                                 div()
-                                    .text_xs()
-                                    .text_color(col(palette.muted()))
-                                    .child(address),
-                            )
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(col(palette.text))
-                                    .child("Server unavailable"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(col(palette.muted()))
-                                    .child("Reconnecting automatically"),
-                            )
-                            .child(
-                                div()
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(col(palette.hairline()))
-                                    .bg(col(palette.surface))
-                                    .px_3()
-                                    .py_2()
+                                    .id("compatibility-client-instructions")
+                                    .debug_selector(|| "compatibility-client-instructions".into())
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap_2()
                                     .text_sm()
                                     .text_color(col(palette.secondary_text()))
-                                    .child(message.clone()),
+                                    .child("Update the Voice client, then try again. Instructions: docs/release-updates.md → Enabling client updates."),
+                            );
+                            if let Some(url) = client_update_docs {
+                                block = block.child(
+                                    ui::focusable_button(
+                                        palette,
+                                        "compatibility-client-guide",
+                                        "Open client update instructions",
+                                        ui::ButtonKind::Secondary,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_this, _ev, _w, cx| {
+                                            open_external_url(cx, &url);
+                                        },
+                                    )),
+                                );
+                            }
+                        }
+                        Some(CompatibilityAction::UpdateServer) if admin => {
+                            block = block.child(
+                                div()
+                                    .id("compatibility-server-instructions")
+                                    .debug_selector(|| "compatibility-server-instructions".into())
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap_2()
+                                    .text_sm()
+                                    .text_color(col(palette.secondary_text()))
+                                    .child("Update the server, then try again. Instructions: docs/self-hosting.md → Update the server."),
+                            );
+                            if let Some(url) = server_update_docs {
+                                block = block.child(
+                                    ui::focusable_button(
+                                        palette,
+                                        "compatibility-server-guide",
+                                        "Open server update instructions",
+                                        ui::ButtonKind::Secondary,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_this, _ev, _w, cx| {
+                                            open_external_url(cx, &url);
+                                        },
+                                    )),
+                                );
+                            }
+                        }
+                        Some(CompatibilityAction::UpdateServer) => {
+                            block = block.child(
+                                div()
+                                    .id("compatibility-member-instructions")
+                                    .debug_selector(|| "compatibility-member-instructions".into())
+                                    .text_sm()
+                                    .text_color(col(palette.secondary_text()))
+                                    .child("Ask the host to update the server, then try again."),
+                            );
+                        }
+                        None => {}
+                    }
+                    column = column.child(
+                        block.child(
+                            ui::button(
+                                palette,
+                                "retry-home",
+                                "Retry now",
+                                ui::ButtonKind::Secondary,
                             )
-                            .child(
-                                ui::button(
-                                    palette,
-                                    "retry-home",
-                                    "Retry now",
-                                    ui::ButtonKind::Secondary,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _ev, _w, cx| {
-                                        let _ = this
-                                            .commands
-                                            .send(Command::FetchHome(retry_origin.clone()));
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
+                            .on_click(cx.listener(
+                                move |this, _ev, _w, cx| {
+                                    let _ = this
+                                        .commands
+                                        .send(Command::FetchHome(retry_origin.clone()));
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                     );
                 } else if server.membership.is_none() {
                     column = column.child(
@@ -13557,6 +13741,7 @@ pub fn run(profile: Profile) -> Result<(), String> {
                                     |view: &mut ShellState, cx: &mut Context<ShellState>| {
                                         let changed = view.periodic_tick(cx);
                                         view.maybe_auto_check_update(cx);
+                                        view.maybe_auto_check_release_manifest(cx);
                                         if changed {
                                             cx.notify();
                                         }

@@ -1401,7 +1401,7 @@ impl State {
                     self.post_join(origin, request);
                 }
             }
-            Err(error @ ApiError::Compatibility(_)) => {
+            Err(error @ ApiError::Compatibility { .. }) => {
                 if let Some(request) = invite {
                     self.clear_minted(&origin);
                     self.reply(Reply::JoinFailed {

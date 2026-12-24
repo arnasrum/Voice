@@ -7,6 +7,10 @@ impl ShellState {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let appearance_locked = self.appearance_busy.is_some() || self.appearance_picking.is_some();
+        let selected_status = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .and_then(|server| server.status());
         let selected = self
             .selected
             .and_then(|index| self.servers.get(index))
@@ -65,6 +69,168 @@ impl ShellState {
                             .child(format!("Manage {server_label}.")),
                     ),
             );
+
+        let latest_release = self
+            .release_manifest
+            .as_ref()
+            .map(|manifest| manifest.server_version().to_owned());
+        let server_version = self
+            .server_versions
+            .get(&origin)
+            .map(|version| version.server_version.clone());
+        let release_relation = match (&latest_release, &server_version) {
+            (Some(latest), Some(current)) => update::compare_release(latest, current).ok(),
+            _ => None,
+        };
+        let release_error = self.release_manifest_error.clone();
+        let has_release_error = release_error.is_some();
+        let release_loading = self.release_manifest_loading;
+        let release_configured = self.release_config.is_some();
+        let server_update_docs = update::server_update_docs_url(
+            self.release_config.as_ref(),
+            self.release_manifest.as_ref(),
+        );
+        let (release_status_id, release_status_text) = match (
+            &latest_release,
+            &server_version,
+            release_relation,
+        ) {
+            (Some(_), None, _) => (
+                "server-release-unavailable",
+                match selected_status {
+                    Some(status) => {
+                        format!("Server version unavailable ({status}).")
+                    }
+                    None => {
+                        "Server version unavailable — this server has not reported /v1/version."
+                            .to_owned()
+                    }
+                },
+            ),
+            (Some(latest), Some(current), Some(update::ReleaseRelation::Newer)) => (
+                "server-release-update-available",
+                format!(
+                    "Update available — this server is Voice {current}; the latest published server release is Voice {latest}."
+                ),
+            ),
+            (Some(latest), Some(current), Some(update::ReleaseRelation::Same)) => (
+                "server-release-up-to-date",
+                format!(
+                    "Up to date — Voice {current} matches the latest published server release ({latest})."
+                ),
+            ),
+            (Some(latest), Some(current), Some(update::ReleaseRelation::Older)) => (
+                "server-release-newer-than-latest",
+                format!(
+                    "This server (Voice {current}) is newer than the latest published server release (Voice {latest})."
+                ),
+            ),
+            (Some(latest), Some(current), None) => (
+                "server-release-unavailable",
+                format!(
+                    "Server version unavailable — could not compare Voice {current} with release {latest}."
+                ),
+            ),
+            (None, _, _) if release_loading => (
+                "server-release-loading",
+                "Loading the latest published server release…".to_owned(),
+            ),
+            (None, _, _) => (
+                "server-release-unavailable-latest",
+                "Latest published server release unavailable.".to_owned(),
+            ),
+        };
+        let mut release = div()
+            .id("settings-server-release")
+            .debug_selector(|| "settings-server-release".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Server updates"));
+        if let Some(latest) = &latest_release {
+            release = release.child(
+                div()
+                    .id("settings-server-latest-release")
+                    .debug_selector(|| "settings-server-latest-release".into())
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child(format!("Latest published server release: Voice {latest}")),
+            );
+        }
+        release = release.child(
+            div()
+                .id(release_status_id)
+                .debug_selector(move || release_status_id.into())
+                .text_sm()
+                .text_color(col(palette.text))
+                .child(release_status_text),
+        );
+        if release_relation == Some(update::ReleaseRelation::Newer) {
+            release = release.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("See docs/self-hosting.md → Update the server for the backup, rollback, and update steps."),
+            );
+            if let Some(url) = server_update_docs {
+                release = release.child(
+                    ui::focusable_button(
+                        palette,
+                        "server-update-guide",
+                        "Open server update instructions",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                        open_external_url(cx, &url);
+                    })),
+                );
+            }
+        }
+        if let Some(error) = &release_error {
+            release = release.child(
+                div()
+                    .id("server-release-error")
+                    .debug_selector(|| "server-release-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        if release_configured {
+            release = release.child(
+                ui::focusable_button(
+                    palette,
+                    "server-release-refresh",
+                    if release_loading {
+                        "Refreshing release manifest…"
+                    } else {
+                        "Refresh release manifest"
+                    },
+                    ui::ButtonKind::Secondary,
+                )
+                .when(release_loading, |this| ui::disabled(this, palette))
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.start_release_manifest_check(cx);
+                })),
+            );
+        } else if !has_release_error {
+            release = release.child(
+                div()
+                    .id("server-release-unconfigured")
+                    .debug_selector(|| "server-release-unconfigured".into())
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Release manifest checks are not configured for this build."),
+            );
+        }
+        panel = panel.child(release);
 
         let mut appearance = div()
             .flex()
