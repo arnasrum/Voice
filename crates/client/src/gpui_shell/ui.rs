@@ -76,6 +76,16 @@ fn button_base(
     focus_ring(styled, palette)
 }
 
+/// Enter or Space without modifiers activates the focused control.
+pub(super) fn activation_key(event: &KeyDownEvent) -> bool {
+    let modifiers = &event.keystroke.modifiers;
+    matches!(event.keystroke.key.as_str(), "enter" | "space")
+        && !modifiers.control
+        && !modifiers.platform
+        && !modifiers.alt
+        && !modifiers.shift
+}
+
 pub(super) fn button(
     palette: Palette,
     id: impl Into<String>,

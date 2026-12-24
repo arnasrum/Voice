@@ -244,6 +244,53 @@ impl ShellState {
                 };
                 cx.notify();
             }));
+            let call_id = call.id;
+            let share_picker_open = self
+                .screen_picker
+                .as_ref()
+                .is_some_and(|picker| picker.call_id == call.id);
+            let share_button = (call.screen.can_publish
+                && call.screen.share.is_none()
+                && !call.screen.sharing
+                && !call.screen.starting)
+                .then(|| {
+                    ui::icon_button_sized(
+                        call_palette,
+                        "voice-share-screen-btn",
+                        include_bytes!("../../assets/screen-share.svg").as_slice(),
+                        "Share screen",
+                        ui::ButtonKind::Secondary,
+                        share_picker_open,
+                        !call.connected,
+                        34.0,
+                    )
+                    .track_focus(&self.screen_share_focus)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_screen_picker(call_id, cx);
+                    }))
+                    .on_key_down(cx.listener(
+                        move |this, event: &KeyDownEvent, _window, cx| {
+                            if ui::activation_key(event) {
+                                this.open_screen_picker(call_id, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                });
+            let mut actions = div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .max_w(gpui::relative(1.0))
+                .gap_1()
+                .child(mute_button)
+                .child(deafen_button)
+                .child(leave_button)
+                .child(input_button)
+                .child(output_button);
+            if let Some(button) = share_button {
+                actions = actions.child(button);
+            }
             bar = bar.child(
                 div()
                     .flex()
@@ -251,24 +298,73 @@ impl ShellState {
                     .items_center()
                     .gap_2()
                     .child(info)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .flex_wrap()
-                            .max_w(gpui::relative(1.0))
-                            .gap_1()
-                            .child(mute_button)
-                            .child(deafen_button)
-                            .child(leave_button)
-                            .child(input_button)
-                            .child(output_button),
-                    ),
+                    .child(actions),
             );
-            if let Some(share) = &call.screen.share {
+            if call.screen.starting {
+                bar = bar.child(
+                    div()
+                        .id("voice-screen-starting")
+                        .debug_selector(|| "voice-screen-starting".into())
+                        .text_sm()
+                        .text_color(col(call_palette.muted()))
+                        .child("Starting screen share…"),
+                );
+            }
+            let own_share = call.screen.sharing
+                || call.screen.share.as_ref().is_some_and(|share| {
+                    share
+                        .member_id
+                        .parse::<Uuid>()
+                        .ok()
+                        .is_some_and(|id| Some(id) == call.member_id)
+                });
+            if own_share {
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("voice-screen-sharing")
+                                .debug_selector(|| "voice-screen-sharing".into())
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .child(if call.screen.sharing {
+                                    "You are sharing your screen"
+                                } else {
+                                    "Stopping screen share…"
+                                }),
+                        )
+                        .when(call.screen.sharing, |row| {
+                            row.child(
+                                ui::button(
+                                    call_palette,
+                                    "voice-stop-sharing",
+                                    "Stop sharing",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .flex_none()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.stop_sharing_screen(call_id, cx);
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _window, cx| {
+                                        if ui::activation_key(event) {
+                                            this.stop_sharing_screen(call_id, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                )),
+                            )
+                        }),
+                );
+            } else if let Some(share) = &call.screen.share {
                 let sharer = format!("{} is sharing their screen", share.display_name);
                 let id = call.id;
-                let share_id = share.id.clone();
+                let click_share_id = share.id.clone();
+                let key_share_id = share.id.clone();
                 bar = bar.child(
                     div()
                         .flex()
@@ -294,14 +390,161 @@ impl ShellState {
                                 )
                                 .flex_none()
                                 .track_focus(&self.screen_watch_focus)
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.watch_screen(id, &share_id, window, cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.watch_screen(id, &click_share_id, window, cx);
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, window, cx| {
+                                        if ui::activation_key(event) {
+                                            this.watch_screen(id, &key_share_id, window, cx);
+                                            cx.stop_propagation();
+                                        }
                                     },
                                 )),
                             )
                         }),
                 );
+            }
+            if let Some(picker) = self
+                .screen_picker
+                .as_ref()
+                .filter(|picker| picker.call_id == call.id)
+            {
+                let source_list_visible =
+                    !picker.loading && picker.error.is_none() && !picker.sources.is_empty();
+                let mut panel = div()
+                    .id("screen-picker")
+                    .debug_selector(|| "screen-picker".into())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(col(call_palette.hairline()))
+                    .bg(col(call_palette.window_fill()))
+                    .p_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(col(call_palette.muted()))
+                            .child("Share a screen or window"),
+                    );
+                if picker.loading {
+                    panel = panel.child(
+                        div()
+                            .id("screen-picker-loading")
+                            .debug_selector(|| "screen-picker-loading".into())
+                            .text_sm()
+                            .text_color(col(call_palette.muted()))
+                            .child("Finding displays and windows…"),
+                    );
+                } else if let Some(error) = &picker.error {
+                    panel = panel.child(
+                        div()
+                            .id("screen-picker-error")
+                            .debug_selector(|| "screen-picker-error".into())
+                            .text_sm()
+                            .text_color(col(call_palette.warning()))
+                            .child(error.clone()),
+                    );
+                } else if picker.sources.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .id("screen-picker-empty")
+                            .debug_selector(|| "screen-picker-empty".into())
+                            .text_sm()
+                            .text_color(col(call_palette.muted()))
+                            .child("No shareable displays or windows found."),
+                    );
+                } else {
+                    let mut list = div()
+                        .id("screen-source-list")
+                        .debug_selector(|| "screen-source-list".into())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .w_full();
+                    for (index, source) in picker.sources.iter().enumerate() {
+                        let click_source = source.clone();
+                        let key_source = source.clone();
+                        let label = format!("{} — {}", source.title, source.subtitle);
+                        let mut row = div()
+                            .id(format!("screen-source-{index}"))
+                            .debug_selector(move || format!("screen-source-{index}"))
+                            .role(gpui::Role::Button)
+                            .aria_label(label)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_ring(call_palette)
+                            .cursor_pointer()
+                            .rounded(px(6.0))
+                            .px_2()
+                            .py_1p5()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .hover(|style| style.bg(col(call_palette.hover())))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_screen_source(call_id, click_source.clone(), cx);
+                            }))
+                            .on_key_down(cx.listener(
+                                move |this, event: &KeyDownEvent, _window, cx| {
+                                    if ui::activation_key(event) {
+                                        this.select_screen_source(call_id, key_source.clone(), cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(source.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(col(call_palette.muted()))
+                                    .child(source.subtitle.clone()),
+                            );
+                        if index == 0 && source_list_visible {
+                            row = row.track_focus(&self.screen_picker_focus);
+                        }
+                        list = list.child(row);
+                    }
+                    panel = panel.child(list);
+                }
+                panel = panel.child(
+                    div().flex().justify_end().child(
+                        ui::button(
+                            call_palette,
+                            "screen-picker-cancel",
+                            "Cancel",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .when(!source_list_visible, |button| {
+                            button.track_focus(&self.screen_picker_focus)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_screen_picker(window, cx);
+                        }))
+                        .on_key_down(cx.listener(
+                            |this, event: &KeyDownEvent, window, cx| {
+                                if ui::activation_key(event) {
+                                    this.close_screen_picker(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            },
+                        )),
+                    ),
+                );
+                bar = bar.child(panel);
             }
             if let Some(error) = &call.screen.error {
                 bar = bar.child(

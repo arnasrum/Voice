@@ -32,7 +32,7 @@ use webrtc::{
     api::{
         APIBuilder,
         interceptor_registry::configure_rtcp_reports,
-        media_engine::{MIME_TYPE_OPUS, MediaEngine},
+        media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine},
         setting_engine::SettingEngine,
     },
     ice::{mdns::MulticastDnsMode, network_type::NetworkType},
@@ -44,19 +44,24 @@ use webrtc::{
         sdp::session_description::RTCSessionDescription,
     },
     rtp_transceiver::{
-        RTCRtpTransceiver, RTCRtpTransceiverInit,
+        RTCPFeedback, RTCRtpTransceiver, RTCRtpTransceiverInit,
         rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
         rtp_sender::RTCRtpSender,
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
     track::{
-        track_local::track_local_static_sample::TrackLocalStaticSample, track_remote::TrackRemote,
+        track_local::{
+            track_local_static_rtp::TrackLocalStaticRTP,
+            track_local_static_sample::TrackLocalStaticSample,
+        },
+        track_remote::TrackRemote,
     },
 };
 
 use crate::{
     audio::{self, AudioSettings},
     profile::SavedMembership,
+    screen_capture::ScreenSource,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,12 +83,36 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type AudioStartup = JoinHandle<Result<audio::Session, String>>;
 
 pub enum Command {
-    Join { id: Uuid, channel_id: String },
-    SetMuted { id: Uuid, muted: bool },
-    SetDeafened { id: Uuid, deafened: bool },
-    WatchScreen { id: Uuid, share_id: String },
-    StopWatchingScreen { id: Uuid },
-    Leave { id: Uuid },
+    Join {
+        id: Uuid,
+        channel_id: String,
+        member_id: Option<Uuid>,
+    },
+    SetMuted {
+        id: Uuid,
+        muted: bool,
+    },
+    SetDeafened {
+        id: Uuid,
+        deafened: bool,
+    },
+    WatchScreen {
+        id: Uuid,
+        share_id: String,
+    },
+    StopWatchingScreen {
+        id: Uuid,
+    },
+    StartScreenShare {
+        id: Uuid,
+        source: ScreenSource,
+    },
+    StopScreenShare {
+        id: Uuid,
+    },
+    Leave {
+        id: Uuid,
+    },
 }
 
 pub enum Update {
@@ -111,6 +140,7 @@ pub struct Session {
     muted: watch::Sender<bool>,
     deafened: watch::Sender<bool>,
     watching: watch::Sender<Option<Uuid>>,
+    share_commands: mpsc::UnboundedSender<screen::ShareCommand>,
     stop: Option<oneshot::Sender<()>>,
     updates: mpsc::UnboundedReceiver<Update>,
     task: JoinHandle<()>,
@@ -121,6 +151,7 @@ impl Session {
         membership: &SavedMembership,
         id: Uuid,
         channel_id: String,
+        member_id: Option<Uuid>,
         mut previous: Option<Self>,
         devices: AudioSettings,
         noise_suppression: Arc<AtomicBool>,
@@ -145,6 +176,7 @@ impl Session {
         let (deafened, deafen_changes) = watch::channel(false);
         let (speaking, speaking_changes) = watch::channel(false);
         let (watching, watch_requests) = watch::channel(None);
+        let (share_commands, share_requests) = mpsc::unbounded_channel();
         let (stop, stopping) = oneshot::channel();
         let (events, updates) = mpsc::unbounded_channel();
         let gain_origin = membership.origin.as_str().to_owned();
@@ -157,6 +189,7 @@ impl Session {
                 endpoint,
                 authorization,
                 channel_id,
+                member_id,
                 mute_changes,
                 deafen_changes,
                 speaking,
@@ -166,6 +199,7 @@ impl Session {
                 gains,
                 gain_origin,
                 watch_requests,
+                share_requests,
                 stopping,
                 &events,
             )
@@ -177,6 +211,7 @@ impl Session {
             muted,
             deafened,
             watching,
+            share_commands,
             stop: Some(stop),
             updates,
             task,
@@ -193,6 +228,16 @@ impl Session {
 
     pub fn watch_screen(&self, share: Option<Uuid>) {
         self.watching.send_replace(share);
+    }
+
+    pub fn start_screen_share(&self, source: ScreenSource) {
+        let _ = self
+            .share_commands
+            .send(screen::ShareCommand::Start(source));
+    }
+
+    pub fn stop_screen_share(&self) {
+        let _ = self.share_commands.send(screen::ShareCommand::Stop);
     }
 
     pub fn stop(&mut self) {
@@ -212,6 +257,7 @@ async fn run(
     endpoint: Url,
     authorization: Option<HeaderValue>,
     channel_id: String,
+    member_id: Option<Uuid>,
     muted: watch::Receiver<bool>,
     deafened: watch::Receiver<bool>,
     speaking: watch::Sender<bool>,
@@ -221,6 +267,7 @@ async fn run(
     gains: audio::GainTable,
     gain_origin: String,
     watch_requests: watch::Receiver<Option<Uuid>>,
+    share_requests: mpsc::UnboundedReceiver<screen::ShareCommand>,
     mut stop: oneshot::Receiver<()>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> End {
@@ -256,6 +303,40 @@ async fn run(
             return End::unavailable(RTC_SETUP);
         }
     };
+    // Bind the screen video sender before applying the offer so the matching
+    // send-only answer is placed on the server's publish m-line, not the watch one.
+    let publish_supported = crate::screen_capture::supported();
+    let mut publish_track = None;
+    let mut publish_uplink = None;
+    if publish_supported {
+        let capability = RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_VP8.to_owned(),
+            clock_rate: 90_000,
+            rtcp_feedback: vec![RTCPFeedback {
+                typ: "nack".into(),
+                parameter: "pli".into(),
+            }],
+            ..Default::default()
+        };
+        let track = Arc::new(TrackLocalStaticRTP::new(
+            capability,
+            "screen".into(),
+            "voice".into(),
+        ));
+        if let Ok(transceiver) = peer
+            .add_transceiver_from_track(
+                track.clone(),
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendonly,
+                    send_encodings: vec![],
+                }),
+            )
+            .await
+        {
+            publish_track = Some(track);
+            publish_uplink = Some(transceiver);
+        }
+    }
     let (state_tx, states) = mpsc::unbounded_channel();
     peer.on_peer_connection_state_change(Box::new(move |state| {
         let _ = state_tx.send(state);
@@ -276,9 +357,23 @@ async fn run(
         Box::pin(async {})
     }));
     let sender = uplink.sender().await;
+    let publish_media = match (&publish_track, &publish_uplink) {
+        (Some(track), Some(transceiver)) => Some(Arc::new(screen::PublishMedia::new(
+            Arc::clone(track),
+            transceiver.sender().await,
+        ))),
+        _ => None,
+    };
+    let advertise_publish = publish_media.is_some();
     let mut starting_audio = None;
     let mut active_audio = None;
-    let (mut screen, video) = screen::watch_session(watch_requests, video_tracks);
+    let (mut screen, video) = screen::session(
+        watch_requests,
+        share_requests,
+        member_id,
+        publish_media,
+        video_tracks,
+    );
     let end = {
         let signaling_muted = muted.clone();
         let media = Media {
@@ -301,6 +396,8 @@ async fn run(
                 &mut socket,
                 &peer,
                 &uplink,
+                publish_uplink.as_deref(),
+                advertise_publish,
                 channel_id,
                 signaling_muted,
                 speaking_changes,
@@ -419,6 +516,8 @@ async fn signaling(
     socket: &mut Socket,
     peer: &RTCPeerConnection,
     uplink: &RTCRtpTransceiver,
+    publish: Option<&RTCRtpTransceiver>,
+    advertise_publish: bool,
     channel_id: String,
     mut muted: watch::Receiver<bool>,
     mut speaking: watch::Receiver<bool>,
@@ -430,7 +529,7 @@ async fn signaling(
         VoiceRequest::Join {
             channel_id,
             screen: ScreenCapabilities {
-                publish: false,
+                publish: advertise_publish,
                 watch: true,
             },
         },
@@ -510,23 +609,27 @@ async fn signaling(
                 }
                 screen.requested();
             }
+            Some(command) = screen.share_commands.recv() => screen.command(command),
+            Some((id, error)) = screen.publish_finished.recv() => screen.publisher_finished(id, error),
             Some((target, error)) = screen.failures.recv() => screen.failed(target, error),
             frame = socket.next() => {
                 idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
                 match frame {
                     Some(Ok(Message::Text(body))) => match serde_json::from_str(&body) {
                         Ok(VoiceEvent::Offer { sdp }) => {
-                            let sdp = match time::timeout(IO_TIMEOUT, answer(peer, uplink, sdp)).await {
-                                Ok(Ok(sdp)) => sdp,
-                                _ => return End::unavailable(RTC_SETUP),
-                            };
+                            let (sdp, format) =
+                                match time::timeout(IO_TIMEOUT, answer(peer, uplink, publish, sdp)).await {
+                                    Ok(Ok(answer)) => answer,
+                                    _ => return End::unavailable(RTC_SETUP),
+                                };
+                            screen.set_format(format);
                             if let Err(end) = send(socket, VoiceRequest::Answer { sdp }).await {
                                 return end;
                             }
                             answered = true;
                         }
                         Ok(VoiceEvent::Ended { message }) => return End::Server(message),
-                        Ok(VoiceEvent::ScreenCapabilities { screen: caps }) => screen.enable(caps.watch, updates),
+                        Ok(VoiceEvent::ScreenCapabilities { screen: caps }) => screen.enable(caps, updates),
                         Ok(VoiceEvent::ScreenState { share, watching }) => screen.state(share, watching),
                         Ok(VoiceEvent::ScreenError { message }) => screen.rejected(message),
                         Err(_) => return End::unavailable(SIGNAL_UNEXPECTED),
@@ -557,8 +660,9 @@ async fn signaling(
 async fn answer(
     peer: &RTCPeerConnection,
     uplink: &RTCRtpTransceiver,
+    publish: Option<&RTCRtpTransceiver>,
     sdp: String,
-) -> Result<String, ()> {
+) -> Result<(String, Option<screen::PublishFormat>), ()> {
     let offer = RTCSessionDescription::offer(sdp).map_err(|_| ())?;
     peer.set_remote_description(offer).await.map_err(|_| ())?;
     let answer = peer.create_answer(None).await.map_err(|_| ())?;
@@ -568,10 +672,15 @@ async fn answer(
         return Err(());
     }
     gathered.recv().await;
-    peer.local_description()
-        .await
-        .map(|desc| desc.sdp)
-        .ok_or(())
+    let local = peer.local_description().await.ok_or(())?;
+    let format = publish.and_then(|transceiver| {
+        if transceiver.current_direction() != RTCRtpTransceiverDirection::Sendonly {
+            return None;
+        }
+        let mid = transceiver.mid()?;
+        screen::parse_publish_format(&local.sdp, &mid)
+    });
+    Ok((local.sdp, format))
 }
 
 async fn send(socket: &mut Socket, request: VoiceRequest) -> Result<(), End> {

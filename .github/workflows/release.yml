@@ -153,6 +153,7 @@ jobs:
         run: |
           brew list opus >/dev/null 2>&1 || brew install opus
           brew list mpv >/dev/null 2>&1 || brew install mpv
+          brew list libvpx >/dev/null 2>&1 || brew install libvpx
           brew list pkg-config >/dev/null 2>&1 || brew install pkg-config
 
       - uses: dtolnay/rust-toolchain@stable

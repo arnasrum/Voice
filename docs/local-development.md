@@ -1,6 +1,6 @@
 # Test Voice locally
 
-Install Docker Compose and Rust. For the desktop audio build, install `opus` and `pkg-config` on macOS (for example, with Homebrew), or `libopus-dev`, `libasound2-dev`, and `pkg-config` on Debian or Ubuntu. macOS may ask for microphone permission the first time you unmute.
+Install Docker Compose and Rust. For the desktop build, install `opus`, `pkg-config`, and `libvpx` on macOS (for example, `brew install opus pkg-config libvpx mpv`), or `libopus-dev`, `libasound2-dev`, and `pkg-config` on Debian or Ubuntu. macOS may ask for microphone permission the first time you unmute.
 
 The desktop client uses GPUI, which compiles Metal shaders on macOS and additionally requires the Metal Toolchain component: `xcodebuild -downloadComponent MetalToolchain` (about 840 MB, one time). If `xcode-select -p` points at Command Line Tools, builds need `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`; `scripts/dev-client` sets this automatically when `metal` is missing from the selected developer dir. Plain `cargo build`/`cargo run` outside the script needs the variable exported manually in that case.
 
@@ -39,6 +39,12 @@ Inline MP4 playback and watching screen shares use libmpv 2.x (mpv 0.35 or
 later) and its bundled FFmpeg VP8 decoder: install `mpv` with Homebrew on macOS,
 or `libmpv-dev` on Debian or Ubuntu. Keep the shared library installed at
 runtime.
+
+Sharing a screen or window is implemented for macOS only: it uses
+ScreenCaptureKit and encodes VP8 through libvpx (`brew install libvpx`). macOS
+asks for Screen & System Audio Recording permission the first time you share;
+grant it in System Settings → Privacy & Security if sharing reports that it is
+blocked. Windows and Linux publishing are not available yet.
 
 From the repository root:
 

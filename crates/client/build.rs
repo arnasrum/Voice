@@ -43,4 +43,31 @@ fn main() {
     let suffix = if macos { "dylib" } else { "so" };
     println!("cargo:rerun-if-changed={dir}/libmpv.{suffix}");
     println!("cargo:rustc-link-search=native={dir}");
+
+    if macos {
+        let pkg_config = env::var_os("PKG_CONFIG").unwrap_or_else(|| "pkg-config".into());
+        let query = |variable: &str| -> String {
+            let output = Command::new(&pkg_config)
+                .args(["--variable", variable, "vpx"])
+                .output()
+                .expect("pkg-config is required; see docs/local-development.md");
+            assert!(
+                output.status.success() && !output.stdout.is_empty(),
+                "libvpx development files are required on macOS for screen sharing; install with `brew install libvpx` (see docs/local-development.md)"
+            );
+            String::from_utf8(output.stdout)
+                .expect("invalid libvpx path")
+                .trim()
+                .to_owned()
+        };
+        let include = query("includedir");
+        let libdir = query("libdir");
+        println!("cargo:rerun-if-changed=src/voice/screen/encode/vpx_wrapper.c");
+        cc::Build::new()
+            .file("src/voice/screen/encode/vpx_wrapper.c")
+            .include(&include)
+            .compile("voice_vpx");
+        println!("cargo:rustc-link-search=native={libdir}");
+        println!("cargo:rustc-link-lib=vpx");
+    }
 }

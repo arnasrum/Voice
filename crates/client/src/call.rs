@@ -36,6 +36,7 @@ pub(crate) struct VoiceNotice {
     pub(crate) generation: u64,
     pub(crate) server_name: String,
     pub(crate) channel: VoiceChannel,
+    pub(crate) member_id: Option<Uuid>,
     pub(crate) end: voice::End,
 }
 
@@ -45,6 +46,7 @@ pub(crate) struct Call {
     pub(crate) generation: u64,
     pub(crate) server_name: String,
     pub(crate) channel: VoiceChannel,
+    pub(crate) member_id: Option<Uuid>,
     pub(crate) connected: bool,
     manual_mute: bool,
     talk_key: TalkKey,
@@ -87,12 +89,24 @@ impl VoiceBar {
         }
     }
 
+    #[cfg(test)]
     pub fn join(
         &mut self,
         origin: Origin,
         generation: u64,
         server_name: String,
         channel: VoiceChannel,
+    ) -> Command {
+        self.join_as(origin, generation, server_name, channel, None)
+    }
+
+    pub fn join_as(
+        &mut self,
+        origin: Origin,
+        generation: u64,
+        server_name: String,
+        channel: VoiceChannel,
+        member_id: Option<Uuid>,
     ) -> Command {
         let id = Uuid::new_v4();
         let channel_id = channel.id.clone();
@@ -102,6 +116,7 @@ impl VoiceBar {
             generation,
             server_name,
             channel,
+            member_id,
             connected: false,
             manual_mute: true,
             talk_key: TalkKey::Released,
@@ -110,7 +125,15 @@ impl VoiceBar {
             screen_task: None,
         });
         self.notice = None;
-        Command::Voice(origin, generation, voice::Command::Join { id, channel_id })
+        Command::Voice(
+            origin,
+            generation,
+            voice::Command::Join {
+                id,
+                channel_id,
+                member_id,
+            },
+        )
     }
 
     pub(crate) fn active(&self) -> Option<&Call> {
@@ -127,11 +150,12 @@ impl VoiceBar {
 
     pub(crate) fn rejoin(&mut self, generation: u64) -> Option<Command> {
         let notice = self.notice.take()?;
-        Some(self.join(
+        Some(self.join_as(
             notice.origin,
             generation,
             notice.server_name,
             notice.channel,
+            notice.member_id,
         ))
     }
 
@@ -231,6 +255,7 @@ impl VoiceBar {
                     generation: call.generation,
                     server_name: call.server_name,
                     channel: call.channel,
+                    member_id: call.member_id,
                     end,
                 });
                 None
@@ -436,7 +461,15 @@ mod tests {
         let command = bar.rejoin(5).expect("rejoin command");
         assert!(matches!(
             command,
-            Command::Voice(ref o, 5, voice::Command::Join { ref channel_id, id: new_id })
+            Command::Voice(
+                ref o,
+                5,
+                voice::Command::Join {
+                    ref channel_id,
+                    id: new_id,
+                    ..
+                },
+            )
                 if o == &origin && channel_id == "voice-1" && new_id != id
         ));
         assert_eq!(bar.microphone(), Microphone::Muted);

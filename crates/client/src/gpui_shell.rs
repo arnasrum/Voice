@@ -1447,6 +1447,10 @@ struct ShellState {
     screen_watch_focus: FocusHandle,
     screen_stop_focus: FocusHandle,
     screen_return_to: Option<(Uuid, String)>,
+    screen_picker: Option<screen_viewer::ScreenPicker>,
+    screen_share_focus: FocusHandle,
+    screen_picker_focus: FocusHandle,
+    focus_screen_picker: bool,
     settings_button_focus: FocusHandle,
     call_devices: Option<(String, String)>,
     device_rejoin_warning: Option<String>,
@@ -1877,6 +1881,10 @@ impl ShellState {
             screen_watch_focus: cx.focus_handle().tab_stop(true),
             screen_stop_focus: cx.focus_handle().tab_stop(true),
             screen_return_to: None,
+            screen_picker: None,
+            screen_share_focus: cx.focus_handle().tab_stop(true),
+            screen_picker_focus: cx.focus_handle().tab_stop(true),
+            focus_screen_picker: false,
             settings_button_focus: cx.focus_handle().tab_stop(true),
             call_devices: None,
             device_rejoin_warning: None,
@@ -7604,13 +7612,19 @@ impl ShellState {
         let origin = server.origin.clone();
         let generation = server.generation;
         let server_name = server.name.clone().unwrap_or_default();
+        let member_id = server
+            .membership
+            .as_ref()
+            .and_then(|membership| Uuid::parse_str(&membership.id).ok());
         self.stop_device_tests();
         self.call_device_menu = None;
         self.device_lists = Some(audio::list_devices());
         self.call_devices = Some(self.resolve_call_devices());
         self.device_rejoin_warning = None;
         self.clear_screen_session(cx);
-        let command = self.voice.join(origin, generation, server_name, channel);
+        let command = self
+            .voice
+            .join_as(origin, generation, server_name, channel, member_id);
         let _ = self.commands.send(command);
         cx.notify();
     }
@@ -9562,6 +9576,9 @@ impl ShellState {
                     cx.notify();
                 }
                 let _ = id;
+            }
+            Reply::ScreenSources { id, result } => {
+                self.apply_screen_sources(id, result, cx);
             }
             Reply::Voice { id, update } => {
                 if let voice::Update::Screen(receiver) = update {
@@ -14178,6 +14195,11 @@ impl Render for ShellState {
                 if key == "escape" && this.pending_reply.is_some() {
                     this.cancel_reply();
                     cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.screen_picker.is_some() {
+                    this.close_screen_picker(window, cx);
                     cx.stop_propagation();
                     return;
                 }

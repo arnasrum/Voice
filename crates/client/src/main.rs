@@ -10,6 +10,7 @@ mod media;
 mod notifications;
 mod private_fs;
 mod profile;
+mod screen_capture;
 mod text;
 mod update;
 mod video;

@@ -1,5 +1,14 @@
 use super::*;
 
+use crate::screen_capture::ScreenSource;
+
+pub(super) struct ScreenPicker {
+    pub(super) call_id: Uuid,
+    pub(super) loading: bool,
+    pub(super) sources: Vec<ScreenSource>,
+    pub(super) error: Option<String>,
+}
+
 impl ShellState {
     pub(super) fn observe_screen(
         &mut self,
@@ -54,6 +63,110 @@ impl ShellState {
                 cx.drop_image(frame, None);
             }
         }
+        self.screen_picker = None;
+        self.focus_screen_picker = false;
+    }
+
+    pub(super) fn open_screen_picker(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(call) = self
+            .voice
+            .active()
+            .filter(|call| call.id == id && call.connected && call.screen.can_publish)
+        else {
+            return;
+        };
+        if call.screen.share.is_some() || call.screen.sharing || call.screen.starting {
+            return;
+        }
+        self.call_device_menu = None;
+        self.screen_picker = Some(ScreenPicker {
+            call_id: id,
+            loading: true,
+            sources: Vec::new(),
+            error: None,
+        });
+        self.focus_screen_picker = true;
+        let _ = self.commands.send(Command::ListScreenSources { id });
+        cx.notify();
+    }
+
+    pub(super) fn close_screen_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_picker = self.screen_picker.take().is_some();
+        self.focus_screen_picker = false;
+        if had_picker && self.voice.active().is_some() {
+            window.focus(&self.screen_share_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn apply_screen_sources(
+        &mut self,
+        id: Uuid,
+        result: Result<Vec<ScreenSource>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.voice.active().is_some_and(|call| call.id == id);
+        let Some(picker) = self
+            .screen_picker
+            .as_mut()
+            .filter(|picker| picker.call_id == id && active)
+        else {
+            return;
+        };
+        picker.loading = false;
+        match result {
+            Ok(sources) => {
+                picker.sources = sources;
+                picker.error = None;
+            }
+            Err(error) => {
+                picker.sources.clear();
+                picker.error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_screen_source(
+        &mut self,
+        call_id: Uuid,
+        source: ScreenSource,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(call) = self
+            .voice
+            .active()
+            .filter(|call| call.id == call_id && call.connected)
+        else {
+            return;
+        };
+        let _ = self.commands.send(Command::Voice(
+            call.origin.clone(),
+            call.generation,
+            voice::Command::StartScreenShare {
+                id: call_id,
+                source,
+            },
+        ));
+        self.screen_picker = None;
+        self.focus_screen_picker = false;
+        cx.notify();
+    }
+
+    pub(super) fn stop_sharing_screen(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(call) = self
+            .voice
+            .active()
+            .filter(|call| call.id == id && call.screen.sharing)
+        else {
+            return;
+        };
+        let _ = self.commands.send(Command::Voice(
+            call.origin.clone(),
+            call.generation,
+            voice::Command::StopScreenShare { id },
+        ));
+        cx.notify();
     }
 
     pub(super) fn voice_membership_ended(&mut self, origin: &Origin, cx: &mut App) {
@@ -78,9 +191,15 @@ impl ShellState {
             || self.profile_popup.is_some()
             || self.conversation_menu.is_some()
             || self.image_modal.is_some()
+            || self.screen_picker.is_some()
     }
 
     pub(super) fn sync_screen_focus(&mut self, window: &mut Window, cx: &mut App) {
+        if self.focus_screen_picker && self.screen_picker.is_some() {
+            self.focus_screen_picker = false;
+            window.focus(&self.screen_picker_focus, cx);
+            return;
+        }
         if self.screen_focus_blocked() {
             return;
         }
@@ -182,7 +301,13 @@ impl ShellState {
             ui::ButtonKind::Secondary,
         )
         .track_focus(&self.screen_stop_focus)
-        .on_click(cx.listener(|this, _, window, cx| this.stop_watching_screen(window, cx)));
+        .on_click(cx.listener(|this, _, window, cx| this.stop_watching_screen(window, cx)))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if ui::activation_key(event) {
+                this.stop_watching_screen(window, cx);
+                cx.stop_propagation();
+            }
+        }));
         let frame = match &screen.frame {
             Some(frame) => img(frame.clone())
                 .size_full()

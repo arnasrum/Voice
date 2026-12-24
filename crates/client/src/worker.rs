@@ -113,6 +113,9 @@ pub enum Command {
     Text(Origin, u64, text::Command),
     Voice(Origin, u64, voice::Command),
     FetchThumbnail(Origin, String),
+    ListScreenSources {
+        id: Uuid,
+    },
     UploadAttachment {
         origin: Origin,
         client_id: String,
@@ -243,6 +246,10 @@ pub enum Reply {
     Thumbnail {
         url: String,
         result: Result<Vec<u8>, ApiError>,
+    },
+    ScreenSources {
+        id: Uuid,
+        result: Result<Vec<crate::screen_capture::ScreenSource>, String>,
     },
     Appearance {
         origin: Origin,
@@ -482,6 +489,9 @@ impl Worker {
                                     NetworkReply::Thumbnail { url, result } => {
                                         state.reply(Reply::Thumbnail { url, result });
                                     }
+                                    NetworkReply::ScreenSources { id, result } => {
+                                        state.reply(Reply::ScreenSources { id, result });
+                                    }
                                     NetworkReply::Appearance { origin, action, result } => {
                                         let refresh = result.is_ok()
                                             || result
@@ -703,6 +713,10 @@ enum NetworkReply {
         origin: Origin,
         result: Result<(), ApiError>,
     },
+    ScreenSources {
+        id: Uuid,
+        result: Result<Vec<crate::screen_capture::ScreenSource>, String>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -783,6 +797,14 @@ impl State {
                 self.voice_command(origin, generation, command)
             }
             Command::FetchThumbnail(origin, url) => self.fetch_thumbnail(origin, url),
+            Command::ListScreenSources { id } => {
+                self.network.spawn(async move {
+                    NetworkReply::ScreenSources {
+                        id,
+                        result: crate::screen_capture::list_sources().await,
+                    }
+                });
+            }
             Command::UploadAttachment {
                 origin,
                 client_id,
@@ -2048,7 +2070,11 @@ impl State {
 
     fn voice_command(&mut self, origin: Origin, generation: u64, command: voice::Command) {
         match command {
-            voice::Command::Join { id, channel_id } => {
+            voice::Command::Join {
+                id,
+                channel_id,
+                member_id,
+            } => {
                 if self
                     .text
                     .get(&origin)
@@ -2071,6 +2097,7 @@ impl State {
                     saved,
                     id,
                     channel_id,
+                    member_id,
                     previous,
                     self.audio.clone(),
                     self.noise_suppression.clone(),
@@ -2109,6 +2136,20 @@ impl State {
                     voice.origin == origin && voice.session.id == id && !voice.session.is_stopping()
                 }) {
                     voice.session.watch_screen(None);
+                }
+            }
+            voice::Command::StartScreenShare { id, source } => {
+                if let Some(voice) = self.voice.as_ref().filter(|voice| {
+                    voice.origin == origin && voice.session.id == id && !voice.session.is_stopping()
+                }) {
+                    voice.session.start_screen_share(source);
+                }
+            }
+            voice::Command::StopScreenShare { id } => {
+                if let Some(voice) = self.voice.as_ref().filter(|voice| {
+                    voice.origin == origin && voice.session.id == id && !voice.session.is_stopping()
+                }) {
+                    voice.session.stop_screen_share();
                 }
             }
             voice::Command::Leave { id } => {

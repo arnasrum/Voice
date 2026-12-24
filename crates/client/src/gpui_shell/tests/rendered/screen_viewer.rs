@@ -152,6 +152,7 @@ fn rendered_screen_watch_opt_in_view_and_stop(cx: &mut gpui::TestAppContext) {
             watching: true,
             frame: None,
             error: None,
+            ..Default::default()
         })
         .unwrap();
     expect_controls(
@@ -181,6 +182,7 @@ fn rendered_screen_watch_opt_in_view_and_stop(cx: &mut gpui::TestAppContext) {
             watching: true,
             frame: Some(test_frame()),
             error: None,
+            ..Default::default()
         })
         .unwrap();
     expect_controls(
@@ -225,6 +227,7 @@ fn rendered_screen_watch_opt_in_view_and_stop(cx: &mut gpui::TestAppContext) {
             watching: true,
             frame: None,
             error: None,
+            ..Default::default()
         })
         .unwrap();
     expect_controls(&mut view, &["screen-viewer"], &[]);
@@ -261,6 +264,7 @@ fn rendered_screen_escape_defers_to_pickers_and_opening_join_stops_watching(
             watching: true,
             frame: None,
             error: None,
+            ..Default::default()
         })
         .unwrap();
     expect_controls(&mut view, &["screen-viewer"], &[]);
@@ -293,6 +297,7 @@ fn rendered_screen_escape_defers_to_pickers_and_opening_join_stops_watching(
             watching: true,
             frame: None,
             error: None,
+            ..Default::default()
         })
         .unwrap();
     expect_controls(&mut view, &["screen-viewer"], &[]);
@@ -336,6 +341,7 @@ fn rendered_screen_remote_end_and_errors_clear_the_viewer(cx: &mut gpui::TestApp
             watching: true,
             frame: Some(test_frame()),
             error: None,
+            ..Default::default()
         })
         .unwrap();
     expect_controls(
@@ -352,6 +358,7 @@ fn rendered_screen_remote_end_and_errors_clear_the_viewer(cx: &mut gpui::TestApp
             watching: false,
             frame: None,
             error: None,
+            ..Default::default()
         })
         .unwrap();
     expect_controls(
@@ -371,6 +378,7 @@ fn rendered_screen_remote_end_and_errors_clear_the_viewer(cx: &mut gpui::TestApp
             watching: false,
             frame: None,
             error: Some("The screen video stopped. Start watching again to retry.".into()),
+            ..Default::default()
         })
         .unwrap();
     expect_controls(
@@ -381,4 +389,356 @@ fn rendered_screen_remote_end_and_errors_clear_the_viewer(cx: &mut gpui::TestApp
     state.update(cx, |state, _| {
         assert!(!state.voice.active().unwrap().screen.watching)
     });
+}
+
+fn capture_source(
+    id: crate::screen_capture::ScreenSourceId,
+    title: &str,
+    subtitle: &str,
+) -> crate::screen_capture::ScreenSource {
+    let is_main = matches!(id, crate::screen_capture::ScreenSourceId::Display(_));
+    crate::screen_capture::ScreenSource {
+        id,
+        title: title.into(),
+        subtitle: subtitle.into(),
+        is_main,
+    }
+}
+
+#[gpui::test]
+fn rendered_screen_share_picker_start_and_stop(cx: &mut gpui::TestAppContext) {
+    let ScreenSetup {
+        state,
+        window,
+        mut view,
+        mut commands,
+        screen,
+        call_id,
+        ..
+    } = setup_screen_viewer(cx, 1100.0, 760.0, true);
+    screen
+        .send(voice::ScreenView {
+            can_publish: true,
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(
+        &mut view,
+        &["voice-share-screen-btn"],
+        &["screen-picker", "voice-screen-sharing"],
+    );
+
+    click(&mut view, "voice-share-screen-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ListScreenSources { id }) if id == call_id
+    ));
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker",
+            "screen-picker-loading",
+            "screen-picker-cancel",
+            "voice-share-screen-btn",
+        ],
+        &[],
+    );
+
+    let display = capture_source(
+        crate::screen_capture::ScreenSourceId::Display(1),
+        "Main display",
+        "Display",
+    );
+    let window_source = capture_source(
+        crate::screen_capture::ScreenSourceId::Window(42),
+        "Voice",
+        "Voice",
+    );
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ScreenSources {
+                id: call_id,
+                result: Ok(vec![display, window_source]),
+            },
+            cx,
+        );
+    });
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker",
+            "screen-source-0",
+            "screen-source-1",
+            "screen-picker-cancel",
+        ],
+        &["screen-picker-loading"],
+    );
+    let picker_focus = state.read_with(cx, |state, _| state.screen_picker_focus.clone());
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.focused(cx), Some(picker_focus))
+        })
+        .unwrap();
+
+    click(&mut view, "screen-source-1");
+    match commands.try_recv() {
+        Ok(Command::Voice(_, _, voice::Command::StartScreenShare { id, source })) => {
+            assert_eq!(id, call_id);
+            assert_eq!(source.id, crate::screen_capture::ScreenSourceId::Window(42));
+        }
+        _ => panic!("expected StartScreenShare command"),
+    }
+    expect_controls(&mut view, &["voice-share-screen-btn"], &["screen-picker"]);
+
+    screen
+        .send(voice::ScreenView {
+            can_publish: true,
+            starting: true,
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(
+        &mut view,
+        &["voice-screen-starting"],
+        &["voice-share-screen-btn", "voice-screen-sharing"],
+    );
+
+    screen
+        .send(voice::ScreenView {
+            share: Some(screen_share("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Me")),
+            sharing: true,
+            can_publish: true,
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(
+        &mut view,
+        &["voice-screen-sharing", "voice-stop-sharing"],
+        &[
+            "voice-screen-starting",
+            "voice-share-screen-btn",
+            "voice-watch-screen",
+        ],
+    );
+    click(&mut view, "voice-stop-sharing");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Voice(_, _, voice::Command::StopScreenShare { id })) if id == call_id
+    ));
+}
+
+#[gpui::test]
+fn rendered_own_share_survives_navigation_across_servers(cx: &mut gpui::TestAppContext) {
+    let ScreenSetup {
+        state,
+        mut view,
+        screen,
+        share,
+        ..
+    } = setup_screen_viewer(cx, 1100.0, 760.0, true);
+    state.update(cx, |state, _| {
+        let other = server(&Options {
+            origin: Origin::parse("https://other.example").unwrap(),
+        });
+        state.servers.push(other);
+    });
+    screen
+        .send(voice::ScreenView {
+            share: Some(share),
+            watching: false,
+            sharing: true,
+            can_publish: true,
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(
+        &mut view,
+        &["voice-screen-sharing", "voice-stop-sharing", "voice-bar"],
+        &["voice-watch-screen", "voice-share-screen-btn"],
+    );
+    state.update(cx, |state, cx| {
+        state.selected = Some(1);
+        cx.notify();
+    });
+    expect_controls(
+        &mut view,
+        &[
+            "voice-screen-sharing",
+            "voice-stop-sharing",
+            "voice-other-server",
+            "voice-bar",
+        ],
+        &["voice-watch-screen", "voice-share-screen-btn"],
+    );
+}
+
+#[gpui::test]
+fn rendered_screen_picker_selects_source_by_keyboard(cx: &mut gpui::TestAppContext) {
+    let ScreenSetup {
+        state,
+        window,
+        mut view,
+        mut commands,
+        screen,
+        call_id,
+        ..
+    } = setup_screen_viewer(cx, 1100.0, 760.0, true);
+    screen
+        .send(voice::ScreenView {
+            can_publish: true,
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(&mut view, &["voice-share-screen-btn"], &[]);
+    let share_focus = state.read_with(cx, |state, _| state.screen_share_focus.clone());
+    window
+        .update(cx, |_, window, cx| window.focus(&share_focus, cx))
+        .unwrap();
+    view.run_until_parked();
+    view.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.focused(cx), Some(share_focus.clone()))
+        })
+        .unwrap();
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ListScreenSources { id }) if id == call_id
+    ));
+    let display = capture_source(
+        crate::screen_capture::ScreenSourceId::Display(1),
+        "Main display",
+        "Display",
+    );
+    let window_source = capture_source(
+        crate::screen_capture::ScreenSourceId::Window(42),
+        "Voice",
+        "Voice",
+    );
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ScreenSources {
+                id: call_id,
+                result: Ok(vec![display, window_source]),
+            },
+            cx,
+        );
+    });
+    expect_controls(
+        &mut view,
+        &["screen-source-0", "screen-source-1", "screen-picker-cancel"],
+        &[],
+    );
+    view.simulate_keystrokes("tab");
+    view.run_until_parked();
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    match commands.try_recv() {
+        Ok(Command::Voice(_, _, voice::Command::StartScreenShare { id, source })) => {
+            assert_eq!(id, call_id);
+            assert_eq!(source.id, crate::screen_capture::ScreenSourceId::Window(42));
+        }
+        _ => panic!("Enter on the focused source row should start sharing"),
+    }
+    expect_controls(&mut view, &["voice-share-screen-btn"], &["screen-picker"]);
+}
+
+#[gpui::test]
+fn rendered_screen_picker_errors_escape_and_compact(cx: &mut gpui::TestAppContext) {
+    let ScreenSetup {
+        state,
+        window,
+        mut view,
+        mut commands,
+        screen,
+        call_id,
+        ..
+    } = setup_screen_viewer(cx, 340.0, 520.0, true);
+    screen
+        .send(voice::ScreenView {
+            can_publish: true,
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(&mut view, &["voice-share-screen-btn"], &[]);
+    click(&mut view, "voice-share-screen-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ListScreenSources { id }) if id == call_id
+    ));
+    let denied = "Screen sharing is blocked. Allow Voice in System Settings → Privacy & Security → Screen & System Audio Recording, then try again.".to_owned();
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ScreenSources {
+                id: call_id,
+                result: Err(denied.clone()),
+            },
+            cx,
+        );
+    });
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker",
+            "screen-picker-error",
+            "screen-picker-cancel",
+        ],
+        &["screen-source-0"],
+    );
+    let picker = view.debug_bounds("screen-picker").unwrap();
+    assert!(picker.right() <= px(340.0) && picker.bottom() <= px(520.0));
+
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    expect_controls(&mut view, &["voice-share-screen-btn"], &["screen-picker"]);
+    let share_focus = state.read_with(cx, |state, _| state.screen_share_focus.clone());
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.focused(cx), Some(share_focus))
+        })
+        .unwrap();
+    assert!(commands.try_recv().is_err());
+
+    screen
+        .send(voice::ScreenView {
+            can_publish: true,
+            error: Some("Someone is already sharing.".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(
+        &mut view,
+        &["voice-screen-error", "voice-share-screen-btn"],
+        &["screen-picker"],
+    );
+
+    click(&mut view, "voice-share-screen-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ListScreenSources { .. })
+    ));
+    let display = capture_source(
+        crate::screen_capture::ScreenSourceId::Display(7),
+        "Main display",
+        "Display",
+    );
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ScreenSources {
+                id: call_id,
+                result: Ok(vec![display]),
+            },
+            cx,
+        );
+    });
+    expect_controls(&mut view, &["screen-source-0", "screen-picker-cancel"], &[]);
+    let source = view.debug_bounds("screen-source-0").unwrap();
+    assert!(source.right() <= px(340.0) && source.bottom() <= px(520.0));
+    click(&mut view, "screen-picker-cancel");
+    expect_controls(&mut view, &["voice-share-screen-btn"], &["screen-picker"]);
+    assert!(commands.try_recv().is_err());
 }
