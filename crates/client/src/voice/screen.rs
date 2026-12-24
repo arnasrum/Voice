@@ -997,13 +997,13 @@ a=rtpmap:98 VP8/90000\r\n";
         member: Uuid,
     }
 
-    async fn connect_member(
+    async fn join_member(
         api: &crate::api::Api,
         origin: &crate::api::Origin,
         invite: String,
         room: &str,
         label: &str,
-    ) -> TestSession {
+    ) -> (super::super::Session, Uuid) {
         use crate::{audio::AudioSettings, profile::SavedMembership};
         let tag = Uuid::new_v4().simple().to_string();
         let second = Uuid::new_v4().simple().to_string();
@@ -1036,7 +1036,7 @@ a=rtpmap:98 VP8/90000\r\n";
             token: Some(token),
             joined: true,
         };
-        let mut session = super::super::Session::start(
+        let session = super::super::Session::start(
             &membership,
             Uuid::new_v4(),
             channel,
@@ -1046,6 +1046,17 @@ a=rtpmap:98 VP8/90000\r\n";
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Default::default(),
         );
+        (session, member)
+    }
+
+    async fn connect_member(
+        api: &crate::api::Api,
+        origin: &crate::api::Origin,
+        invite: String,
+        room: &str,
+        label: &str,
+    ) -> TestSession {
+        let (mut session, member) = join_member(api, origin, invite, room, label).await;
         let mut screen = None;
         let mut connected = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -1068,23 +1079,85 @@ a=rtpmap:98 VP8/90000\r\n";
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires a pre-screen server, TLS proxy, voice room and invite (VOICE_WATCH_* env)"]
+    async fn client_stays_audio_only_against_legacy_server() {
+        use crate::api::{Api, Origin};
+        let origin = Origin::parse(&std::env::var("VOICE_WATCH_ORIGIN").unwrap()).unwrap();
+        let invite = std::env::var("VOICE_WATCH_INVITE_PUBLISHER").unwrap();
+        let room = std::env::var("VOICE_WATCH_ROOM").unwrap();
+        let api = Api::new().unwrap();
+        let (mut session, _member) = join_member(&api, &origin, invite, &room, "legacy").await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            match tokio::time::timeout_at(deadline, session.updates.recv())
+                .await
+                .expect("timed out joining legacy server")
+            {
+                Some(Update::Connected) => break,
+                Some(Update::Screen(_)) => {
+                    panic!("legacy server unexpectedly emitted screen capabilities")
+                }
+                Some(Update::Ended(_)) => panic!("legacy audio session ended during setup"),
+                None => panic!("updates channel closed"),
+            }
+        }
+        let quiet = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            session.updates.recv(),
+        )
+        .await;
+        match quiet {
+            Err(_) => {}
+            Ok(Some(Update::Connected)) => {}
+            Ok(Some(Update::Screen(_))) => {
+                panic!("legacy server unexpectedly enabled screen sharing")
+            }
+            Ok(Some(Update::Ended(_))) => panic!("legacy audio session ended while idle"),
+            Ok(None) => panic!("updates channel closed while idle"),
+        }
+        session.stop();
+        let stopped =
+            tokio::time::timeout(std::time::Duration::from_secs(5), session.updates.recv()).await;
+        assert!(
+            !matches!(
+                stopped,
+                Ok(Some(Update::Ended(super::super::End::Unavailable(_))))
+            ),
+            "legacy session could not leave cleanly"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires local server, TLS proxy, voice room and two invites (VOICE_WATCH_* env)"]
     async fn client_publishes_screen_to_a_viewer() {
         use crate::api::{Api, Origin};
         let origin = Origin::parse(&std::env::var("VOICE_WATCH_ORIGIN").unwrap()).unwrap();
         let invite_publisher = std::env::var("VOICE_WATCH_INVITE_PUBLISHER").unwrap();
-        let invite_viewer = std::env::var("VOICE_WATCH_INVITE_VIEWER").unwrap();
+        let invite_viewers = std::env::var("VOICE_WATCH_INVITE_VIEWER").unwrap();
+        let viewer_invites: Vec<String> = invite_viewers
+            .split(',')
+            .map(str::trim)
+            .filter(|invite| !invite.is_empty())
+            .map(str::to_owned)
+            .collect();
+        assert!(!viewer_invites.is_empty(), "no viewer invites");
         let room = std::env::var("VOICE_WATCH_ROOM").unwrap();
         let api = Api::new().unwrap();
         let mut publisher = connect_member(&api, &origin, invite_publisher, &room, "pub").await;
-        let mut viewer = connect_member(&api, &origin, invite_viewer, &room, "view").await;
+        let mut viewers = Vec::new();
+        for (index, invite) in viewer_invites.into_iter().enumerate() {
+            viewers
+                .push(connect_member(&api, &origin, invite, &room, &format!("view{index}")).await);
+        }
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
         let pv = wait_view(&mut publisher.screen, deadline, "publish capability", |v| {
             v.can_publish
         })
         .await;
         assert!(pv.error.is_none(), "{:?}", pv.error);
-        let _ = wait_view(&mut viewer.screen, deadline, "viewer ready", |_| true).await;
+        for viewer in &mut viewers {
+            let _ = wait_view(&mut viewer.screen, deadline, "viewer ready", |_| true).await;
+        }
 
         let sources = crate::screen_capture::list_sources()
             .await
@@ -1125,63 +1198,108 @@ a=rtpmap:98 VP8/90000\r\n";
             .id
             .clone();
 
-        let vv = wait_view(&mut viewer.screen, deadline, "viewer sees share", |v| {
-            v.share.as_ref().is_some_and(|share| share.id == share_id)
-        })
-        .await;
-        assert_eq!(
-            vv.share.as_ref().unwrap().member_id,
-            publisher.member.to_string()
-        );
-        viewer
-            .session
-            .watch_screen(Some(Uuid::parse_str(&share_id).unwrap()));
+        let mut first_frame = None;
+        let mut last_frames: Vec<Option<*const RenderImage>> = vec![None; viewers.len()];
+        for (index, viewer) in viewers.iter_mut().enumerate() {
+            let vv = wait_view(&mut viewer.screen, deadline, "viewer sees share", |v| {
+                v.share.as_ref().is_some_and(|share| share.id == share_id)
+            })
+            .await;
+            assert_eq!(
+                vv.share.as_ref().unwrap().member_id,
+                publisher.member.to_string()
+            );
+            viewer
+                .session
+                .watch_screen(Some(Uuid::parse_str(&share_id).unwrap()));
 
-        let vv = wait_view(&mut viewer.screen, deadline, "decoded screen frame", |v| {
-            v.watching && v.frame.is_some()
-        })
-        .await;
-        let frame = vv.frame.clone().unwrap();
-        let size = frame.size(0);
-        let width = size.width.0;
-        let height = size.height.0;
-        assert!(width > 0 && height > 0, "empty frame");
-        assert!(
-            width <= 1920 && height <= 1080 && width % 2 == 0 && height % 2 == 0,
-            "unexpected frame size {width}x{height} from {source_title}"
+            let vv = wait_view(&mut viewer.screen, deadline, "decoded screen frame", |v| {
+                v.watching && v.frame.is_some()
+            })
+            .await;
+            let frame = vv.frame.clone().unwrap();
+            let size = frame.size(0);
+            let width = size.width.0;
+            let height = size.height.0;
+            assert!(width > 0 && height > 0, "empty frame");
+            assert!(
+                width <= 1920 && height <= 1080 && width % 2 == 0 && height % 2 == 0,
+                "unexpected frame size {width}x{height} from {source_title}"
+            );
+            let bytes = frame.as_bytes(0).expect("frame pixels");
+            let mut lit = 0usize;
+            for pixel in bytes.chunks_exact(4) {
+                if pixel[0] > 24 || pixel[1] > 24 || pixel[2] > 24 {
+                    lit += 1;
+                }
+            }
+            assert!(
+                lit > 1000,
+                "captured screen frame looks blank ({lit} lit pixels)"
+            );
+            if index == 0 {
+                first_frame = Some((width as u32, height as u32, bytes.to_vec()));
+                eprintln!("publisher decoded frame: {width}x{height}, lit pixels {lit}");
+            }
+            last_frames[index] = Some(Arc::as_ptr(&frame));
+        }
+        let (width, height, bytes) = first_frame.expect("first viewer frame");
+        let steady = std::time::Duration::from_millis(
+            std::env::var("VOICE_WATCH_STEADY_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(2400),
         );
-        let bytes = frame.as_bytes(0).expect("frame pixels");
-        let mut lit = 0usize;
-        for pixel in bytes.chunks_exact(4) {
-            if pixel[0] > 24 || pixel[1] > 24 || pixel[2] > 24 {
-                lit += 1;
+        eprintln!(
+            "SCREEN_METRICS steady_start viewers={} steady_ms={}",
+            viewers.len(),
+            steady.as_millis()
+        );
+        let animating = std::env::var_os("VOICE_WATCH_PROGRESS").is_some();
+        let started = tokio::time::Instant::now();
+        let mut ticks = 0u64;
+        let mut frame_updates = 0usize;
+        while started.elapsed() < steady {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            ticks += 1;
+            for (index, viewer) in viewers.iter_mut().enumerate() {
+                let current = viewer.screen.borrow().frame.clone();
+                if let Some(frame) = current {
+                    let pointer = Arc::as_ptr(&frame);
+                    if last_frames[index] != Some(pointer) {
+                        last_frames[index] = Some(pointer);
+                        frame_updates += 1;
+                    }
+                }
+            }
+            if animating && ticks % 5 == 0 {
+                eprintln!("SCREEN_METRICS anim {ticks}");
             }
         }
-        assert!(
-            lit > 1000,
-            "captured screen frame looks blank ({lit} lit pixels)"
+        eprintln!(
+            "SCREEN_METRICS steady_end frame_updates={frame_updates} viewers={}",
+            viewers.len()
         );
-        eprintln!("publisher decoded frame: {width}x{height}, lit pixels {lit}");
-        // Keep sharing across source checks and the static-frame keepalive.
-        tokio::time::sleep(std::time::Duration::from_millis(2400)).await;
         let pv = publisher.screen.borrow().clone();
         assert!(
             pv.sharing && pv.error.is_none(),
             "share did not stay healthy: {:?}",
             pv.error
         );
-        let vv = viewer.screen.borrow().clone();
-        assert!(
-            vv.watching && vv.frame.is_some() && vv.error.is_none(),
-            "viewer lost the share: {:?}",
-            vv.error
-        );
+        for (index, viewer) in viewers.iter().enumerate() {
+            let vv = viewer.screen.borrow().clone();
+            assert!(
+                vv.watching && vv.frame.is_some() && vv.error.is_none(),
+                "viewer {index} lost the share: {:?}",
+                vv.error
+            );
+        }
         if let Ok(path) = std::env::var("VOICE_WATCH_SAVE_FRAME") {
-            let mut rgba = bytes.to_vec();
+            let mut rgba = bytes;
             for pixel in rgba.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
-            image::RgbaImage::from_raw(width as u32, height as u32, rgba)
+            image::RgbaImage::from_raw(width, height, rgba)
                 .expect("rgba frame")
                 .save(path)
                 .expect("save frame");
@@ -1192,13 +1310,17 @@ a=rtpmap:98 VP8/90000\r\n";
             !v.sharing
         })
         .await;
-        let vv = wait_view(&mut viewer.screen, deadline, "viewer sees share end", |v| {
-            v.share.is_none() && !v.watching
-        })
-        .await;
-        assert!(vv.frame.is_none());
-        // Both sessions must still be alive after the share ends.
-        for mut session in [publisher.session, viewer.session] {
+        for (index, viewer) in viewers.iter_mut().enumerate() {
+            let vv = wait_view(&mut viewer.screen, deadline, "viewer sees share end", |v| {
+                v.share.is_none() && !v.watching
+            })
+            .await;
+            assert!(vv.frame.is_none(), "viewer {index} kept a frame");
+        }
+        // All sessions must still be alive after the share ends.
+        let mut sessions = vec![publisher.session];
+        sessions.extend(viewers.into_iter().map(|viewer| viewer.session));
+        for mut session in sessions {
             if let Ok(Some(Update::Ended(_))) =
                 tokio::time::timeout(std::time::Duration::from_millis(200), session.receive()).await
             {
