@@ -159,51 +159,63 @@ impl ShellState {
                 .child(nav)
                 .child(scroll)
         };
-        let header =
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .px_5()
-                .py_4()
-                .border_b_1()
-                .border_color(col(palette.hairline()))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("Settings"),
-                        )
-                        .child(div().text_xs().text_color(col(palette.muted())).child(
-                            match section {
-                                SettingsSection::Account => "Account and memberships",
-                                SettingsSection::Audio => "Devices, noise suppression, and tests",
-                                SettingsSection::Notifications => "Desktop notifications",
-                                SettingsSection::Shortcuts => {
-                                    "Quick switcher and keyboard shortcuts"
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    ui::focusable_button(
-                        palette,
-                        "settings-close",
-                        "Close",
-                        ui::ButtonKind::Secondary,
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_5()
+            .py_4()
+            .border_b_1()
+            .border_color(col(palette.hairline()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(if server_mode {
+                                "Server settings"
+                            } else {
+                                "Settings"
+                            }),
                     )
-                    .on_click(cx.listener(|this, _ev, window, cx| {
-                        this.close_settings(window, cx);
-                    })),
-                );
+                    .child(div().text_xs().text_color(col(palette.muted())).child(
+                        if server_mode {
+                            format!("Only applies to {server_name}")
+                        } else {
+                            match section {
+                                SettingsSection::Account => "Account and memberships".to_owned(),
+                                SettingsSection::Audio => {
+                                    "Devices, noise suppression, and tests".to_owned()
+                                }
+                                SettingsSection::Notifications => {
+                                    "Desktop notifications".to_owned()
+                                }
+                                SettingsSection::Shortcuts => {
+                                    "Quick switcher and keyboard shortcuts".to_owned()
+                                }
+                                SettingsSection::Server => unreachable!(),
+                            }
+                        },
+                    )),
+            )
+            .child(
+                ui::focusable_button(
+                    palette,
+                    "settings-close",
+                    "Close",
+                    ui::ButtonKind::Secondary,
+                )
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.close_settings(window, cx);
+                })),
+            );
         let card = div()
             .id("settings-dialog")
             .debug_selector(|| "settings-dialog".into())
@@ -558,6 +570,102 @@ impl ShellState {
                     ),
             );
         content = content.child(ptt);
+        let mut shortcuts_card = div()
+            .id("voice-shortcuts")
+            .debug_selector(|| "voice-shortcuts".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_4()
+            .child(label("Voice shortcuts"))
+            .child(div().text_sm().text_color(col(palette.muted())).child(
+                "Application-wide shortcuts. Shortcuts are ignored while typing or while a modal is open.",
+            ));
+        for (action, title, capture_id, reset_id) in [
+            (
+                VoiceShortcutAction::ToggleMute,
+                "Toggle mute",
+                "mute-shortcut-capture",
+                "mute-shortcut-reset",
+            ),
+            (
+                VoiceShortcutAction::ToggleDeafen,
+                "Toggle deafen",
+                "deafen-shortcut-capture",
+                "deafen-shortcut-reset",
+            ),
+            (
+                VoiceShortcutAction::PushToTalk,
+                "Push-to-talk",
+                "ptt-key-capture",
+                "ptt-shortcut-reset",
+            ),
+        ] {
+            let shortcut = self.shortcut_for(action).clone();
+            let capturing = self.capture_voice_shortcut == Some(action);
+            let row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(col(palette.text))
+                        .child(title),
+                )
+                .child(
+                    ui::button(
+                        palette,
+                        capture_id,
+                        if capturing {
+                            "Press shortcut… (Esc)".to_owned()
+                        } else {
+                            format!("Set ({})", shortcut.label())
+                        },
+                        ui::ButtonKind::Secondary,
+                    )
+                    .aria_label(format!("{title} shortcut: {}", shortcut.label()))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.capture_voice_shortcut = Some(action);
+                        this.shortcut_error = None;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    ui::button(palette, reset_id, "Reset", ui::ButtonKind::Secondary).on_click(
+                        cx.listener(move |this, _ev, _w, cx| {
+                            let default = ShellState::default_voice_shortcut(action);
+                            this.set_voice_shortcut(action, default);
+                            if this.capture_voice_shortcut == Some(action) {
+                                this.capture_voice_shortcut = None;
+                            }
+                            this.shortcut_error = None;
+                            this.apply_voice_shortcut(action, cx);
+                        }),
+                    ),
+                );
+            shortcuts_card = shortcuts_card.child(row);
+        }
+        if let Some(error) = &self.shortcut_error {
+            shortcuts_card = shortcuts_card.child(
+                div()
+                    .id("shortcut-error")
+                    .debug_selector(|| "shortcut-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        content = content.child(shortcuts_card);
 
         let mut tests = div()
             .flex()

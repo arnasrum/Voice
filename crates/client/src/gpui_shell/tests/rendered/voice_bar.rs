@@ -54,6 +54,20 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
         ],
         &["voice-rejoin-btn", "call-device-picker"],
     );
+    for id in [
+        "voice-mute-btn",
+        "voice-deafen-btn",
+        "voice-leave-btn",
+        "voice-input-device-btn",
+        "voice-output-device-btn",
+    ] {
+        let bounds = view.debug_bounds(id).unwrap();
+        assert_eq!(
+            bounds.size,
+            gpui::size(px(34.0), px(34.0)),
+            "icon size {id}"
+        );
+    }
 
     state.update(cx, |state, cx| {
         state.apply(
@@ -267,9 +281,16 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
             is_held: false,
             prefer_character_input: false,
         };
-        assert!(state.handle_push_to_talk_key_down(&space, cx));
-        assert!(state.capture_push_to_talk_key);
-        assert_eq!(state.audio_settings.push_to_talk_key, "v");
+        assert!(state.handle_voice_shortcut_key_down(&space, cx));
+        assert_eq!(
+            state.capture_voice_shortcut,
+            Some(VoiceShortcutAction::PushToTalk)
+        );
+        assert!(state.shortcut_error.is_some());
+        assert_eq!(
+            state.audio_settings.push_to_talk_shortcut,
+            audio::Shortcut::key("v")
+        );
         let event = KeyDownEvent {
             keystroke: gpui::Keystroke {
                 modifiers: gpui::Modifiers::default(),
@@ -279,9 +300,13 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
             is_held: false,
             prefer_character_input: false,
         };
-        assert!(state.handle_push_to_talk_key_down(&event, cx));
-        assert!(!state.capture_push_to_talk_key);
-        assert_eq!(state.audio_settings.push_to_talk_key, "b");
+        assert!(state.handle_voice_shortcut_key_down(&event, cx));
+        assert!(state.capture_voice_shortcut.is_none());
+        assert!(state.shortcut_error.is_none());
+        assert_eq!(
+            state.audio_settings.push_to_talk_shortcut,
+            audio::Shortcut::key("b")
+        );
     });
     let mut saved = false;
     while let Ok(command) = commands.try_recv() {
@@ -336,7 +361,19 @@ fn rendered_audio_settings_exposes_ptt_controls(cx: &mut gpui::TestAppContext) {
     }
     assert!(saved);
     settings_click(&mut view, &state, "ptt-key-capture");
-    state.read_with(cx, |state, _| assert!(state.capture_push_to_talk_key));
+    state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.capture_voice_shortcut,
+            Some(VoiceShortcutAction::PushToTalk)
+        );
+    });
+    settings_click(&mut view, &state, "mute-shortcut-capture");
+    state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.capture_voice_shortcut,
+            Some(VoiceShortcutAction::ToggleMute)
+        );
+    });
 }
 
 #[gpui::test]
@@ -448,6 +485,199 @@ fn rendered_voice_device_pickers_show_in_use_choices_and_errors(cx: &mut gpui::T
     });
     view.run_until_parked();
     expect_controls(&mut view, &["call-device-error"], &["call-device-picker"]);
+}
+
+#[gpui::test]
+fn rendered_voice_shortcuts_toggle_voice_and_handle_capture_conflicts(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        let command = state.voice.join(
+            origin,
+            3,
+            "Server".into(),
+            VoiceChannel {
+                id: "voice-1".into(),
+                name: "Lounge".into(),
+            },
+        );
+        let id = match command {
+            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
+            _ => unreachable!(),
+        };
+        state.apply(
+            Reply::Voice {
+                id,
+                update: voice::Update::Connected,
+            },
+            cx,
+        );
+        state.audio_settings.toggle_mute_shortcut =
+            audio::Shortcut::from_parts("m", true, false, false, false);
+        state.audio_settings.toggle_deafen_shortcut =
+            audio::Shortcut::from_parts("d", true, false, false, false);
+        state.audio_settings.push_to_talk = false;
+        cx.notify();
+    });
+    while commands.try_recv().is_ok() {}
+    let event = |key: &str, control: bool, shift: bool| KeyDownEvent {
+        keystroke: gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                control,
+                shift,
+                ..Default::default()
+            },
+            key: key.into(),
+            key_char: None,
+        },
+        is_held: false,
+        prefer_character_input: false,
+    };
+    state.update(cx, |state, cx| {
+        assert!(state.handle_voice_shortcut_key_down(&event("m", true, false), cx));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Voice(
+                _,
+                _,
+                voice::Command::SetMuted { muted: false, .. }
+            ))
+        ));
+        assert!(state.handle_voice_shortcut_key_down(&event("d", true, false), cx));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Voice(
+                _,
+                _,
+                voice::Command::SetDeafened { deafened: true, .. }
+            ))
+        ));
+
+        state.capture_voice_shortcut = Some(VoiceShortcutAction::ToggleDeafen);
+        assert!(state.handle_voice_shortcut_key_down(&event("m", true, false), cx));
+        assert_eq!(
+            state.capture_voice_shortcut,
+            Some(VoiceShortcutAction::ToggleDeafen)
+        );
+        assert!(
+            state
+                .shortcut_error
+                .as_deref()
+                .unwrap()
+                .contains("Toggle mute")
+        );
+        assert!(state.handle_voice_shortcut_key_down(&event("escape", false, false), cx));
+        assert!(state.capture_voice_shortcut.is_none());
+        assert!(state.shortcut_error.is_none());
+
+        state.capture_voice_shortcut = Some(VoiceShortcutAction::ToggleDeafen);
+        assert!(state.handle_voice_shortcut_key_down(&event("b", true, true), cx));
+        assert!(state.capture_voice_shortcut.is_none());
+        assert_eq!(
+            state.audio_settings.toggle_deafen_shortcut,
+            audio::Shortcut::from_parts("b", true, false, false, true)
+        );
+    });
+    while let Ok(command) = commands.try_recv() {
+        if let Command::SetAudioDevices(settings) = command {
+            assert_eq!(
+                settings.toggle_deafen_shortcut,
+                audio::Shortcut::from_parts("b", true, false, false, true)
+            );
+            assert!(settings.push_to_talk == false);
+        }
+    }
+}
+
+#[gpui::test]
+fn rendered_device_change_warns_rejoin_and_clears_when_reverted(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        let command = state.voice.join(
+            origin,
+            3,
+            "Server".into(),
+            VoiceChannel {
+                id: "voice-1".into(),
+                name: "Lounge".into(),
+            },
+        );
+        let id = match command {
+            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
+            _ => unreachable!(),
+        };
+        state.apply(
+            Reply::Voice {
+                id,
+                update: voice::Update::Connected,
+            },
+            cx,
+        );
+        state.call_devices = Some(state.resolve_call_devices());
+        state.device_lists = Some(DeviceLists {
+            inputs: vec!["Mic B".into()],
+            outputs: vec!["Out B".into()],
+            default_input: Some("Mic A".into()),
+            default_output: Some("Out A".into()),
+        });
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(820.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    let in_use_call_devices = state.read_with(cx, |state, _| state.call_devices.clone());
+    click(&mut view, "voice-input-device-btn");
+    state.update(cx, |state, cx| {
+        state.device_lists = Some(DeviceLists {
+            inputs: vec!["Mic B".into()],
+            outputs: vec!["Out B".into()],
+            default_input: Some("Mic A".into()),
+            default_output: Some("Out A".into()),
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    click(&mut view, "call-device-in-Mic B");
+    expect_controls(&mut view, &["device-rejoin-warning"], &[]);
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.call_devices, in_use_call_devices);
+        assert!(state.device_rejoin_warning.is_some());
+    });
+    state.update(cx, |state, cx| {
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Audio;
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(&mut view, &["audio-rejoin-warning"], &[]);
+    state.update(cx, |state, cx| {
+        state.dismiss_settings();
+        cx.notify();
+    });
+    view.run_until_parked();
+    click(&mut view, "voice-input-device-btn");
+    state.update(cx, |state, cx| {
+        state.device_lists = Some(DeviceLists {
+            inputs: vec!["Mic B".into()],
+            outputs: vec!["Out B".into()],
+            default_input: Some("Mic A".into()),
+            default_output: Some("Out A".into()),
+        });
+        cx.notify();
+    });
+    view.run_until_parked();
+    click(&mut view, "call-device-in-System default");
+    expect_controls(&mut view, &[], &["device-rejoin-warning"]);
+    state.read_with(cx, |state, _| {
+        assert!(state.device_rejoin_warning.is_none())
+    });
 }
 
 #[gpui::test]

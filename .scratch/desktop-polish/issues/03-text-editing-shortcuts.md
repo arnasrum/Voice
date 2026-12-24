@@ -6,7 +6,7 @@ See the [polish spec](../spec.md).
 
 **Blocked by:** none.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Support word-wise navigation and selection: macOS Option+Left/Right and
       Option+Shift+Left/Right; Linux Ctrl+Left/Right and

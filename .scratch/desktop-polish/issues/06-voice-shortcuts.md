@@ -6,7 +6,7 @@ including toggle mute, toggle deafen and push-to-talk. See the
 
 **Blocked by:** none.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Add configurable application shortcuts for at least **Toggle mute**,
       **Toggle deafen** and **Push-to-talk**. Existing push-to-talk stays

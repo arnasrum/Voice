@@ -12,7 +12,11 @@ Tickets: [01](issues/01-voice-bar-icon-controls.md),
 [03](issues/03-text-editing-shortcuts.md),
 [04](issues/04-join-form-redesign.md),
 [05](issues/05-rail-logo-and-dm-entry.md),
-[06](issues/06-voice-shortcuts.md).
+[06](issues/06-voice-shortcuts.md),
+[07](issues/07-separate-server-settings.md),
+[08](issues/08-voice-bar-layout.md),
+[09](issues/09-settings-toggle-and-hover-states.md),
+[10](issues/10-device-rejoin-warning.md).
 
 ## Decisions
 
@@ -44,6 +48,20 @@ Tickets: [01](issues/01-voice-bar-icon-controls.md),
   push-to-talk have editable keyboard bindings with a capture UI, conflict
   handling, defaults and profile persistence, using the macOS/Linux modifier
   conventions.
+- **App settings and server administration are separate surfaces.** Shared
+  Settings only contains app-wide tabs; server-scoped admin panels (release,
+  membership, appearance, attachments, emotes, channels) live in a dedicated
+  selected-server settings surface with clear server context and entry.
+- **Voice bar stays in the content column.** An active call bar does not span
+  the server rail/sidebars or push them up; navigation columns keep full height
+  in wide layouts while compact layout stays usable.
+- **Toggle feedback is bounded and hovers are visible.** Settings toggles use a
+  deliberate row/switch focus treatment instead of a stretched white focus bar,
+  and clickable controls across the app provide restrained palette-based hover
+  feedback.
+- **Device changes during a call warn clearly.** Changing microphone/speaker
+  while joined tells the user the saved selection takes effect only after
+  leaving and rejoining, rather than implying the live call changed.
 - **No new backend or product scope.** These tickets are interaction and visual
   polish only; no protocol/API changes or new account features.
 
@@ -55,3 +73,18 @@ Tickets: [01](issues/01-voice-bar-icon-controls.md),
   the existing SVG asset approach and `Palette` tokens.
 - Broad redesign of the chat timeline or navigation; only the surfaces named
   in the tickets.
+
+## Verification (2026-12-24)
+
+- `cargo fmt --all -- --check` — clean.
+- `cargo check --workspace --all-targets --offline` — passed with no warnings.
+- `cargo test -p voice-client --offline` — 263 tests passed (including icon-only
+  call-bar bounds, voice shortcut capture/conflict/action dispatch, legacy PTT
+  migration, join form card layout and Tab order, rail logo sizing/DM entry,
+  server settings separation, device-change rejoin warning, toggle row layout,
+  and cross-platform text editing shortcuts).
+- Unused `Ed25519KeyPair` import warning removed by moving it to the test
+  module.
+- Live macOS GUI screenshots/hover inspection were not rerun in this pass;
+  rendered GPUI tests cover control presence, bounds, focus order and state
+  transitions. Linux runtime verification remains deferred.

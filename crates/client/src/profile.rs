@@ -440,7 +440,13 @@ mod tests {
             output: crate::audio::DeviceChoice::SystemDefault,
             noise_suppression: true,
             push_to_talk: true,
-            push_to_talk_key: "space".to_owned(),
+            push_to_talk_shortcut: crate::audio::Shortcut::from_parts(
+                "space", false, false, false, true,
+            ),
+            toggle_mute_shortcut: crate::audio::Shortcut::from_parts("m", true, false, false, true),
+            toggle_deafen_shortcut: crate::audio::Shortcut::from_parts(
+                "d", false, true, false, false,
+            ),
         };
         profile.save_audio_settings(&settings).unwrap();
         drop(profile);

@@ -257,6 +257,107 @@ impl TextInput {
             .unwrap_or(self.content.len())
     }
 
+    fn previous_word_boundary(&self, offset: usize) -> usize {
+        let offset = offset.min(self.content.len());
+        let mut chars = self.content[..offset].char_indices().rev().peekable();
+        while let Some(&(_, character)) = chars.peek() {
+            if is_word_char(character) {
+                break;
+            }
+            chars.next();
+        }
+        while let Some(&(_, character)) = chars.peek() {
+            if !is_word_char(character) {
+                break;
+            }
+            chars.next();
+        }
+        chars
+            .peek()
+            .map(|&(index, character)| index + character.len_utf8())
+            .unwrap_or(0)
+    }
+
+    fn next_word_boundary(&self, offset: usize) -> usize {
+        let offset = offset.min(self.content.len());
+        let mut chars = self.content[offset..].char_indices().peekable();
+        while let Some(&(_, character)) = chars.peek() {
+            if !is_word_char(character) {
+                break;
+            }
+            chars.next();
+        }
+        while let Some(&(_, character)) = chars.peek() {
+            if is_word_char(character) {
+                break;
+            }
+            chars.next();
+        }
+        chars
+            .peek()
+            .map(|&(index, _)| offset + index)
+            .unwrap_or(self.content.len())
+    }
+
+    fn next_delete_word_boundary(&self, offset: usize) -> usize {
+        let offset = offset.min(self.content.len());
+        let mut chars = self.content[offset..].char_indices().peekable();
+        let starts_on_word = chars
+            .peek()
+            .is_some_and(|(_, character)| is_word_char(*character));
+        if starts_on_word {
+            while let Some(&(_, character)) = chars.peek() {
+                if !is_word_char(character) {
+                    break;
+                }
+                chars.next();
+            }
+        } else {
+            while let Some(&(_, character)) = chars.peek() {
+                if is_word_char(character) {
+                    break;
+                }
+                chars.next();
+            }
+            while let Some(&(_, character)) = chars.peek() {
+                if !is_word_char(character) {
+                    break;
+                }
+                chars.next();
+            }
+        }
+        chars
+            .peek()
+            .map(|&(index, _)| offset + index)
+            .unwrap_or(self.content.len())
+    }
+
+    fn line_bounds(&self, offset: usize) -> (usize, usize) {
+        let offset = offset.min(self.content.len());
+        let start = self.content[..offset]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let end = self.content[offset..]
+            .find('\n')
+            .map(|index| offset + index)
+            .unwrap_or(self.content.len());
+        (start, end)
+    }
+
+    fn delete_range(&mut self, start: usize, end: usize) {
+        if start >= end
+            || !self.content.is_char_boundary(start)
+            || !self.content.is_char_boundary(end)
+        {
+            return;
+        }
+        self.snapshot();
+        self.content.replace_range(start..end, "");
+        self.cursor = start;
+        self.anchor = None;
+    }
+
     fn snapshot(&mut self) {
         self.undo_stack.push((self.content.clone(), self.cursor));
         if self.undo_stack.len() > 100 {

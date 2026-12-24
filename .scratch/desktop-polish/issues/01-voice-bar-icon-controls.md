@@ -6,7 +6,7 @@ consistent icon controls and accessible labels/tooltips. See the
 
 **Blocked by:** none.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Convert the call bar mute/unmute, deafen/undeafen and leave actions from
       text buttons to icon-only controls with clear hover/focus/disabled/danger

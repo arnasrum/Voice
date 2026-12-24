@@ -1,12 +1,14 @@
-# 04: Join and account form redesign
+# 04: Join, account and admin form redesign
 
-**What to build:** Replace the primitive stacked join/sign-in/reset pane with a
-modern, cohesive credential experience that matches the rest of the desktop
-app. See the [polish spec](../spec.md).
+**What to build:** Establish one modern form language across the whole client
+and apply it to every form, not just the join pane. Replace primitive stacked
+label + outlined box layouts with a cohesive credential/settings/admin form
+experience that matches the rest of the desktop app. See the
+[polish spec](../spec.md).
 
 **Blocked by:** 02 (keyboard traversal should work in the redesigned controls).
 
-**Status:** ready-for-agent
+**Status:** done
 
 ## Current problem (reference screenshot)
 
@@ -48,6 +50,21 @@ redesign, not small color/radius tweaks.
       roles and keyboard activation.
 - [ ] Add/update rendered tests for layout bounds at wide and compact widths,
       control presence, focus order, selected tab styling and error/loading
-      states. Apply the same form/control conventions to adjacent credential
-      prompts (upgrade credentials, reset/display-name dialogs) where they
-      reuse account primitives; do not create a second visual convention.
+      states.
+- [ ] Apply the same modern form language **to every other form** rather than
+      leaving one-off legacy layouts around: upgrade/sign-in credential
+      prompt, display-name dialog, reset-password/account forms, admin channel
+      create/rename, admin emote upload/name forms, admin attachment limits,
+      server appearance/theme fields, audio device/shortcut forms, and any
+      settings/account subforms. Prefer one shared form-section/field/label/
+      action helper in `gpui_shell/ui.rs` (or settings helpers) so spacing,
+      label typography, input treatment, section hierarchy, error/notice
+      placement and primary/secondary action grouping stay consistent without
+      duplicating styling per screen.
+- [ ] Audit all remaining forms for the same "early-2000s website" symptoms:
+      full-bleed wide inputs, heavy borders on every control, stacked bare
+      labels without hierarchy, inconsistent fixed-width buttons, missing
+      grouping/card surfaces and abrupt error/loading layouts. Redesign each
+      into the shared card/section/field/action structure while preserving
+      behavior, ids where practical, validation, focus order and compact
+      responsiveness.

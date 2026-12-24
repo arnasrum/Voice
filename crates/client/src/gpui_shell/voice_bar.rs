@@ -129,6 +129,61 @@ impl ShellState {
                 "Mute microphone"
             };
             let deafen_label = if call.deafened { "Undeafen" } else { "Deafen" };
+            let muted_or_idle =
+                matches!(microphone, Microphone::Muted | Microphone::PushToTalkIdle);
+            let mute_icon = if muted_or_idle {
+                include_bytes!("../../assets/mic-off.svg").as_slice()
+            } else {
+                include_bytes!("../../assets/mic.svg").as_slice()
+            };
+            let deafen_icon = if call.deafened {
+                include_bytes!("../../assets/headphones-off.svg").as_slice()
+            } else {
+                include_bytes!("../../assets/headphones.svg").as_slice()
+            };
+            let mut mute_button = ui::icon_button_sized(
+                call_palette,
+                "voice-mute-btn",
+                mute_icon,
+                mute_label,
+                ui::ButtonKind::Secondary,
+                muted_or_idle,
+                !call.connected,
+                34.0,
+            );
+            if call.connected {
+                mute_button = mute_button.on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.toggle_mute_voice(cx);
+                }));
+            }
+            let mut deafen_button = ui::icon_button_sized(
+                call_palette,
+                "voice-deafen-btn",
+                deafen_icon,
+                deafen_label,
+                ui::ButtonKind::Secondary,
+                call.deafened,
+                !call.connected,
+                34.0,
+            );
+            if call.connected {
+                deafen_button = deafen_button.on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.toggle_deafen_voice(cx);
+                }));
+            }
+            let leave_button = ui::icon_button_sized(
+                call_palette,
+                "voice-leave-btn",
+                include_bytes!("../../assets/phone-hangup.svg").as_slice(),
+                "Leave voice",
+                ui::ButtonKind::Danger,
+                false,
+                false,
+                34.0,
+            )
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                this.leave_voice(cx);
+            }));
             let row = div()
                 .flex()
                 .flex_row()
@@ -177,12 +232,12 @@ impl ShellState {
                         ui::icon_button_sized(
                             call_palette,
                             "voice-input-device-btn",
-                            format!("Microphone: {}", in_use.0),
-                            if input_open {
-                                ui::ButtonKind::Primary
-                            } else {
-                                ui::ButtonKind::Secondary
-                            },
+                            include_bytes!("../../assets/mic.svg").as_slice(),
+                            format!("Choose microphone for next call. In use: {}", in_use.0),
+                            ui::ButtonKind::Secondary,
+                            input_open,
+                            false,
+                            34.0,
                         )
                         .track_focus(&self.voice_input_device_focus)
                         .on_click(cx.listener(|this, _ev, _w, cx| {

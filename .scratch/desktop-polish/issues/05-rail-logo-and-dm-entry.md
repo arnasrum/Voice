@@ -6,7 +6,7 @@ itself as the Direct Messages entry instead of a separate DM tile. See the
 
 **Blocked by:** none.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Match the wide-rail brand/logo mark to the server tile dimensions and
       corner rhythm (currently the logo is 34 px while server/add/settings

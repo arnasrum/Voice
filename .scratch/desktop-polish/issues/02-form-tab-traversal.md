@@ -6,7 +6,7 @@ actions in every form, including the join/sign-in/reset account pane. See the
 
 **Blocked by:** none.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [ ] Fix Tab/Shift+Tab traversal in the join/sign-in/reset form so focus moves
       through Server address, conditional Invite/Display name or Reset token,

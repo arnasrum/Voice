@@ -1719,6 +1719,8 @@ impl ShellState {
             join_mode: JoinMode::Join,
             join_error: None,
             focus_join: None,
+            join_submit_focus: cx.focus_handle(),
+            join_tab_focuses: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             focus_upgrade: None,
             join_origin,
             join_invite,
@@ -7683,8 +7685,8 @@ impl ShellState {
         false
     }
 
-    fn handle_push_to_talk_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) -> bool {
-        !self.capture_push_to_talk_key
+    fn handle_voice_shortcut_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) -> bool {
+        self.capture_voice_shortcut.is_none()
             && self.audio_settings.push_to_talk
             && self
                 .audio_settings
@@ -8015,29 +8017,94 @@ impl ShellState {
                 .justify_center()
                 .bg(col(palette.canvas()))
                 .text_color(col(palette.text))
-                .child(div().p_6().child("Joining server…"));
+                .p_6()
+                .child(
+                    div()
+                        .id("join-card")
+                        .debug_selector(|| "join-card".into())
+                        .w_full()
+                        .max_w(px(460.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .rounded(px(18.0))
+                        .border_1()
+                        .border_color(col(palette.hairline()))
+                        .bg(col(palette.window_fill()))
+                        .p_8()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(match mode {
+                                    JoinMode::Join => "Joining server…",
+                                    JoinMode::SignIn => "Signing in…",
+                                    JoinMode::ResetPassword => "Resetting password…",
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(col(palette.muted()))
+                                .child("Connecting securely to the server."),
+                        ),
+                );
         }
-        let tab = |label: &'static str, target: JoinMode, cx: &mut Context<ShellState>| {
-            div()
-                .id(format!("join-tab-{label}"))
-                .cursor_pointer()
-                .border_1()
-                .border_color(col(palette.outline()))
-                .rounded_md()
-                .px_3()
-                .py_1()
-                .when(mode == target, |this| {
-                    this.bg(col(palette.selection_fill()))
-                })
-                .text_color(col(palette.text))
-                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    if this.join_mode != target {
-                        this.join_mode = target;
-                        this.join_error = None;
-                        cx.notify();
-                    }
-                }))
-                .child(label)
+        let tab = |label: &'static str,
+                   target: JoinMode,
+                   focus: &FocusHandle,
+                   cx: &mut Context<ShellState>| {
+            let active = mode == target;
+            ui::focus_ring(
+                div()
+                    .id(format!("join-tab-{label}"))
+                    .debug_selector({
+                        let id = label;
+                        move || format!("join-tab-{id}")
+                    })
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .aria_selected(active)
+                    .focusable()
+                    .tab_stop(true)
+                    .track_focus(focus)
+                    .cursor_pointer()
+                    .flex_1()
+                    .h(px(34.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(9.0))
+                    .border_1()
+                    .text_sm()
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::MEDIUM
+                    })
+                    .when(active, |this| {
+                        this.bg(col(palette.selection_fill()))
+                            .border_color(col(palette.accent_text()))
+                            .text_color(col(palette.text))
+                    })
+                    .when(!active, |this| {
+                        this.border_color(col(palette.input_bg()))
+                            .text_color(col(palette.secondary_text()))
+                            .hover(|style| {
+                                style.bg(col(palette.hover())).text_color(col(palette.text))
+                            })
+                    })
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if this.join_mode != target {
+                            this.join_mode = target;
+                            this.join_error = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(label),
+                palette,
+            )
         };
         let field = |label: &'static str, input: &Entity<TextInput>| {
             div()
@@ -8080,7 +8147,12 @@ impl ShellState {
         if mode == JoinMode::Join {
             fields = fields.child(field("Invite code", &self.join_invite));
         }
-        content = content.child(field("Username", &self.join_username));
+        fields = fields.child(div().w_full().h(px(1.0)).bg(col(palette.hairline())).my_1());
+        fields = fields.child(section("YOUR ACCOUNT"));
+        if mode == JoinMode::Join {
+            fields = fields.child(field("Display name", &self.join_display_name));
+        }
+        fields = fields.child(field("Username", &self.join_username));
         if mode == JoinMode::ResetPassword {
             fields = fields.child(field("Reset token", &self.join_reset_token));
         }
@@ -13811,8 +13883,15 @@ impl Render for ShellState {
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if (this.capture_push_to_talk_key || !this.text_input_focused(window, cx))
-                    && this.handle_push_to_talk_key_down(event, cx)
+                let capturing_shortcut = this.capture_voice_shortcut.is_some();
+                let modal_open = this.show_settings
+                    || this.quick_switcher.open
+                    || this.message_menu.is_some()
+                    || this.profile_popup.is_some()
+                    || this.conversation_menu.is_some()
+                    || this.image_modal.is_some();
+                if (capturing_shortcut || (!this.text_input_focused(window, cx) && !modal_open))
+                    && this.handle_voice_shortcut_key_down(event, cx)
                 {
                     window.prevent_default();
                     cx.stop_propagation();

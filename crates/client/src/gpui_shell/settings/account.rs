@@ -72,6 +72,12 @@ impl ShellState {
                     }))
                     .child(
                         div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Remember me on this device"),
+                    )
+                    .child(
+                        div()
                             .size(px(18.0))
                             .rounded_md()
                             .border_1()
