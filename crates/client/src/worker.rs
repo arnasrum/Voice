@@ -24,8 +24,8 @@ use uuid::Uuid;
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AttachmentDraft, AttachmentKind, AttachmentSettings,
     ChangeDisplayNameRequest, Channel, ChannelKind, CreateChannelRequest, Emote, Home, JoinRequest,
-    Membership, RenameChannelRequest, ResetPasswordRequest, ServerTheme, SignInRequest,
-    UpgradeRequest,
+    Membership, RenameChannelRequest, ResetPasswordRequest, ServerTheme, ServerVersion,
+    SignInRequest, UpgradeRequest,
 };
 
 use crate::{
@@ -276,7 +276,7 @@ pub enum ResetPasswordFailure {
 }
 
 impl ResetPasswordFailure {
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self) -> &str {
         match self {
             Self::InvalidToken => {
                 "That reset token is invalid, expired, already used, or for a different account. Ask an administrator for a new token."
@@ -317,7 +317,7 @@ pub enum SignInFailure {
 }
 
 impl SignInFailure {
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self) -> &str {
         match self {
             Self::InvalidCredentials => "Invalid username or password. Check both and try again.",
             Self::Api(error) => error.message(),
@@ -350,6 +350,7 @@ impl From<ApiError> for SignInFailure {
 
 pub struct ReadyServer {
     pub home: Home,
+    pub version: Option<ServerVersion>,
     pub generation: u64,
 }
 
@@ -366,7 +367,7 @@ impl From<ApiError> for JoinFailure {
 }
 
 impl JoinFailure {
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self) -> &str {
         match self {
             Self::Api(error) => error.message(),
             Self::Generate => "Could not generate an installation credential. Try again.",
@@ -1400,11 +1401,25 @@ impl State {
                     self.post_join(origin, request);
                 }
             }
+            Err(error @ ApiError::Compatibility(_)) => {
+                if let Some(request) = invite {
+                    self.clear_minted(&origin);
+                    self.reply(Reply::JoinFailed {
+                        request,
+                        error: error.into(),
+                    });
+                } else {
+                    self.reply(Reply::HomeLoaded {
+                        origin,
+                        result: Err(error),
+                    });
+                }
+            }
             Err(error) => {
                 if let Some(request) = invite {
                     self.reply(Reply::JoinFailed {
                         request,
-                        error: error.into(),
+                        error: error.clone().into(),
                     });
                 }
                 if !self.text.contains_key(&origin) {
@@ -1866,7 +1881,12 @@ impl State {
             // recovers this admission on the next startup.
             let _ = self.persist();
         }
-        ReadyServer { home, generation }
+        let version = self.api.as_ref().and_then(|api| api.cached_version(origin));
+        ReadyServer {
+            home,
+            version,
+            generation,
+        }
     }
 
     fn text_update(&mut self, event: text::Event) {

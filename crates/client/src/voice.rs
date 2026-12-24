@@ -15,13 +15,16 @@ use tokio_tungstenite::{
     tungstenite::{
         Error, Message,
         client::IntoClientRequest,
-        http::{HeaderValue, StatusCode, header::AUTHORIZATION},
+        http::{HeaderName, HeaderValue, StatusCode, header::AUTHORIZATION},
         protocol::WebSocketConfig,
     },
 };
 use url::Url;
 use uuid::Uuid;
-use voice_protocol::{VoiceEvent, VoiceRequest};
+use voice_protocol::{
+    CLIENT_VERSION_HEADER, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, VoiceEvent,
+    VoiceRequest,
+};
 use webrtc::{
     api::{
         APIBuilder,
@@ -308,6 +311,15 @@ async fn open(endpoint: Url, authorization: Option<HeaderValue>) -> Result<Socke
         AUTHORIZATION,
         authorization.ok_or_else(|| End::unavailable(SIGNAL_UNEXPECTED))?,
     );
+    request.headers_mut().insert(
+        HeaderName::from_static(PROTOCOL_HEADER),
+        HeaderValue::from_str(&PROTOCOL_VERSION.to_string())
+            .map_err(|_| End::unavailable(SIGNAL_UNEXPECTED))?,
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static(CLIENT_VERSION_HEADER),
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
     let config = WebSocketConfig::default()
         .max_message_size(Some(1024 * 1024))
         .max_frame_size(Some(1024 * 1024));
@@ -317,6 +329,18 @@ async fn open(endpoint: Url, authorization: Option<HeaderValue>) -> Result<Socke
         Err(Error::Http(response)) => Err(match response.status() {
             StatusCode::UNAUTHORIZED => End::MembershipUnknown,
             StatusCode::GONE => End::MembershipLost,
+            StatusCode::UPGRADE_REQUIRED => {
+                let message = response
+                    .body()
+                    .as_deref()
+                    .and_then(|body| serde_json::from_slice::<ErrorResponse>(body).ok())
+                    .map(|error| error.message)
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or_else(|| {
+                        "This server requires a different Voice version. Update Voice or ask the host to update the server.".to_owned()
+                    });
+                End::Unavailable(message)
+            }
             _ => End::unavailable("The server refused the voice connection."),
         }),
         Err(_) => Err(End::unavailable(

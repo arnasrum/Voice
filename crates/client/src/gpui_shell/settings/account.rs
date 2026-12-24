@@ -492,6 +492,57 @@ impl ShellState {
             }
             panel = panel.child(label("Membership")).child(membership);
         }
+        let client_version = update::current_version();
+        let selected_version = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .and_then(|server| self.server_versions.get(&server.origin))
+            .cloned();
+        let mut about = div()
+            .id("settings-about")
+            .debug_selector(|| "settings-about".into())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_3();
+        about = about.child(
+            div()
+                .id("settings-client-version")
+                .debug_selector(|| "settings-client-version".into())
+                .text_sm()
+                .child(format!("Voice client {client_version}")),
+        );
+        if let Some(build) = voice_protocol::build_id() {
+            about = about.child(
+                div()
+                    .id("settings-client-build")
+                    .debug_selector(|| "settings-client-build".into())
+                    .text_xs()
+                    .text_color(col(palette.muted()))
+                    .child(format!("Build {build}")),
+            );
+        }
+        let server_version = match selected_version {
+            Some(version) => format!(
+                "Selected server: Voice {} (protocol {})",
+                version.server_version, version.protocol_version
+            ),
+            None => "Selected server: version unavailable.".to_owned(),
+        };
+        about = about.child(
+            div()
+                .id("settings-server-version")
+                .debug_selector(|| "settings-server-version".into())
+                .text_sm()
+                .text_color(col(palette.muted()))
+                .child(server_version),
+        );
+        panel = panel.child(label("About")).child(about);
         panel.into_any_element()
     }
 

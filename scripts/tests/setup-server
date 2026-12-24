@@ -29,7 +29,12 @@ EOF
 #!/bin/sh
 case "$*" in
     *api.ipify.org*|*ifconfig.me*) printf '203.0.113.5\n' ;;
-    *%{http_code}*) printf '401' ;;
+    *%{http_code}*)
+        case "$*" in
+            *"/v1/version"*) printf '200' ;;
+            *) printf '404' ;;
+        esac
+        ;;
 esac
 EOF
     cat > "$dir/getent" <<'EOF'
@@ -122,7 +127,8 @@ if run_setup "$case_dir" --hostname voice.example.com; then
         grep -q 'ufw allow 443/tcp' "$case_dir/log" &&
         grep -q 'ufw allow 8444/udp' "$case_dir/log" &&
         grep -q 'Invite code: invitecode123' "$case_dir/out" &&
-        grep -q 'URL: https://voice.example.com' "$case_dir/out"
+        grep -q 'URL: https://voice.example.com' "$case_dir/out" &&
+        ! grep -q 'not serving yet' "$case_dir/err"
     then
         pass 'fresh setup writes env/override, starts stack, firewall, channel, and invite'
     else

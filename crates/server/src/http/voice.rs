@@ -118,6 +118,9 @@ pub(super) async fn upgrade(
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
+    if let Some(response) = super::protocol_error(&headers) {
+        return Ok(response);
+    }
     let digest = bearer_digest(&headers).ok_or(ApiError::UNAUTHORIZED)?;
     let (member_id, display_name) = ApiError::require_membership(
         time::timeout(ACCESS_TIMEOUT, state.store.authenticate(&digest))

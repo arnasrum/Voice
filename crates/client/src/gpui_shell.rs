@@ -29,8 +29,8 @@ use uuid::Uuid;
 use voice_protocol::{
     Attachment, AttachmentDraft, AttachmentKind, AttachmentSettings, Channel, ChannelKind,
     ChannelSummary, DirectConversation, DirectMessage, Emote, Home, JoinRequest, LinkPreview,
-    Membership, ReplyPreview, ResetPasswordRequest, ServerTheme, SignInRequest, TextEvent,
-    TextMessage, TextRequest, UpgradeRequest, VoiceParticipant,
+    Membership, ReplyPreview, ResetPasswordRequest, ServerTheme, ServerVersion, SignInRequest,
+    TextEvent, TextMessage, TextRequest, UpgradeRequest, VoiceParticipant,
 };
 
 use crate::{
@@ -1307,6 +1307,7 @@ enum ChannelAdminRequest {
 
 struct ShellState {
     servers: Vec<ShellServer>,
+    server_versions: HashMap<Origin, ServerVersion>,
     selected: Option<usize>,
     loaded: bool,
     profile_error: Option<ProfileError>,
@@ -1672,6 +1673,7 @@ impl ShellState {
         .detach();
         let mut state = Self {
             servers: Vec::new(),
+            server_versions: HashMap::new(),
             selected: None,
             loaded: false,
             profile_error: None,
@@ -5644,7 +5646,7 @@ impl ShellState {
                     !key.starts_with(&channel_prefix) && !key.starts_with(&dm_prefix)
                 });
                 let server = &mut self.servers[index];
-                server.chat.connection = Conn::Offline(message.to_owned());
+                server.chat.connection = Conn::Offline(message);
                 server.chat.voice_presence = None;
                 server.chat.online_members = None;
                 server.chat.expected.clear();
@@ -6340,6 +6342,9 @@ impl ShellState {
             self.admin_denied_origin = None;
         }
         let generation = ready.generation;
+        if let Some(version) = ready.version {
+            self.server_versions.insert(origin.clone(), version);
+        }
         let Home {
             server_name,
             membership,
@@ -8726,6 +8731,31 @@ impl ShellState {
             } => {
                 if error == ApiError::MembershipUnknown {
                     self.remove_unrecognized(&origin, cx);
+                } else if matches!(error, ApiError::Compatibility(_)) {
+                    let message = error.message().to_owned();
+                    if let Some(index) = self.servers.iter().position(|s| s.origin == origin) {
+                        self.servers[index].unavailable = Some(message);
+                        self.servers[index].removed = None;
+                        self.servers[index].signed_out = false;
+                    } else {
+                        self.servers.push(ShellServer {
+                            origin,
+                            name: None,
+                            theme: None,
+                            emotes: Vec::new(),
+                            server_icon: None,
+                            channels: Vec::new(),
+                            members: Vec::new(),
+                            membership: None,
+                            self_id: String::new(),
+                            generation: 0,
+                            upload_max_bytes: 0,
+                            signed_out: false,
+                            removed: None,
+                            unavailable: Some(message),
+                            chat: ChatData::default(),
+                        });
+                    }
                 } else {
                     let index =
                         if let Some(index) = self.servers.iter().position(|s| s.origin == origin) {

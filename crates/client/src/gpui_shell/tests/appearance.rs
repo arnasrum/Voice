@@ -334,3 +334,80 @@ fn rendered_settings_update_panel_offers_check_and_restart(cx: &mut gpui::TestAp
     assert!(view.debug_bounds("update-check").is_some());
     assert!(view.debug_bounds("update-restart").is_none());
 }
+
+#[gpui::test]
+fn rendered_settings_about_shows_client_and_selected_server_versions(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct View(Entity<ShellState>);
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clone()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Account;
+        state.server_versions.insert(
+            origin,
+            ServerVersion {
+                server_version: "0.7.0".into(),
+                protocol_version: 1,
+                minimum_client_protocol: 1,
+                minimum_client_version: "0.7.0".into(),
+                build: Some("abc123".into()),
+            },
+        );
+        cx.notify();
+    });
+    let window = cx.add_window(|_, _| View(state.clone()));
+    let mut view = gpui::VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    for id in [
+        "settings-about",
+        "settings-client-version",
+        "settings-server-version",
+    ] {
+        assert!(view.debug_bounds(id).is_some(), "missing {id}");
+    }
+    assert_eq!(update::current_version(), "0.7.0");
+}
+
+#[gpui::test]
+fn compatibility_error_preserves_cached_server_data(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.servers[0]
+            .channels
+            .push(text_channel("general", "General", false));
+        state.apply(
+            Reply::HomeLoaded {
+                origin,
+                result: Err(ApiError::Compatibility(
+                    "This server requires Voice 0.8.0. Update Voice.".into(),
+                )),
+            },
+            cx,
+        );
+        assert_eq!(
+            state.servers[0].unavailable.as_deref(),
+            Some("This server requires Voice 0.8.0. Update Voice.")
+        );
+        assert!(
+            state.servers[0]
+                .channels
+                .iter()
+                .any(|channel| channel.id == "general"),
+            "cached channels must remain readable after a compatibility error"
+        );
+        assert!(
+            !state.servers[0].members.is_empty(),
+            "cached members must remain readable after a compatibility error"
+        );
+    });
+}

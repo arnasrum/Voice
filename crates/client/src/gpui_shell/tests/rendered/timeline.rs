@@ -693,7 +693,7 @@ fn client_typing_peers_show_for_selected_channel_and_clear(cx: &mut gpui::TestAp
             },
             cx,
         );
-        state.apply_text_update(0, text::Update::Disconnected("offline"), cx);
+        state.apply_text_update(0, text::Update::Disconnected("offline".into()), cx);
         assert!(state.servers[0].chat.typing_peers.is_empty());
         assert!(state.servers[0].chat.typing_sent.is_none());
     });

@@ -1,13 +1,14 @@
-use std::time::Duration;
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, AttachmentDraft,
-    AttachmentSettings, ChangeDisplayNameRequest, Channel, CreateChannelRequest, Emote,
-    ErrorResponse, Home, JoinRequest, Membership, RenameChannelRequest, ResetPasswordRequest,
-    ServerTheme, SignInRequest, UpgradeRequest,
+    AttachmentSettings, CLIENT_VERSION_HEADER, ChangeDisplayNameRequest, Channel, Compatibility,
+    CreateChannelRequest, Emote, ErrorResponse, Home, JoinRequest, Membership, PROTOCOL_HEADER,
+    PROTOCOL_VERSION, RenameChannelRequest, ResetPasswordRequest, ServerTheme, ServerVersion,
+    SignInRequest, UpgradeRequest,
 };
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
@@ -178,7 +179,7 @@ impl AppearanceError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
     SecureConnectionUnavailable,
     ConnectionFailed,
@@ -195,6 +196,7 @@ pub enum ApiError {
     AccountAlreadyUpgraded,
     InvalidPasswordReset,
     AdminRequired,
+    Compatibility(String),
     UnexpectedResponse,
 }
 
@@ -238,7 +240,7 @@ impl AttachmentError {
 }
 
 impl ApiError {
-    pub fn message(self) -> &'static str {
+    pub fn message(&self) -> &str {
         match self {
             Self::SecureConnectionUnavailable => {
                 "Could not initialize secure connections. Check your system’s trusted certificates and try again."
@@ -275,6 +277,7 @@ impl ApiError {
             Self::MembershipLost => {
                 "The host removed this membership. Ask for a new invite to join again."
             }
+            Self::Compatibility(message) => message,
             Self::UnexpectedResponse => "The server could not complete the request. Try again.",
         }
     }
@@ -290,19 +293,92 @@ impl ApiError {
     }
 }
 
-pub struct Api(Client);
+pub struct Api(Client, Mutex<HashMap<Origin, ServerVersion>>);
+
+fn protocol_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::HeaderName::from_static(PROTOCOL_HEADER),
+        reqwest::header::HeaderValue::from_str(&PROTOCOL_VERSION.to_string())
+            .expect("protocol version is a valid header"),
+    );
+    headers.insert(
+        reqwest::header::HeaderName::from_static(CLIENT_VERSION_HEADER),
+        reqwest::header::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    headers
+}
 
 impl Api {
     pub fn new() -> Result<Self, ApiError> {
+        let headers = protocol_headers();
         Client::builder()
             .use_rustls_tls()
             .https_only(true)
             .redirect(Policy::none())
+            .default_headers(headers)
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .build()
-            .map(Self)
+            .map(|client| Self(client, Mutex::new(HashMap::new())))
             .map_err(|_| ApiError::SecureConnectionUnavailable)
+    }
+
+    pub fn cached_version(&self, origin: &Origin) -> Option<ServerVersion> {
+        self.1.lock().ok()?.get(origin).cloned()
+    }
+
+    async fn server_version(&self, origin: &Origin) -> Result<ServerVersion, ApiError> {
+        if let Some(version) = self.cached_version(origin) {
+            return Ok(version);
+        }
+        let response = self
+            .0
+            .get(origin.endpoint("/v1/version"))
+            .send()
+            .await
+            .map_err(ApiError::transport)?;
+        let status = response.status();
+        if status == StatusCode::OK {
+            let version = response
+                .json::<ServerVersion>()
+                .await
+                .map_err(|_| ApiError::UnexpectedResponse)?;
+            match version.compatibility(PROTOCOL_VERSION, Some(env!("CARGO_PKG_VERSION"))) {
+                Compatibility::Compatible => {
+                    if let Ok(mut versions) = self.1.lock() {
+                        versions.insert(origin.clone(), version.clone());
+                    }
+                    Ok(version)
+                }
+                Compatibility::ClientUpdateRequired(message)
+                | Compatibility::ServerUpdateRequired(message) => {
+                    Err(ApiError::Compatibility(message))
+                }
+            }
+        } else if status == StatusCode::NOT_FOUND {
+            Err(ApiError::Compatibility(format!(
+                "This server is older than Voice {} and does not advertise a compatible version. Ask the host to update the server.",
+                env!("CARGO_PKG_VERSION")
+            )))
+        } else if status == StatusCode::UPGRADE_REQUIRED {
+            let message = response
+                .json::<ErrorResponse>()
+                .await
+                .ok()
+                .map(|error| error.message)
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| {
+                    "This server requires a different Voice version. Update Voice or ask the host to update the server.".to_owned()
+                });
+            Err(ApiError::Compatibility(message))
+        } else {
+            Err(ApiError::UnexpectedResponse)
+        }
+    }
+
+    async fn ensure_compatible(&self, origin: &Origin) -> Result<(), ApiError> {
+        self.server_version(origin).await.map(|_| ())
     }
 
     pub async fn signup(
@@ -311,6 +387,7 @@ impl Api {
         token: &str,
         request: &JoinRequest,
     ) -> Result<Home, ApiError> {
+        self.ensure_compatible(origin).await?;
         let response = self
             .0
             .post(origin.endpoint("/v1/signup"))
@@ -327,6 +404,7 @@ impl Api {
         token: &str,
         request: &SignInRequest,
     ) -> Result<Home, ApiError> {
+        self.ensure_compatible(origin).await?;
         let response = self
             .0
             .post(origin.endpoint("/v1/signin"))
@@ -343,6 +421,7 @@ impl Api {
         token: &str,
         request: &ResetPasswordRequest,
     ) -> Result<Home, ApiError> {
+        self.ensure_compatible(origin).await?;
         let response = self
             .0
             .post(origin.endpoint("/v1/password-reset"))
@@ -641,6 +720,7 @@ impl Api {
         token: &str,
         request: &UpgradeRequest,
     ) -> Result<Home, ApiError> {
+        self.ensure_compatible(origin).await?;
         let response = self
             .0
             .post(origin.endpoint("/v1/account/upgrade"))
@@ -668,6 +748,7 @@ impl Api {
     }
 
     pub async fn home(&self, origin: &Origin, token: &str) -> Result<Home, ApiError> {
+        self.ensure_compatible(origin).await?;
         let response = self
             .0
             .get(origin.endpoint("/v1/home"))
@@ -952,6 +1033,13 @@ impl Api {
             .await
             .map(|error| error.message)
             .unwrap_or_default();
+        if status == StatusCode::UPGRADE_REQUIRED {
+            return Err(ApiError::Compatibility(if message.is_empty() {
+                "This server requires a different Voice version. Update Voice or ask the host to update the server.".to_owned()
+            } else {
+                message
+            }));
+        }
         Err(match (expected, status) {
             (StatusCode::CREATED, StatusCode::FORBIDDEN) => ApiError::InviteUnusable,
             (StatusCode::CREATED, StatusCode::CONFLICT) if message.contains("username") => {
@@ -1106,5 +1194,33 @@ mod tests {
                 .expect("external URL must be rejected");
             assert_eq!(error, AttachmentError::Api(ApiError::UnexpectedResponse));
         }
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    #[test]
+    fn protocol_headers_send_client_version_and_protocol() {
+        let headers = protocol_headers();
+        assert_eq!(
+            headers
+                .get(PROTOCOL_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(PROTOCOL_VERSION.to_string().as_str())
+        );
+        assert_eq!(
+            headers
+                .get(CLIENT_VERSION_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some("0.7.0")
+        );
+    }
+
+    #[test]
+    fn compatibility_errors_keep_the_server_message() {
+        let error = ApiError::Compatibility("This server requires Voice 0.7.0.".to_owned());
+        assert_eq!(error.message(), "This server requires Voice 0.7.0.");
     }
 }

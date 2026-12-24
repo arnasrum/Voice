@@ -805,6 +805,7 @@ fn home_refresh_preserves_live_channel_summaries_while_online(cx: &mut gpui::Tes
                 origin,
                 result: Ok(ReadyServer {
                     home: stale,
+                    version: None,
                     generation: 8,
                 }),
             },

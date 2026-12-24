@@ -31,6 +31,7 @@ fn attachment_staging_limits_removal_switching_and_archived_rules(
             origin,
             ReadyServer {
                 home,
+                version: None,
                 generation: 4,
             },
             cx,

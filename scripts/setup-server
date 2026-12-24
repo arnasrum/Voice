@@ -356,8 +356,8 @@ fi
 tls_ready=0
 waited=0
 while [ "$waited" -lt 30 ]; do
-    status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "https://$hostname/v1/home" 2>/dev/null || true)
-    if [ "$status" = 401 ]; then
+    status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "https://$hostname/v1/version" 2>/dev/null || true)
+    if [ "$status" = 200 ]; then
         tls_ready=1
         break
     fi

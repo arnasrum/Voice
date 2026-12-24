@@ -13,8 +13,9 @@ use std::{
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
 };
@@ -22,8 +23,9 @@ use caseless::Caseless;
 use tokio::{net::TcpListener, sync::broadcast};
 use unicode_normalization::UnicodeNormalization;
 use voice_protocol::{
-    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, ChangeDisplayNameRequest,
-    ErrorResponse, Home, JoinRequest, ResetPasswordRequest, SignInRequest, UpgradeRequest,
+    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, CLIENT_VERSION_HEADER,
+    ChangeDisplayNameRequest, Compatibility, ErrorResponse, Home, JoinRequest, PROTOCOL_HEADER,
+    ProtocolErrorResponse, ResetPasswordRequest, ServerVersion, SignInRequest, UpgradeRequest,
 };
 
 use crate::{
@@ -224,6 +226,7 @@ pub(crate) async fn serve(
         .route("/v1/admin/emotes/{id}", delete(emotes::delete_emote))
         .route("/v1/emotes/{id}", get(emotes::get_emote))
         .route("/healthz", get(health))
+        .route("/v1/version", get(version))
         .route("/v1/home", get(home))
         .route(
             "/v1/channels/{id}/attachments",
@@ -243,7 +246,8 @@ pub(crate) async fn serve(
                 "This method is not supported here.",
             )
         })
-        .with_state(Arc::clone(&state));
+        .with_state(Arc::clone(&state))
+        .layer(middleware::from_fn(protocol_gate));
 
     let listener = TcpListener::bind(listen)
         .await
@@ -269,6 +273,68 @@ pub(crate) async fn serve(
 // Unauthenticated liveness endpoint for container and updater health checks.
 async fn health() -> &'static str {
     "ok"
+}
+
+async fn version() -> Json<ServerVersion> {
+    Json(ServerVersion::current())
+}
+
+async fn protocol_gate(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path == "/healthz" || path == "/v1/version" {
+        return next.run(request).await;
+    }
+    if let Some(response) = protocol_error(request.headers()) {
+        return response;
+    }
+    next.run(request).await
+}
+
+pub(super) fn protocol_error(headers: &HeaderMap) -> Option<Response> {
+    let info = ServerVersion::current();
+    let client_version = headers
+        .get(CLIENT_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let protocol = headers
+        .get(PROTOCOL_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .and_then(|value| value.parse::<u32>().ok());
+    let message = match protocol {
+        Some(protocol) => match info.compatibility(protocol, client_version.as_deref()) {
+            Compatibility::Compatible => return None,
+            Compatibility::ClientUpdateRequired(message)
+            | Compatibility::ServerUpdateRequired(message) => message,
+        },
+        None => format!(
+            "This server is Voice {} (protocol {}) and requires Voice {} or newer (protocol {}+). This client did not send a supported protocol version. Update Voice before continuing.",
+            info.server_version,
+            info.protocol_version,
+            info.minimum_client_version,
+            info.minimum_client_protocol,
+        ),
+    };
+    let body = ProtocolErrorResponse {
+        message,
+        server_version: info.server_version,
+        protocol_version: info.protocol_version,
+        minimum_client_protocol: info.minimum_client_protocol,
+        minimum_client_version: info.minimum_client_version,
+        client_version,
+        client_protocol: protocol,
+        build: info.build,
+    };
+    Some(
+        (
+            StatusCode::UPGRADE_REQUIRED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(body),
+        )
+            .into_response(),
+    )
 }
 
 async fn signup(
@@ -1284,5 +1350,70 @@ mod tests {
         assert_eq!(summary.last_read_message_id, Some(first.id));
         assert_eq!(summary.unread_count, 1);
         assert_eq!(summary.mention_count, 0);
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    fn headers(protocol: Option<&str>, version: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(protocol) = protocol {
+            headers.insert(
+                axum::http::header::HeaderName::from_static(PROTOCOL_HEADER),
+                protocol.parse().unwrap(),
+            );
+        }
+        if let Some(version) = version {
+            headers.insert(
+                axum::http::header::HeaderName::from_static(CLIENT_VERSION_HEADER),
+                version.parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[tokio::test]
+    async fn version_and_health_payloads_are_public_and_minimal() {
+        let Json(info) = version().await;
+        assert_eq!(info.server_version, "0.7.0");
+        assert_eq!(info.protocol_version, voice_protocol::PROTOCOL_VERSION);
+        assert_eq!(
+            info.minimum_client_protocol,
+            voice_protocol::MINIMUM_CLIENT_PROTOCOL_VERSION
+        );
+        assert_eq!(info.minimum_client_version, "0.7.0");
+        assert_eq!(health().await, "ok");
+    }
+
+    #[tokio::test]
+    async fn protocol_gate_accepts_supported_headers_and_rejects_older_clients() {
+        assert!(protocol_error(&headers(Some("1"), Some("0.7.0"))).is_none());
+
+        let rejected = protocol_error(&headers(Some("0"), Some("0.6.0")))
+            .expect("old protocol must be rejected");
+        assert_eq!(rejected.status(), StatusCode::UPGRADE_REQUIRED);
+        let body = to_bytes(rejected.into_body(), usize::MAX).await.unwrap();
+        let error: ProtocolErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert!(error.message.contains("0.7.0"));
+        assert!(error.message.contains("protocol 0"));
+        assert!(error.message.contains("Update Voice"));
+        assert_eq!(error.server_version, "0.7.0");
+        assert_eq!(error.client_version.as_deref(), Some("0.6.0"));
+        assert_eq!(error.client_protocol, Some(0));
+    }
+
+    #[tokio::test]
+    async fn protocol_gate_rejects_missing_headers_with_update_instruction() {
+        let rejected = protocol_error(&headers(None, None)).expect("missing headers rejected");
+        assert_eq!(rejected.status(), StatusCode::UPGRADE_REQUIRED);
+        let body = to_bytes(rejected.into_body(), usize::MAX).await.unwrap();
+        let error: ProtocolErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert!(error.message.contains("Update Voice"));
+        assert!(error.client_protocol.is_none());
+        assert!(error.client_version.is_none());
+        assert!(protocol_error(&headers(Some("2"), Some("0.8.0"))).is_some());
     }
 }

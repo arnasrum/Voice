@@ -1,5 +1,134 @@
 use serde::{Deserialize, Serialize};
 
+/// Workspace release version baked into both binaries.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Current wire/API protocol version.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Oldest client protocol this server accepts.
+pub const MINIMUM_CLIENT_PROTOCOL_VERSION: u32 = 1;
+/// Oldest client release this server accepts.
+pub const MINIMUM_CLIENT_VERSION: &str = APP_VERSION;
+/// Oldest server protocol this client accepts.
+pub const MINIMUM_SERVER_PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_HEADER: &str = "x-voice-protocol";
+pub const CLIENT_VERSION_HEADER: &str = "x-voice-client-version";
+
+/// Optional build identifier baked in with `VOICE_BUILD_SHA` or `VOICE_BUILD_ID`.
+pub fn build_id() -> Option<&'static str> {
+    option_env!("VOICE_BUILD_SHA").or(option_env!("VOICE_BUILD_ID"))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServerVersion {
+    pub server_version: String,
+    pub protocol_version: u32,
+    pub minimum_client_protocol: u32,
+    pub minimum_client_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+}
+
+impl ServerVersion {
+    pub fn current() -> Self {
+        Self {
+            server_version: APP_VERSION.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            minimum_client_protocol: MINIMUM_CLIENT_PROTOCOL_VERSION,
+            minimum_client_version: MINIMUM_CLIENT_VERSION.to_owned(),
+            build: build_id().map(str::to_owned),
+        }
+    }
+
+    pub fn compatibility(
+        &self,
+        client_protocol: u32,
+        client_version: Option<&str>,
+    ) -> Compatibility {
+        let client_too_old = client_protocol < self.minimum_client_protocol
+            || client_version.is_some_and(|version| {
+                !client_version_supported(version, &self.minimum_client_version)
+            });
+        if client_too_old {
+            return Compatibility::ClientUpdateRequired(format!(
+                "This server is Voice {} (protocol {}) and requires Voice {} or newer (protocol {}+). This client is Voice {} (protocol {}). Update Voice before continuing.",
+                self.server_version,
+                self.protocol_version,
+                self.minimum_client_version,
+                self.minimum_client_protocol,
+                client_version.unwrap_or("unknown"),
+                client_protocol,
+            ));
+        }
+        if client_protocol > self.protocol_version
+            || self.protocol_version < MINIMUM_SERVER_PROTOCOL_VERSION
+        {
+            return Compatibility::ServerUpdateRequired(format!(
+                "This server is Voice {} (protocol {}), but this client is Voice {} (protocol {}). Ask the host to update the server.",
+                self.server_version,
+                self.protocol_version,
+                client_version.unwrap_or("unknown"),
+                client_protocol,
+            ));
+        }
+        Compatibility::Compatible
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Compatibility {
+    Compatible,
+    ClientUpdateRequired(String),
+    ServerUpdateRequired(String),
+}
+
+impl Compatibility {
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Compatible => None,
+            Self::ClientUpdateRequired(message) | Self::ServerUpdateRequired(message) => {
+                Some(message)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProtocolErrorResponse {
+    pub message: String,
+    pub server_version: String,
+    pub protocol_version: u32,
+    pub minimum_client_protocol: u32,
+    pub minimum_client_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_protocol: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+}
+
+fn client_version_supported(client_version: &str, minimum: &str) -> bool {
+    let Some(client) = parse_stable_version(client_version) else {
+        return false;
+    };
+    let Some(minimum) = parse_stable_version(minimum) else {
+        return false;
+    };
+    client >= minimum
+}
+
+fn parse_stable_version(raw: &str) -> Option<(u64, u64, u64)> {
+    let raw = raw.trim().trim_start_matches('v');
+    let mut parts = raw.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct JoinRequest {
     pub invite: String,
@@ -517,4 +646,65 @@ pub enum VoiceRequest {
 pub enum VoiceEvent {
     Offer { sdp: String },
     Ended { message: String },
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn current_version_describes_this_binary() {
+        let version = ServerVersion::current();
+        assert_eq!(version.server_version, "0.7.0");
+        assert_eq!(version.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(
+            version.minimum_client_protocol,
+            MINIMUM_CLIENT_PROTOCOL_VERSION
+        );
+        assert_eq!(version.minimum_client_version, "0.7.0");
+        assert_eq!(version.build, build_id().map(str::to_owned));
+    }
+
+    #[test]
+    fn compatibility_reports_both_update_directions() {
+        let version = ServerVersion {
+            server_version: "0.8.0".into(),
+            protocol_version: 2,
+            minimum_client_protocol: 2,
+            minimum_client_version: "0.8.0".into(),
+            build: None,
+        };
+        let client = version.compatibility(1, Some("0.7.0"));
+        assert!(matches!(client, Compatibility::ClientUpdateRequired(_)));
+        assert!(client.message().unwrap().contains("Voice 0.7.0"));
+        assert!(client.message().unwrap().contains("protocol 2"));
+
+        let old_server = ServerVersion {
+            server_version: "0.7.0".into(),
+            protocol_version: 1,
+            minimum_client_protocol: 1,
+            minimum_client_version: "0.7.0".into(),
+            build: None,
+        };
+        let server = old_server.compatibility(2, Some("0.8.0"));
+        assert!(matches!(server, Compatibility::ServerUpdateRequired(_)));
+        assert!(server.message().unwrap().contains("update the server"));
+
+        assert_eq!(
+            old_server.compatibility(1, Some("0.7.0")),
+            Compatibility::Compatible
+        );
+        assert_eq!(
+            old_server.compatibility(1, Some("0.8.0")),
+            Compatibility::Compatible
+        );
+        assert!(matches!(
+            old_server.compatibility(1, Some("0.6.0")),
+            Compatibility::ClientUpdateRequired(_)
+        ));
+        assert!(matches!(
+            old_server.compatibility(1, Some("invalid")),
+            Compatibility::ClientUpdateRequired(_)
+        ));
+    }
 }

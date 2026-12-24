@@ -198,6 +198,7 @@ fn display_name_reply_updates_state_and_errors_keep_input(cx: &mut gpui::TestApp
                 origin: origin.clone(),
                 server: ReadyServer {
                     home,
+                    version: None,
                     generation: 7,
                 },
             },
@@ -305,6 +306,7 @@ fn display_name_change_is_scoped_to_its_server(cx: &mut gpui::TestAppContext) {
                 origin: origin0.clone(),
                 server: ReadyServer {
                     home,
+                    version: None,
                     generation: 8,
                 },
             },

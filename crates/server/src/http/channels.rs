@@ -285,6 +285,19 @@ mod tests {
             ws_header::AUTHORIZATION,
             format!("Bearer {token}").parse().expect("auth header"),
         );
+        request.headers_mut().insert(
+            ws_header::HeaderName::from_static(voice_protocol::PROTOCOL_HEADER),
+            voice_protocol::PROTOCOL_VERSION
+                .to_string()
+                .parse()
+                .expect("protocol header"),
+        );
+        request.headers_mut().insert(
+            ws_header::HeaderName::from_static(voice_protocol::CLIENT_VERSION_HEADER),
+            voice_protocol::APP_VERSION
+                .parse()
+                .expect("client version header"),
+        );
         connect_async(request).await.expect("ws connect").0
     }
 

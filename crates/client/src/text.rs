@@ -12,12 +12,15 @@ use tokio_tungstenite::{
     tungstenite::{
         Error, Message,
         client::IntoClientRequest,
-        http::{HeaderValue, StatusCode, header::AUTHORIZATION},
+        http::{HeaderName, HeaderValue, StatusCode, header::AUTHORIZATION},
         protocol::WebSocketConfig,
     },
 };
 use url::Url;
-use voice_protocol::{Channel, TextEvent, TextRequest};
+use voice_protocol::{
+    CLIENT_VERSION_HEADER, Channel, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, TextEvent,
+    TextRequest,
+};
 
 use crate::api::Origin;
 
@@ -28,7 +31,7 @@ pub enum Command {
 
 pub enum Update {
     Connected { epoch: u64, channels: Vec<Channel> },
-    Disconnected(&'static str),
+    Disconnected(String),
     Event(TextEvent),
     MembershipUnknown,
     MembershipLost,
@@ -117,6 +120,7 @@ const UNEXPECTED: Failure = Failure::Offline("The server sent an unexpected text
 
 enum Failure {
     Offline(&'static str),
+    Compatibility(String),
     MembershipUnknown,
     MembershipLost,
 }
@@ -151,7 +155,11 @@ async fn run(
             Err(_) => STALLED,
         };
         let message = match failure {
-            Failure::Offline(message) => message,
+            Failure::Offline(message) => message.to_owned(),
+            Failure::Compatibility(message) => {
+                let _ = updates.send(Update::Disconnected(message));
+                return;
+            }
             Failure::MembershipUnknown => {
                 let _ = updates.send(Update::MembershipUnknown);
                 return;
@@ -192,6 +200,14 @@ async fn open(
     request
         .headers_mut()
         .insert(AUTHORIZATION, authorization.ok_or(UNEXPECTED)?.clone());
+    request.headers_mut().insert(
+        HeaderName::from_static(PROTOCOL_HEADER),
+        HeaderValue::from_str(&PROTOCOL_VERSION.to_string()).map_err(|_| UNEXPECTED)?,
+    );
+    request.headers_mut().insert(
+        HeaderName::from_static(CLIENT_VERSION_HEADER),
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
     let config = WebSocketConfig::default()
         .max_message_size(Some(4 * 1024 * 1024))
         .max_frame_size(Some(4 * 1024 * 1024));
@@ -203,6 +219,18 @@ async fn open(
             Error::Http(response) => match response.status() {
                 StatusCode::UNAUTHORIZED => Failure::MembershipUnknown,
                 StatusCode::GONE => Failure::MembershipLost,
+                StatusCode::UPGRADE_REQUIRED => {
+                    let message = response
+                        .body()
+                        .as_deref()
+                        .and_then(|body| serde_json::from_slice::<ErrorResponse>(body).ok())
+                        .map(|error| error.message)
+                        .filter(|message| !message.is_empty())
+                        .unwrap_or_else(|| {
+                            "This server requires a different Voice version. Update Voice or ask the host to update the server.".to_owned()
+                        });
+                    Failure::Compatibility(message)
+                }
                 _ => Failure::Offline("The server refused the text connection."),
             },
             _ => Failure::Offline("Could not connect to text securely. Check the server address, certificate, and your connection."),

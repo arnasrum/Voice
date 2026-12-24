@@ -68,6 +68,7 @@ fn emote_catalog_refreshes_from_home_and_fetches_only_hash_versioned_server_asse
             origin.clone(),
             ReadyServer {
                 home: emote_home(vec![party.clone(), invalid.clone()]),
+                version: None,
                 generation: 4,
             },
             cx,
@@ -98,6 +99,7 @@ fn emote_catalog_refreshes_from_home_and_fetches_only_hash_versioned_server_asse
             origin,
             ReadyServer {
                 home: emote_home(vec![replacement.clone()]),
+                version: None,
                 generation: 5,
             },
             cx,

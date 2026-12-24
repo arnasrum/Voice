@@ -1,8 +1,24 @@
 # Release updates
 
 Server updates are described in [self-hosting](self-hosting.md#update-the-server).
-This page covers the desktop client update feed and how to publish a release
-that clients can install.
+This page covers release version compatibility, the desktop client update feed
+and how to publish a release that clients can install.
+
+## Version and compatibility
+
+The workspace release version is `0.7.0`. A server built from this workspace
+serves unauthenticated `GET /v1/version` with its server version, protocol
+version, minimum client protocol/version, and optional build identifier;
+`GET /healthz` remains a minimal liveness probe. Authenticated API requests and
+text/voice WebSocket upgrades carry `x-voice-protocol` and
+`x-voice-client-version` headers. Compatible versions continue; unsupported
+pairings return HTTP 426 with the versions involved and an update instruction
+instead of a generic network or authentication error.
+
+Set `VOICE_BUILD_SHA` (or `VOICE_BUILD_ID`) at build time to bake an optional
+build identifier into the server and client binaries for support diagnostics.
+Settings → Account → About shows the client version, selected server version
+and build identifier when present.
 
 ## Enabling client updates
 
@@ -15,6 +31,9 @@ VOICE_UPDATE_URL='https://github.com/owner/voice/releases/latest/download/voice-
 VOICE_UPDATE_PUBLIC_KEY='<64 hex characters>' \
 cargo build --locked --release -p voice-client
 ```
+
+Set `VOICE_BUILD_SHA=$(git rev-parse --short HEAD)` in release builds to
+include the source revision in version diagnostics.
 
 - `VOICE_UPDATE_URL` must be an HTTPS URL without credentials.
 - `VOICE_UPDATE_PUBLIC_KEY` is the 32-byte Ed25519 public key as 64 hex
