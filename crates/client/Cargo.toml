@@ -53,10 +53,26 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 keyring = { version = "3", features = ["linux-native-sync-persistent"] }
+pipewire = "0.10.0"
+zbus = { version = "6.8.0", features = ["tokio"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 open = { version = "5", features = ["shellexecute-on-windows"] }
+windows = { version = "0.61.3", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-capture = "=1.5.0"
+windows-future = "0.2.1"
 
 [dev-dependencies]
 gpui = { version = "=0.3.0", features = ["test-support"] }

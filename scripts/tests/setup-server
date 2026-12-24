@@ -118,7 +118,7 @@ if run_setup "$case_dir" --hostname voice.example.com; then
         grep -q "^VOICE_SERVER_NAME='Voice'$" "$case_dir/.env" &&
         grep -q "^VOICE_MEDIA_IP='203.0.113.5'$" "$case_dir/.env" &&
         grep -q '^DATABASE_URL='"'"'postgresql://voice:[0-9a-f]\{32\}@postgres/voice?sslmode=disable'"'"'$' "$case_dir/.env" &&
-        grep -q "^VOICE_BACKUP_COMMAND='scripts/backup-postgres'$" "$case_dir/.env" &&
+        grep -Fq 'VOICE_BACKUP_COMMAND='"'"'scripts/backup-postgres "$1"'"'"'' "$case_dir/.env" &&
         grep -q '^  postgres:' "$case_dir/compose.override.yaml" &&
         grep -q '^  postgres-data:' "$case_dir/compose.override.yaml" &&
         grep -q 'docker compose up -d --build' "$case_dir/log" &&

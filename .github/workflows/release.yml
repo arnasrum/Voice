@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -40,9 +41,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential clang cmake pkg-config \
-            libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
-            libmpv-dev libopus-dev \
-            libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libasound2-dev libclang-dev libdbus-1-dev libfontconfig1-dev \
+            libfreetype6-dev libmpv-dev libopus-dev libpipewire-0.3-dev \
+            libvpx-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libxrandr-dev libxi-dev \
             libxcursor-dev libxinerama-dev libvulkan-dev
@@ -224,6 +225,9 @@ jobs:
   windows-client:
     needs: verify
     runs-on: windows-latest
+    env:
+      # audiopus_sys's bundled Opus still declares CMake < 3.5 minimums.
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - uses: actions/checkout@v4
 
@@ -234,6 +238,10 @@ jobs:
       - name: Install libmpv
         shell: pwsh
         run: ./scripts/get-windows-mpv.ps1 -WriteEnvironment
+
+      - name: Install libvpx
+        shell: pwsh
+        run: ./scripts/get-windows-libvpx.ps1 -WriteEnvironment
 
       - name: Build and package Windows client
         env:

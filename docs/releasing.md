@@ -10,6 +10,40 @@ version=$(./scripts/verify-release-tag --print-version)
 ./scripts/verify-release-tag "v$version"
 ```
 
+## Automatic versions on `main`
+
+Pushing to `main` runs `.github/workflows/auto-release.yml`. `scripts/next-version`
+derives the next version from the conventional commits since the most recent
+`vX.Y.Z` tag:
+
+| Commit | Bump |
+| --- | --- |
+| `type!: ...` or a `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer | major |
+| `feat: ...` or `feat(scope): ...` | minor |
+| `fix: ...`, `fix(scope): ...`, `perf: ...` | patch |
+| anything else (`docs`, `chore`, `ci`, ...) | no release |
+
+When no commit calls for a release, the workflow exits without touching
+`main`. Otherwise it bumps `[workspace.package] version` in `Cargo.toml`,
+updates `Cargo.lock`, commits `chore(release): vX.Y.Z`, pushes the commit and
+the `vX.Y.Z` tag, and starts `release.yml` for that tag with `workflow_dispatch`.
+`workflow_dispatch` runs are allowed with the workflow `GITHUB_TOKEN`, so no
+personal access token is needed; `release.yml` still verifies the tag and runs
+the full build and publish path.
+
+Before the first automatic release, push a baseline tag for the current
+version:
+
+```sh
+git tag v0.7.0
+git push origin v0.7.0
+```
+
+That push also starts a normal `0.7.0` tagged release. The workflow pushes to
+`main` with `GITHUB_TOKEN`, so `main` must not require pull requests or checks
+for the bot commit. To retry, dispatch the **Auto release** workflow manually;
+it is a no-op when no releasable commits are pending.
+
 ## CI checks
 
 `.github/workflows/ci.yml` runs on pushes and pull requests. It installs the
@@ -23,7 +57,8 @@ cargo test --workspace --locked
 ```
 
 A separate `windows-check` job fetches the pinned libmpv development package,
-prepares its import library, and links the Windows client on `windows-latest`.
+prepares its import library, installs static libvpx with vcpkg, and links the
+Windows client on `windows-latest`.
 
 ## Tagged releases
 

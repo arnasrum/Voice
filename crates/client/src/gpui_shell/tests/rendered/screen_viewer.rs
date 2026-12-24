@@ -34,6 +34,7 @@ fn setup_screen_viewer(
     let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
     let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
     let call_id = state.update(cx, |state, cx| {
+        state.native_screen_picker = false;
         state.servers[0].channels = vec![
             text_channel("general", "General", false),
             Channel {
@@ -570,6 +571,125 @@ fn rendered_own_share_survives_navigation_across_servers(cx: &mut gpui::TestAppC
         ],
         &["voice-watch-screen", "voice-share-screen-btn"],
     );
+}
+
+#[gpui::test]
+fn rendered_native_screen_picker_starts_cancels_and_reports_errors(cx: &mut gpui::TestAppContext) {
+    let ScreenSetup {
+        state,
+        window,
+        mut view,
+        mut commands,
+        screen,
+        call_id,
+        ..
+    } = setup_screen_viewer(cx, 1100.0, 760.0, true);
+    state.update(cx, |state, cx| {
+        state.native_screen_picker = true;
+        cx.notify();
+    });
+    screen
+        .send(voice::ScreenView {
+            can_publish: true,
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(&mut view, &["voice-share-screen-btn"], &[]);
+
+    click(&mut view, "voice-share-screen-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ListScreenSources { id }) if id == call_id
+    ));
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker",
+            "screen-picker-loading",
+            "screen-picker-cancel",
+        ],
+        &[],
+    );
+
+    // Canceling the system picker returns no source: close silently and restore focus.
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ScreenSources {
+                id: call_id,
+                result: Ok(Vec::new()),
+            },
+            cx,
+        );
+    });
+    expect_controls(
+        &mut view,
+        &["voice-share-screen-btn"],
+        &["screen-picker", "voice-screen-error"],
+    );
+    let share_focus = state.read_with(cx, |state, _| state.screen_share_focus.clone());
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.focused(cx), Some(share_focus))
+        })
+        .unwrap();
+    assert!(commands.try_recv().is_err());
+
+    // A picker failure stays visible with a Cancel action.
+    click(&mut view, "voice-share-screen-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ListScreenSources { id }) if id == call_id
+    ));
+    let denied = "Windows denied screen sharing permission. Check that screen capture is allowed for Voice in Windows settings, then try again.".to_owned();
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ScreenSources {
+                id: call_id,
+                result: Err(denied.clone()),
+            },
+            cx,
+        );
+    });
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker",
+            "screen-picker-error",
+            "screen-picker-cancel",
+        ],
+        &[],
+    );
+    click(&mut view, "screen-picker-cancel");
+    expect_controls(&mut view, &["voice-share-screen-btn"], &["screen-picker"]);
+
+    // Choosing a source in the system picker starts sharing without a second click.
+    click(&mut view, "voice-share-screen-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ListScreenSources { id }) if id == call_id
+    ));
+    let source = capture_source(
+        crate::screen_capture::ScreenSourceId::Native(11),
+        "Voice",
+        "Screen or window",
+    );
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ScreenSources {
+                id: call_id,
+                result: Ok(vec![source]),
+            },
+            cx,
+        );
+    });
+    match commands.try_recv() {
+        Ok(Command::Voice(_, _, voice::Command::StartScreenShare { id, source })) => {
+            assert_eq!(id, call_id);
+            assert_eq!(source.id, crate::screen_capture::ScreenSourceId::Native(11));
+        }
+        _ => panic!("native picker selection should start sharing immediately"),
+    }
+    expect_controls(&mut view, &["voice-share-screen-btn"], &["screen-picker"]);
 }
 
 #[gpui::test]

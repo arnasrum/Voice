@@ -1,21 +1,30 @@
 //! Platform seam for sharing the screen or a window.
 //!
-//! macOS uses ScreenCaptureKit. Other platforms will plug their own capture
-//! implementation into `start`, behind the same bounded frame channel.
+//! macOS uses ScreenCaptureKit, Windows uses Windows Graphics Capture, and
+//! Linux uses the ScreenCast desktop portal with PipeWire. Other platforms
+//! compile against the same seam.
 
-// The seam is exercised end to end by macOS capture today; other platforms
-// compile against it while their capture/publish tickets are still open.
+// The seam is exercised end to end by macOS, Windows, and Linux capture; other
+// platforms compile against it while their capture/publish tickets are still open.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod other;
+#[cfg(target_os = "windows")]
+mod windows;
 
+#[cfg(target_os = "linux")]
+use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 use other as platform;
+#[cfg(target_os = "windows")]
+use windows as platform;
 
 /// Upper bound for either captured dimension and the encoder target.
 pub(crate) const MAX_WIDTH: u32 = 1920;
@@ -33,6 +42,19 @@ pub(crate) const FRAME_QUEUE: usize = 2;
 pub(crate) enum ScreenSourceId {
     Display(u32),
     Window(u32),
+    /// A screen or window chosen in the Windows system picker.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    Native(u64),
+}
+
+/// Source pixel layout of a raw RGB video frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum RgbLayout {
+    Bgrx,
+    Bgra,
+    Rgbx,
+    Rgba,
 }
 
 #[derive(Clone, Debug)]
@@ -69,7 +91,22 @@ pub(crate) struct Capture {
 }
 
 pub(crate) fn supported() -> bool {
-    platform::SUPPORTED
+    platform::supported()
+}
+
+/// Whether the platform supplies its own OS picker for choosing a source.
+pub(crate) fn uses_native_picker() -> bool {
+    platform::USES_NATIVE_PICKER
+}
+
+/// Dismisses an open native OS picker, if one is active.
+pub(crate) fn cancel_native_picker() {
+    platform::cancel_native_picker();
+}
+
+/// Releases a source that was selected but will not be started.
+pub(crate) fn discard_native_sources() {
+    platform::discard_native_sources();
 }
 
 /// Fit a source into the encoder budget without upscaling, with even dimensions.
@@ -106,9 +143,191 @@ pub(crate) async fn source_exists(id: &ScreenSourceId) -> bool {
     platform::source_exists(id).await
 }
 
+/// Converts padded RGBx/RGBA rows into tightly packed BGRA rows.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn rgb_rows_to_bgra(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("The shared screen produced an unexpected frame size.".into());
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "The shared screen produced an unexpected frame layout.".to_owned())?;
+    let needed = row_pitch
+        .checked_mul(height as usize - 1)
+        .and_then(|offset| offset.checked_add(row_bytes))
+        .ok_or_else(|| "The shared screen produced an unexpected frame layout.".to_owned())?;
+    if row_pitch < row_bytes || src.len() < needed {
+        return Err("The shared screen produced an unexpected frame layout.".into());
+    }
+    let mut out = vec![0u8; row_bytes.saturating_mul(height as usize)];
+    for y in 0..height as usize {
+        let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+    }
+    Ok(out)
+}
+
+/// Scales tightly packed or padded BGRA rows into a fixed BGRA target frame,
+/// preserving aspect ratio without upscaling and centering any padding.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+pub(crate) fn scale_bgra_to_fit(
+    src: &[u8],
+    src_width: u32,
+    src_height: u32,
+    row_pitch: usize,
+    dst_width: u32,
+    dst_height: u32,
+) -> Result<Vec<u8>, String> {
+    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
+        return Err("The shared screen produced an unexpected frame size.".into());
+    }
+    let src_w = src_width as usize;
+    let src_h = src_height as usize;
+    let dst_w = dst_width as usize;
+    let dst_h = dst_height as usize;
+    let src_row = src_w * 4;
+    let needed = row_pitch
+        .checked_mul(src_h - 1)
+        .and_then(|offset| offset.checked_add(src_row))
+        .ok_or_else(|| "The shared screen produced an unexpected frame layout.".to_owned())?;
+    if row_pitch < src_row || src.len() < needed {
+        return Err("The shared screen produced an unexpected frame layout.".into());
+    }
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    for pixel in out.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    let scale = (dst_w as f64 / src_w as f64)
+        .min(dst_h as f64 / src_h as f64)
+        .min(1.0);
+    let out_w = ((src_w as f64 * scale).round() as usize).clamp(1, dst_w);
+    let out_h = ((src_h as f64 * scale).round() as usize).clamp(1, dst_h);
+    let x_offset = (dst_w - out_w) / 2;
+    let y_offset = (dst_h - out_h) / 2;
+    if out_w == src_w && out_h == src_h {
+        for y in 0..src_h {
+            let src_start = y * row_pitch;
+            let dst_start = ((y_offset + y) * dst_w + x_offset) * 4;
+            out[dst_start..dst_start + src_row]
+                .copy_from_slice(&src[src_start..src_start + src_row]);
+            for pixel in out[dst_start..dst_start + src_row].chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
+        return Ok(out);
+    }
+
+    let step_x = src_w as f64 / out_w as f64;
+    let step_y = src_h as f64 / out_h as f64;
+    for dy in 0..out_h {
+        let sy = ((dy as f64 + 0.5) * step_y - 0.5).clamp(0.0, (src_h - 1) as f64);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let fy = sy - y0 as f64;
+        for dx in 0..out_w {
+            let sx = ((dx as f64 + 0.5) * step_x - 0.5).clamp(0.0, (src_w - 1) as f64);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let fx = sx - x0 as f64;
+            let sample = |x: usize, y: usize| -> (f64, f64, f64) {
+                let offset = y * row_pitch + x * 4;
+                (
+                    f64::from(src[offset]),
+                    f64::from(src[offset + 1]),
+                    f64::from(src[offset + 2]),
+                )
+            };
+            let (b00, g00, r00) = sample(x0, y0);
+            let (b10, g10, r10) = sample(x1, y0);
+            let (b01, g01, r01) = sample(x0, y1);
+            let (b11, g11, r11) = sample(x1, y1);
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let b = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
+            let g = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
+            let r = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
+            let dst = ((y_offset + dy) * dst_w + x_offset + dx) * 4;
+            out[dst] = b.round().clamp(0.0, 255.0) as u8;
+            out[dst + 1] = g.round().clamp(0.0, 255.0) as u8;
+            out[dst + 2] = r.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_rows_to_bgra_swaps_channels_and_ignores_padding() {
+        let mut src = Vec::new();
+        // Two rows of RGBx pixels with one padded word per row.
+        src.extend_from_slice(&[10, 20, 30, 0, 40, 50, 60, 0, 0xAA, 0xAA, 0xAA, 0xAA]);
+        src.extend_from_slice(&[70, 80, 90, 0, 100, 110, 120, 0, 0xBB, 0xBB, 0xBB, 0xBB]);
+        let out = rgb_rows_to_bgra(&src, 2, 2, 12).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 255, 90, 80, 70, 255, 120, 110, 100, 255
+            ]
+        );
+        assert!(rgb_rows_to_bgra(&src, 2, 2, 6).is_err());
+        assert!(rgb_rows_to_bgra(&src[..10], 2, 2, 12).is_err());
+        assert!(rgb_rows_to_bgra(&src, 0, 2, 12).is_err());
+    }
+
+    #[test]
+    fn scale_bgra_to_fit_handles_padding_and_letterboxing() {
+        // 2x2 solid orange BGRA with four bytes of row padding. Within a 4x4
+        // target it stays at 1:1 (no upscaling) and is centered with black bars.
+        let mut src = Vec::new();
+        for _ in 0..2 {
+            for _ in 0..2 {
+                src.extend_from_slice(&[10, 20, 230, 0]);
+            }
+            src.extend_from_slice(&[0xAA; 4]);
+        }
+        let out = scale_bgra_to_fit(&src, 2, 2, 12, 4, 4).unwrap();
+        assert_eq!(out.len(), 4 * 4 * 4);
+        assert_eq!(&out[0..4], &[0, 0, 0, 255]);
+        let center = ((1 * 4) + 1) * 4;
+        assert_eq!(&out[center..center + 4], &[10, 20, 230, 255]);
+        let lower = ((2 * 4) + 2) * 4;
+        assert_eq!(&out[lower..lower + 4], &[10, 20, 230, 255]);
+    }
+
+    #[test]
+    fn scale_bgra_to_fit_downscales_bilinear_and_rejects_bad_layouts() {
+        let src = vec![
+            255, 0, 0, 255, // blue
+            0, 0, 255, 255, // red
+            0, 255, 0, 255, // green
+            255, 255, 255, 255, // white
+        ];
+        let out = scale_bgra_to_fit(&src, 2, 2, 8, 1, 1).unwrap();
+        assert_eq!(out.len(), 4);
+        assert!((out[0] as i32 - 127).abs() <= 1, "{out:?}");
+        assert!((out[1] as i32 - 127).abs() <= 1, "{out:?}");
+        assert!((out[2] as i32 - 127).abs() <= 1, "{out:?}");
+        assert_eq!(out[3], 255);
+        assert!(scale_bgra_to_fit(&src, 2, 2, 4, 1, 1).is_err());
+        assert!(scale_bgra_to_fit(&src[..12], 2, 2, 8, 1, 1).is_err());
+        assert!(scale_bgra_to_fit(&src, 2, 2, 8, 0, 1).is_err());
+    }
 
     #[test]
     fn fit_dimensions_caps_and_keeps_even_sizes() {

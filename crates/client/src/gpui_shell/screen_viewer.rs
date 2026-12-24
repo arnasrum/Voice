@@ -57,6 +57,9 @@ impl ShellState {
     }
 
     pub(super) fn clear_screen_session(&mut self, cx: &mut App) {
+        if self.native_screen_picker && self.screen_picker.is_some() {
+            crate::screen_capture::cancel_native_picker();
+        }
         if let Some(call) = self.voice.active_mut() {
             call.screen_task = None;
             if let Some(frame) = std::mem::take(&mut call.screen).frame {
@@ -65,6 +68,7 @@ impl ShellState {
         }
         self.screen_picker = None;
         self.focus_screen_picker = false;
+        self.restore_screen_share_focus = false;
     }
 
     pub(super) fn open_screen_picker(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -76,6 +80,9 @@ impl ShellState {
             return;
         };
         if call.screen.share.is_some() || call.screen.sharing || call.screen.starting {
+            return;
+        }
+        if self.screen_picker.is_some() {
             return;
         }
         self.call_device_menu = None;
@@ -91,8 +98,12 @@ impl ShellState {
     }
 
     pub(super) fn close_screen_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_screen_picker && self.screen_picker.is_some() {
+            crate::screen_capture::cancel_native_picker();
+        }
         let had_picker = self.screen_picker.take().is_some();
         self.focus_screen_picker = false;
+        self.restore_screen_share_focus = false;
         if had_picker && self.voice.active().is_some() {
             window.focus(&self.screen_share_focus, cx);
         }
@@ -106,22 +117,50 @@ impl ShellState {
         cx: &mut Context<Self>,
     ) {
         let active = self.voice.active().is_some_and(|call| call.id == id);
-        let Some(picker) = self
+        let picker_open = self
             .screen_picker
-            .as_mut()
-            .filter(|picker| picker.call_id == id && active)
-        else {
-            return;
-        };
-        picker.loading = false;
-        match result {
-            Ok(sources) => {
-                picker.sources = sources;
-                picker.error = None;
+            .as_ref()
+            .is_some_and(|picker| picker.call_id == id);
+        if !active || !picker_open {
+            if self.native_screen_picker && result.is_ok() {
+                crate::screen_capture::discard_native_sources();
             }
-            Err(error) => {
-                picker.sources.clear();
-                picker.error = Some(error);
+            return;
+        }
+        if self.native_screen_picker {
+            match result {
+                Ok(sources) => {
+                    if let Some(source) = sources.into_iter().next() {
+                        self.select_screen_source(id, source, cx);
+                    } else {
+                        self.screen_picker = None;
+                        self.focus_screen_picker = false;
+                        self.restore_screen_share_focus = true;
+                        cx.notify();
+                    }
+                }
+                Err(error) => {
+                    if let Some(picker) = self.screen_picker.as_mut() {
+                        picker.loading = false;
+                        picker.sources.clear();
+                        picker.error = Some(error);
+                    }
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if let Some(picker) = self.screen_picker.as_mut() {
+            picker.loading = false;
+            match result {
+                Ok(sources) => {
+                    picker.sources = sources;
+                    picker.error = None;
+                }
+                Err(error) => {
+                    picker.sources.clear();
+                    picker.error = Some(error);
+                }
             }
         }
         cx.notify();
@@ -150,6 +189,7 @@ impl ShellState {
         ));
         self.screen_picker = None;
         self.focus_screen_picker = false;
+        self.restore_screen_share_focus = false;
         cx.notify();
     }
 
@@ -195,6 +235,19 @@ impl ShellState {
     }
 
     pub(super) fn sync_screen_focus(&mut self, window: &mut Window, cx: &mut App) {
+        if self.restore_screen_share_focus {
+            self.restore_screen_share_focus = false;
+            let can_share = self.voice.active().is_some_and(|call| {
+                call.connected
+                    && call.screen.can_publish
+                    && call.screen.share.is_none()
+                    && !call.screen.sharing
+                    && !call.screen.starting
+            });
+            if can_share {
+                window.focus(&self.screen_share_focus, cx);
+            }
+        }
         if self.focus_screen_picker && self.screen_picker.is_some() {
             self.focus_screen_picker = false;
             window.focus(&self.screen_picker_focus, cx);

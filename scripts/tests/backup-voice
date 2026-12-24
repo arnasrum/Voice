@@ -1,0 +1,142 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+script="$root/scripts/backup-voice"
+work=$(mktemp -d "${TMPDIR:-/tmp}/voice-backup-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    failures=$((failures + 1))
+}
+
+pass() {
+    printf 'ok: %s\n' "$1"
+}
+
+make_case() {
+    case_dir=$work/$1
+    mkdir -p "$case_dir/scripts" "$case_dir/crates/client" "$case_dir/backups/scheduled" "$case_dir/bin"
+    cp "$script" "$case_dir/scripts/backup-voice"
+    chmod +x "$case_dir/scripts/backup-voice"
+    for file in compose.yaml Caddyfile Dockerfile .dockerignore Cargo.toml Cargo.lock compose.override.yaml; do
+        printf 'x\n' > "$case_dir/$file"
+    done
+    printf 'crate\n' > "$case_dir/crates/client/Cargo.toml"
+    cat > "$case_dir/scripts/fake-backup" <<'EOF'
+#!/bin/sh
+printf 'dump %s\n' "$1" >> "$STUB_LOG"
+printf 'PGDMP' > "$1"
+EOF
+    chmod +x "$case_dir/scripts/fake-backup"
+    cat > "$case_dir/bin/pg_dump" <<'EOF'
+#!/bin/sh
+printf 'pg_dump %s\n' "$*" >> "$STUB_LOG"
+file=
+previous=
+for arg in "$@"; do
+    case "$arg" in
+        --file=*) file=${arg#--file=} ;;
+    esac
+    if [ "$previous" = --file ]; then
+        file=$arg
+    fi
+    previous=$arg
+done
+[ -n "$file" ] && printf 'PGDMP' > "$file"
+EOF
+    chmod +x "$case_dir/bin/pg_dump"
+    STUB_LOG="$case_dir/log"
+    export STUB_LOG
+    PATH="$case_dir/bin:/usr/bin:/bin"
+    export PATH
+}
+
+run_backup() {
+    case_dir=$1
+    (cd "$case_dir" && "$case_dir/scripts/backup-voice") > "$case_dir/out" 2> "$case_dir/err"
+}
+
+# Backup command writes dump + config archive and prunes only scheduled files.
+make_case success
+cat > "$case_dir/.env" <<'EOF'
+VOICE_BACKUP_COMMAND='scripts/fake-backup "$1"'
+VOICE_BACKUP_RETENTION_DAYS='7'
+EOF
+touch -t 202001010000 "$case_dir/backups/scheduled/voice-old.dump" \
+    "$case_dir/backups/scheduled/server-old.tar.gz" \
+    "$case_dir/backups/voice-manual.dump"
+if run_backup "$case_dir"; then
+    archive=$(ls "$case_dir"/backups/scheduled/server-*.tar.gz 2>/dev/null || true)
+    dump=$(ls "$case_dir"/backups/scheduled/voice-*.dump 2>/dev/null || true)
+    if grep -q 'dump backups/scheduled/voice-.*\.dump' "$case_dir/log" &&
+        [ -f "$dump" ] && [ -f "$archive" ] &&
+        [ ! -e "$case_dir/backups/scheduled/voice-old.dump" ] &&
+        [ ! -e "$case_dir/backups/scheduled/server-old.tar.gz" ] &&
+        [ -f "$case_dir/backups/voice-manual.dump" ] &&
+        tar -tzf "$archive" | grep -q '^\.env$' &&
+        tar -tzf "$archive" | grep -q '^compose\.override\.yaml$' &&
+        tar -tzf "$archive" | grep -q '^crates/client/Cargo\.toml$'
+    then
+        pass 'creates DB dump and server archive, prunes old scheduled files only'
+    else
+        fail 'successful backup output did not match expectations'
+        cat "$case_dir/log" "$case_dir/out" "$case_dir/err" >&2
+        ls -la "$case_dir/backups/scheduled" >&2
+    fi
+else
+    fail 'backup exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+# Falls back to pg_dump with DATABASE_URL when no backup command is set.
+make_case pgdump
+cat > "$case_dir/.env" <<'EOF'
+DATABASE_URL='postgresql://voice:pw@db.example.com/voice'
+EOF
+if run_backup "$case_dir"; then
+    if grep -q 'pg_dump .*--format=custom .*--dbname=postgresql://voice:pw@db.example.com/voice' "$case_dir/log" &&
+        ls "$case_dir"/backups/scheduled/voice-*.dump >/dev/null 2>&1
+    then
+        pass 'falls back to pg_dump with DATABASE_URL'
+    else
+        fail 'pg_dump fallback did not run as expected'
+        cat "$case_dir/log" "$case_dir/out" "$case_dir/err" >&2
+    fi
+else
+    fail 'pg_dump fallback exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+# Failed DB backup leaves no files.
+make_case failure
+cat > "$case_dir/.env" <<'EOF'
+VOICE_BACKUP_COMMAND='scripts/failing-backup "$1"'
+EOF
+cat > "$case_dir/scripts/failing-backup" <<'EOF'
+#!/bin/sh
+printf 'PGDMP' > "$1"
+exit 1
+EOF
+chmod +x "$case_dir/scripts/failing-backup"
+if run_backup "$case_dir"; then
+    fail 'failed backup should exit nonzero'
+else
+    if [ -z "$(ls -A "$case_dir/backups/scheduled")" ] &&
+        grep -q 'PostgreSQL backup failed' "$case_dir/err"
+    then
+        pass 'failed backup removes partial dump and keeps no files'
+    else
+        fail 'failed backup left files or wrong error'
+        ls -la "$case_dir/backups/scheduled" >&2
+        cat "$case_dir/err" >&2
+    fi
+fi
+
+if [ "$failures" -ne 0 ]; then
+    printf '%s backup-voice test(s) failed\n' "$failures" >&2
+    exit 1
+fi
+printf 'all backup-voice tests passed\n'

@@ -173,9 +173,110 @@ else
     fail 'release notes are incomplete'
 fi
 
+vrepo="$work/version-repo"
+mkdir -p "$vrepo/scripts" "$vrepo/crates/demo/src"
+cp "$root/scripts/verify-release-tag" "$root/scripts/next-version" "$vrepo/scripts/"
+cat > "$vrepo/Cargo.toml" <<'EOF'
+[workspace]
+members = ["crates/demo"]
+resolver = "3"
+
+[workspace.package]
+version = "1.2.3"
+edition = "2024"
+EOF
+cat > "$vrepo/crates/demo/Cargo.toml" <<'EOF'
+[package]
+name = "demo"
+version.workspace = true
+edition.workspace = true
+EOF
+: > "$vrepo/crates/demo/src/lib.rs"
+(cd "$vrepo" && cargo generate-lockfile --quiet)
+git -C "$vrepo" init -q
+git -C "$vrepo" config user.name test
+git -C "$vrepo" config user.email test@example.com
+git -C "$vrepo" add -A
+git -C "$vrepo" commit -qm "feat: baseline"
+vrelease() {
+    git -C "$vrepo" add -A
+    git -C "$vrepo" commit -q --allow-empty -m "$1"
+}
+if output=$("$vrepo/scripts/next-version" 2>&1); then
+    fail 'computed a version without a baseline tag'
+elif printf '%s' "$output" | grep -q 'baseline'; then
+    pass 'next-version requires a baseline release tag'
+else
+    fail "missing-tag error was unclear: $output"
+fi
+git -C "$vrepo" tag v1.2.3
+vrelease "docs: update readme"
+if output=$("$vrepo/scripts/next-version"); then
+    if [ -z "$output" ]; then
+        pass 'next-version skips non-releasable commits'
+    else
+        fail "non-releasable commit produced version $output"
+    fi
+else
+    fail 'next-version failed on non-releasable commit'
+fi
+vrelease "fix(client): repair session join"
+version=$("$vrepo/scripts/next-version")
+if [ "$version" = "1.2.4" ]; then
+    pass 'fix bumps patch'
+else
+    fail "fix produced $version instead of 1.2.4"
+fi
+version=$("$vrepo/scripts/next-version" --write)
+if [ "$version" = "1.2.4" ] &&
+    grep -q '^version = "1.2.4"$' "$vrepo/Cargo.toml" &&
+    grep -A2 'name = "demo"' "$vrepo/Cargo.lock" | grep -q 'version = "1.2.4"'; then
+    pass 'write bumps Cargo.toml and Cargo.lock'
+else
+    fail 'write did not bump Cargo.toml and Cargo.lock to 1.2.4'
+fi
+git -C "$vrepo" add -A
+git -C "$vrepo" commit -qm "chore(release): v1.2.4"
+git -C "$vrepo" tag v1.2.4
+vrelease "feat(ui): add shortcut"
+version=$("$vrepo/scripts/next-version" --write)
+if [ "$version" = "1.3.0" ]; then
+    pass 'feat bumps minor'
+else
+    fail "feat produced $version instead of 1.3.0"
+fi
+git -C "$vrepo" add -A
+git -C "$vrepo" commit -qm "chore(release): v1.3.0"
+git -C "$vrepo" tag v1.3.0
+vrelease "fix: drop legacy field
+BREAKING CHANGE: legacy clients are no longer accepted"
+version=$("$vrepo/scripts/next-version" --write)
+if [ "$version" = "2.0.0" ]; then
+    pass 'BREAKING CHANGE footer bumps major'
+else
+    fail "breaking footer produced $version instead of 2.0.0"
+fi
+git -C "$vrepo" add -A
+git -C "$vrepo" commit -qm "chore(release): v2.0.0"
+git -C "$vrepo" tag v2.0.0
+vrelease "misc cleanup"
+if [ -z "$("$vrepo/scripts/next-version")" ]; then
+    pass 'non-conventional commit does not release'
+else
+    fail 'non-conventional commit triggered a release'
+fi
+vrelease "feat(api)!: replace auth flow"
+version=$("$vrepo/scripts/next-version")
+if [ "$version" = "3.0.0" ]; then
+    pass 'breaking header bumps major'
+else
+    fail "breaking header produced $version instead of 3.0.0"
+fi
+
 if command -v ruby >/dev/null 2>&1; then
     if ruby -e 'require "yaml"; ARGV.each { |path| YAML.load_file(path) }' \
-        "$root/.github/workflows/ci.yml" "$root/.github/workflows/release.yml"; then
+        "$root/.github/workflows/ci.yml" "$root/.github/workflows/release.yml" \
+        "$root/.github/workflows/auto-release.yml"; then
         pass 'workflow YAML parses'
     else
         fail 'workflow YAML did not parse'

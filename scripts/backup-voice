@@ -1,0 +1,159 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/backup-voice [--install]
+
+Writes a PostgreSQL dump and a server deployment archive into
+backups/scheduled/, then deletes scheduled backups older than
+VOICE_BACKUP_RETENTION_DAYS (default 14). Uses VOICE_BACKUP_COMMAND when set
+(scripts/setup-server sets scripts/backup-postgres for the local container);
+otherwise uses pg_dump with DATABASE_URL.
+
+  --install   Install and enable a daily systemd timer running this script
+  -h, --help  Show this help
+EOF
+}
+
+install=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --install)
+            install=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -f compose.yaml ]; then
+    root=$(pwd)
+else
+    root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+fi
+cd "$root"
+if [ ! -f compose.yaml ]; then
+    printf 'Could not find compose.yaml in %s.\n' "$root" >&2
+    exit 1
+fi
+
+if [ "$install" -eq 1 ]; then
+    if [ "$(id -u)" -ne 0 ]; then
+        printf 'Run --install as root (for example: sudo %s --install).\n' "$0" >&2
+        exit 1
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+        printf 'systemd (systemctl) is required to install the backup timer.\n' >&2
+        exit 1
+    fi
+    cat > /etc/systemd/system/voice-backup.service <<EOF
+[Unit]
+Description=Back up Voice PostgreSQL and server deployment
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=$root
+ExecStart=$root/scripts/backup-voice
+EOF
+    cat > /etc/systemd/system/voice-backup.timer <<'EOF'
+[Unit]
+Description=Daily Voice backup
+
+[Timer]
+OnCalendar=*-*-* 03:17:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now voice-backup.timer
+    printf 'Installed and enabled voice-backup.timer (daily at 03:17 local time).\n'
+    exit 0
+fi
+
+dotenv_get() {
+    key=$1
+    eval "is_set=\${$key+x}"
+    if [ -n "${is_set-}" ]; then
+        eval "printf '%s\n' \"\${$key}\""
+        return 0
+    fi
+    [ -f .env ] || return 0
+    sed -n "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*//p" .env |
+        tail -n 1 |
+        tr -d '\r' |
+        sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
+}
+
+retention_days=$(dotenv_get VOICE_BACKUP_RETENTION_DAYS)
+retention_days=${retention_days:-14}
+case "$retention_days" in
+    ''|*[!0-9]*|0)
+        printf 'VOICE_BACKUP_RETENTION_DAYS must be a positive whole number.\n' >&2
+        exit 2
+        ;;
+esac
+
+backup_dir=backups/scheduled
+umask 077
+mkdir -p "$backup_dir"
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+dump="$backup_dir/voice-$stamp.dump"
+server_archive="$backup_dir/server-$stamp.tar.gz"
+
+backup_command=$(dotenv_get VOICE_BACKUP_COMMAND)
+if [ -n "$backup_command" ]; then
+    if ! sh -c "$backup_command" sh "$dump"; then
+        rm -f "$dump"
+        printf 'PostgreSQL backup failed; no backup was kept.\n' >&2
+        exit 1
+    fi
+else
+    database_url=$(dotenv_get DATABASE_URL)
+    if [ -z "$database_url" ]; then
+        printf 'Set DATABASE_URL or VOICE_BACKUP_COMMAND in .env.\n' >&2
+        exit 1
+    fi
+    if ! command -v pg_dump >/dev/null 2>&1; then
+        printf 'pg_dump was not found; install the PostgreSQL client or set VOICE_BACKUP_COMMAND.\n' >&2
+        exit 1
+    fi
+    if ! (umask 077 && pg_dump --format=custom --dbname="$database_url" --file="$dump"); then
+        rm -f "$dump"
+        printf 'PostgreSQL backup failed; no backup was kept.\n' >&2
+        exit 1
+    fi
+fi
+if [ ! -s "$dump" ]; then
+    rm -f "$dump"
+    printf 'PostgreSQL backup did not produce %s.\n' "$dump" >&2
+    exit 1
+fi
+
+set -- .env Caddyfile compose.yaml Dockerfile .dockerignore Cargo.toml Cargo.lock crates scripts
+[ -f compose.override.yaml ] && set -- "$@" compose.override.yaml
+if ! tar -czf "$server_archive" "$@"; then
+    rm -f "$dump" "$server_archive"
+    printf 'Server archive failed; no backup was kept.\n' >&2
+    exit 1
+fi
+
+find "$backup_dir" -type f \
+    \( -name 'voice-*.dump' -o -name 'server-*.tar.gz' \) \
+    -mtime +"$retention_days" -delete
+
+printf 'PostgreSQL backup: %s\n' "$dump"
+printf 'Server archive: %s\n' "$server_archive"

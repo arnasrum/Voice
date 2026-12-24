@@ -1,6 +1,14 @@
 use super::{CaptureEvent, ScreenSource, ScreenSourceId};
 
-pub(crate) const SUPPORTED: bool = false;
+pub(crate) const USES_NATIVE_PICKER: bool = false;
+
+pub(crate) fn supported() -> bool {
+    false
+}
+
+pub(crate) fn cancel_native_picker() {}
+
+pub(crate) fn discard_native_sources() {}
 
 pub(crate) struct CaptureHandle;
 

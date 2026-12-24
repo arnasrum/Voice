@@ -28,7 +28,15 @@ use super::{
     TARGET_FPS, fit_dimensions,
 };
 
-pub(crate) const SUPPORTED: bool = true;
+pub(crate) const USES_NATIVE_PICKER: bool = false;
+
+pub(crate) fn supported() -> bool {
+    true
+}
+
+pub(crate) fn cancel_native_picker() {}
+
+pub(crate) fn discard_native_sources() {}
 const BGRA: u32 = 0x4247_5241;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_WINDOW_SIDE: f64 = 80.0;
@@ -212,6 +220,7 @@ pub(crate) async fn source_exists(id: &ScreenSourceId) -> bool {
                 ScreenSourceId::Window(id) => unsafe { content.windows() }
                     .iter()
                     .any(|window| unsafe { window.windowID() } == *id),
+                ScreenSourceId::Native(_) => false,
             });
         let _ = tx.send(exists);
     });
@@ -308,6 +317,9 @@ fn build_capture(
                     &NSArray::new(),
                 )
             }
+        }
+        ScreenSourceId::Native(_) => {
+            return Err("That screen or window is no longer available.".into());
         }
         ScreenSourceId::Window(id) => {
             let window: Retained<SCWindow> = unsafe { content.windows() }

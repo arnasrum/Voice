@@ -1,0 +1,82 @@
+#!/bin/sh
+# Compute the next stable version from conventional commits since the last vX.Y.Z tag.
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/next-version [--write]
+
+Prints the next MAJOR.MINOR.PATCH version derived from conventional commits
+since the most recent vX.Y.Z tag, or nothing when no commits call for a
+release. --write also updates [workspace.package] in Cargo.toml and Cargo.lock.
+EOF
+}
+
+if [ "$#" -gt 1 ]; then
+    usage >&2
+    exit 2
+fi
+write=0
+case "${1-}" in
+    "") ;;
+    --write) write=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+last=$(git -C "$root" describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+if [ -z "$last" ]; then
+    printf 'No vX.Y.Z tag found; push a baseline release tag (e.g. v0.7.0) first.\n' >&2
+    exit 1
+fi
+if ! printf '%s\n' "$last" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+    printf 'Latest tag %s is not vX.Y.Z format.\n' "$last" >&2
+    exit 1
+fi
+
+subjects=$(git -C "$root" log --format=%s "$last..HEAD")
+bodies=$(git -C "$root" log --format=%B "$last..HEAD")
+
+level=patch
+if printf '%s\n' "$bodies" | grep -Eq '^BREAKING[ -]CHANGE: ' ||
+    printf '%s\n' "$subjects" | grep -Eq '^[A-Za-z][A-Za-z0-9_-]*(\([^)]*\))?!:'; then
+    level=major
+elif printf '%s\n' "$subjects" | grep -Eq '^feat(\([^)]*\))?: '; then
+    level=minor
+elif ! printf '%s\n' "$subjects" | grep -Eq '^(fix|perf)(\([^)]*\))?: '; then
+    exit 0
+fi
+
+current=$("$root/scripts/verify-release-tag" --print-version)
+next=$(printf '%s\n' "$current" | awk -F. -v level="$level" '
+    NF != 3 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ { exit 1 }
+    {
+        major = $1 + 0; minor = $2 + 0; patch = $3 + 0
+        if (level == "major") { major++; minor = 0; patch = 0 }
+        else if (level == "minor") { minor++; patch = 0 }
+        else patch++
+        printf "%d.%d.%d\n", major, minor, patch
+    }
+')
+
+if [ "$write" -eq 1 ]; then
+    tmp=$(mktemp "${TMPDIR:-/tmp}/voice-next-version.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    awk -v version="$next" '
+        /^\[workspace\.package\]/ { section = 1; print; next }
+        /^\[/ { section = 0 }
+        section && /^version[[:space:]]*=/ {
+            print "version = \"" version "\""
+            next
+        }
+        { print }
+    ' "$root/Cargo.toml" > "$tmp"
+    cat "$tmp" > "$root/Cargo.toml"
+    rm -f "$tmp"
+    trap - EXIT
+    (cd "$root" && cargo update --workspace --quiet)
+fi
+
+printf '%s\n' "$next"

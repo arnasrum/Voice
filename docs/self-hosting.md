@@ -20,7 +20,7 @@ sudo ./scripts/setup-server --hostname voice.example.com
 
 The script installs Docker and the Compose plugin if needed, creates `.env` and a `compose.override.yaml` with a local PostgreSQL container (`postgres-data` volume), allows TCP 80/443 and UDP 8444 in `ufw` or `firewalld` when present, starts the stack, waits for `/healthz` and HTTPS, creates a `General` text channel when none exists, and prints the first invite code. It accepts `--server-name` (default `Voice`), `--media-ip` (default detected public IPv4), and `--media-port` (default 8444). Rerunning preserves existing `.env` values and does not issue another invite once a member exists.
 
-Point the hostname's DNS record at the VPS before running. If DNS is not ready the script warns and finishes; Caddy obtains the certificate later once DNS resolves. Use `--database-url` (or a pre-set `DATABASE_URL` in `.env`) for an external PostgreSQL database, and `--no-firewall` when the firewall is managed outside the host. With the local database, the script sets `VOICE_BACKUP_COMMAND=scripts/backup-postgres` so `scripts/update-server` can dump it without a host `pg_dump`.
+Point the hostname's DNS record at the VPS before running. If DNS is not ready the script warns and finishes; Caddy obtains the certificate later once DNS resolves. Use `--database-url` (or a pre-set `DATABASE_URL` in `.env`) for an external PostgreSQL database, and `--no-firewall` when the firewall is managed outside the host. With the local database, the script sets `VOICE_BACKUP_COMMAND='scripts/backup-postgres "$1"'` so `scripts/update-server` can dump it without a host `pg_dump`. Enable daily scheduled backups with `sudo ./scripts/backup-voice --install`.
 
 ### Manual setup
 
@@ -66,7 +66,7 @@ The updater records the running image, dumps PostgreSQL (`pg_dump --format=custo
 - `--to TAG` updates within the same image repository (`0.7.1`); `--to IMAGE` uses a full image reference.
 - `--backup-dir DIR` changes the backup location; `--timeout SEC` changes the health wait (default 90).
 - `--no-backup` skips the dump (not recommended).
-- If `pg_dump` is unavailable on the host, set `VOICE_BACKUP_COMMAND` in `.env` to a command that accepts the backup file path as its argument.
+- If `pg_dump` is unavailable on the host, set `VOICE_BACKUP_COMMAND` in `.env` to a command that receives the backup file path as `$1` (for example `scripts/backup-postgres "$1"`).
 
 Rollback restores the previous container image only. Database migrations are forward-only, so if a new release migrated the schema and the old image is incompatible, stop the server and restore the pre-update dump with the existing `pg_restore` procedure before restarting. Read release notes for migration warnings before updating production servers. Health status from Docker is visible with `docker compose ps` and `/healthz` is served by the server.
 
@@ -151,6 +151,20 @@ docker compose cp backups/voice-YYYYMMDDTHHMMSSZ.dump postgres:/tmp/voice.dump
 docker compose exec postgres pg_restore --exit-on-error --no-owner --no-acl -U voice -d voice /tmp/voice.dump
 docker compose start server
 ```
+
+### Scheduled backups
+
+`scripts/backup-voice` writes two timestamped files under `backups/scheduled/`: `voice-<UTC timestamp>.dump` (PostgreSQL custom-format dump via `VOICE_BACKUP_COMMAND` or `pg_dump` with `DATABASE_URL`) and `server-<UTC timestamp>.tar.gz` (`.env`, `compose.yaml`, `compose.override.yaml`, `Caddyfile`, `Dockerfile`, `Cargo.toml`, `Cargo.lock`, `crates/`, and `scripts/`). It deletes scheduled backups older than `VOICE_BACKUP_RETENTION_DAYS` (default 14; set it in `.env` to change) and leaves manual backups from `scripts/update-server` in `backups/` alone.
+
+Install the daily systemd timer from the deployment directory:
+
+```sh
+sudo ./scripts/backup-voice --install
+sudo systemctl start voice-backup.service
+journalctl -u voice-backup.service
+```
+
+The timer runs at 03:17 local time with a randomized delay and `Persistent=true`, so a backup runs after the VPS comes back if it missed the scheduled time. Backups stay on the same VPS; periodically copy `backups/scheduled/` to off-host storage. To restore, extract a server archive (`tar -xzf backups/scheduled/server-<timestamp>.tar.gz -C /root/voice`) and restore its database dump using the procedure above.
 
 ## Join from the desktop client
 

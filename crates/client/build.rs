@@ -4,6 +4,7 @@ fn main() {
     println!("cargo:rerun-if-changed=Info.plist");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let macos = target_os == "macos";
+    let linux = target_os == "linux";
     let windows = target_os == "windows";
     if macos {
         let manifest =
@@ -27,6 +28,27 @@ fn main() {
         {
             println!("cargo:rustc-link-search=native={dir}");
         }
+        println!("cargo:rerun-if-env-changed=VPX_INCLUDE_DIR");
+        println!("cargo:rerun-if-env-changed=VPX_LIB_DIR");
+        let include = env::var("VPX_INCLUDE_DIR")
+            .ok()
+            .filter(|dir| !dir.is_empty())
+            .expect(
+                "Set VPX_INCLUDE_DIR to the libvpx include directory for Windows screen sharing (see docs/local-development.md)",
+            );
+        let libdir = env::var("VPX_LIB_DIR")
+            .ok()
+            .filter(|dir| !dir.is_empty())
+            .expect(
+                "Set VPX_LIB_DIR to the libvpx library directory for Windows screen sharing (see docs/local-development.md)",
+            );
+        println!("cargo:rerun-if-changed=src/voice/screen/encode/vpx_wrapper.c");
+        cc::Build::new()
+            .file("src/voice/screen/encode/vpx_wrapper.c")
+            .include(include)
+            .compile("voice_vpx");
+        println!("cargo:rustc-link-search=native={libdir}");
+        println!("cargo:rustc-link-lib=vpx");
         return;
     }
     // The bindings link dynamically; private dependencies in mpv.pc are not needed.
@@ -44,7 +66,7 @@ fn main() {
     println!("cargo:rerun-if-changed={dir}/libmpv.{suffix}");
     println!("cargo:rustc-link-search=native={dir}");
 
-    if macos {
+    if macos || linux {
         let pkg_config = env::var_os("PKG_CONFIG").unwrap_or_else(|| "pkg-config".into());
         let query = |variable: &str| -> String {
             let output = Command::new(&pkg_config)
@@ -53,7 +75,7 @@ fn main() {
                 .expect("pkg-config is required; see docs/local-development.md");
             assert!(
                 output.status.success() && !output.stdout.is_empty(),
-                "libvpx development files are required on macOS for screen sharing; install with `brew install libvpx` (see docs/local-development.md)"
+                "libvpx development files are required for screen sharing; install with `brew install libvpx` on macOS or `libvpx-dev` on Linux (see docs/local-development.md)"
             );
             String::from_utf8(output.stdout)
                 .expect("invalid libvpx path")

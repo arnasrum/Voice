@@ -236,7 +236,7 @@ if [ -z "$(dotenv_get DATABASE_URL)" ]; then
         set_env VOICE_DB_PASSWORD "$db_password"
     fi
     set_env DATABASE_URL "postgresql://voice:$db_password@postgres/voice?sslmode=disable"
-    ensure_env VOICE_BACKUP_COMMAND scripts/backup-postgres
+    ensure_env VOICE_BACKUP_COMMAND 'scripts/backup-postgres "$1"'
 
     if [ -f compose.override.yaml ]; then
         if ! grep -q '^  postgres:' compose.override.yaml; then
