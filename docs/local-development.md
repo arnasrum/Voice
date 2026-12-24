@@ -25,7 +25,7 @@ cargo build --locked --release -p voice-client
 .\target\release\voice-client.exe
 ```
 
-The Windows build has not yet been exercised on a Windows host in this repository; treat it as an initial port and report platform failures with the build output.
+The Windows client cross-compiles and is covered by a Windows CI compile check; native Windows runtime, packaging, signing, and installer testing are still pending. Report platform failures with the build output.
 
 Inline MP4 playback needs libmpv 2.x (mpv 0.35 or later): install `mpv` with
 Homebrew on macOS, or `libmpv-dev` on Debian or Ubuntu. Keep the shared library

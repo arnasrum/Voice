@@ -22,6 +22,9 @@ cargo check --workspace --all-targets --locked
 cargo test --workspace --locked
 ```
 
+A separate `windows-check` job compiles the client and its test targets on
+`windows-latest`.
+
 ## Tagged releases
 
 Pushing a `vX.Y.Z` tag starts `.github/workflows/release.yml`:

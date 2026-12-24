@@ -56,3 +56,17 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+  windows-check:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check Windows client
+        run: cargo check -p voice-client --all-targets --locked
