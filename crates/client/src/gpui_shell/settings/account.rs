@@ -61,14 +61,20 @@ impl ShellState {
                 "No servers joined yet. Use + to join a server.",
             ));
         }
+        let another_leave_pending = self.leave_pending.is_some();
         for (index, server) in self.servers.iter().enumerate() {
+            let name = server_display_label(server);
+            let origin = server.origin.clone();
+            let local_only = server.signed_out || server.removed.is_some();
+            let pending = self.leave_pending.as_ref() == Some(&origin);
+            let confirming = self.leave_confirm.as_ref() == Some(&origin);
             let mut identity = div()
                 .flex()
                 .flex_col()
                 .min_w_0()
                 .flex_auto()
                 .gap_1()
-                .child(settings_label(server_display_label(server)))
+                .child(settings_label(name.clone()))
                 .child(settings_description(palette, server.address().to_owned()).truncate());
             if let Some(membership) = &server.membership {
                 identity = identity.child(settings_description(
@@ -79,20 +85,113 @@ impl ShellState {
             if let Some(status) = server.status() {
                 identity = identity.child(settings_description(palette, status));
             }
-            servers_section = servers_section.child(settings_row(palette).child(identity).when(
-                self.selected == Some(index),
-                |row| {
-                    row.child(
+            let mut row = settings_row(palette).child(identity);
+            if self.selected == Some(index) {
+                row = row.child(
+                    div()
+                        .rounded(px(6.0))
+                        .bg(col(palette.selection_fill()))
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .child("Current server"),
+                );
+            }
+            if pending {
+                row = row.child(ui::disabled(
+                    ui::focusable_button(
+                        palette,
+                        format!("leave-server-{index}"),
+                        "Leaving…",
+                        ui::ButtonKind::Secondary,
+                    ),
+                    palette,
+                ));
+            } else if confirming {
+                let confirm_origin = origin.clone();
+                let cancel_origin = origin.clone();
+                row = row
+                    .child(
                         div()
-                            .rounded(px(6.0))
-                            .bg(col(palette.selection_fill()))
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .child("Current server"),
+                            .w_full()
+                            .text_sm()
+                            .text_color(col(palette.secondary_text()))
+                            .child(if local_only {
+                                format!("Remove {name} from this device?")
+                            } else {
+                                format!("Leave {name}? You will need a new invite to rejoin.")
+                            }),
                     )
-                },
-            ));
+                    .child(
+                        settings_actions()
+                            .child(
+                                ui::focusable_button(
+                                    palette,
+                                    format!("leave-server-confirm-{index}"),
+                                    if local_only {
+                                        "Remove server"
+                                    } else {
+                                        "Leave server"
+                                    },
+                                    ui::ButtonKind::Danger,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
+                                        this.submit_leave(confirm_origin.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::focusable_button(
+                                    palette,
+                                    format!("leave-server-cancel-{index}"),
+                                    "Cancel",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, cx| {
+                                        if this.leave_confirm.as_ref() == Some(&cancel_origin) {
+                                            this.leave_confirm = None;
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                    );
+            } else {
+                let confirm_origin = origin.clone();
+                let mut button = ui::focusable_button(
+                    palette,
+                    format!("leave-server-{index}"),
+                    if local_only {
+                        "Remove from device"
+                    } else {
+                        "Leave server"
+                    },
+                    ui::ButtonKind::Secondary,
+                );
+                if another_leave_pending {
+                    button = ui::disabled(button, palette);
+                } else {
+                    button = button.on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.leave_confirm = Some(confirm_origin.clone());
+                        this.leave_error = None;
+                        cx.notify();
+                    }));
+                }
+                row = row.child(button);
+            }
+            servers_section = servers_section.child(row);
+        }
+        if let Some((_, error)) = &self.leave_error {
+            servers_section = servers_section.child(
+                div()
+                    .id("leave-error")
+                    .debug_selector(|| "leave-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
         }
         panel = panel.child(servers_section);
 

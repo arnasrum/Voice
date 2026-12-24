@@ -168,6 +168,7 @@ pub(crate) async fn serve(
             "/v1/account/display-name",
             patch(change_display_name).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
+        .route("/v1/membership", delete(leave_membership))
         .route(
             "/v1/password-reset",
             post(reset_password).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
@@ -721,6 +722,29 @@ async fn change_display_name(
     ))
 }
 
+async fn leave_membership(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let digest = bearer_digest(&headers).ok_or(ApiError::UNAUTHORIZED)?;
+    let (membership_id, _) = ApiError::require_membership(
+        state
+            .store
+            .authenticate(&digest)
+            .await
+            .map_err(|error| ApiError::database("load a membership", error))?,
+    )?;
+    if state
+        .store
+        .remove_member(membership_id)
+        .await
+        .map_err(|error| ApiError::database("remove a membership", error))?
+    {
+        state.text.clear_member_typing(membership_id);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn reset_password(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1060,6 +1084,109 @@ mod tests {
         use caseless::Caseless;
         use unicode_normalization::UnicodeNormalization;
         value.nfd().default_case_fold().nfc().collect()
+    }
+
+    #[tokio::test]
+    async fn leave_membership_removes_only_the_caller_and_invalidates_sessions() {
+        use std::sync::Arc;
+
+        use axum::{
+            extract::State,
+            http::{HeaderMap, StatusCode},
+        };
+        use tokio::sync::broadcast;
+
+        use crate::{
+            http::{AppState, hash_password, leave_membership, text::TextState},
+            secret::provided_digest,
+            store::{MembershipAccess, Store},
+        };
+
+        let Some(url) = std::env::var("DATABASE_URL").ok() else {
+            return;
+        };
+        let Some(store) = Store::connect(&url).await.ok() else {
+            return;
+        };
+        let state = Arc::new(AppState {
+            store,
+            server_name: "test".to_owned(),
+            text: TextState::new(None, broadcast::channel(64).0),
+            voice: None,
+            attachments: std::sync::RwLock::new(crate::http::AttachmentLimits::default()),
+            previews: crate::previews::PreviewConfig::disabled(),
+            hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            dummy_hash: hash_password("voice-dummy-password-for-timing")
+                .map(|_| String::new())
+                .unwrap_or_default(),
+        });
+        async fn signup_member(state: &Arc<AppState>, tag: &str) -> (uuid::Uuid, String) {
+            let invite = test_code();
+            let token = test_code();
+            let username = test_name(tag);
+            let display = test_name(tag);
+            state
+                .store
+                .create_invite(&provided_digest(&invite).unwrap(), 24)
+                .await
+                .unwrap();
+            let home = state
+                .store
+                .signup(
+                    &provided_digest(&invite).unwrap(),
+                    &provided_digest(&token).unwrap(),
+                    display.clone(),
+                    &test_key(&display),
+                    username.clone(),
+                    &test_key(&username),
+                    "$argon2id$test-hash".to_owned(),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("signup {tag}"));
+            (home.membership.id.parse().unwrap(), token)
+        }
+
+        let (alice, alice_token) = signup_member(&state, "leave-alice").await;
+        let (bob, bob_token) = signup_member(&state, "leave-bob").await;
+        let second_token = test_code();
+        assert!(
+            state
+                .store
+                .create_session(&provided_digest(&second_token).unwrap(), alice, None)
+                .await
+                .unwrap()
+        );
+
+        let anonymous = leave_membership(State(Arc::clone(&state)), HeaderMap::new())
+            .await
+            .expect_err("anonymous leave is rejected");
+        assert_eq!(anonymous.0, StatusCode::UNAUTHORIZED);
+
+        let left = leave_membership(State(Arc::clone(&state)), test_bearer(&alice_token))
+            .await
+            .expect("alice can leave");
+        assert_eq!(left, StatusCode::NO_CONTENT);
+        for token in [&alice_token, &second_token] {
+            assert!(matches!(
+                state
+                    .store
+                    .home(&provided_digest(token).unwrap())
+                    .await
+                    .unwrap(),
+                MembershipAccess::Removed
+            ));
+        }
+        assert!(matches!(
+            state.store.home(&provided_digest(&bob_token).unwrap()).await.unwrap(),
+            MembershipAccess::Active(contents) if contents.membership.id == bob.to_string()
+        ));
+        assert_eq!(
+            leave_membership(State(Arc::clone(&state)), test_bearer(&alice_token))
+                .await
+                .expect_err("removed member cannot leave twice")
+                .0,
+            StatusCode::GONE
+        );
     }
 
     #[tokio::test]

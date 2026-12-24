@@ -1,0 +1,113 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/voice-dev-client-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    failures=$((failures + 1))
+}
+
+pass() {
+    printf 'ok: %s\n' "$1"
+}
+
+setup_case() {
+    case_dir=$work/$1
+    mkdir -p "$case_dir/scripts" "$case_dir/bin"
+    cp "$root/scripts/dev-client" "$case_dir/scripts/dev-client"
+    chmod +x "$case_dir/scripts/dev-client"
+    : > "$case_dir/compose.dev.yaml"
+    cat > "$case_dir/bin/cargo" <<'EOF'
+#!/bin/sh
+printf 'cargo %s\n' "$*" >> "$STUB_LOG"
+EOF
+    cat > "$case_dir/bin/xcrun" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+    chmod +x "$case_dir/bin/cargo" "$case_dir/bin/xcrun"
+}
+
+run_case() {
+    case_dir=$1
+    STUB_LOG="$case_dir/log" PATH="$case_dir/bin:/usr/bin:/bin" \
+        "$case_dir/scripts/dev-client" >"$case_dir/output" 2>&1
+}
+
+# Docker Compose plugin only: desktop Linux installs usually have `docker compose`,
+# while legacy `docker-compose` is absent.
+case_dir=$work/plugin
+setup_case plugin
+cat > "$case_dir/bin/docker" <<'EOF'
+#!/bin/sh
+printf 'docker %s\n' "$*" >> "$STUB_LOG"
+if [ "$1" = compose ] && [ "$2" = version ]; then
+    exit 0
+fi
+if [ "$1" = compose ] && [ "$2" = -f ] && [ "$4" = cp ]; then
+    for last do :; done
+    printf 'test-ca\n' > "$last"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$case_dir/bin/docker"
+if run_case "$case_dir" &&
+    grep -q '^docker compose -f compose.dev.yaml cp ' "$case_dir/log" &&
+    grep -q '^cargo run --locked -p voice-client -- --profile .dev/client$' "$case_dir/log"; then
+    pass 'uses the Docker Compose plugin when docker-compose is absent'
+else
+    fail 'Docker Compose plugin path'
+fi
+
+# Legacy standalone binary remains supported.
+case_dir=$work/legacy
+setup_case legacy
+cat > "$case_dir/bin/docker" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "$case_dir/bin/docker-compose" <<'EOF'
+#!/bin/sh
+printf 'docker-compose %s\n' "$*" >> "$STUB_LOG"
+if [ "$1" = -f ] && [ "$3" = cp ]; then
+    for last do :; done
+    printf 'test-ca\n' > "$last"
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$case_dir/bin/docker" "$case_dir/bin/docker-compose"
+if run_case "$case_dir" &&
+    grep -q '^docker-compose -f compose.dev.yaml cp ' "$case_dir/log" &&
+    ! grep -q '^docker compose' "$case_dir/log"; then
+    pass 'falls back to docker-compose when the plugin is unavailable'
+else
+    fail 'docker-compose fallback path'
+fi
+
+# Neither tool installed: fail with an actionable message.
+case_dir=$work/missing
+setup_case missing
+cat > "$case_dir/bin/docker" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$case_dir/bin/docker"
+if run_case "$case_dir"; then
+    fail 'missing Docker Compose unexpectedly succeeded'
+elif grep -q 'Docker Compose is required' "$case_dir/output"; then
+    pass 'reports missing Docker Compose'
+else
+    fail 'missing Docker Compose error message'
+fi
+
+if [ "$failures" -ne 0 ]; then
+    printf '%s dev-client test(s) failed\n' "$failures" >&2
+    exit 1
+fi
+printf 'all dev-client tests passed\n'

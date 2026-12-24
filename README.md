@@ -4,7 +4,7 @@ Voice is a self-hosted desktop app for text chat, direct messages, and voice cal
 
 ## Get the desktop client
 
-If a packaged build is available, install it. On Apple Silicon Macs, open the `.dmg` and drag `Voice.app` into Applications. Otherwise, build from this checkout on Apple Silicon macOS or x86-64 Linux. Install Rust and the [native build dependencies](docs/local-development.md) first, including the Metal Toolchain on macOS.
+If a packaged build is available, install it. On Apple Silicon Macs, open the `.dmg` and drag `Voice.app` into Applications. Otherwise, build from this checkout on Apple Silicon macOS or Linux. Install a current stable Rust toolchain and the [native build dependencies](docs/local-development.md) first, including the Metal Toolchain on macOS.
 
 ```sh
 cargo build --locked --release -p voice-client
@@ -27,6 +27,7 @@ If you don't have a server yet, [try one locally](#try-voice-on-your-machine) or
 - **Voice channels:** Select a voice channel to join. You start muted; click the microphone to speak. The headphones button turns incoming audio off or back on, and the hang-up button leaves the call. Switching text channels or servers doesn't move your active call.
 - **Audio settings:** Open **Settings → Audio** to pick a microphone and playback device, test them locally, or enable noise suppression. The call strip also has device pickers. If you change devices mid-call, **leave and rejoin** to use the new selection.
 - **Push-to-talk:** Turn it on in **Settings → Audio**. Unmute, then hold the configured key to speak. Change mute, deafen, and push-to-talk bindings under **Voice shortcuts** on the same page. Voice shortcuts are app-local and don't fire while you're typing or while a modal is open.
+- **Leaving a server:** Open **Settings → Account → Servers**, choose **Leave server** beside that server, and confirm. This removes your membership on the server, clears its saved sign-in on this device, and leaves any call and direct-message view for it. A signed-out server can instead be removed from this device. Rejoining later needs a new invite.
 
 ### Default shortcuts
 
@@ -43,7 +44,7 @@ The magnifying glass in the conversation header also opens the quick switcher. *
 
 ## Try Voice on your machine
 
-The local stack runs the server, PostgreSQL, and Caddy on your machine. It doesn't need a domain or a public certificate. Install Docker Compose and the [client build dependencies](docs/local-development.md). The client launcher currently calls `docker-compose`, so that command must also be on your `PATH`.
+The local stack runs the server, PostgreSQL, and Caddy on your machine. It doesn't need a domain or a public certificate. Install Docker Compose and the [client build dependencies](docs/local-development.md).
 
 From the repository root:
 

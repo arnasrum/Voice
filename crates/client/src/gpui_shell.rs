@@ -1450,6 +1450,9 @@ struct ShellState {
     sign_out_confirm: Option<Origin>,
     sign_out_pending: Option<Origin>,
     sign_out_error: Option<(Origin, String)>,
+    leave_confirm: Option<Origin>,
+    leave_pending: Option<Origin>,
+    leave_error: Option<(Origin, String)>,
     admin_remove_confirm: Option<String>,
     audio_settings: AudioSettings,
     audio_load_failed: bool,
@@ -1882,6 +1885,9 @@ impl ShellState {
             sign_out_confirm: None,
             sign_out_pending: None,
             sign_out_error: None,
+            leave_confirm: None,
+            leave_pending: None,
+            leave_error: None,
             admin_remove_confirm: None,
             audio_settings,
             audio_load_failed,
@@ -6759,6 +6765,135 @@ impl ShellState {
         cx.notify();
     }
 
+    fn submit_leave(&mut self, origin: Origin, cx: &mut Context<Self>) {
+        if self.leave_confirm.as_ref() != Some(&origin) || self.leave_pending.is_some() {
+            return;
+        }
+        self.leave_confirm = None;
+        self.leave_pending = Some(origin.clone());
+        self.leave_error = None;
+        if self.commands.send(Command::Leave(origin.clone())).is_err() {
+            self.leave_pending = None;
+            self.leave_error = Some((origin, "The background worker stopped.".to_owned()));
+        }
+        cx.notify();
+    }
+
+    fn handle_server_left(&mut self, origin: Origin, cleared: bool, cx: &mut Context<Self>) {
+        if self.leave_pending.as_ref() == Some(&origin) {
+            self.leave_pending = None;
+        }
+        if self.leave_confirm.as_ref() == Some(&origin) {
+            self.leave_confirm = None;
+        }
+        self.leave_error = None;
+        self.voice.membership_ended(&origin);
+        self.compatibility_actions.remove(&origin);
+        if self.admin_denied_origin.as_ref() == Some(&origin) {
+            self.admin_denied_origin = None;
+        }
+        if self.admin_origin.as_ref() == Some(&origin) {
+            self.admin_origin = None;
+            self.admin_members.clear();
+            self.admin_token = None;
+            self.admin_error = None;
+            self.admin_attachment_error = None;
+            self.admin_attachment_notice = None;
+            self.admin_attachment_limits_for = None;
+            self.admin_attachment_saved_request = false;
+            self.admin_emote_file = None;
+            self.admin_emote_picking = false;
+            self.admin_emote_busy = None;
+            self.admin_emote_error = None;
+            self.admin_emote_notice = None;
+            self.admin_emote_delete_confirm = None;
+            self.admin_channels.clear();
+            self.admin_channels_loaded = false;
+            self.admin_channel_renaming = None;
+            self.admin_channel_archive_confirm = None;
+            self.admin_channel_busy = None;
+            self.admin_channel_pending = None;
+            self.admin_channel_error = None;
+            self.admin_channel_notice = None;
+        }
+        if self.display_name_origin.as_ref() == Some(&origin) {
+            self.display_name_origin = None;
+            self.display_name_error = None;
+        }
+        if self.appearance_busy.as_ref() == Some(&origin) {
+            self.appearance_busy = None;
+            self.appearance_success = None;
+        }
+        if self.appearance_picking.as_ref() == Some(&origin) {
+            self.appearance_picking = None;
+        }
+        if self
+            .appearance_error
+            .as_ref()
+            .is_some_and(|(notice_origin, _, _)| notice_origin == &origin)
+        {
+            self.appearance_error = None;
+        }
+        if self
+            .appearance_notice
+            .as_ref()
+            .is_some_and(|(notice_origin, _, _)| notice_origin == &origin)
+        {
+            self.appearance_notice = None;
+        }
+        let Some(index) = self
+            .servers
+            .iter()
+            .position(|server| server.origin == origin)
+        else {
+            if !cleared {
+                self.leave_error = Some((
+                    origin,
+                    "Left the server, but could not save this profile. It may show again after restart.".to_owned(),
+                ));
+            }
+            cx.notify();
+            return;
+        };
+        let was_selected = self.selected == Some(index);
+        if was_selected {
+            if self.dm_view {
+                self.leave_dm_view(cx);
+            }
+            self.clear_server_channel_selection(index);
+        }
+        self.servers.remove(index);
+        self.prune_origin_drafts(&origin);
+        self.prune_thumbnails();
+        self.prune_media_state();
+        if was_selected {
+            self.selected = None;
+            if self.servers.is_empty() {
+                self.show_join = true;
+                if cleared {
+                    self.dismiss_settings();
+                    self.reset_join_form(cx);
+                    self.focus_join = Some(JoinField::Origin);
+                }
+            } else {
+                let next = index.min(self.servers.len() - 1);
+                self.switch_server(next, cx);
+            }
+        } else if let Some(selected) = self.selected
+            && selected > index
+        {
+            self.selected = Some(selected - 1);
+        }
+        self.leave_error = (!cleared).then(|| {
+            (
+                origin,
+                "Left the server, but could not save this profile. It may show again after restart."
+                    .to_owned(),
+            )
+        });
+        cx.notify();
+    }
+
     fn submit_display_name(&mut self, cx: &mut Context<Self>) {
         let Some(origin) = self.display_name_origin.clone() else {
             return;
@@ -7788,6 +7923,8 @@ impl ShellState {
         self.focus_settings = false;
         self.sign_out_confirm = None;
         self.sign_out_error = None;
+        self.leave_confirm = None;
+        self.leave_error = None;
         self.admin_remove_confirm = None;
     }
 
@@ -9471,6 +9608,15 @@ impl ShellState {
             }
             Reply::AudioSettingsSaveFailed => {
                 self.audio_save_failed = true;
+            }
+            Reply::Left { origin, cleared } => {
+                self.handle_server_left(origin, cleared, cx);
+            }
+            Reply::LeaveFailed { origin, error } => {
+                if self.leave_pending.as_ref() == Some(&origin) {
+                    self.leave_pending = None;
+                }
+                self.leave_error = Some((origin, error.message().to_owned()));
             }
             Reply::MembershipLost { origin, cleared } => {
                 self.voice.membership_ended(&origin);

@@ -42,6 +42,7 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotificationSettings", "UNUserNotificationCenter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 keyring = { version = "3", features = ["linux-native-sync-persistent"] }
 
 [dev-dependencies]

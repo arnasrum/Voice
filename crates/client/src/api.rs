@@ -759,6 +759,25 @@ impl Api {
         Self::read(response, StatusCode::OK).await
     }
 
+    pub async fn leave_server(&self, origin: &Origin, token: &str) -> Result<(), ApiError> {
+        let response = self
+            .0
+            .delete(origin.endpoint("/v1/membership"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(ApiError::transport)?;
+        let status = response.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        Err(match status {
+            StatusCode::UNAUTHORIZED => ApiError::MembershipUnknown,
+            StatusCode::GONE => ApiError::MembershipLost,
+            _ => ApiError::UnexpectedResponse,
+        })
+    }
+
     pub async fn home(&self, origin: &Origin, token: &str) -> Result<Home, ApiError> {
         self.ensure_compatible(origin).await?;
         let response = self

@@ -236,6 +236,8 @@ impl ShellState {
                                 .set_offset(gpui::point(px(0.0), px(0.0)));
                             this.sign_out_confirm = None;
                             this.sign_out_error = None;
+                            this.leave_confirm = None;
+                            this.leave_error = None;
                             this.admin_remove_confirm = None;
                             cx.notify();
                         }
@@ -921,18 +923,24 @@ impl ShellState {
                 settings_section(palette, "Desktop notifications", "").child(
                     settings_row(palette)
                         .child(settings_description(palette, permission_text).flex_auto())
-                        .child(
-                            ui::focusable_button(
-                                palette,
-                                "notifications-request-permission",
-                                "Request permission",
-                                ui::ButtonKind::Secondary,
-                            )
-                            .on_click(cx.listener(
-                                |this, _event, _window, cx| {
-                                    this.request_notification_permission(cx);
-                                },
-                            )),
+                        .when(
+                            !permission.can_deliver()
+                                && permission != NotificationPermission::Unavailable,
+                            |row| {
+                                row.child(
+                                    ui::focusable_button(
+                                        palette,
+                                        "notifications-request-permission",
+                                        "Request permission",
+                                        ui::ButtonKind::Secondary,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _event, _window, cx| {
+                                            this.request_notification_permission(cx);
+                                        },
+                                    )),
+                                )
+                            },
                         ),
                 ),
             );

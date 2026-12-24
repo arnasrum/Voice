@@ -358,6 +358,87 @@ fn rendered_settings_sign_out_confirms_and_reports_errors(cx: &mut gpui::TestApp
 }
 
 #[gpui::test]
+fn rendered_settings_leave_server_confirms_reports_errors_and_removes_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Account;
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    while commands.try_recv().is_ok() {}
+
+    settings_click(&mut view, &state, "leave-server-0");
+    expect_controls(
+        &mut view,
+        &["leave-server-confirm-0", "leave-server-cancel-0"],
+        &["leave-server-0"],
+    );
+    assert!(commands.try_recv().is_err());
+    settings_click(&mut view, &state, "leave-server-cancel-0");
+    expect_controls(
+        &mut view,
+        &["leave-server-0"],
+        &["leave-server-confirm-0", "leave-server-cancel-0"],
+    );
+
+    settings_click(&mut view, &state, "leave-server-0");
+    settings_click(&mut view, &state, "leave-server-confirm-0");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Leave(replied)) if replied == origin
+    ));
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::LeaveFailed {
+                origin: origin.clone(),
+                error: ApiError::ConnectionFailed,
+            },
+            cx,
+        );
+        cx.notify();
+    });
+    view.run_until_parked();
+    settings_scroll_to(&mut view, &state, "leave-error");
+    expect_controls(
+        &mut view,
+        &["leave-error", "leave-server-0"],
+        &["leave-server-confirm-0"],
+    );
+
+    settings_click(&mut view, &state, "leave-server-0");
+    settings_click(&mut view, &state, "leave-server-confirm-0");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Leave(replied)) if replied == origin
+    ));
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::Left {
+                origin: origin.clone(),
+                cleared: true,
+            },
+            cx,
+        );
+        cx.notify();
+    });
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(state.servers.is_empty());
+        assert!(state.show_join);
+        assert!(!state.show_settings);
+    });
+}
+
+#[gpui::test]
 fn rendered_settings_admin_member_remove_requires_confirmation(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());

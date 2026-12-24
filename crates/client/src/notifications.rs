@@ -158,6 +158,7 @@ impl NotificationPreferences {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum NotificationPermission {
     #[default]
     NotDetermined,
@@ -306,7 +307,34 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::sync::{Arc, Mutex};
+
+    use super::NotificationPermission;
+
+    // XDG desktop notifications have no app-level authorization prompt.
+    // GPUI posts through the session D-Bus notification service.
+    pub(super) fn initial_permission() -> NotificationPermission {
+        NotificationPermission::Authorized
+    }
+
+    pub(super) fn refresh_permission(slot: &Arc<Mutex<NotificationPermission>>) {
+        store(slot, NotificationPermission::Authorized);
+    }
+
+    pub(super) fn request_permission(slot: &Arc<Mutex<NotificationPermission>>) {
+        store(slot, NotificationPermission::Authorized);
+    }
+
+    pub(super) fn set_dock_badge(_: Option<&str>) {}
+
+    fn store(slot: &Arc<Mutex<NotificationPermission>>, permission: NotificationPermission) {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = permission;
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
     use std::sync::{Arc, Mutex};
 
@@ -1026,6 +1054,15 @@ mod tests {
         assert_eq!(FocusRequest::from_tag("other|x|channel|y"), None);
         assert_eq!(FocusRequest::from_tag("voice|x|unknown|y"), None);
         assert_eq!(FocusRequest::from_tag("voice|x|channel|"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_notifications_are_available_without_permission_prompt() {
+        assert_eq!(
+            NotificationManager::new(NotificationPreferences::default()).permission(),
+            NotificationPermission::Authorized
+        );
     }
 
     #[test]

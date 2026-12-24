@@ -2,7 +2,20 @@
 
 Install Docker Compose and Rust. For the desktop audio build, install `opus` and `pkg-config` on macOS (for example, with Homebrew), or `libopus-dev`, `libasound2-dev`, and `pkg-config` on Debian or Ubuntu. macOS may ask for microphone permission the first time you unmute.
 
-The desktop client uses GPUI, which compiles Metal shaders on macOS and additionally requires the Metal Toolchain component: `xcodebuild -downloadComponent MetalToolchain` (about 840 MB, one time). If `xcode-select -p` points at Command Line Tools, builds need `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`; `scripts/dev-client` sets this automatically when `metal` is missing from the selected developer dir. Plain `cargo build`/`cargo run` outside the script needs the variable exported manually in that case. Linux and Windows builds were not verified here. On Linux, GPUI and CPAL also need native build libraries (for example X11/Wayland and ALSA development packages). Windows has no credential-store dependency declared yet (the `keyring` backend is configured for macOS and Linux only), so it needs one in addition to the GPUI and CPAL libraries.
+The desktop client uses GPUI, which compiles Metal shaders on macOS and additionally requires the Metal Toolchain component: `xcodebuild -downloadComponent MetalToolchain` (about 840 MB, one time). If `xcode-select -p` points at Command Line Tools, builds need `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`; `scripts/dev-client` sets this automatically when `metal` is missing from the selected developer dir. Plain `cargo build`/`cargo run` outside the script needs the variable exported manually in that case.
+
+On Debian or Ubuntu, install the Linux desktop build dependencies (Wayland, X11, ALSA, DBus, fontconfig, Opus, and libmpv):
+
+```sh
+sudo apt-get install -y build-essential clang cmake pkg-config \
+  libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
+  libmpv-dev libopus-dev libwayland-dev libx11-dev libx11-xcb-dev \
+  libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libxrandr-dev libxi-dev \
+  libxcursor-dev libxinerama-dev libvulkan-dev
+```
+
+The Linux client requires a current stable Rust toolchain (GPUI's macros use an API that landed after Rust 1.96) and a Wayland or X11 session. Its runtime also needs the usual desktop libraries (`libwayland-client`, `libxkbcommon`, an OpenGL/Vulkan driver, `xdg-open`, and `libmpv.so.2`) plus a working XDG notification service for desktop notifications. Windows has no credential-store dependency declared yet (the `keyring` backend is configured for macOS and Linux only), so it needs one in addition to the GPUI and CPAL libraries.
 
 Inline MP4 playback needs libmpv 2.x (mpv 0.35 or later): install `mpv` with
 Homebrew on macOS, or `libmpv-dev` on Debian or Ubuntu. Keep the shared library

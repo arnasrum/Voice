@@ -106,6 +106,7 @@ pub enum Command {
     SetMemberGain(Origin, String, f32),
     FetchHome(Origin),
     SignOut(Origin),
+    Leave(Origin),
     Appearance(Origin, AppearanceAction),
     SetRememberMe(bool),
     SetAudioDevices(AudioSettings),
@@ -225,6 +226,14 @@ pub enum Reply {
     SignedOut {
         origin: Origin,
         cleared: bool,
+    },
+    Left {
+        origin: Origin,
+        cleared: bool,
+    },
+    LeaveFailed {
+        origin: Origin,
+        error: ApiError,
     },
     CredentialStorage {
         remember_me: bool,
@@ -566,6 +575,9 @@ impl Worker {
                                             state.refresh_home_now(origin);
                                         }
                                     }
+                                    NetworkReply::Leave { origin, result } => {
+                                        state.leave_result(origin, result);
+                                    }
                                 }
                             }
                             Some(event) = text_updates.recv() => state.text_update(event),
@@ -687,6 +699,10 @@ enum NetworkReply {
         id: String,
         result: Result<(), EmoteError>,
     },
+    Leave {
+        origin: Origin,
+        result: Result<(), ApiError>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -743,6 +759,7 @@ impl State {
             }
             Command::FetchHome(origin) => self.fetch_home(origin),
             Command::SignOut(origin) => self.sign_out(origin),
+            Command::Leave(origin) => self.leave(origin),
             Command::Appearance(origin, action) => self.appearance(origin, action),
             Command::SetRememberMe(remember) => self.set_remember_me(remember),
             Command::SetAudioDevices(settings) => {
@@ -1040,6 +1057,65 @@ impl State {
             origin,
             cleared: true,
         });
+    }
+
+    fn leave(&mut self, origin: Origin) {
+        let Some(saved) = self.membership(&origin).cloned() else {
+            self.finish_leave(origin);
+            return;
+        };
+        let Some(token) = saved.token else {
+            self.finish_leave(origin);
+            return;
+        };
+        let api = match self.api() {
+            Ok(api) => api,
+            Err(error) => {
+                self.reply(Reply::LeaveFailed { origin, error });
+                return;
+            }
+        };
+        self.network.spawn(async move {
+            let result = api.leave_server(&saved.origin, &token).await;
+            NetworkReply::Leave {
+                origin: saved.origin,
+                result,
+            }
+        });
+    }
+
+    fn leave_result(&mut self, origin: Origin, result: Result<(), ApiError>) {
+        match result {
+            // A lost or unrecognized token cannot remove the server-side row, but
+            // the local membership and credential are stale and must not linger.
+            Ok(()) | Err(ApiError::MembershipLost) | Err(ApiError::MembershipUnknown) => {
+                self.finish_leave(origin)
+            }
+            Err(error) => self.reply(Reply::LeaveFailed { origin, error }),
+        }
+    }
+
+    fn finish_leave(&mut self, origin: Origin) {
+        if let Some(index) = self
+            .memberships
+            .iter()
+            .position(|saved| saved.origin == origin)
+        {
+            self.memberships.remove(index);
+        }
+        self.stored_credentials.remove(&origin);
+        self.minted_credentials.remove(&origin);
+        let account = crate::creds::account(self.profile.directory(), &origin);
+        self.store.delete(&account);
+        if let Some(task) = self.homes.remove(&origin) {
+            task.abort.abort();
+        }
+        self.text.remove(&origin);
+        if let Some(voice) = self.voice.as_mut().filter(|voice| voice.origin == origin) {
+            voice.session.stop();
+        }
+        let cleared = self.persist().is_ok();
+        self.reply(Reply::Left { origin, cleared });
     }
 
     fn appearance(&mut self, origin: Origin, action: AppearanceAction) {
@@ -2376,6 +2452,107 @@ mod tests {
             Err(_) => panic!("profile should load after failed sign out"),
         };
         assert_eq!(loaded.memberships[0].token.as_deref(), Some("plain-token"));
+    }
+
+    #[test]
+    fn finishing_leave_removes_membership_and_credential_and_persists_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(dir.path().to_path_buf());
+        if profile.load().is_err() {
+            panic!("profile should load");
+        }
+        let origin = Origin::parse("https://leave.example").unwrap();
+        let other = Origin::parse("https://stay.example").unwrap();
+        profile
+            .save(
+                &[
+                    SavedMembership {
+                        origin: origin.clone(),
+                        token: None,
+                        joined: true,
+                    },
+                    SavedMembership {
+                        origin: other.clone(),
+                        token: Some("other-token".to_owned()),
+                        joined: true,
+                    },
+                ],
+                true,
+            )
+            .unwrap();
+        let account = crate::creds::account(dir.path(), &origin);
+        let values = Arc::new(Mutex::new(HashMap::from([
+            (account.clone(), "stored-token".to_owned()),
+            (
+                crate::creds::account(dir.path(), &other),
+                "other-token".to_owned(),
+            ),
+        ])));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let (text_events, _text_updates) = tokio::sync::mpsc::unbounded_channel();
+        let (responses, replies) = mpsc::channel();
+        let mut state = State {
+            profile,
+            store: Box::new(TestStore {
+                values: Arc::clone(&values),
+                deleted: Arc::clone(&deleted),
+            }),
+            remember_me: true,
+            plaintext_credentials: Vec::new(),
+            stored_credentials: HashSet::from([origin.clone(), other.clone()]),
+            minted_credentials: HashSet::new(),
+            noise_suppression: Arc::new(AtomicBool::new(false)),
+            audio: AudioSettings::default(),
+            member_gains: Arc::new(Mutex::new(HashMap::new())),
+            api: None,
+            memberships: vec![
+                SavedMembership {
+                    origin: origin.clone(),
+                    token: Some("stored-token".to_owned()),
+                    joined: true,
+                },
+                SavedMembership {
+                    origin: other.clone(),
+                    token: Some("other-token".to_owned()),
+                    joined: true,
+                },
+            ],
+            network: JoinSet::new(),
+            homes: HashMap::new(),
+            join: None,
+            text: HashMap::new(),
+            text_events,
+            text_generation: 0,
+            voice: None,
+            responses,
+        };
+        state.finish_leave(origin.clone());
+        match replies.try_recv().unwrap() {
+            Reply::CredentialStorage { plaintext, .. } => {
+                assert!(plaintext.is_empty());
+            }
+            _ => panic!("expected credential storage reply"),
+        }
+        match replies.try_recv().unwrap() {
+            Reply::Left {
+                origin: replied,
+                cleared,
+            } => {
+                assert!(replied == origin);
+                assert!(cleared);
+            }
+            _ => panic!("expected left reply"),
+        }
+        assert_eq!(state.memberships.len(), 1);
+        assert!(state.memberships[0].origin == other);
+        assert!(!values.lock().unwrap().contains_key(&account));
+        assert_eq!(deleted.lock().unwrap().as_slice(), [account]);
+        let loaded = match state.profile.load() {
+            Ok(loaded) => loaded,
+            Err(_) => panic!("profile should reload"),
+        };
+        assert_eq!(loaded.memberships.len(), 1);
+        assert!(loaded.memberships[0].origin == other);
     }
 
     #[test]
