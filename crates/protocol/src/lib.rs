@@ -729,13 +729,13 @@ mod version_tests {
     #[test]
     fn current_version_describes_this_binary() {
         let version = ServerVersion::current();
-        assert_eq!(version.server_version, "0.7.0");
+        assert_eq!(version.server_version, APP_VERSION);
         assert_eq!(version.protocol_version, PROTOCOL_VERSION);
         assert_eq!(
             version.minimum_client_protocol,
             MINIMUM_CLIENT_PROTOCOL_VERSION
         );
-        assert_eq!(version.minimum_client_version, "0.7.0");
+        assert_eq!(version.minimum_client_version, APP_VERSION);
         assert_eq!(version.build, build_id().map(str::to_owned));
     }
 

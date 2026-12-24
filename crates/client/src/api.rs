@@ -1252,7 +1252,7 @@ mod protocol_tests {
             headers
                 .get(CLIENT_VERSION_HEADER)
                 .and_then(|value| value.to_str().ok()),
-            Some("0.7.0")
+            Some(env!("CARGO_PKG_VERSION"))
         );
     }
 

@@ -1520,29 +1520,29 @@ mod protocol_tests {
     #[tokio::test]
     async fn version_and_health_payloads_are_public_and_minimal() {
         let Json(info) = version().await;
-        assert_eq!(info.server_version, "0.7.0");
+        assert_eq!(info.server_version, voice_protocol::APP_VERSION);
         assert_eq!(info.protocol_version, voice_protocol::PROTOCOL_VERSION);
         assert_eq!(
             info.minimum_client_protocol,
             voice_protocol::MINIMUM_CLIENT_PROTOCOL_VERSION
         );
-        assert_eq!(info.minimum_client_version, "0.7.0");
+        assert_eq!(info.minimum_client_version, voice_protocol::APP_VERSION);
         assert_eq!(health().await, "ok");
     }
 
     #[tokio::test]
     async fn protocol_gate_accepts_supported_headers_and_rejects_older_clients() {
-        assert!(protocol_error(&headers(Some("1"), Some("0.7.0"))).is_none());
+        assert!(protocol_error(&headers(Some("1"), Some(voice_protocol::APP_VERSION))).is_none());
 
         let rejected = protocol_error(&headers(Some("0"), Some("0.6.0")))
             .expect("old protocol must be rejected");
         assert_eq!(rejected.status(), StatusCode::UPGRADE_REQUIRED);
         let body = to_bytes(rejected.into_body(), usize::MAX).await.unwrap();
         let error: ProtocolErrorResponse = serde_json::from_slice(&body).unwrap();
-        assert!(error.message.contains("0.7.0"));
+        assert!(error.message.contains(voice_protocol::APP_VERSION));
         assert!(error.message.contains("protocol 0"));
         assert!(error.message.contains("Update Voice"));
-        assert_eq!(error.server_version, "0.7.0");
+        assert_eq!(error.server_version, voice_protocol::APP_VERSION);
         assert_eq!(error.client_version.as_deref(), Some("0.6.0"));
         assert_eq!(error.client_protocol, Some(0));
         assert_eq!(error.action, Some(CompatibilityAction::UpdateClient));

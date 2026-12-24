@@ -15,11 +15,12 @@ pass() {
     printf 'ok: %s\n' "$1"
 }
 
+workspace_version=$(sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
 version=$("$root/scripts/verify-release-tag" --print-version)
-if [ "$version" = "0.7.0" ]; then
+if [ -n "$workspace_version" ] && [ "$version" = "$workspace_version" ]; then
     pass 'prints the workspace version'
 else
-    fail "unexpected workspace version: $version"
+    fail "unexpected workspace version: $version (expected ${workspace_version:-a version in Cargo.toml})"
 fi
 if "$root/scripts/verify-release-tag" "v$version" >/dev/null; then
     pass 'accepts a matching vX.Y.Z tag'

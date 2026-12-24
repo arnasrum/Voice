@@ -1,6 +1,6 @@
 # Releasing Voice
 
-Release version `0.7.0` is defined once in the root `Cargo.toml` under
+The release version is defined once in the root `Cargo.toml` under
 `[workspace.package]`. The client and server inherit it, and the tag must
 exactly match `v<version>`. `scripts/verify-release-tag` prints the version and
 validates a tag locally:

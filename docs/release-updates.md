@@ -8,7 +8,8 @@ local packaging helpers, and required repository secrets are documented in
 
 ## Version and compatibility
 
-The workspace release version is `0.7.0`. A server built from this workspace
+The workspace release version is the `[workspace.package]` version in
+`Cargo.toml`. A server built from this workspace
 serves unauthenticated `GET /v1/version` with its server version, protocol
 version, minimum client protocol/version, and optional build identifier;
 `GET /healthz` remains a minimal liveness probe. Authenticated API requests and
