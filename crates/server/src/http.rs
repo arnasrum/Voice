@@ -740,6 +740,9 @@ async fn leave_membership(
         .await
         .map_err(|error| ApiError::database("remove a membership", error))?
     {
+        if let Some(voice) = &state.voice {
+            voice.rooms.revoke_member(membership_id);
+        }
         state.text.clear_member_typing(membership_id);
     }
     Ok(StatusCode::NO_CONTENT)
@@ -921,6 +924,9 @@ async fn admin_remove(
             StatusCode::NOT_FOUND,
             "No active membership has that ID.",
         ));
+    }
+    if let Some(voice) = &state.voice {
+        voice.rooms.revoke_member(id);
     }
     state.text.clear_member_typing(id);
     Ok(StatusCode::NO_CONTENT)

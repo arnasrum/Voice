@@ -648,21 +648,78 @@ pub struct VoiceRoomPresence {
     pub participants: Vec<VoiceParticipant>,
 }
 
+/// Each VP8 RTP packet carries the 16 network-order bytes of its share UUID.
+pub const SCREEN_SHARE_RTP_EXTENSION: &str = "urn:voice:screen-share-id";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenCapabilities {
+    pub publish: bool,
+    pub watch: bool,
+}
+
+impl ScreenCapabilities {
+    pub fn is_empty(&self) -> bool {
+        !self.publish && !self.watch
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenShare {
+    pub id: String,
+    pub member_id: String,
+    pub display_name: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum VoiceRequest {
-    Join { channel_id: String },
-    Answer { sdp: String },
-    SetMuted { muted: bool },
-    Speaking { active: bool },
+    Join {
+        channel_id: String,
+        #[serde(default, skip_serializing_if = "ScreenCapabilities::is_empty")]
+        screen: ScreenCapabilities,
+    },
+    Answer {
+        sdp: String,
+    },
+    SetMuted {
+        muted: bool,
+    },
+    Speaking {
+        active: bool,
+    },
+    StartScreenShare,
+    StopScreenShare {
+        share_id: String,
+    },
+    WatchScreenShare {
+        share_id: String,
+    },
+    UnwatchScreenShare {
+        share_id: String,
+    },
     Leave,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum VoiceEvent {
-    Offer { sdp: String },
-    Ended { message: String },
+    Offer {
+        sdp: String,
+    },
+    ScreenCapabilities {
+        screen: ScreenCapabilities,
+    },
+    ScreenState {
+        share: Option<ScreenShare>,
+        watching: Option<String>,
+    },
+    ScreenError {
+        message: String,
+    },
+    Ended {
+        message: String,
+    },
 }
 
 #[cfg(test)]

@@ -12,6 +12,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use voice_protocol::{VoiceParticipant, VoiceRoomPresence};
 
+mod screen;
+pub(super) use screen::Share;
+
 // A restored channel is a new room: newly admitted members must never exchange RTP
 // with sessions still winding down from before the archive.
 type RoomKey = (Uuid, i64);
@@ -32,6 +35,8 @@ struct Registry {
 struct Room {
     archived: CancellationToken,
     changes: watch::Sender<()>,
+    screen_changes: watch::Sender<()>,
+    share: Option<Arc<Share>>,
     sources: HashMap<u64, Arc<Source>>,
 }
 
@@ -40,6 +45,8 @@ pub(super) struct Source {
     pub(super) packets: broadcast::Sender<Bytes>,
     pub(super) ready: CancellationToken,
     pub(super) stopped: CancellationToken,
+    pub(super) revoked: AtomicBool,
+    pub(super) screen: watch::Sender<Option<Arc<Share>>>,
     muted: AtomicBool,
     speaking: AtomicBool,
 }
@@ -52,6 +59,7 @@ pub(super) struct Participation<'a> {
     pub(super) source: Arc<Source>,
     pub(super) archived: CancellationToken,
     pub(super) changes: watch::Receiver<()>,
+    pub(super) screen_changes: watch::Receiver<()>,
 }
 
 impl Rooms {
@@ -74,6 +82,9 @@ impl Rooms {
             for ((room_channel, _), room) in &registry.rooms {
                 if *room_channel == channel_id && !room.archived.is_cancelled() {
                     room.archived.cancel();
+                    if let Some(share) = &room.share {
+                        share.stop();
+                    }
                     changed = true;
                 }
             }
@@ -84,12 +95,24 @@ impl Rooms {
         }
     }
 
+    pub(crate) fn revoke_member(&self, member_id: Uuid) {
+        let mut registry = self.registry.lock().unwrap();
+        if let Some((room, id)) = registry.members.remove(&member_id) {
+            registry.rooms[&room].sources[&id]
+                .revoked
+                .store(true, Ordering::Release);
+            if registry.remove(room, id) {
+                publish(&self.presence);
+            }
+        }
+    }
+
     /// Update the roster name for a member who is currently in (or joining) a
     /// voice room; publishes a presence change so text sessions refresh.
     pub(crate) fn rename(&self, member_id: Uuid, display_name: &str) {
         let changed = {
             let mut registry = self.registry.lock().unwrap();
-            let Some((_, id)) = registry.members.get(&member_id).copied() else {
+            let Some((room, id)) = registry.members.get(&member_id).copied() else {
                 return;
             };
             let Some(name) = registry.names.get_mut(&id) else {
@@ -99,6 +122,14 @@ impl Rooms {
                 return;
             }
             *name = display_name.to_owned();
+            if let Some(room) = registry.rooms.get(&room)
+                && room
+                    .share
+                    .as_ref()
+                    .is_some_and(|share| share.owner == member_id)
+            {
+                room.screen_changes.send_replace(());
+            }
             true
         };
         if changed {
@@ -125,6 +156,8 @@ impl Rooms {
         let current = registry.rooms.entry(room).or_insert_with(|| Room {
             archived: CancellationToken::new(),
             changes: watch::channel(()).0,
+            screen_changes: watch::channel(()).0,
+            share: None,
             sources: HashMap::new(),
         });
         let source = Arc::new(Source {
@@ -133,6 +166,8 @@ impl Rooms {
             packets: broadcast::channel(4).0,
             ready: CancellationToken::new(),
             stopped: current.archived.child_token(),
+            revoked: AtomicBool::new(false),
+            screen: watch::channel(None).0,
             muted: AtomicBool::new(true),
             speaking: AtomicBool::new(false),
         });
@@ -145,6 +180,7 @@ impl Rooms {
             source,
             archived: current.archived.clone(),
             changes: current.changes.subscribe(),
+            screen_changes: current.screen_changes.subscribe(),
         };
         if changed {
             publish(&self.presence);
@@ -208,6 +244,14 @@ impl Registry {
         let source = current.sources.remove(&id).unwrap();
         let present = source.ready.is_cancelled();
         source.stopped.cancel();
+        if current
+            .share
+            .as_ref()
+            .is_some_and(|share| share.owner == source.member_id)
+            && let Some(share) = current.share.take()
+        {
+            share.stop();
+        }
         if current.sources.is_empty() {
             self.rooms.remove(&room);
         } else if source.ready.is_cancelled() {

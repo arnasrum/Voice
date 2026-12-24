@@ -8,10 +8,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use voice_protocol::{SCREEN_SHARE_RTP_EXTENSION, ScreenCapabilities};
 use webrtc::{
     api::{
         API, APIBuilder,
-        interceptor_registry::register_default_interceptors,
+        interceptor_registry::{configure_rtcp_reports, configure_twcc_receiver_only},
         media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine},
         setting_engine::SettingEngine,
     },
@@ -27,10 +28,14 @@ use webrtc::{
     peer_connection::{
         RTCPeerConnection, configuration::RTCConfiguration,
         peer_connection_state::RTCPeerConnectionState, policy::bundle_policy::RTCBundlePolicy,
+        sdp::session_description::RTCSessionDescription,
     },
     rtp_transceiver::{
         RTCPFeedback, RTCRtpTransceiverInit,
-        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
+        rtp_codec::{
+            RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability,
+            RTPCodecType,
+        },
         rtp_sender::RTCRtpSender,
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
@@ -44,7 +49,11 @@ use super::{
     room::{Participation, Source},
 };
 
+mod screen;
+pub(super) use screen::ScreenMedia;
+
 const PACKET_BUFFER: usize = 1500;
+const VP8_PAYLOAD_TYPE: u8 = 96;
 
 pub(super) struct Media {
     api: API,
@@ -66,12 +75,21 @@ impl Media {
         codecs.register_codec(
             RTCRtpCodecParameters {
                 capability: vp8(),
-                payload_type: 96,
+                payload_type: VP8_PAYLOAD_TYPE,
                 ..Default::default()
             },
             RTPCodecType::Video,
         )?;
-        let interceptors = register_default_interceptors(Registry::new(), &mut codecs)?;
+        codecs.register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: SCREEN_SHARE_RTP_EXTENSION.into(),
+            },
+            RTPCodecType::Video,
+            None,
+        )?;
+        // A NACK responder could retransmit a stopped share from its packet cache.
+        let interceptors =
+            configure_twcc_receiver_only(configure_rtcp_reports(Registry::new()), &mut codecs)?;
         let socket = UdpSocket::bind(settings.listen)
             .await
             .with_context(|| format!("Could not bind {} (VOICE_MEDIA_LISTEN)", settings.listen))?;
@@ -143,11 +161,16 @@ pub(super) struct Uplink {
 }
 
 impl Peer {
-    pub(super) fn connection(&self) -> &RTCPeerConnection {
+    #[cfg(test)]
+    fn connection(&self) -> &RTCPeerConnection {
         &self.0
     }
 
-    pub(super) async fn uplink(&self, source: Arc<Source>) -> webrtc::error::Result<Uplink> {
+    pub(super) async fn uplink(
+        &self,
+        source: Arc<Source>,
+        caps: ScreenCapabilities,
+    ) -> webrtc::error::Result<(Uplink, ScreenMedia)> {
         let uplink = self
             .0
             .add_transceiver_from_kind(
@@ -156,6 +179,7 @@ impl Peer {
             )
             .await?;
         let uplink = Arc::downgrade(&uplink);
+        let (screen, mut screen_input) = ScreenMedia::new(&self.0, &source, caps).await?;
         let (notify, state) = watch::channel(self.0.connection_state());
         self.0
             .on_peer_connection_state_change(Box::new(move |state| {
@@ -165,20 +189,37 @@ impl Peer {
         let lost = CancellationToken::new();
         let track_lost = lost.clone();
         self.0.on_track(Box::new(move |track, _, transceiver| {
-            let is_uplink = uplink.as_ptr() == Arc::as_ptr(&transceiver);
-            let source = Arc::clone(&source);
-            let lost = track_lost.clone();
-            Box::pin(async move {
-                if is_uplink {
+            if uplink.as_ptr() == Arc::as_ptr(&transceiver) {
+                let source = Arc::clone(&source);
+                let lost = track_lost.clone();
+                // webrtc serializes on_track callbacks; audio must not hold up video.
+                tokio::spawn(async move {
                     tokio::select! {
                         biased;
                         _ = source.stopped.cancelled() => {}
                         _ = receive_audio(&source, &track) => lost.cancel(),
                     }
-                }
-            })
+                });
+            } else if screen_input
+                .as_ref()
+                .is_some_and(|(video, _)| video.as_ptr() == Arc::as_ptr(&transceiver))
+                && let Some((_, incoming)) = screen_input.take()
+            {
+                let _ = incoming.try_send(track);
+            }
+            Box::pin(async {})
         }));
-        Ok(Uplink { state, lost })
+        Ok((Uplink { state, lost }, screen))
+    }
+
+    pub(super) async fn set_answer(
+        &self,
+        mut answer: RTCSessionDescription,
+    ) -> webrtc::error::Result<()> {
+        if answer.sdp.lines().any(|line| line.starts_with("m=video ")) {
+            screen::normalize_rejected_video(&mut answer, &self.0.get_transceivers().await)?;
+        }
+        self.0.set_remote_description(answer).await
     }
 
     pub(super) async fn offer(&self) -> anyhow::Result<String> {

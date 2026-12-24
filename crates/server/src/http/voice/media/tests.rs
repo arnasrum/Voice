@@ -26,7 +26,9 @@ async fn existing_voice_offer_stays_audio_only() -> anyhow::Result<()> {
     let peer = media.peer().await?;
     let rooms = Rooms::new(broadcast::channel(1).0);
     let member = rooms.join(Uuid::new_v4(), "Sharer".into(), (Uuid::new_v4(), 1));
-    peer.uplink(member.source.clone()).await?;
+    let (_uplink, _screen) = peer
+        .uplink(member.source.clone(), ScreenCapabilities::default())
+        .await?;
 
     let sdp = timeout(Duration::from_secs(5), peer.offer()).await??;
     assert!(sdp.lines().any(|line| line.starts_with("m=audio ")));

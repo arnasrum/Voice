@@ -1,5 +1,9 @@
 mod media;
 mod room;
+mod screen;
+
+#[cfg(test)]
+mod tests;
 
 use std::{
     sync::{
@@ -22,7 +26,7 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
 };
 use tokio::{
-    sync::{broadcast, mpsc},
+    sync::{Mutex, Notify, broadcast, mpsc},
     time::{self, Instant, MissedTickBehavior},
 };
 use uuid::Uuid;
@@ -36,6 +40,7 @@ use super::{ApiError, AppState, MediaSettings, bearer_digest};
 use crate::store::{Store, VoiceAccess};
 use media::{ForwardTracks, Media, Peer, Uplink};
 use room::{Participation, Rooms};
+use screen::{ScreenSession, ScreenState};
 
 const MAX_SIGNAL_BYTES: usize = 1024 * 1024;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,6 +63,57 @@ const INVALID_ANSWER: &str = "The voice media answer is invalid.";
 type Input = SplitStream<WebSocket>;
 type Output = SplitSink<WebSocket, Message>;
 type Result<T, E = End> = std::result::Result<T, E>;
+
+struct Writer<'a>(Mutex<&'a mut Output>);
+
+impl Writer<'_> {
+    async fn event(&self, event: VoiceEvent) -> Result<()> {
+        write_event(&mut **self.0.lock().await, event).await
+    }
+
+    async fn ping(&self) -> Result<()> {
+        write_message(
+            &mut **self.0.lock().await,
+            Message::Ping(Default::default()),
+        )
+        .await
+    }
+}
+
+struct ScreenRejections {
+    reports: mpsc::Sender<&'static str>,
+    overload: Notify,
+}
+
+impl ScreenRejections {
+    fn record(&self, message: &'static str) {
+        if matches!(
+            self.reports.try_send(message),
+            Err(mpsc::error::TrySendError::Full(_))
+        ) {
+            self.overload.notify_one();
+        }
+    }
+
+    async fn send(
+        &self,
+        mut reports: mpsc::Receiver<&'static str>,
+        output: &Writer<'_>,
+    ) -> Result<()> {
+        loop {
+            let message = tokio::select! {
+                message = reports.recv() => message.ok_or(End::Closed)?,
+                _ = self.overload.notified() => "Too many pending screen sharing requests.",
+            };
+            // Video rejections must not block reading SDP answers or end healthy audio.
+            let _ = output
+                .event(VoiceEvent::ScreenError {
+                    message: message.into(),
+                })
+                .await;
+        }
+    }
+}
 
 enum End {
     Closed,
@@ -186,13 +242,14 @@ async fn serve_session(
     let first = time::timeout(JOIN_TIMEOUT, read_request(input))
         .await
         .map_err(|_| End::Message("Join a voice channel to start a voice session."))??;
-    let channel_id = match first {
-        VoiceRequest::Join { channel_id } => Uuid::parse_str(&channel_id)
-            .map_err(|_| End::Message("The voice channel ID is invalid."))?,
+    let (channel_id, screen_requested) = match first {
+        VoiceRequest::Join { channel_id, screen } => (
+            Uuid::parse_str(&channel_id)
+                .map_err(|_| End::Message("The voice channel ID is invalid."))?,
+            screen,
+        ),
         VoiceRequest::Leave => return Ok(()),
-        VoiceRequest::Answer { .. }
-        | VoiceRequest::SetMuted { .. }
-        | VoiceRequest::Speaking { .. } => {
+        _ => {
             return Err(End::Message(
                 "Join a voice channel to start a voice session.",
             ));
@@ -223,14 +280,24 @@ async fn serve_session(
         Ok(participation) => participation,
         Err(access) => return Err(rejected_channel(access)),
     };
-    let uplink = time::timeout(SDP_TIMEOUT, peer.uplink(Arc::clone(&participation.source)))
-        .await
-        .map_err(|_| End::Message(UNAVAILABLE))?
-        .map_err(|_| End::Message(UNAVAILABLE))?;
+    let (uplink, media) = time::timeout(
+        SDP_TIMEOUT,
+        peer.uplink(Arc::clone(&participation.source), screen_requested),
+    )
+    .await
+    .map_err(|_| End::Message(UNAVAILABLE))?
+    .map_err(|_| End::Message(UNAVAILABLE))?;
+    let screen = (!screen_requested.is_empty()).then(|| ScreenSession::new(media));
     let awaiting_answer = AtomicBool::new(false);
     let (answer_tx, answer_rx) = mpsc::channel(1);
+    let (rejections, reports) = mpsc::channel(16);
+    let rejections = ScreenRejections {
+        reports: rejections,
+        overload: Notify::new(),
+    };
+    let output = Writer(Mutex::new(output));
     let mut signaling = Signaling {
-        output,
+        output: &output,
         awaiting_answer: &awaiting_answer,
         answers: answer_rx,
     };
@@ -239,10 +306,17 @@ async fn serve_session(
         biased;
         _ = participation.archived.cancelled() => Err(End::Message(ARCHIVED)),
         access = monitor_access(&state.store, member_id, channel_id, revision, &participation, digest) => access,
-        _ = participation.source.stopped.cancelled() => Err(End::Message("This membership joined another voice session.")),
-        request = read_answers(input, answer_tx, &awaiting_answer, &participation) => request,
+        _ = participation.source.stopped.cancelled() => Err(End::Message(
+            if participation.source.revoked.load(Ordering::Acquire) {
+                REMOVED
+            } else {
+                "This membership joined another voice session."
+            },
+        )),
+        request = read_answers(input, answer_tx, &awaiting_answer, &participation, screen.as_ref(), &rejections) => request,
         media = monitor_media(uplink, &participation) => media,
-        result = signaling.run(&peer, &participation) => result,
+        result = signaling.run(&peer, &participation, screen.as_ref()) => result,
+        result = rejections.send(reports, &output) => result,
     }
 }
 
@@ -356,6 +430,8 @@ async fn read_answers(
     answers: mpsc::Sender<String>,
     awaiting_answer: &AtomicBool,
     participation: &Participation<'_>,
+    screen: Option<&ScreenSession>,
+    rejections: &ScreenRejections,
 ) -> Result<()> {
     loop {
         match read_request(input).await? {
@@ -367,24 +443,54 @@ async fn read_answers(
                     .try_send(sdp)
                     .map_err(|_| End::Message(INVALID_ANSWER))?;
             }
+            request @ (VoiceRequest::StartScreenShare
+            | VoiceRequest::StopScreenShare { .. }
+            | VoiceRequest::WatchScreenShare { .. }
+            | VoiceRequest::UnwatchScreenShare { .. }) => {
+                if let Err(message) = screen
+                    .ok_or("This voice session did not opt into screen sharing.")
+                    .and_then(|screen| screen.handle(participation, request))
+                {
+                    rejections.record(message);
+                }
+            }
             _ => return Err(End::Message(INVALID_SIGNAL)),
         }
     }
 }
 
-struct Signaling<'a> {
-    output: &'a mut Output,
+struct Signaling<'a, 'socket> {
+    output: &'a Writer<'socket>,
     awaiting_answer: &'a AtomicBool,
     answers: mpsc::Receiver<String>,
 }
 
-impl Signaling<'_> {
-    async fn run(&mut self, peer: &Peer, participation: &Participation<'_>) -> Result<()> {
-        // The first offer contains only the uplink. Publish the source and add listeners
-        // after ICE and DTLS connect, never just because signaling is available.
+impl Signaling<'_, '_> {
+    async fn run(
+        &mut self,
+        peer: &Peer,
+        participation: &Participation<'_>,
+        screen: Option<&ScreenSession>,
+    ) -> Result<()> {
+        // Audio sources are announced only once ICE and DTLS have connected.
         self.exchange_offer(peer).await?;
         participation.source.ready.cancelled().await;
         let mut changes = participation.changes.clone();
+        let mut screen_changes = participation.screen_changes.clone();
+        let mut last_screen = None;
+        let screen_state = if let Some(screen) = screen {
+            let caps = screen.negotiate().await;
+            self.output
+                .event(VoiceEvent::ScreenCapabilities { screen: caps })
+                .await?;
+            !caps.is_empty()
+        } else {
+            false
+        };
+        if let Some(screen) = screen.filter(|_| screen_state) {
+            self.update_screen(screen, participation, &mut last_screen)
+                .await?;
+        }
         let mut tracks = ForwardTracks::default();
         let mut ping = time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -403,10 +509,33 @@ impl Signaling<'_> {
                         changed.map_err(|_| End::Closed)?;
                         break;
                     }
-                    _ = ping.tick() => write_message(self.output, Message::Ping(Default::default())).await?,
+                    _ = ping.tick() => self.output.ping().await?,
+                    _ = screen_changes.changed(), if screen_state => {
+                        self.update_screen(screen.unwrap(), participation, &mut last_screen).await?;
+                    }
+                    _ = async { screen.unwrap().changed.notified().await }, if screen_state => {
+                        self.update_screen(screen.unwrap(), participation, &mut last_screen).await?;
+                    }
                 }
             }
         }
+    }
+
+    async fn update_screen(
+        &mut self,
+        screen: &ScreenSession,
+        participation: &Participation<'_>,
+        last: &mut Option<ScreenState>,
+    ) -> Result<()> {
+        let state = screen.state(participation);
+        if last.as_ref() != Some(&state) {
+            let (share, watching) = state.clone();
+            *last = Some(state);
+            self.output
+                .event(VoiceEvent::ScreenState { share, watching })
+                .await?;
+        }
+        Ok(())
     }
 
     async fn exchange_offer(&mut self, peer: &Peer) -> Result<()> {
@@ -415,20 +544,17 @@ impl Signaling<'_> {
             .map_err(|_| End::Message(UNAVAILABLE))?
             .map_err(|_| End::Message(UNAVAILABLE))?;
         self.awaiting_answer.store(true, Ordering::Relaxed);
-        write_event(self.output, VoiceEvent::Offer { sdp }).await?;
+        self.output.event(VoiceEvent::Offer { sdp }).await?;
         let sdp = time::timeout(SDP_TIMEOUT, self.answers.recv())
             .await
             .map_err(|_| End::Message("The voice media answer timed out."))?
             .ok_or(End::Closed)?;
         let answer =
             RTCSessionDescription::answer(sdp).map_err(|_| End::Message(INVALID_ANSWER))?;
-        time::timeout(
-            SDP_TIMEOUT,
-            peer.connection().set_remote_description(answer),
-        )
-        .await
-        .map_err(|_| End::Message(INVALID_ANSWER))?
-        .map_err(|_| End::Message(INVALID_ANSWER))
+        time::timeout(SDP_TIMEOUT, peer.set_answer(answer))
+            .await
+            .map_err(|_| End::Message(INVALID_ANSWER))?
+            .map_err(|_| End::Message(INVALID_ANSWER))
     }
 }
 

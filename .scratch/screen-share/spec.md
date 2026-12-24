@@ -20,6 +20,12 @@ A member in a voice session can share one display or window. Other members in th
 - Budget for network, not GPU. At 3 Mbit/s, ten viewers consume about 30 Mbit/s server egress plus protocol overhead. A publisher uploads one copy; a room with no viewers has no video egress. Bound ingress rate and relay queues on the host; don't rely on a publisher honoring its encoder target. Drop video rather than adding audio latency under load.
 - Media is protected hop-by-hop by WebRTC, not end-to-end between participants. The host terminates WebRTC; no video decoding, disk writes, screenshots, source titles, or frame contents in server logs.
 
+## Voice signaling contract
+
+- A client opts in with `join.screen.publish` and/or `join.screen.watch`. It waits for the server's `screen_capabilities` event confirming the directions negotiated with the initial Opus offer/answer. An old server ignores the optional join field; no confirmation means do not send screen commands.
+- The server sends `screen_state` with the current share (`id`, `member_id`, `display_name`) and the share ID this session is `watching`, or `null` for either. `start_screen_share` reserves the room; `stop_screen_share`, `watch_screen_share`, and `unwatch_screen_share` take a `share_id`. A rejected command returns `screen_error` without ending voice. Under signaling backpressure, excess rejections are coalesced into an overload error.
+- All video RTP carries the share UUID as 16 network-order bytes in the negotiated `urn:voice:screen-share-id` header extension. A sender starts RTP only after receiving its share ID. Keep sending a frame at least every few seconds even if the image is static: the host releases a share after 15 seconds without valid video RTP. A viewer discards frames for IDs it isn't watching. An unwatch or stop does not create new media transceivers, and a later share always has a fresh ID.
+
 ## Release verification
 
 Verify mixed client/server versions, two racing sharers, viewer opt-in and stop, unrelated rooms, revoked membership, source closure, reconnection, audio under loss/lag, and a GPU-less server. Run native sharing and viewing on macOS, Windows, and Linux (Wayland and X11 where supported), including denied/canceled permission and the shipped codec dependencies. Document tested platforms, measured bitrate/CPU, and the supported fallback when capture is unavailable.

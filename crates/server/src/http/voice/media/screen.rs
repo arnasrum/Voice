@@ -1,0 +1,644 @@
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
+
+use bytes::Bytes;
+use tokio::{
+    sync::{Notify, OnceCell, broadcast, mpsc, watch},
+    time::{Instant, sleep, sleep_until, timeout},
+};
+use tokio_util::sync::{CancellationToken, DropGuard};
+use webrtc::{
+    rtcp::payload_feedbacks::{
+        full_intra_request::FullIntraRequest, picture_loss_indication::PictureLossIndication,
+    },
+    rtp::{
+        header::{EXTENSION_PROFILE_TWO_BYTE, Header},
+        packet::Packet,
+    },
+    rtp_transceiver::RTCRtpTransceiver,
+    sdp::{
+        description::{common::Attribute, media::MediaDescription, session::SessionDescription},
+        direction::Direction,
+        extmap::ExtMap,
+    },
+    track::track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
+    util::MarshalSize,
+};
+
+use super::{
+    PACKET_BUFFER, RTCPeerConnection, RTCRtpSender, RTCRtpTransceiverDirection,
+    RTCSessionDescription, RTPCodecType, SCREEN_SHARE_RTP_EXTENSION, ScreenCapabilities, Source,
+    TrackRemote, VP8_PAYLOAD_TYPE, transceiver_init, vp8,
+};
+use crate::http::voice::room::Share;
+
+const PLI_INTERVAL: Duration = Duration::from_millis(500);
+const VIDEO_IDLE: Duration = Duration::from_secs(15);
+const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+
+pub(super) type Incoming = (Weak<RTCRtpTransceiver>, mpsc::Sender<Arc<TrackRemote>>);
+
+pub(in super::super) struct ScreenMedia {
+    peer: Weak<RTCPeerConnection>,
+    receive: Option<Arc<RTCRtpTransceiver>>,
+    send: Option<Arc<RTCRtpTransceiver>>,
+    negotiated: OnceCell<Negotiated>,
+    publish: watch::Sender<Option<Format>>,
+    watching: watch::Sender<Option<Arc<Watch>>>,
+    _stop: DropGuard,
+}
+
+#[derive(Clone, Copy)]
+struct Format {
+    extension: u8,
+    payload_type: u8,
+}
+
+struct Negotiated {
+    publish: Option<Format>,
+    watch: Option<Format>,
+}
+
+struct Watch {
+    share: Arc<Share>,
+    extension: u8,
+    stopped: CancellationToken,
+    loss: Notify,
+}
+
+impl ScreenMedia {
+    pub(super) async fn new(
+        peer: &Arc<RTCPeerConnection>,
+        source: &Arc<Source>,
+        caps: ScreenCapabilities,
+    ) -> webrtc::error::Result<(Self, Option<Incoming>)> {
+        let stopped = source.stopped.child_token();
+        let (publish, format) = watch::channel(None);
+        let (watching, watches) = watch::channel(None);
+        let mut screen = Self {
+            peer: Arc::downgrade(peer),
+            receive: None,
+            send: None,
+            negotiated: OnceCell::new(),
+            publish,
+            watching,
+            _stop: stopped.clone().drop_guard(),
+        };
+        let mut incoming = None;
+        if caps.publish {
+            let transceiver = peer
+                .add_transceiver_from_kind(
+                    RTPCodecType::Video,
+                    Some(transceiver_init(RTCRtpTransceiverDirection::Recvonly)),
+                )
+                .await?;
+            let (tx, rx) = mpsc::channel(1);
+            incoming = Some((Arc::downgrade(&transceiver), tx));
+            screen.receive = Some(transceiver);
+            let source = Arc::clone(source);
+            let peer = screen.peer.clone();
+            let stopped = stopped.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => {}
+                    _ = ingest(peer, &source, format, rx) => {}
+                }
+            });
+        }
+        if caps.watch {
+            let track = Arc::new(TrackLocalStaticRTP::new(
+                vp8(),
+                "screen".into(),
+                "screen".into(),
+            ));
+            let transceiver = peer
+                .add_transceiver_from_track(
+                    track.clone(),
+                    Some(transceiver_init(RTCRtpTransceiverDirection::Sendonly)),
+                )
+                .await?;
+            let sender = transceiver.sender().await;
+            screen.send = Some(transceiver);
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => {}
+                    _ = forward(watches.clone(), &sender, &track) => {}
+                    _ = feedback(watches, &sender) => {}
+                }
+            });
+        }
+        Ok((screen, incoming))
+    }
+
+    pub(in super::super) async fn capabilities(&self) -> ScreenCapabilities {
+        if self.receive.is_none() && self.send.is_none() {
+            return ScreenCapabilities::default();
+        }
+        let Some(peer) = self.peer.upgrade() else {
+            return ScreenCapabilities::default();
+        };
+        let Some(answer) = peer.current_remote_description().await else {
+            return ScreenCapabilities::default();
+        };
+        let negotiated = self
+            .negotiated
+            .get_or_init(|| async {
+                let sdp = answer.unmarshal().ok();
+                let publish = negotiated_format(
+                    sdp.as_ref(),
+                    self.receive.as_deref(),
+                    RTCRtpTransceiverDirection::Recvonly,
+                    Direction::SendOnly,
+                );
+                let watch = negotiated_format(
+                    sdp.as_ref(),
+                    self.send.as_deref(),
+                    RTCRtpTransceiverDirection::Sendonly,
+                    Direction::RecvOnly,
+                );
+                self.publish.send_replace(publish);
+                Negotiated { publish, watch }
+            })
+            .await;
+        ScreenCapabilities {
+            publish: negotiated.publish.is_some(),
+            watch: negotiated.watch.is_some(),
+        }
+    }
+
+    pub(in super::super) fn watch(&self, share: Option<Arc<Share>>) {
+        self.watching.send_if_modified(|current| {
+            if let (Some(current), Some(share)) = (current.as_ref(), share.as_ref())
+                && current.share.id == share.id
+            {
+                return false;
+            }
+            if let Some(old) = current.take() {
+                old.stopped.cancel();
+            }
+            *current = self
+                .negotiated
+                .get()
+                .and_then(|caps| caps.watch)
+                .and_then(|format| {
+                    let share = share.filter(|share| !share.stopped.is_cancelled())?;
+                    Some(Arc::new(Watch {
+                        share,
+                        extension: format.extension,
+                        stopped: CancellationToken::new(),
+                        loss: Notify::new(),
+                    }))
+                });
+            true
+        });
+    }
+}
+
+fn negotiated_format(
+    sdp: Option<&SessionDescription>,
+    transceiver: Option<&RTCRtpTransceiver>,
+    local_direction: RTCRtpTransceiverDirection,
+    remote_direction: Direction,
+) -> Option<Format> {
+    let sdp = sdp?;
+    let transceiver = transceiver?;
+    if transceiver.current_direction() != local_direction {
+        return None;
+    }
+    let mid = transceiver.mid()?;
+    let media = sdp.media_descriptions.iter().find(|media| {
+        media.media_name.media == "video"
+            && media.media_name.port.value != 0
+            && media.attribute("mid").flatten() == Some(mid.as_str())
+    })?;
+    let payload_type = vp8_payload_type(media)?;
+    let extension = media
+        .attributes
+        .iter()
+        .chain(&sdp.attributes)
+        .filter(|attr| attr.key == "extmap")
+        .filter_map(|attr| ExtMap::unmarshal(&mut attr.to_string().as_bytes()).ok())
+        .find(|ext| {
+            ext.uri
+                .as_ref()
+                .is_some_and(|uri| uri.as_str() == SCREEN_SHARE_RTP_EXTENSION)
+        })?;
+    if !matches!(
+        extension.direction,
+        Direction::Unspecified | Direction::SendRecv
+    ) && extension.direction != remote_direction
+    {
+        return None;
+    }
+    Some(Format {
+        extension: extension.value as u8,
+        payload_type,
+    })
+}
+
+fn vp8_payload_type(media: &MediaDescription) -> Option<u8> {
+    media
+        .attributes
+        .iter()
+        .filter(|attr| attr.key == "rtpmap")
+        .find_map(|attr| {
+            let (pt, codec) = attr.value.as_deref()?.split_once(' ')?;
+            if codec.eq_ignore_ascii_case("VP8/90000")
+                && media.media_name.formats.iter().any(|fmt| fmt == pt)
+            {
+                pt.parse().ok()
+            } else {
+                None
+            }
+        })
+}
+
+pub(super) fn normalize_rejected_video(
+    answer: &mut RTCSessionDescription,
+    transceivers: &[Arc<RTCRtpTransceiver>],
+) -> webrtc::error::Result<()> {
+    if !transceivers
+        .iter()
+        .any(|transceiver| transceiver.kind() == RTPCodecType::Video)
+    {
+        return Ok(());
+    }
+    let is_offered_video = |media: &MediaDescription| {
+        media.media_name.media == "video"
+            && media.attribute("mid").flatten().is_some_and(|mid| {
+                transceivers.iter().any(|transceiver| {
+                    transceiver.kind() == RTPCodecType::Video
+                        && transceiver.mid().is_some_and(|offered| offered == mid)
+                })
+            })
+    };
+    let mut sdp = answer.unmarshal()?;
+    let fallback = sdp
+        .media_descriptions
+        .iter()
+        .filter(|media| is_offered_video(media) && media.media_name.port.value != 0)
+        .find_map(vp8_payload_type)
+        .unwrap_or(VP8_PAYLOAD_TYPE);
+    let mut changed = false;
+    for media in &mut sdp.media_descriptions {
+        if !is_offered_video(media)
+            || (media.media_name.port.value != 0 && vp8_payload_type(media).is_some())
+        {
+            continue;
+        }
+        // webrtc 0.14 reads video codecs from the first video m-line only and
+        // binds local tracks even on rejected sections. Keep the section
+        // inactive but give its codec parser/binder a usable VP8 entry.
+        media.media_name.port.value = 0;
+        media.media_name.formats = vec![fallback.to_string()];
+        media.attributes.retain(|attr| {
+            !matches!(
+                attr.key.as_str(),
+                "rtpmap"
+                    | "fmtp"
+                    | "rtcp-fb"
+                    | "extmap"
+                    | "sendrecv"
+                    | "sendonly"
+                    | "recvonly"
+                    | "inactive"
+            )
+        });
+        media.attributes.push(Attribute {
+            key: "rtpmap".into(),
+            value: Some(format!("{fallback} VP8/90000")),
+        });
+        media.attributes.push(Attribute {
+            key: "inactive".into(),
+            value: None,
+        });
+        changed = true;
+    }
+    if changed {
+        answer.sdp = sdp.marshal();
+    }
+    Ok(())
+}
+
+async fn ingest(
+    peer: Weak<RTCPeerConnection>,
+    source: &Source,
+    mut format: watch::Receiver<Option<Format>>,
+    mut incoming: mpsc::Receiver<Arc<TrackRemote>>,
+) {
+    let format = match format.wait_for(Option::is_some).await {
+        Ok(format) => format.expect("negotiated format"),
+        Err(_) => return,
+    };
+    let mut shares = source.screen.subscribe();
+    let mut share = shares.borrow_and_update().clone();
+    let mut track: Option<Arc<TrackRemote>> = None;
+    let mut track_ended = false;
+    let mut pending_pli = false;
+    let mut next_pli = Instant::now();
+    let mut deadline = Instant::now() + VIDEO_IDLE;
+    let mut budget = IngressBudget::new();
+    let mut buffer = [0; PACKET_BUFFER];
+    loop {
+        let active = share.as_ref().filter(|share| !share.stopped.is_cancelled());
+        tokio::select! {
+            biased;
+            changed = shares.changed() => {
+                if changed.is_err() { return; }
+                share = shares.borrow_and_update().clone();
+                pending_pli = false;
+                deadline = Instant::now() + VIDEO_IDLE;
+                if track_ended && let Some(share) = &share {
+                    share.stop();
+                }
+            }
+            next = incoming.recv(), if track.is_none() && !track_ended => {
+                track = next;
+                track_ended = track.is_none();
+            }
+            _ = sleep_until(deadline), if active.is_some() => {
+                if let Some(share) = active { share.stop(); }
+            }
+            _ = async { active.expect("active share").keyframe.notified().await }, if active.is_some() && !pending_pli => {
+                pending_pli = true;
+            }
+            _ = sleep_until(next_pli), if active.is_some() && pending_pli && track.is_some() => {
+                let share = active.expect("active share");
+                let Some(peer) = peer.upgrade() else { return };
+                let pli: Box<dyn webrtc::rtcp::packet::Packet + Send + Sync> = Box::new(PictureLossIndication {
+                    sender_ssrc: 0,
+                    media_ssrc: track.as_ref().expect("incoming track").ssrc(),
+                });
+                let packets = [pli];
+                tokio::select! {
+                    biased;
+                    _ = share.stopped.cancelled() => {}
+                    _ = timeout(WRITE_TIMEOUT, peer.write_rtcp(&packets)) => {}
+                }
+                pending_pli = false;
+                next_pli = Instant::now() + PLI_INTERVAL;
+            }
+            result = async { track.as_ref().expect("incoming track").read(&mut buffer).await }, if track.is_some() => {
+                let mut packet = match result {
+                    Ok((packet, _)) => packet,
+                    Err(webrtc::error::Error::ErrCodecNotFound) => {
+                        sleep(Duration::from_millis(1)).await;
+                        continue;
+                    }
+                    Err(_) => {
+                        track = None;
+                        track_ended = true;
+                        if let Some(share) = active { share.stop(); }
+                        continue;
+                    }
+                };
+                if !budget.take(packet.marshal_size(), Instant::now()) {
+                    // Don't let a continuously readable flood monopolize the media runtime.
+                    sleep(Duration::from_millis(1)).await;
+                    continue;
+                }
+                let Some(share) = active else { continue };
+                if packet.header.payload_type != format.payload_type
+                    || packet.payload.is_empty()
+                    || !packet.header.get_extension(format.extension)
+                        .is_some_and(|id| id.as_ref() == share.id.as_bytes())
+                    || share.stopped.is_cancelled()
+                {
+                    continue;
+                }
+                packet.header = Header {
+                    sequence_number: packet.header.sequence_number,
+                    timestamp: packet.header.timestamp,
+                    marker: packet.header.marker,
+                    ..Default::default()
+                };
+                deadline = Instant::now() + VIDEO_IDLE;
+                let _ = share.packets.send(packet);
+            }
+        }
+    }
+}
+
+struct IngressBudget {
+    bytes: f64,
+    packets: f64,
+    updated: Instant,
+}
+
+impl IngressBudget {
+    const BYTES_BURST: f64 = 256.0 * 1024.0;
+    const PACKETS_BURST: f64 = 256.0;
+
+    fn new() -> Self {
+        Self {
+            bytes: Self::BYTES_BURST,
+            packets: Self::PACKETS_BURST,
+            updated: Instant::now(),
+        }
+    }
+
+    fn take(&mut self, bytes: usize, now: Instant) -> bool {
+        let elapsed = (now - self.updated).as_secs_f64();
+        self.updated = now;
+        self.bytes = (self.bytes + 500_000.0 * elapsed).min(Self::BYTES_BURST);
+        self.packets = (self.packets + 700.0 * elapsed).min(Self::PACKETS_BURST);
+        let bytes = bytes as f64;
+        if self.bytes < bytes || self.packets < 1.0 {
+            return false;
+        }
+        self.bytes -= bytes;
+        self.packets -= 1.0;
+        true
+    }
+}
+
+async fn feedback(watches: watch::Receiver<Option<Arc<Watch>>>, sender: &RTCRtpSender) {
+    while let Ok((packets, _)) = sender.read_rtcp().await {
+        if packets.iter().any(|packet| {
+            packet.as_any().is::<PictureLossIndication>()
+                || packet.as_any().is::<FullIntraRequest>()
+        }) && let Some(watch) = watches.borrow().as_ref()
+            && !watch.stopped.is_cancelled()
+            && !watch.share.stopped.is_cancelled()
+        {
+            watch.loss.notify_one();
+        }
+    }
+    // An RTCP reader failure must not stop an otherwise working RTP sender.
+    std::future::pending::<()>().await;
+}
+
+async fn forward(
+    mut watches: watch::Receiver<Option<Arc<Watch>>>,
+    sender: &RTCRtpSender,
+    track: &TrackLocalStaticRTP,
+) {
+    sender.wait_for_send().await;
+    let mut timeline = Timeline::default();
+    loop {
+        let watch = watches.borrow_and_update().clone();
+        if let Some(watch) = watch {
+            tokio::select! {
+                biased;
+                _ = watch.stopped.cancelled() => {}
+                _ = watch.share.stopped.cancelled() => {}
+                _ = relay_watch(&watch, track, &mut timeline) => {}
+            }
+        }
+        if watches.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut Timeline) {
+    let mut incoming = watch.share.packets.subscribe();
+    let mut gate = FrameGate::default();
+    let mut origin = None;
+    let mut outgoing = Packet {
+        header: Header {
+            version: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if watch.extension > 14 {
+        outgoing.header.extension = true;
+        outgoing.header.extension_profile = EXTENSION_PROFILE_TWO_BYTE;
+    }
+    if outgoing
+        .header
+        .set_extension(
+            watch.extension,
+            Bytes::copy_from_slice(watch.share.id.as_bytes()),
+        )
+        .is_err()
+    {
+        return;
+    }
+    watch.share.keyframe.notify_one();
+    loop {
+        let packet = tokio::select! {
+            biased;
+            _ = watch.loss.notified() => {
+                gate.recover();
+                watch.share.keyframe.notify_one();
+                continue;
+            }
+            result = incoming.recv() => match result {
+                Ok(packet) => packet,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    gate.lagged();
+                    watch.share.keyframe.notify_one();
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+        };
+        let (forward, lost) = gate.accept(&packet);
+        if lost {
+            watch.share.keyframe.notify_one();
+        }
+        if !forward {
+            continue;
+        }
+        let stamp = packet.header.timestamp;
+        let (input, output) = *origin.get_or_insert_with(|| {
+            // Leave a frame interval when a new source takes over the negotiated SSRC.
+            (
+                stamp,
+                timeline
+                    .timestamp
+                    .map_or(stamp, |last| last.wrapping_add(6000)),
+            )
+        });
+        let timestamp = output.wrapping_add(stamp.wrapping_sub(input));
+        outgoing.header.sequence_number = timeline.sequence;
+        outgoing.header.timestamp = timestamp;
+        outgoing.header.marker = packet.header.marker;
+        outgoing.payload = packet.payload;
+        // Never reuse a sequence number if cancellation races a datagram write.
+        if watch.stopped.is_cancelled() || watch.share.stopped.is_cancelled() {
+            return;
+        }
+        timeline.sequence = timeline.sequence.wrapping_add(1);
+        timeline.timestamp = Some(timestamp);
+        if !matches!(timeout(WRITE_TIMEOUT, track.write_rtp(&outgoing)).await, Ok(Ok(n)) if n > 0) {
+            gate.recover();
+            watch.share.keyframe.notify_one();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Timeline {
+    sequence: u16,
+    timestamp: Option<u32>,
+}
+
+#[derive(Default)]
+struct FrameGate {
+    last_sequence: Option<u16>,
+    synced: bool,
+}
+
+impl FrameGate {
+    fn lagged(&mut self) {
+        self.recover();
+        self.last_sequence = None;
+    }
+
+    fn recover(&mut self) {
+        self.synced = false;
+    }
+
+    fn accept(&mut self, packet: &Packet) -> (bool, bool) {
+        let sequence = packet.header.sequence_number;
+        let distance = self
+            .last_sequence
+            .map_or(1, |last| sequence.wrapping_sub(last));
+        if distance == 0 || distance >= 0x8000 {
+            return (false, false);
+        }
+        self.last_sequence = Some(sequence);
+        let lost = self.synced && distance > 1;
+        if distance > 1 {
+            self.recover();
+        }
+        self.synced |= vp8_keyframe_start(&packet.payload);
+        (self.synced, lost && !self.synced)
+    }
+}
+
+fn vp8_keyframe_start(payload: &[u8]) -> bool {
+    let Some(&descriptor) = payload.first() else {
+        return false;
+    };
+    if descriptor & 0x1f != 0x10 {
+        return false;
+    }
+    let mut offset = 1;
+    if descriptor & 0x80 != 0 {
+        let Some(&extension) = payload.get(offset) else {
+            return false;
+        };
+        offset += 1;
+        if extension & 0x80 != 0 {
+            let Some(&picture_id) = payload.get(offset) else {
+                return false;
+            };
+            offset += if picture_id & 0x80 == 0 { 1 } else { 2 };
+        }
+        offset += usize::from(extension & 0x40 != 0) + usize::from(extension & 0x30 != 0);
+    }
+    payload
+        .get(offset)
+        .is_some_and(|frame_tag| frame_tag & 1 == 0)
+}
+
+#[cfg(test)]
+mod tests;

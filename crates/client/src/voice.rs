@@ -393,7 +393,15 @@ async fn signaling(
     mut muted: watch::Receiver<bool>,
     mut speaking: watch::Receiver<bool>,
 ) -> End {
-    if let Err(end) = send(socket, VoiceRequest::Join { channel_id }).await {
+    if let Err(end) = send(
+        socket,
+        VoiceRequest::Join {
+            channel_id,
+            screen: Default::default(),
+        },
+    )
+    .await
+    {
         return end;
     }
     let initial_muted = *muted.borrow();
@@ -476,6 +484,9 @@ async fn signaling(
                             answered = true;
                         }
                         Ok(VoiceEvent::Ended { message }) => return End::Server(message),
+                        Ok(VoiceEvent::ScreenCapabilities { .. }
+                            | VoiceEvent::ScreenState { .. }
+                            | VoiceEvent::ScreenError { .. }) => {},
                         Err(_) => return End::unavailable(SIGNAL_UNEXPECTED),
                     },
                     Some(Ok(Message::Ping(_))) => {
