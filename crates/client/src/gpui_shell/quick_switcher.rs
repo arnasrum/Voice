@@ -360,25 +360,27 @@ impl ShellState {
                         ))
                         .aria_selected(selected)
                         .cursor_pointer()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(col(if selected {
-                            palette.accent
+                        .rounded(px(6.0))
+                        .border_l_2()
+                        .border_color(if selected {
+                            col(palette.accent_text())
                         } else {
-                            palette.hairline()
-                        }))
-                        .bg(col(if selected {
-                            palette.selection_fill()
-                        } else {
-                            palette.surface
-                        }))
+                            gpui::transparent_black()
+                        })
+                        .when(selected, |row| row.bg(col(palette.selection_fill())))
                         .px_2()
                         .py_2()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .hover(|style| style.bg(col(palette.hover())))
+                        .hover(move |style| {
+                            if selected {
+                                style.border_color(col(palette.text))
+                            } else {
+                                style.bg(col(palette.hover()))
+                            }
+                        })
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.select_quick_switcher_entry(index, cx);
                         }))

@@ -13,7 +13,6 @@ impl ShellState {
             .selected
             .and_then(|index| self.servers.get(index))
             .is_some_and(|server| server.signed_out);
-        let label = |text: &'static str| ui::section_label(palette.muted(), text).px_0().pt_0();
         let mut panel = div()
             .id("settings-account")
             .debug_selector(|| "settings-account".into())
@@ -22,86 +21,24 @@ impl ShellState {
             .gap_4()
             .w_full();
 
-        let remember = self.remember_me;
-        let mut preferences = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .child(label("Preferences"))
-            .child(
-                div()
-                    .id("remember-me")
-                    .debug_selector(|| "remember-me".into())
-                    .role(gpui::Role::CheckBox)
-                    .aria_label("Remember me on this device")
-                    .aria_toggled(if remember {
-                        gpui::Toggled::True
-                    } else {
-                        gpui::Toggled::False
-                    })
-                    .focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .w_full()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(col(palette.hairline()))
-                    .bg(col(palette.input_bg()))
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .hover(|style| style.bg(col(palette.hover())))
-                    .focus(|style| {
-                        style
-                            .border_color(col(palette.accent))
-                            .bg(col(palette.hover()))
-                    })
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.remember_me = !this.remember_me;
-                        if !this.remember_me {
-                            this.plaintext_credentials.clear();
-                        }
-                        let remember = this.remember_me;
-                        let _ = this.commands.send(Command::SetRememberMe(remember));
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Remember me on this device"),
-                    )
-                    .child(
-                        div()
-                            .size(px(18.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(col(if remember {
-                                palette.accent
-                            } else {
-                                palette.outline()
-                            }))
-                            .bg(col(if remember {
-                                palette.accent
-                            } else {
-                                palette.input_bg()
-                            }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(col(if remember {
-                                palette.accent_ink()
-                            } else {
-                                palette.text
-                            }))
-                            .when(remember, |this| this.child("✓")),
-                    ),
-            );
+        let mut preferences = settings_section(palette, "Account preferences", "").child(
+            settings_toggle(
+                palette,
+                "remember-me",
+                "Remember me on this device",
+                "Keep your server sign-ins when you close Voice.",
+                self.remember_me,
+            )
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                this.remember_me = !this.remember_me;
+                if !this.remember_me {
+                    this.plaintext_credentials.clear();
+                }
+                let remember = this.remember_me;
+                let _ = this.commands.send(Command::SetRememberMe(remember));
+                cx.notify();
+            })),
+        );
         if self.remember_me {
             for origin in &self.plaintext_credentials {
                 preferences = preferences.child(
@@ -117,100 +54,54 @@ impl ShellState {
         }
         panel = panel.child(preferences);
 
-        let rows: Vec<(String, String, bool, Option<String>, Option<&'static str>)> = self
-            .servers
-            .iter()
-            .enumerate()
-            .map(|(index, server)| {
-                (
-                    server
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| server.address().to_owned()),
-                    server.address().to_owned(),
-                    self.selected == Some(index),
-                    server
-                        .membership
-                        .as_ref()
-                        .map(|membership| membership.display_name.clone()),
-                    server.status(),
-                )
-            })
-            .collect();
-        let mut servers_section = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .child(label("Servers"));
-        if rows.is_empty() {
-            servers_section = servers_section.child(
-                div()
-                    .text_color(col(palette.muted()))
-                    .child("No servers joined yet. Use + to join a server."),
-            );
+        let mut servers_section = settings_section(palette, "Servers", "");
+        if self.servers.is_empty() {
+            servers_section = servers_section.child(settings_description(
+                palette,
+                "No servers joined yet. Use + to join a server.",
+            ));
         }
-        for (name, address, current, display_name, status) in rows {
-            let mut entry = div()
+        for (index, server) in self.servers.iter().enumerate() {
+            let mut identity = div()
                 .flex()
                 .flex_col()
+                .min_w_0()
+                .flex_auto()
                 .gap_1()
-                .w_full()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(col(palette.hairline()))
-                .bg(col(palette.window_fill()))
-                .p_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(div().font_weight(gpui::FontWeight::BOLD).child(name))
-                        .when(current, |this| {
-                            this.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(col(palette.muted()))
-                                    .child("(current)"),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child(address),
-                );
-            if let Some(display_name) = display_name {
-                entry = entry.child(
-                    div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child(format!("Display name: {display_name}")),
-                );
+                .child(settings_label(server_display_label(server)))
+                .child(settings_description(palette, server.address().to_owned()).truncate());
+            if let Some(membership) = &server.membership {
+                identity = identity.child(settings_description(
+                    palette,
+                    format!("Display name: {}", membership.display_name),
+                ));
             }
-            if let Some(status) = status {
-                entry = entry.child(
-                    div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
-                        .child(status),
-                );
+            if let Some(status) = server.status() {
+                identity = identity.child(settings_description(palette, status));
             }
-            servers_section = servers_section.child(entry);
+            servers_section = servers_section.child(settings_row(palette).child(identity).when(
+                self.selected == Some(index),
+                |row| {
+                    row.child(
+                        div()
+                            .rounded(px(6.0))
+                            .bg(col(palette.selection_fill()))
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .child("Current server"),
+                    )
+                },
+            ));
         }
         panel = panel.child(servers_section);
 
         if selected_signed_out && let Some(index) = selected_index {
-            panel = panel
-                .child(label("Membership"))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(col(palette.secondary_text()))
-                        .child("This server is signed out on this device."),
+            panel = panel.child(
+                settings_section(
+                    palette,
+                    "Membership",
+                    "This server is signed out on this device.",
                 )
                 .child(
                     ui::focusable_button(
@@ -219,10 +110,12 @@ impl ShellState {
                         "Sign in",
                         ui::ButtonKind::Primary,
                     )
+                    .self_start()
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.signin_for(index, cx);
                     })),
-                );
+                ),
+            );
         }
 
         let selected_info = self
@@ -248,18 +141,13 @@ impl ShellState {
         if let Some((origin, member_id, username, display_name, has_avatar, avatar_image)) =
             selected_info
         {
-            let mut membership = div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .w_full()
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(col(palette.hairline()))
-                .bg(col(palette.window_fill()))
-                .p_4();
+            let mut membership = settings_section(
+                palette,
+                "Membership",
+                "Your identity on the selected server.",
+            );
             let upload_origin = origin.clone();
-            let mut avatar_buttons = div().flex().flex_col().gap_1().child(
+            let mut avatar_buttons = settings_actions().child(
                 ui::focusable_button(
                     palette,
                     "avatar-upload",
@@ -291,18 +179,18 @@ impl ShellState {
                 );
             }
             membership = membership.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(avatar_element(
-                        avatar_image.as_ref(),
-                        &member_id,
-                        &display_name,
-                        48.0,
-                        false,
-                    ))
+                settings_row(palette)
+                    .child(
+                        settings_actions()
+                            .child(avatar_element(
+                                avatar_image.as_ref(),
+                                &member_id,
+                                &display_name,
+                                48.0,
+                                false,
+                            ))
+                            .child(settings_label("Member thumbnail")),
+                    )
                     .child(avatar_buttons),
             );
             if let Some((error_origin, kind, error)) = &self.appearance_error
@@ -331,46 +219,27 @@ impl ShellState {
                         .child(notice.clone()),
                 );
             }
-            membership = membership.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .w_full()
+            membership = membership.child(settings_field(
+                "Display name",
+                settings_actions()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(col(palette.secondary_text()))
-                            .child("Display name"),
+                            .flex_1()
+                            .min_w(px(120.0))
+                            .child(self.display_name_input.clone()),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(self.display_name_input.clone()),
-                            )
-                            .child(
-                                ui::focusable_button(
-                                    palette,
-                                    "display-name-save",
-                                    "Save",
-                                    ui::ButtonKind::Secondary,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _ev, _w, cx| {
-                                        this.submit_display_name(cx);
-                                    },
-                                )),
-                            ),
+                        ui::focusable_button(
+                            palette,
+                            "display-name-save",
+                            "Save",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.submit_display_name(cx);
+                        })),
                     ),
-            );
+            ));
             if let Some(error) = &self.display_name_error {
                 membership = membership.child(
                     div()
@@ -384,46 +253,36 @@ impl ShellState {
             match username {
                 Some(username) => {
                     membership = membership.child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child(format!("Username: @{username}")),
+                        settings_row(palette)
+                            .child(settings_label("Username"))
+                            .child(settings_description(palette, format!("@{username}"))),
                     );
                 }
                 None => {
                     membership = membership
-                        .child(div().text_sm().text_color(col(palette.muted())).child(
-                            "Add a username and password so you can sign in on another device.",
-                        ))
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .w_full()
+                            settings_row(palette)
+                                .child(settings_label("Sign-in credentials"))
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(col(palette.secondary_text()))
-                                        .child("Username"),
-                                )
-                                .child(self.upgrade_username.clone()),
+                                    settings_description(
+                                        palette,
+                                        "Add a username and password so you can sign in on another device.",
+                                    )
+                                    .w_full(),
+                                ),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .w_full()
+                            settings_actions()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(col(palette.secondary_text()))
-                                        .child("Password"),
+                                    settings_field("Username", self.upgrade_username.clone())
+                                        .flex_1()
+                                        .min_w(px(152.0)),
                                 )
-                                .child(self.upgrade_password.clone()),
+                                .child(
+                                    settings_field("Password", self.upgrade_password.clone())
+                                        .flex_1()
+                                        .min_w(px(152.0)),
+                                ),
                         );
                     if let Some(error) = &self.upgrade_error {
                         membership = membership.child(
@@ -442,6 +301,7 @@ impl ShellState {
                             "Add username and password",
                             ui::ButtonKind::Primary,
                         )
+                        .self_start()
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.submit_upgrade(cx);
                         })),
@@ -479,10 +339,7 @@ impl ShellState {
                             .child("Sign out of this server on this device?"),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
+                        settings_actions()
                             .child(
                                 ui::focusable_button(
                                     palette,
@@ -520,6 +377,7 @@ impl ShellState {
                         "Sign out",
                         ui::ButtonKind::Secondary,
                     )
+                    .self_start()
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.sign_out_confirm = Some(confirm_origin.clone());
                         this.sign_out_error = None;
@@ -527,7 +385,7 @@ impl ShellState {
                     })),
                 );
             }
-            panel = panel.child(label("Membership")).child(membership);
+            panel = panel.child(membership);
         }
         let client_version = update::current_version();
         let selected_version = self
@@ -535,18 +393,10 @@ impl ShellState {
             .and_then(|index| self.servers.get(index))
             .and_then(|server| self.server_versions.get(&server.origin))
             .cloned();
-        let mut about = div()
+        let mut about = settings_section(palette, "About", "")
             .id("settings-about")
             .debug_selector(|| "settings-about".into())
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_3();
+            .gap_1();
         about = about.child(
             div()
                 .id("settings-client-version")
@@ -579,7 +429,7 @@ impl ShellState {
                 .text_color(col(palette.muted()))
                 .child(server_version),
         );
-        panel = panel.child(label("About")).child(about);
+        panel = panel.child(about);
         panel.into_any_element()
     }
 
@@ -590,31 +440,14 @@ impl ShellState {
     ) -> gpui::AnyElement {
         let version = update::current_version();
         let in_call = self.voice.target().is_some();
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .pt_3()
-            .border_t_1()
-            .border_color(col(palette.outline()))
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child("Application updates"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(col(palette.muted()))
-                    .child(format!("Voice {version}")),
-            );
+        let mut panel =
+            settings_section(palette, "Application updates", &format!("Voice {version}"));
         let check_button = |label: &'static str, cx: &mut Context<ShellState>| {
-            ui::button(palette, "update-check", label, ui::ButtonKind::Secondary).on_click(
-                cx.listener(|this, _ev, _w, cx| {
+            ui::button(palette, "update-check", label, ui::ButtonKind::Secondary)
+                .self_start()
+                .on_click(cx.listener(|this, _ev, _w, cx| {
                     this.start_update_check(cx);
-                }),
-            )
+                }))
         };
         match &self.update_status {
             UpdateUi::Disabled => {
@@ -689,6 +522,7 @@ impl ShellState {
                         "Restart to update",
                         ui::ButtonKind::Primary,
                     )
+                    .self_start()
                     .when(in_call, |this| ui::disabled(this, palette))
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         this.apply_update_and_restart(update.clone(), staged.clone(), cx);
@@ -707,7 +541,7 @@ impl ShellState {
                 panel = panel.child(
                     div()
                         .text_sm()
-                        .text_color(col((219, 105, 105)))
+                        .text_color(col(palette.danger()))
                         .child(error.clone()),
                 );
                 if self.update_config.is_some() {

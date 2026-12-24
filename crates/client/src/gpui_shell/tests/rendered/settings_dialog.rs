@@ -223,6 +223,28 @@ fn rendered_settings_dialog_compact_navigation_stays_inside_window(cx: &mut gpui
         server_dialog.left() >= px(0.0) && server_dialog.right() <= px(700.0),
         "compact server settings escaped the dialog"
     );
+    let accent = view.debug_bounds("theme-accent-input").unwrap();
+    let background = view.debug_bounds("theme-background-input").unwrap();
+    let clear = view.debug_bounds("theme-clear").unwrap();
+    let apply = view.debug_bounds("theme-apply").unwrap();
+    assert!(accent.left() > server_dialog.left());
+    assert!(background.right() < server_dialog.right());
+    assert_eq!(accent.top(), background.top());
+    assert!(accent.right() < background.left(), "theme inputs overlap");
+    assert_eq!(apply.top(), clear.top());
+    assert!(apply.right() < clear.left() && clear.right() < server_dialog.right());
+
+    settings_click(&mut view, &state, "theme-accent-input");
+    view.simulate_keystrokes("tab");
+    view.run_until_parked();
+    let background_focus = state.read_with(cx, |state, app| {
+        state.theme_background.read(app).focus_handle(app)
+    });
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.focused(cx), Some(background_focus))
+        })
+        .unwrap();
 }
 
 #[gpui::test]

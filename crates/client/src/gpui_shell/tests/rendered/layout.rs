@@ -393,6 +393,52 @@ fn rendered_rail_logo_matches_server_tile_size_and_opens_dm(cx: &mut gpui::TestA
 }
 
 #[gpui::test]
+fn rendered_compact_rail_keeps_actions_reachable_with_many_servers(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.servers.extend((1..16).map(|index| {
+            server(&Options {
+                origin: Origin::parse(&format!("https://server-{index}.example")).unwrap(),
+            })
+        }));
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(350.0), px(500.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    let strip = view.debug_bounds("compact-server-scroll").unwrap();
+    assert!(view.debug_bounds("gpui-tile-15").unwrap().right() > strip.right());
+    assert!(view.debug_bounds("settings-open-narrow").unwrap().right() <= px(350.0));
+    let (before, last) = state.read_with(cx, |state, _| {
+        (
+            state.server_tile_focus[14].clone(),
+            state.server_tile_focus[15].clone(),
+        )
+    });
+    window
+        .update(cx, |_, window, cx| window.focus(&before, cx))
+        .unwrap();
+    view.run_until_parked();
+    view.simulate_keystrokes("tab");
+    view.run_until_parked();
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.focused(cx), Some(last))
+        })
+        .unwrap();
+    assert!(view.debug_bounds("gpui-tile-15").unwrap().right() <= strip.right());
+    click(&mut view, "settings-open-narrow");
+    expect_controls(&mut view, &["settings-dialog"], &[]);
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    click(&mut view, "add-server-narrow");
+    expect_controls(&mut view, &["join-card"], &[]);
+}
+
+#[gpui::test]
 fn rendered_wide_voice_bar_stays_in_content_column(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());

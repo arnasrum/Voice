@@ -62,11 +62,7 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
         "voice-output-device-btn",
     ] {
         let bounds = view.debug_bounds(id).unwrap();
-        assert_eq!(
-            bounds.size,
-            gpui::size(px(34.0), px(34.0)),
-            "icon size {id}"
-        );
+        assert_eq!(bounds.size.height, px(34.0), "hit target height {id}");
     }
 
     state.update(cx, |state, cx| {
@@ -80,7 +76,23 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
     });
     view.run_until_parked();
     while commands.try_recv().is_ok() {}
-    expect_controls(&mut view, &["voice-status-connected"], &[]);
+    expect_controls(
+        &mut view,
+        &["voice-status-connected"],
+        &["voice-other-server"],
+    );
+    let bar = view.debug_bounds("voice-bar").unwrap();
+    assert!(
+        bar.size.height <= px(60.0),
+        "call strip is too tall: {bar:?}"
+    );
+    let channel = view.debug_bounds("voice-channel-name").unwrap();
+    let status = view.debug_bounds("voice-status-connected").unwrap();
+    assert!(channel.bottom() <= status.top());
+    let mute = view.debug_bounds("voice-mute-btn").unwrap();
+    for id in ["voice-input-device-btn", "voice-output-device-btn"] {
+        assert_eq!(view.debug_bounds(id).unwrap().top(), mute.top());
+    }
 
     let other_origin = Origin::parse("https://other.example").unwrap();
     state.update(cx, |state, cx| {
@@ -91,7 +103,11 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
         cx.notify();
     });
     view.run_until_parked();
-    expect_controls(&mut view, &["voice-bar", "voice-status-connected"], &[]);
+    expect_controls(
+        &mut view,
+        &["voice-bar", "voice-status-connected", "voice-other-server"],
+        &[],
+    );
 
     click(&mut view, "voice-deafen-btn");
     match commands.try_recv() {
@@ -377,7 +393,7 @@ fn rendered_audio_settings_exposes_ptt_controls(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-fn rendered_voice_device_pickers_show_in_use_choices_and_errors(cx: &mut gpui::TestAppContext) {
+fn rendered_compact_voice_controls_and_device_picker(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
     let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
@@ -411,12 +427,39 @@ fn rendered_voice_device_pickers_show_in_use_choices_and_errors(cx: &mut gpui::T
         });
         cx.notify();
     });
-    let window = cx.open_window(size(px(1100.0), px(820.0)), |_, _| {
+    let window = cx.open_window(size(px(390.0), px(820.0)), |_, _| {
         MessageActionsView(state.clone())
     });
     let mut view = VisualTestContext::from_window(*window, cx);
     view.run_until_parked();
     while commands.try_recv().is_ok() {}
+
+    let bar = view.debug_bounds("voice-bar").unwrap();
+    let status = view.debug_bounds("voice-status-connected").unwrap();
+    assert!(bar.right() <= px(390.0) && bar.bottom() <= px(820.0));
+    for id in [
+        "voice-mute-btn",
+        "voice-deafen-btn",
+        "voice-leave-btn",
+        "voice-input-device-btn",
+        "voice-output-device-btn",
+    ] {
+        let bounds = view.debug_bounds(id).unwrap();
+        assert!(
+            bounds.left() >= bar.left()
+                && bounds.right() <= bar.right()
+                && bounds.top() >= status.bottom()
+                && bounds.bottom() <= bar.bottom(),
+            "{id} outside compact call controls: {bounds:?}"
+        );
+    }
+    click(&mut view, "voice-output-device-btn");
+    expect_controls(&mut view, &["call-device-picker"], &[]);
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.call_device_menu, Some(CallDeviceKind::Output));
+    });
+    view.simulate_keystrokes("escape");
+    expect_controls(&mut view, &[], &["call-device-picker"]);
     click(&mut view, "voice-input-device-btn");
     state.update(cx, |state, cx| {
         state.device_lists = Some(DeviceLists {

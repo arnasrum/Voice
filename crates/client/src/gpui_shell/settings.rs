@@ -3,6 +3,164 @@ mod server;
 
 use super::*;
 
+fn settings_description(palette: Palette, text: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .text_sm()
+        .text_color(col(palette.secondary_text()))
+        .child(text.into())
+}
+
+fn settings_label(text: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .text_sm()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+fn settings_section(palette: Palette, title: &'static str, description: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .w_full()
+        .min_w_0()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(col(palette.hairline()))
+        .bg(col(palette.window_fill()))
+        .p_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(settings_label(title))
+                .when(!description.is_empty(), |header| {
+                    header.child(settings_description(palette, description.to_owned()))
+                }),
+        )
+}
+
+fn settings_field(title: &'static str, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w_0()
+        .child(settings_label(title))
+        .child(control)
+}
+
+fn settings_actions() -> Div {
+    div().flex().flex_row().flex_wrap().items_center().gap_2()
+}
+
+fn settings_row(palette: Palette) -> Div {
+    settings_actions()
+        .justify_between()
+        .min_w_0()
+        .border_t_1()
+        .border_color(col(palette.hairline()))
+        .pt_3()
+}
+
+fn settings_toggle(
+    palette: Palette,
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    enabled: bool,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(gpui::Role::CheckBox)
+        .aria_label(title)
+        .aria_toggled(if enabled {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .w_full()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(col(palette.hairline()))
+        .px_3()
+        .py_2()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .hover(move |style| style.bg(col(palette.hover())))
+        .focus_visible(move |style| style.border_color(col(palette.accent_text())))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .min_w_0()
+                .child(settings_label(title))
+                .child(settings_description(palette, description)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .when(enabled, |switch| switch.justify_end())
+                .w(px(34.0))
+                .h(px(20.0))
+                .px(px(3.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(col(if enabled {
+                    palette.accent
+                } else {
+                    palette.outline()
+                }))
+                .bg(col(if enabled {
+                    palette.accent
+                } else {
+                    palette.input_bg()
+                }))
+                .child(div().size(px(12.0)).rounded(px(6.0)).bg(col(if enabled {
+                    palette.accent_ink()
+                } else {
+                    palette.secondary_text()
+                }))),
+        )
+}
+
+fn settings_option(
+    palette: Palette,
+    id: impl Into<String>,
+    title: impl Into<String>,
+    active: bool,
+) -> gpui::Stateful<Div> {
+    ui::focusable_button(palette, id, title, ui::ButtonKind::Secondary)
+        .aria_selected(active)
+        .h(px(28.0))
+        .px_2()
+        .rounded(px(6.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .when(active, |option| {
+            option
+                .border_color(col(palette.accent))
+                .bg(col(palette.selection_fill()))
+        })
+        .when(!active, |option| {
+            option
+                .border_color(gpui::transparent_black())
+                .bg(col(palette.input_bg()))
+                .text_color(col(palette.secondary_text()))
+        })
+}
+
 impl ShellState {
     pub(super) fn render_settings_dialog(
         &mut self,
@@ -41,10 +199,14 @@ impl ShellState {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .rounded(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(6.0))
                     .border_1()
-                    .px_3()
-                    .py_2()
+                    .px_2()
+                    .py_1()
                     .text_sm()
                     .font_weight(if active {
                         gpui::FontWeight::SEMIBOLD
@@ -53,19 +215,14 @@ impl ShellState {
                     })
                     .when(active, |this| {
                         this.bg(col(palette.selection_fill()))
-                            .border_color(col(palette.accent))
+                            .border_color(col(palette.hairline()))
                             .text_color(col(palette.text))
                     })
                     .when(!active, |this| {
-                        this.border_color(col(palette.hairline()))
+                        this.border_color(gpui::transparent_black())
                             .text_color(col(palette.secondary_text()))
-                            .hover(|style| {
-                                style
-                                    .bg(col(palette.hover()))
-                                    .border_color(col(palette.outline()))
-                                    .text_color(col(palette.text))
-                            })
                     })
+                    .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)))
                     .focus_ring(palette)
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                         if this.settings_section != target {
@@ -83,9 +240,17 @@ impl ShellState {
                             cx.notify();
                         }
                     }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(2.0))
+                            .h(px(14.0))
+                            .rounded(px(1.0))
+                            .when(active, |marker| marker.bg(col(palette.accent))),
+                    )
                     .child(label)
             };
-        let mut nav = div().flex().gap_1().p_3();
+        let mut nav = div().flex().gap_1().px_3().py_2();
         nav = if compact {
             nav.flex_row()
                 .flex_wrap()
@@ -97,10 +262,19 @@ impl ShellState {
         } else {
             nav.flex_col()
                 .flex_none()
-                .w(px(188.0))
+                .w(px(158.0))
+                .py_4()
                 .border_r_1()
                 .border_color(col(palette.hairline()))
                 .bg(col(palette.window_fill()))
+                .child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(col(palette.secondary_text()))
+                        .child("Application"),
+                )
         };
         nav = nav
             .child(nav_button("Account", SettingsSection::Account, cx))
@@ -118,7 +292,8 @@ impl ShellState {
             .flex_col()
             .gap_4()
             .w_full()
-            .max_w(px(640.0));
+            .min_w_0()
+            .max_w(px(620.0));
         content = match section {
             SettingsSection::Account => content
                 .child(self.account_panel(palette, cx))
@@ -136,9 +311,11 @@ impl ShellState {
             .items_center()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .track_scroll(&self.settings_scroll)
             .overflow_y_scroll()
-            .p_5()
+            .px(if compact { px(12.0) } else { px(24.0) })
+            .py_4()
             .child(content);
         let body = if server_mode {
             div().flex().flex_col().flex_1().min_h_0().child(scroll)
@@ -164,8 +341,8 @@ impl ShellState {
             .flex_row()
             .items_center()
             .gap_3()
-            .px_5()
-            .py_4()
+            .px_4()
+            .py_3()
             .border_b_1()
             .border_color(col(palette.hairline()))
             .child(
@@ -185,25 +362,9 @@ impl ShellState {
                                 "Settings"
                             }),
                     )
-                    .child(div().text_xs().text_color(col(palette.muted())).child(
-                        if server_mode {
-                            format!("Only applies to {server_name}")
-                        } else {
-                            match section {
-                                SettingsSection::Account => "Account and memberships".to_owned(),
-                                SettingsSection::Audio => {
-                                    "Devices, noise suppression, and tests".to_owned()
-                                }
-                                SettingsSection::Notifications => {
-                                    "Desktop notifications".to_owned()
-                                }
-                                SettingsSection::Shortcuts => {
-                                    "Quick switcher and keyboard shortcuts".to_owned()
-                                }
-                                SettingsSection::Server => unreachable!(),
-                            }
-                        },
-                    )),
+                    .when(server_mode, |header| {
+                        header.child(settings_description(palette, server_name))
+                    }),
             )
             .child(
                 ui::focusable_button(
@@ -212,6 +373,7 @@ impl ShellState {
                     "Close",
                     ui::ButtonKind::Secondary,
                 )
+                .flex_none()
                 .on_click(cx.listener(|this, _ev, window, cx| {
                     this.close_settings(window, cx);
                 })),
@@ -288,23 +450,13 @@ impl ShellState {
 
     fn audio_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let in_call = self.voice.target().is_some();
-        let label = |text: &'static str| ui::section_label(palette.muted(), text).px_0().pt_0();
         let mut content = div()
             .id("settings-audio")
             .debug_selector(|| "settings-audio".into())
             .flex()
             .flex_col()
-            .gap_3()
-            .w_full()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Audio settings"),
-            )
-            .child(div().text_sm().text_color(col(palette.muted())).child(
-                "Device selections apply on the next call. Settings are saved on this device.",
-            ));
+            .gap_4()
+            .w_full();
         if self.audio_load_failed {
             content = content.child(
                 div()
@@ -331,19 +483,25 @@ impl ShellState {
             default_input: None,
             default_output: None,
         });
-        let devices = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
-            .child(label("Devices"))
-            .child(div().text_sm().child("Microphone"))
-            .children(device_rows(
+        let device_options = |rows: Vec<gpui::AnyElement>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded(px(6.0))
+                .bg(col(palette.input_bg()))
+                .p_1()
+                .text_sm()
+                .children(rows)
+        };
+        let mut devices = settings_section(
+            palette,
+            "Audio devices",
+            "Device selections apply on the next call. Settings are saved on this device.",
+        )
+        .child(settings_field(
+            "Microphone",
+            device_options(device_rows(
                 "device",
                 false,
                 true,
@@ -351,9 +509,11 @@ impl ShellState {
                 &lists.inputs,
                 palette,
                 cx,
-            ))
-            .child(div().text_sm().child("Playback device"))
-            .children(device_rows(
+            )),
+        ))
+        .child(settings_field(
+            "Playback device",
+            device_options(device_rows(
                 "device",
                 false,
                 false,
@@ -361,10 +521,10 @@ impl ShellState {
                 &lists.outputs,
                 palette,
                 cx,
-            ));
-        content = content.child(devices);
+            )),
+        ));
         if let Some(warning) = &self.device_rejoin_warning {
-            content = content.child(
+            devices = devices.child(
                 div()
                     .id("audio-rejoin-warning")
                     .debug_selector(|| "audio-rejoin-warning".into())
@@ -381,211 +541,47 @@ impl ShellState {
             );
         }
 
-        let noise_on = self.audio_settings.noise_suppression;
-        let noise = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
+        content = content
+            .child(devices)
             .child(
-                div()
-                    .id("noise-toggle")
-                    .debug_selector(|| "noise-toggle".into())
-                    .role(gpui::Role::CheckBox)
-                    .aria_label("Noise suppression")
-                    .aria_toggled(if noise_on {
-                        gpui::Toggled::True
-                    } else {
-                        gpui::Toggled::False
-                    })
-                    .focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .w_full()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(col(palette.hairline()))
-                    .bg(col(palette.input_bg()))
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .hover(|style| style.bg(col(palette.hover())))
-                    .focus(|style| {
-                        style
-                            .border_color(col(palette.accent))
-                            .bg(col(palette.hover()))
-                    })
+                settings_section(palette, "Voice processing", "")
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Noise suppression"),
+                        settings_toggle(
+                            palette,
+                            "noise-toggle",
+                            "Noise suppression",
+                            "Reduce steady background noise in outgoing microphone audio. Applies immediately.",
+                            self.audio_settings.noise_suppression,
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.audio_settings.noise_suppression =
+                                !this.audio_settings.noise_suppression;
+                            this.apply_audio_settings(cx);
+                        })),
                     )
                     .child(
-                        div()
-                            .size(px(18.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(col(if noise_on {
-                                palette.accent
-                            } else {
-                                palette.outline()
-                            }))
-                            .bg(col(if noise_on {
-                                palette.accent
-                            } else {
-                                palette.input_bg()
-                            }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(col(if noise_on {
-                                palette.accent_ink()
-                            } else {
-                                palette.text
-                            }))
-                            .when(noise_on, |this| this.child("✓")),
-                    )
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.audio_settings.noise_suppression =
-                            !this.audio_settings.noise_suppression;
-                        this.apply_audio_settings(cx);
-                    })),
-            )
-            .child(div().text_sm().text_color(col(palette.muted())).child(
-                "Reduce steady background noise in outgoing microphone audio. Applies immediately.",
-            ));
-        content = content.child(noise);
-
-        let ptt_on = self.audio_settings.push_to_talk;
-        let ptt = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
-            .child(
-                div()
-                    .id("ptt-toggle")
-                    .debug_selector(|| "ptt-toggle".into())
-                    .role(gpui::Role::CheckBox)
-                    .aria_label("Push to talk")
-                    .aria_toggled(if ptt_on {
-                        gpui::Toggled::True
-                    } else {
-                        gpui::Toggled::False
-                    })
-                    .focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .w_full()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(col(palette.hairline()))
-                    .bg(col(palette.input_bg()))
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .hover(|style| style.bg(col(palette.hover())))
-                    .focus(|style| {
-                        style
-                            .border_color(col(palette.accent))
-                            .bg(col(palette.hover()))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("Push to talk"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(col(palette.muted()))
-                                    .child("Hold the shortcut to transmit when not muted"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .size(px(18.0))
-                            .rounded_md()
-                            .border_1()
-                            .border_color(col(if ptt_on {
-                                palette.accent
-                            } else {
-                                palette.outline()
-                            }))
-                            .bg(col(if ptt_on {
-                                palette.accent
-                            } else {
-                                palette.input_bg()
-                            }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(col(if ptt_on {
-                                palette.accent_ink()
-                            } else {
-                                palette.text
-                            }))
-                            .when(ptt_on, |this| this.child("✓")),
-                    )
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.audio_settings.push_to_talk = !this.audio_settings.push_to_talk;
-                        this.capture_voice_shortcut = None;
-                        this.shortcut_error = None;
-                        this.apply_push_to_talk_settings(cx);
-                    })),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(col(palette.muted()))
-                    .child(
-                        "Off by default. Local microphone and speaker tests stay local and are never transmitted.",
+                        settings_toggle(
+                            palette,
+                            "ptt-toggle",
+                            "Push to talk",
+                            "Off by default. Hold the shortcut to transmit when not muted.",
+                            self.audio_settings.push_to_talk,
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.audio_settings.push_to_talk = !this.audio_settings.push_to_talk;
+                            this.capture_voice_shortcut = None;
+                            this.shortcut_error = None;
+                            this.apply_push_to_talk_settings(cx);
+                        })),
                     ),
             );
-        content = content.child(ptt);
-        let mut shortcuts_card = div()
-            .id("voice-shortcuts")
-            .debug_selector(|| "voice-shortcuts".into())
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
-            .child(label("Voice shortcuts"))
-            .child(div().text_sm().text_color(col(palette.muted())).child(
-                "Application-wide shortcuts. Shortcuts are ignored while typing or while a modal is open.",
-            ));
+        let mut shortcuts_card = settings_section(
+            palette,
+            "Voice shortcuts",
+            "Shortcuts are ignored while typing or while a modal is open.",
+        )
+        .id("voice-shortcuts")
+        .debug_selector(|| "voice-shortcuts".into());
         for (action, title, capture_id, reset_id) in [
             (
                 VoiceShortcutAction::ToggleMute,
@@ -608,51 +604,40 @@ impl ShellState {
         ] {
             let shortcut = self.shortcut_for(action).clone();
             let capturing = self.capture_voice_shortcut == Some(action);
-            let row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(col(palette.text))
-                        .child(title),
-                )
-                .child(
-                    ui::button(
-                        palette,
-                        capture_id,
-                        if capturing {
-                            "Press shortcut… (Esc)".to_owned()
-                        } else {
-                            format!("Set ({})", shortcut.label())
-                        },
-                        ui::ButtonKind::Secondary,
-                    )
-                    .aria_label(format!("{title} shortcut: {}", shortcut.label()))
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        this.capture_voice_shortcut = Some(action);
-                        this.shortcut_error = None;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    ui::button(palette, reset_id, "Reset", ui::ButtonKind::Secondary).on_click(
-                        cx.listener(move |this, _ev, _w, cx| {
-                            let default = ShellState::default_voice_shortcut(action);
-                            this.set_voice_shortcut(action, default);
-                            if this.capture_voice_shortcut == Some(action) {
-                                this.capture_voice_shortcut = None;
-                            }
+            let row = settings_row(palette).child(settings_label(title)).child(
+                settings_actions()
+                    .child(
+                        ui::button(
+                            palette,
+                            capture_id,
+                            if capturing {
+                                "Press shortcut… (Esc)".to_owned()
+                            } else {
+                                format!("Set ({})", shortcut.label())
+                            },
+                            ui::ButtonKind::Secondary,
+                        )
+                        .aria_label(format!("{title} shortcut: {}", shortcut.label()))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.capture_voice_shortcut = Some(action);
                             this.shortcut_error = None;
-                            this.apply_voice_shortcut(action, cx);
-                        }),
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        ui::button(palette, reset_id, "Reset", ui::ButtonKind::Secondary).on_click(
+                            cx.listener(move |this, _ev, _w, cx| {
+                                let default = ShellState::default_voice_shortcut(action);
+                                this.set_voice_shortcut(action, default);
+                                if this.capture_voice_shortcut == Some(action) {
+                                    this.capture_voice_shortcut = None;
+                                }
+                                this.shortcut_error = None;
+                                this.apply_voice_shortcut(action, cx);
+                            }),
+                        ),
                     ),
-                );
+            );
             shortcuts_card = shortcuts_card.child(row);
         }
         if let Some(error) = &self.shortcut_error {
@@ -667,17 +652,11 @@ impl ShellState {
         }
         content = content.child(shortcuts_card);
 
-        let mut tests = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
-            .child(label("Device tests"));
+        let mut tests = settings_section(
+            palette,
+            "Device tests",
+            "Test your microphone and speakers locally. Test audio is never transmitted.",
+        );
         if in_call {
             tests = tests.child(
                 div()
@@ -698,6 +677,7 @@ impl ShellState {
                 },
                 ui::ButtonKind::Secondary,
             )
+            .self_start()
             .when(in_call, |this| ui::disabled(this, palette))
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.toggle_mic_test(cx);
@@ -713,18 +693,16 @@ impl ShellState {
                     .gap_2()
                     .child(
                         div()
-                            .relative()
-                            .w(px(240.0))
-                            .h(px(18.0))
-                            .border_1()
-                            .border_color(col(palette.outline()))
-                            .rounded_md()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(6.0))
+                            .bg(col(palette.input_bg()))
+                            .rounded(px(3.0))
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .absolute()
                                     .h_full()
-                                    .w(px(240.0 * level))
+                                    .w(gpui::relative(level))
                                     .bg(col(palette.accent)),
                             ),
                     )
@@ -758,6 +736,7 @@ impl ShellState {
                         "Record sample",
                         ui::ButtonKind::Secondary,
                     )
+                    .self_start()
                     .when(playing || recording, |this| ui::disabled(this, palette))
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         if this.test_playback.is_none()
@@ -849,6 +828,7 @@ impl ShellState {
                     "Test speakers",
                     ui::ButtonKind::Secondary,
                 )
+                .self_start()
                 .when(playing || recording, |this| ui::disabled(this, palette))
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     let recording = this
@@ -903,21 +883,14 @@ impl ShellState {
         content = content.child(tests);
 
         if in_call {
-            let mut active = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .w_full()
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(col(palette.hairline()))
-                .bg(col(palette.window_fill()))
-                .p_4()
-                .child(label("In use now"));
+            let mut active = settings_section(palette, "In use now", "");
             if let Some((input, output)) = &self.call_devices {
                 active = active
-                    .child(format!("Microphone: {input}"))
-                    .child(format!("Playback: {output}"));
+                    .child(settings_description(
+                        palette,
+                        format!("Microphone: {input}"),
+                    ))
+                    .child(settings_description(palette, format!("Playback: {output}")));
             }
             content = content.child(active);
         }
@@ -945,43 +918,23 @@ impl ShellState {
             .gap_4()
             .w_full()
             .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Notifications"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(col(palette.hairline()))
-                    .bg(col(palette.window_fill()))
-                    .px_3()
-                    .py_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(col(palette.secondary_text()))
-                            .child(format!("Desktop notifications: {permission_text}")),
-                    )
-                    .child(
-                        ui::focusable_button(
-                            palette,
-                            "notifications-request-permission",
-                            "Request permission",
-                            ui::ButtonKind::Secondary,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.request_notification_permission(cx);
-                            },
-                        )),
-                    ),
+                settings_section(palette, "Desktop notifications", "").child(
+                    settings_row(palette)
+                        .child(settings_description(palette, permission_text).flex_auto())
+                        .child(
+                            ui::focusable_button(
+                                palette,
+                                "notifications-request-permission",
+                                "Request permission",
+                                ui::ButtonKind::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.request_notification_permission(cx);
+                                },
+                            )),
+                        ),
+                ),
             );
         if let Some(error) = &self.notification_save_error {
             panel = panel.child(
@@ -991,39 +944,16 @@ impl ShellState {
                     .child(error.clone()),
             );
         }
-        panel = panel.child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("Server levels"),
+        let mut levels = settings_section(
+            palette,
+            "Server defaults",
+            "Choose which conversations can send desktop notifications by default.",
         );
-        let servers: Vec<(usize, Origin, String, NotificationLevel)> = self
-            .servers
-            .iter()
-            .enumerate()
-            .map(|(index, server)| {
-                let origin = server.origin.clone();
-                let level = self.notifications.preferences().server_level(&origin);
-                (index, origin, server_display_label(server), level)
-            })
-            .collect();
-        for (index, origin, name, current) in servers {
-            let row = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(col(palette.hairline()))
-                .bg(col(palette.window_fill()))
-                .p_3()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(col(palette.text))
-                        .child(name.clone()),
-                );
-            let mut buttons = div().flex().flex_row().flex_wrap().gap_2();
+        for (index, server) in self.servers.iter().enumerate() {
+            let origin = &server.origin;
+            let name = server_display_label(server);
+            let current = self.notifications.preferences().server_level(origin);
+            let mut buttons = settings_actions().gap_1();
             for level in [
                 NotificationLevel::All,
                 NotificationLevel::MentionsAndDms,
@@ -1037,15 +967,11 @@ impl ShellState {
                     NotificationLevel::Muted => "muted",
                 };
                 buttons = buttons.child(
-                    ui::focusable_button(
+                    settings_option(
                         palette,
                         format!("notifications-server-{index}-{level_slug}"),
                         level.label(),
-                        if active {
-                            ui::ButtonKind::Primary
-                        } else {
-                            ui::ButtonKind::Secondary
-                        },
+                        active,
                     )
                     .aria_label(format!("{} server notifications: {}", name, level.label()))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1053,18 +979,25 @@ impl ShellState {
                     })),
                 );
             }
-            panel = panel.child(row.child(buttons));
+            levels = levels.child(
+                settings_row(palette)
+                    .child(settings_label(name).flex_auto())
+                    .child(buttons),
+            );
         }
+        if self.servers.is_empty() {
+            levels = levels.child(settings_description(palette, "No servers joined yet."));
+        }
+        panel = panel.child(levels);
         if let Some(index) = self.selected
             && let Some(server) = self.servers.get(index)
         {
             let origin = server.origin.clone();
             let server_name = server_display_label(server);
-            let mut overrides = div().flex().flex_col().gap_2().child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(format!("Channel and DM overrides · {server_name}")),
+            let mut overrides = settings_section(
+                palette,
+                "Channel and DM overrides",
+                &format!("{server_name} · Default follows the server’s notification level."),
             );
             for channel in server
                 .channels
@@ -1076,7 +1009,7 @@ impl ShellState {
                     .notifications
                     .preferences()
                     .conversation_override(&origin, &target);
-                let mut buttons = div().flex().flex_row().flex_wrap().gap_1();
+                let mut buttons = settings_actions().gap_1();
                 for (slug, label, value) in [
                     ("default", "Default".to_owned(), None),
                     (
@@ -1100,15 +1033,11 @@ impl ShellState {
                     let active = current == value;
                     let accessible = format!("# {} notifications: {}", channel.name, label);
                     buttons = buttons.child(
-                        ui::focusable_button(
+                        settings_option(
                             palette,
                             format!("notifications-channel-{}-{slug}", channel.id),
                             label,
-                            if active {
-                                ui::ButtonKind::Primary
-                            } else {
-                                ui::ButtonKind::Secondary
-                            },
+                            active,
                         )
                         .aria_label(accessible)
                         .on_click(cx.listener(
@@ -1124,20 +1053,8 @@ impl ShellState {
                     );
                 }
                 overrides = overrides.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(col(palette.hairline()))
-                        .p_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(col(palette.secondary_text()))
-                                .child(format!("# {}", channel.name)),
-                        )
+                    settings_row(palette)
+                        .child(settings_label(format!("# {}", channel.name)).flex_auto())
                         .child(buttons),
                 );
             }
@@ -1147,7 +1064,7 @@ impl ShellState {
                     .notifications
                     .preferences()
                     .conversation_override(&origin, &target);
-                let mut buttons = div().flex().flex_row().flex_wrap().gap_1();
+                let mut buttons = settings_actions().gap_1();
                 for (slug, label, value) in [
                     ("default", "Default".to_owned(), None),
                     (
@@ -1174,15 +1091,11 @@ impl ShellState {
                         conversation.member.display_name, label
                     );
                     buttons = buttons.child(
-                        ui::focusable_button(
+                        settings_option(
                             palette,
                             format!("notifications-dm-{}-{slug}", conversation.id),
                             label,
-                            if active {
-                                ui::ButtonKind::Primary
-                            } else {
-                                ui::ButtonKind::Secondary
-                            },
+                            active,
                         )
                         .aria_label(accessible)
                         .on_click(cx.listener(
@@ -1198,20 +1111,8 @@ impl ShellState {
                     );
                 }
                 overrides = overrides.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(col(palette.hairline()))
-                        .p_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(col(palette.secondary_text()))
-                                .child(conversation.member.display_name.clone()),
-                        )
+                    settings_row(palette)
+                        .child(settings_label(conversation.member.display_name.clone()).flex_auto())
                         .child(buttons),
                 );
             }
@@ -1259,61 +1160,30 @@ impl ShellState {
             ),
             ("Esc".to_owned(), "Close the topmost menu or overlay"),
         ];
-        let mut panel = div()
-            .id("settings-shortcuts")
-            .debug_selector(|| "settings-shortcuts".into())
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Keyboard shortcuts"),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(col(palette.muted()))
-                    .child("Global shortcuts work from anywhere; navigation shortcuts do not fire while you are typing in a field."),
-            );
+        let mut panel = settings_section(
+            palette,
+            "Keyboard shortcuts",
+            "Navigation shortcuts do not fire while you are typing in a field.",
+        )
+        .id("settings-shortcuts")
+        .debug_selector(|| "settings-shortcuts".into());
         for (keys, action) in shortcuts {
             panel = panel.child(
-                div()
+                settings_row(palette)
                     .id(format!("shortcut-row-{}", action.replace(' ', "-")))
                     .aria_label(format!("{keys}: {action}"))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(col(palette.hairline()))
-                    .bg(col(palette.window_fill()))
-                    .px_3()
-                    .py_2()
+                    .child(settings_label(action).flex_auto())
                     .child(
                         div()
-                            .min_w(px(138.0))
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(col(palette.outline()))
+                            .border_color(col(palette.hairline()))
                             .bg(col(palette.input_bg()))
                             .px_2()
                             .py_1()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(col(palette.text))
                             .child(keys),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(col(palette.secondary_text()))
-                            .child(action),
                     ),
             );
         }

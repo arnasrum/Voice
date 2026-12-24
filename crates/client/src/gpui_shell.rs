@@ -107,6 +107,17 @@ enum JoinField {
     Submit,
 }
 
+impl JoinMode {
+    fn fields(self) -> &'static [JoinField] {
+        use JoinField::*;
+        match self {
+            Self::Join => &[Origin, Invite, DisplayName, Username, Password, Submit],
+            Self::SignIn => &[Origin, Username, Password, Submit],
+            Self::ResetPassword => &[Origin, ResetToken, Username, Password, Submit],
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpgradeField {
     Username,
@@ -1334,10 +1345,13 @@ struct ShellState {
     show_join: bool,
     joining: bool,
     join_mode: JoinMode,
-    join_error: Option<String>,
+    join_error: Option<(JoinField, String)>,
     focus_join: Option<JoinField>,
     join_submit_focus: FocusHandle,
     join_tab_focuses: [FocusHandle; 3],
+    join_scroll: gpui::ScrollHandle,
+    server_tile_focus: Vec<FocusHandle>,
+    server_rail_scroll: [gpui::ScrollHandle; 2],
     focus_upgrade: Option<UpgradeField>,
     join_origin: Entity<TextInput>,
     join_invite: Entity<TextInput>,
@@ -1591,45 +1605,82 @@ impl ShellState {
             cx.notify();
         })
         .detach();
-        let input = |cx: &mut Context<Self>, masked: bool, placeholder: &str| {
+        let input = |cx: &mut Context<Self>, id, label, masked, placeholder: &str| {
             cx.new(|cx| {
                 let mut input = TextInput::new(cx);
+                input.set_element_id(id);
+                input.set_label(label);
                 input.masked = masked;
                 input.placeholder = placeholder.to_owned();
                 input
             })
         };
-        let join_origin = input(cx, false, "https://voice.example.com");
-        let join_invite = input(cx, true, "");
-        let join_display_name = input(cx, false, "");
-        let join_username = input(cx, false, "");
-        let join_reset_token = input(cx, true, "");
-        let join_password = input(cx, true, "");
-        let upgrade_username = input(cx, false, "");
-        let upgrade_password = input(cx, true, "");
-        let display_name_input = input(cx, false, "Display name");
-        let theme_accent = input(cx, false, "#rrggbb");
-        let theme_background = input(cx, false, "#rrggbb");
-        let theme_surface = input(cx, false, "#rrggbb");
-        let theme_text = input(cx, false, "#rrggbb");
-        let attachment_upload_limit = input(cx, false, "Upload limit (MiB)");
-        let attachment_storage_limit = input(cx, false, "Storage limit (MiB)");
-        let admin_emote_name = input(cx, false, "e.g. party");
-        admin_emote_name.update(cx, |input, _cx| {
-            input.set_element_id("admin-emote-name-input")
-        });
-        let admin_channel_create_name = input(cx, false, "New channel name");
-        admin_channel_create_name.update(cx, |input, _cx| {
-            input.set_element_id("admin-channel-name-input")
-        });
-        let admin_channel_rename_input = input(cx, false, "Channel name");
-        admin_channel_rename_input.update(cx, |input, _cx| {
-            input.set_element_id("admin-channel-rename-input")
-        });
+        let join_origin = input(
+            cx,
+            "join-address-input",
+            "Server address",
+            false,
+            "https://voice.example.com",
+        );
+        let join_invite = input(cx, "join-invite-input", "Invite code", true, "");
+        let join_display_name = input(cx, "join-name-input", "Display name", false, "");
+        let join_username = input(cx, "join-username-input", "Username", false, "");
+        let join_reset_token = input(cx, "join-reset-token-input", "Reset token", true, "");
+        let join_password = input(cx, "join-password-input", "Password", true, "");
+        let upgrade_username = input(cx, "upgrade-username-input", "Username", false, "");
+        let upgrade_password = input(cx, "upgrade-password-input", "New password", true, "");
+        let display_name_input = input(
+            cx,
+            "display-name-input",
+            "Display name",
+            false,
+            "Display name",
+        );
+        let theme_accent = input(cx, "theme-accent-input", "Accent color", false, "#rrggbb");
+        let theme_background = input(
+            cx,
+            "theme-background-input",
+            "Background color",
+            false,
+            "#rrggbb",
+        );
+        let theme_surface = input(cx, "theme-surface-input", "Surface color", false, "#rrggbb");
+        let theme_text = input(cx, "theme-text-input", "Text color", false, "#rrggbb");
+        let attachment_upload_limit = input(
+            cx,
+            "attachment-upload-limit-input",
+            "Upload limit (MiB)",
+            false,
+            "",
+        );
+        let attachment_storage_limit = input(
+            cx,
+            "attachment-storage-limit-input",
+            "Storage limit (MiB)",
+            false,
+            "",
+        );
+        let admin_emote_name = input(
+            cx,
+            "admin-emote-name-input",
+            "Emote name",
+            false,
+            "e.g. party",
+        );
+        let admin_channel_create_name = input(
+            cx,
+            "admin-channel-name-input",
+            "New channel name",
+            false,
+            "",
+        );
+        let admin_channel_rename_input =
+            input(cx, "admin-channel-rename-input", "Channel name", false, "");
         let emote_search = cx.new(|cx| {
             let mut input = TextInput::new(cx);
             input.set_frameless();
             input.set_element_id("emote-search-input");
+            input.set_label("Search emotes");
             input.placeholder = "Search emotes".into();
             input
         });
@@ -1719,8 +1770,11 @@ impl ShellState {
             join_mode: JoinMode::Join,
             join_error: None,
             focus_join: None,
-            join_submit_focus: cx.focus_handle(),
-            join_tab_focuses: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            join_submit_focus: cx.focus_handle().tab_stop(true),
+            join_tab_focuses: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            join_scroll: gpui::ScrollHandle::new(),
+            server_tile_focus: Vec::new(),
+            server_rail_scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
             focus_upgrade: None,
             join_origin,
             join_invite,
@@ -1806,8 +1860,8 @@ impl ShellState {
             device_rejoin_warning: None,
             call_device_menu: None,
             focus_call_device_button: None,
-            voice_input_device_focus: cx.focus_handle(),
-            voice_output_device_focus: cx.focus_handle(),
+            voice_input_device_focus: cx.focus_handle().tab_stop(true),
+            voice_output_device_focus: cx.focus_handle().tab_stop(true),
             capture_voice_shortcut: None,
             shortcut_error: None,
             // Smoke-test aid: VOICE_GPUI_OPEN_SETTINGS=1 opens Settings
@@ -6580,6 +6634,7 @@ impl ShellState {
         self.dismiss_settings();
         self.stop_device_tests();
         if self.join_error.is_none() && !self.joining {
+            self.join_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
             self.focus_join = Some(JoinField::Origin);
         }
         cx.notify();
@@ -6589,6 +6644,7 @@ impl ShellState {
         self.joining = false;
         self.join_mode = JoinMode::Join;
         self.join_error = None;
+        self.join_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         for entity in [
             &self.join_origin,
             &self.join_invite,
@@ -6602,7 +6658,7 @@ impl ShellState {
     }
 
     fn show_join_error(&mut self, message: impl Into<String>, field: JoinField) {
-        self.join_error = Some(message.into());
+        self.join_error = Some((field, message.into()));
         self.focus_join = Some(field);
     }
 
@@ -7302,7 +7358,11 @@ impl ShellState {
             &self.theme_background,
             &self.theme_surface,
             &self.theme_text,
+            &self.attachment_upload_limit,
+            &self.attachment_storage_limit,
             &self.admin_emote_name,
+            &self.admin_channel_create_name,
+            &self.admin_channel_rename_input,
             &self.emote_search,
             &self.quick_switcher.input,
         ] {
@@ -7329,8 +7389,7 @@ impl ShellState {
                     self.join_origin.update(cx, |input, cx| {
                         input.set_content(raw, "https://voice.example.com".into(), cx)
                     });
-                    self.join_error = Some(ApiError::MembershipUnknown.message().to_owned());
-                    self.focus_join = Some(JoinField::Invite);
+                    self.show_join_error(ApiError::MembershipUnknown.message(), JoinField::Invite);
                 }
                 self.show_join = true;
             }
@@ -7524,34 +7583,36 @@ impl ShellState {
         cx.notify();
     }
 
+    fn join_input(&self, field: JoinField) -> Option<&Entity<TextInput>> {
+        Some(match field {
+            JoinField::Origin => &self.join_origin,
+            JoinField::Invite => &self.join_invite,
+            JoinField::DisplayName => &self.join_display_name,
+            JoinField::Username => &self.join_username,
+            JoinField::ResetToken => &self.join_reset_token,
+            JoinField::Password => &self.join_password,
+            JoinField::Submit => return None,
+        })
+    }
+
+    fn join_focus_handle(&self, field: JoinField, cx: &App) -> FocusHandle {
+        self.join_input(field)
+            .map(|input| input.read(cx).focus_handle(cx))
+            .unwrap_or_else(|| self.join_submit_focus.clone())
+    }
+
     fn focus_join_form(&self, shift: bool, window: &mut Window, cx: &mut App) {
-        let mut order = vec![
-            self.join_tab_focuses[0].clone(),
-            self.join_tab_focuses[1].clone(),
-            self.join_tab_focuses[2].clone(),
-            self.join_origin.read(cx).focus_handle(cx),
-        ];
-        match self.join_mode {
-            JoinMode::Join => {
-                order.push(self.join_invite.read(cx).focus_handle(cx));
-                order.push(self.join_display_name.read(cx).focus_handle(cx));
-                order.push(self.join_username.read(cx).focus_handle(cx));
-                order.push(self.join_password.read(cx).focus_handle(cx));
-            }
-            JoinMode::SignIn => {
-                order.push(self.join_username.read(cx).focus_handle(cx));
-                order.push(self.join_password.read(cx).focus_handle(cx));
-            }
-            JoinMode::ResetPassword => {
-                order.push(self.join_username.read(cx).focus_handle(cx));
-                order.push(self.join_reset_token.read(cx).focus_handle(cx));
-                order.push(self.join_password.read(cx).focus_handle(cx));
-            }
-        }
-        order.push(self.join_submit_focus.clone());
-        if order.len() == 0 {
-            return;
-        }
+        let order: Vec<_> = self
+            .join_tab_focuses
+            .iter()
+            .cloned()
+            .chain(
+                self.join_mode
+                    .fields()
+                    .iter()
+                    .map(|&field| self.join_focus_handle(field, cx)),
+            )
+            .collect();
         let current = window.focused(cx);
         let index = current
             .as_ref()
@@ -7563,6 +7624,9 @@ impl ShellState {
             (None, false) => 0,
         };
         window.focus(&order[next], cx);
+        // Scroll children: title, shared tab track, then one row per field and submit.
+        self.join_scroll
+            .scroll_to_item(if next < 3 { 1 } else { next - 1 });
     }
 
     fn text_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -8071,7 +8135,8 @@ impl ShellState {
                     .track_focus(focus)
                     .cursor_pointer()
                     .flex_1()
-                    .h(px(34.0))
+                    .min_w_0()
+                    .h(px(30.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -8099,34 +8164,38 @@ impl ShellState {
                         if this.join_mode != target {
                             this.join_mode = target;
                             this.join_error = None;
+                            this.join_scroll.scroll_to_item(1);
                             cx.notify();
                         }
                     }))
-                    .child(label),
+                    .child(match target {
+                        JoinMode::SignIn => "Sign in",
+                        JoinMode::Join => "Use invite",
+                        JoinMode::ResetPassword => "Reset",
+                    }),
                 palette,
             )
         };
-        let field = |label: &'static str, input: &Entity<TextInput>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .w_full()
-                .child(
+        let error = |kind| {
+            self.join_error
+                .as_ref()
+                .filter(|(field, _)| *field == kind)
+                .map(|(_, message)| {
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(col(palette.secondary_text()))
-                        .child(label),
-                )
-                .child(input.clone())
-        };
-        let section = |title: &'static str| {
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(col(palette.muted()))
-                .child(title)
+                        .id("join-error")
+                        .debug_selector(|| "join-error".into())
+                        .role(gpui::Role::Status)
+                        .flex_none()
+                        .rounded(px(7.0))
+                        .border_l_2()
+                        .border_color(col(palette.danger()))
+                        .bg(col(palette.surface))
+                        .px_3()
+                        .py_2()
+                        .text_sm()
+                        .text_color(col(palette.danger()))
+                        .child(message.clone())
+                })
         };
         let title = match mode {
             JoinMode::Join => "Join a server",
@@ -8140,47 +8209,39 @@ impl ShellState {
                 "Use your username, reset token from your administrator, and a new password."
             }
         };
-        let mut fields = div().flex().flex_col().gap_3().w_full();
-        fields = fields
-            .child(section("SERVER DETAILS"))
-            .child(field("Server address", &self.join_origin));
-        if mode == JoinMode::Join {
-            fields = fields.child(field("Invite code", &self.join_invite));
-        }
-        fields = fields.child(div().w_full().h(px(1.0)).bg(col(palette.hairline())).my_1());
-        fields = fields.child(section("YOUR ACCOUNT"));
-        if mode == JoinMode::Join {
-            fields = fields.child(field("Display name", &self.join_display_name));
-        }
-        fields = fields.child(field("Username", &self.join_username));
-        if mode == JoinMode::ResetPassword {
-            fields = fields.child(field("Reset token", &self.join_reset_token));
-        }
-        fields = fields.child(field(
-            if mode == JoinMode::ResetPassword {
-                "New password"
-            } else {
-                "Password"
-            },
-            &self.join_password,
-        ));
-        if let Some(error) = &self.join_error {
-            fields = fields.child(
+        let fields = mode.fields().iter().filter_map(|&kind| {
+            let input = self.join_input(kind)?;
+            let (label, account_heading) = match kind {
+                JoinField::Origin => ("Server address", false),
+                JoinField::Invite => ("Invite code", false),
+                JoinField::DisplayName => ("Display name", true),
+                JoinField::Username => ("Username", mode != JoinMode::Join),
+                JoinField::ResetToken => ("Reset token", false),
+                JoinField::Password if mode == JoinMode::ResetPassword => ("New password", false),
+                JoinField::Password => ("Password", false),
+                JoinField::Submit => unreachable!(),
+            };
+            Some(
                 div()
-                    .id("join-error")
-                    .debug_selector(|| "join-error".into())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_none()
                     .w_full()
-                    .rounded(px(10.0))
-                    .border_1()
-                    .border_color(col(mix(palette.surface, palette.danger(), 0.45)))
-                    .bg(col(mix(palette.surface, palette.danger(), 0.12)))
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .text_color(col(palette.danger()))
-                    .child(error.clone()),
-            );
-        }
+                    .when(account_heading, |row| {
+                        row.child(ui::section_label(palette.muted(), "SERVER ACCOUNT").px_0())
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(col(palette.secondary_text()))
+                            .child(label),
+                    )
+                    .child(input.clone())
+                    .children(error(kind)),
+            )
+        });
         let submit_label = match mode {
             JoinMode::Join => "Join server",
             JoinMode::SignIn => "Sign in",
@@ -8193,20 +8254,25 @@ impl ShellState {
             ui::ButtonKind::Primary,
         )
         .track_focus(&self.join_submit_focus)
+        .flex_none()
         .w_full()
         .h(px(42.0))
         .on_click(cx.listener(|this, _ev, _w, cx| {
             this.submit_join(cx);
         }));
-        let mut card = div()
+        let card = div()
             .id("join-card")
             .debug_selector(|| "join-card".into())
             .w_full()
             .max_w(px(460.0))
+            .max_h_full()
+            .min_h_0()
             .flex()
             .flex_col()
-            .gap_5()
-            .rounded(px(18.0))
+            .gap_3()
+            .track_scroll(&self.join_scroll)
+            .overflow_y_scroll()
+            .rounded(px(14.0))
             .border_1()
             .border_color(col(palette.hairline()))
             .bg(col(palette.window_fill()))
@@ -8214,35 +8280,10 @@ impl ShellState {
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .size(px(32.0))
-                            .rounded(px(9.0))
-                            .bg(col(palette.accent))
-                            .text_color(col(palette.accent_ink()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("V"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(col(palette.secondary_text()))
-                            .child("Voice"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
                     .flex_col()
+                    .flex_none()
                     .gap_1()
+                    .child(ui::section_label(palette.accent_text(), "VOICE").p_0())
                     .child(
                         div()
                             .text_2xl()
@@ -8261,9 +8302,10 @@ impl ShellState {
                     .w_full()
                     .flex()
                     .flex_row()
+                    .flex_none()
                     .gap_1()
                     .p_1()
-                    .rounded(px(12.0))
+                    .rounded(px(8.0))
                     .border_1()
                     .border_color(col(palette.hairline()))
                     .bg(col(palette.input_bg()))
@@ -8286,14 +8328,16 @@ impl ShellState {
                         cx,
                     )),
             )
-            .child(fields)
-            .child(submit);
-        card = card.child(
-            div()
-                .text_xs()
-                .text_color(col(palette.muted()))
-                .child("Your server address is remembered for this profile."),
-        );
+            .children(fields)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap_2()
+                    .children(error(JoinField::Submit))
+                    .child(submit),
+            );
         div()
             .flex()
             .flex_col()
@@ -8307,12 +8351,11 @@ impl ShellState {
                     .debug_selector(|| "join-scroll".into())
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .flex()
                     .flex_row()
                     .justify_center()
-                    .items_start()
-                    .p_6()
+                    .items_center()
+                    .p_4()
                     .child(card),
             )
     }
@@ -9856,6 +9899,7 @@ fn dm_list_panel(
                     } else {
                         "New direct message"
                     })
+                    .aria_expanded(picker_open)
                     .focusable()
                     .tab_stop(true)
                     .border_1()
@@ -9868,7 +9912,9 @@ fn dm_list_panel(
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .when(picker_open, |this| {
                         this.bg(col(palette.selection_fill()))
+                            .border_color(col(palette.accent_text()))
                             .text_color(col(palette.text))
+                            .hover(|style| style.border_color(col(palette.text)))
                     })
                     .when(!picker_open, |this| {
                         this.border_1()
@@ -9893,6 +9939,7 @@ fn dm_list_panel(
             .debug_selector(|| "dm-filter-all".into())
             .role(gpui::Role::Button)
             .aria_label("All server direct messages")
+            .aria_selected(filter_active.is_none())
             .focusable()
             .tab_stop(true)
             .border_1()
@@ -9931,6 +9978,7 @@ fn dm_list_panel(
                 })
                 .role(gpui::Role::Button)
                 .aria_label(format!("Direct messages on {label}"))
+                .aria_selected(active)
                 .focusable()
                 .tab_stop(true)
                 .border_1()
@@ -10109,7 +10157,10 @@ fn dm_list_panel(
                     .w_full()
                     .px_2()
                     .py_2()
-                    .rounded(px(8.0))
+                    .rounded(px(6.0))
+                    .border_l_2()
+                    .border_color(gpui::transparent_black())
+                    .aria_selected(is_selected)
                     .cursor_pointer()
                     .flex()
                     .flex_row()
@@ -10117,14 +10168,12 @@ fn dm_list_panel(
                     .gap_2()
                     .when(is_selected, |this| {
                         this.bg(col(palette.selection_fill()))
-                            .border_2()
-                            .border_color(col(palette.accent))
+                            .border_color(col(palette.accent_text()))
                             .text_color(col(palette.text))
+                            .hover(|style| style.border_color(col(palette.text)))
                     })
                     .when(!is_selected, |this| {
-                        this.border_2()
-                            .border_color(col(palette.window_fill()))
-                            .hover(|style| style.bg(col(palette.hover())))
+                        this.hover(|style| style.bg(col(palette.hover())))
                     })
                     .on_mouse_down(
                         MouseButton::Right,
@@ -11797,19 +11846,14 @@ impl Render for ShellState {
             }
         }
         if let Some(field) = self.focus_join.take() {
-            if field == JoinField::Submit {
-                window.focus(&self.join_submit_focus, cx);
-            } else {
-                let entity = match field {
-                    JoinField::Origin => &self.join_origin,
-                    JoinField::Invite => &self.join_invite,
-                    JoinField::DisplayName => &self.join_display_name,
-                    JoinField::Username => &self.join_username,
-                    JoinField::ResetToken => &self.join_reset_token,
-                    JoinField::Password => &self.join_password,
-                    JoinField::Submit => unreachable!(),
-                };
-                window.focus(&entity.read(cx).focus_handle(cx), cx);
+            window.focus(&self.join_focus_handle(field, cx), cx);
+            if let Some(index) = self
+                .join_mode
+                .fields()
+                .iter()
+                .position(|&item| item == field)
+            {
+                self.join_scroll.scroll_to_item(index + 2);
             }
         }
         if let Some(field) = self.focus_upgrade.take() {
@@ -11837,8 +11881,56 @@ impl Render for ShellState {
         let palette = self.palette();
         self.sync_form_palette(palette, cx);
         let default = Palette::DEFAULT;
-        let wide = window.bounds().size.width >= px(760.0);
+        let width = window.bounds().size.width;
+        let wide = width >= px(760.0);
+        let tile_size = if wide { 40.0 } else { 32.0 };
+        self.server_tile_focus
+            .resize_with(self.servers.len(), || cx.focus_handle().tab_stop(true));
+        let rail_scroll = usize::from(wide);
 
+        let rail_button = |id: &'static str, label: &'static str, active: bool| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .aria_label(label)
+                .aria_selected(active)
+                .tooltip(ui::tooltip(label, default))
+                .role(gpui::Role::Button)
+                .focusable()
+                .tab_stop(true)
+                .size(px(tile_size))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(if active {
+                    col(default.accent)
+                } else {
+                    gpui::transparent_black()
+                })
+                .bg(col(if active {
+                    default.selection_fill()
+                } else {
+                    default.raised()
+                }))
+                .text_color(col(if active {
+                    default.text
+                } else {
+                    default.secondary_text()
+                }))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(move |style| {
+                    if active {
+                        style.border_color(col(default.text))
+                    } else {
+                        style.bg(col(default.hover()))
+                    }
+                })
+                .focus_ring(default)
+        };
         let tile = |state: &Self, index: usize, cx: &mut Context<Self>| {
             let server = &state.servers[index];
             let selected = state.selected == Some(index) && !state.dm_view;
@@ -11856,24 +11948,22 @@ impl Render for ShellState {
                     })
                     .role(gpui::Role::Button)
                     .aria_label(format!("{} server", server_display_label(server)))
-                    .focusable()
-                    .tab_stop(true)
-                    .size(px(44.0))
-                    .rounded(px(12.0))
+                    .aria_selected(selected)
+                    .tooltip(ui::tooltip(server_display_label(server), default))
+                    .track_focus(&state.server_tile_focus[index])
+                    .size(px(tile_size))
+                    .flex_none()
+                    .rounded(px(9.0))
+                    .border_1()
                     .bg(col(default.raised()))
                     .when(selected, |this| {
                         this.bg(col(default.selection_fill()))
-                            .border_2()
                             .border_color(col(default.accent))
+                            .hover(|style| style.border_color(col(default.text)))
                     })
                     .when(!selected, |this| {
-                        this.border_1()
-                            .border_color(col(default.hairline()))
-                            .hover(|style| {
-                                style
-                                    .bg(col(default.hover()))
-                                    .border_color(col(default.outline()))
-                            })
+                        this.border_color(gpui::transparent_black())
+                            .hover(|style| style.bg(col(default.hover())))
                     })
                     .flex()
                     .items_center()
@@ -11891,8 +11981,8 @@ impl Render for ShellState {
                     }))
                     .child(if let Some(icon) = icon {
                         img(icon)
-                            .size(px(36.0))
-                            .rounded(px(9.0))
+                            .size(px(tile_size - 6.0))
+                            .rounded(px(7.0))
                             .object_fit(ObjectFit::Cover)
                             .into_any_element()
                     } else {
@@ -12489,162 +12579,69 @@ impl Render for ShellState {
             if self.servers.is_empty() {
                 div().flex().flex_col().flex_1().min_h_0().child(pane)
             } else {
-                let mut rail_children = vec![
-                    ui::focus_ring(
-                        div()
-                            .id("dm-view-rail")
-                            .debug_selector(|| "dm-view-rail".into())
-                            .role(gpui::Role::Button)
-                            .aria_label("Direct messages")
-                            .focusable()
-                            .tab_stop(true)
-                            .size(px(44.0))
-                            .rounded(px(12.0))
-                            .bg(col(if self.dm_view {
-                                default.selection_fill()
-                            } else {
-                                default.accent
-                            }))
-                            .when(self.dm_view, |this| {
-                                this.border_2().border_color(col(default.accent))
-                            })
-                            .when(!self.dm_view, |this| {
-                                this.border_1().border_color(col(default.hairline())).hover(
-                                    |style| {
-                                        style
-                                            .bg(col(default.selection_fill()))
-                                            .border_color(col(default.outline()))
-                                    },
-                                )
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(col(if self.dm_view {
-                                default.text
-                            } else {
-                                default.accent_ink()
-                            }))
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.open_dm_view(cx);
-                            }))
-                            .child("V"),
-                        default,
-                    )
-                    .into_any_element(),
-                ];
-                for index in 0..self.servers.len() {
-                    rail_children.push(tile(self, index, cx).into_any_element());
-                }
-                rail_children.push(
-                    ui::focus_ring(
-                        div()
-                            .id("add-server-rail")
-                            .debug_selector(|| "add-server-rail".into())
-                            .role(gpui::Role::Button)
-                            .aria_label("Add server")
-                            .focusable()
-                            .tab_stop(true)
-                            .size(px(44.0))
-                            .rounded(px(12.0))
-                            .bg(col(default.raised()))
-                            .border_1()
-                            .border_color(col(default.hairline()))
-                            .when(self.show_join, |this| {
-                                this.bg(col(default.input_bg()))
-                                    .border_color(col(default.outline()))
-                                    .text_color(col(default.muted()))
-                            })
-                            .when(!self.show_join, |this| {
-                                this.hover(|style| {
-                                    style
-                                        .bg(col(default.hover()))
-                                        .border_color(col(default.outline()))
-                                })
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(col(default.secondary_text()))
-                            .text_lg()
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                if !this.show_join {
-                                    this.open_join(cx);
-                                }
-                            }))
-                            .child("+"),
-                        default,
-                    )
-                    .into_any_element(),
-                );
-                rail_children.push(div().flex_1().into_any_element());
-                rail_children.push(
-                    ui::focus_ring(
-                        div()
-                            .id("settings-open-rail")
-                            .debug_selector(|| "settings-open-rail".into())
-                            .role(gpui::Role::Button)
-                            .aria_label("Settings")
-                            .focusable()
-                            .tab_stop(true)
-                            .size(px(44.0))
-                            .rounded(px(12.0))
-                            .bg(col(if self.show_settings {
-                                default.selection_fill()
-                            } else {
-                                default.raised()
-                            }))
-                            .when(self.show_settings, |this| {
-                                this.border_2().border_color(col(default.accent))
-                            })
-                            .when(!self.show_settings, |this| {
-                                this.border_1().border_color(col(default.hairline())).hover(
-                                    |style| {
-                                        style
-                                            .bg(col(default.hover()))
-                                            .border_color(col(default.outline()))
-                                    },
-                                )
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(col(if self.show_settings {
-                                default.text
-                            } else {
-                                default.secondary_text()
-                            }))
-                            .text_lg()
-                            .focus(|this| {
-                                this.border_color(col(default.accent))
-                                    .bg(col(default.hover()))
-                            })
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.toggle_settings(window, cx);
-                            }))
-                            .child("\u{2699}"),
-                        default,
-                    )
-                    .into_any_element(),
-                );
                 let rail = div()
-                    .w(px(68.0))
+                    .w(px(60.0))
                     .h_full()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap_2()
-                    .pt_4()
-                    .pb_3()
-                    .bg(col(default.window_fill()))
+                    .py_3()
+                    .bg(col(default.canvas()))
                     .border_r_1()
                     .border_color(col(default.hairline()))
-                    .children(rail_children);
+                    .child(
+                        rail_button("dm-view-rail", "Direct messages", self.dm_view)
+                            .text_lg()
+                            .child("V")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_dm_view(cx))),
+                    )
+                    .child(
+                        div()
+                            .w(px(24.0))
+                            .h(px(1.0))
+                            .flex_none()
+                            .bg(col(default.hairline())),
+                    )
+                    .child(
+                        div()
+                            .id("server-rail-scroll")
+                            .track_scroll(&self.server_rail_scroll[rail_scroll])
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .items_center()
+                            .gap_1()
+                            .py_1()
+                            .overflow_y_scroll()
+                            .children((0..self.servers.len()).map(|index| tile(self, index, cx))),
+                    )
+                    .child(
+                        rail_button("add-server-rail", "Add server", false)
+                            .when(self.show_join, |button| ui::disabled(button, default))
+                            .text_lg()
+                            .child("+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.show_join {
+                                    this.open_join(cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        rail_button("settings-open-rail", "Settings", self.show_settings)
+                            .child(
+                                gpui::svg()
+                                    .data(include_bytes!("../assets/settings.svg"))
+                                    .size(px(17.0))
+                                    .text_color(col(default.secondary_text())),
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
+                            ),
+                    );
 
                 let (text_rows, archived_rows, voice_rows): (
                     Vec<(String, String)>,
@@ -12705,9 +12702,10 @@ impl Render for ShellState {
                 let mut sidebar = div()
                     .id("sidebar-scroll")
                     .debug_selector(|| "sidebar-scroll".into())
-                    .w(px(240.0))
+                    .w(px(216.0))
                     .h_full()
                     .min_h_0()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -12724,6 +12722,9 @@ impl Render for ShellState {
                             .gap_2()
                             .px_2()
                             .py_2()
+                            .mb_1()
+                            .border_b_1()
+                            .border_color(col(palette.hairline()))
                             .child(if let Some(icon) = sidebar_icon {
                                 img(icon)
                                     .size(px(28.0))
@@ -12759,7 +12760,7 @@ impl Render for ShellState {
                             .when(sidebar_admin, |this| {
                                 this.child(
                                     ui::icon_button(
-                                        default,
+                                        palette,
                                         "open-server-settings",
                                         include_bytes!("../assets/settings.svg"),
                                         "Server settings",
@@ -12809,7 +12810,10 @@ impl Render for ShellState {
                         .w_full()
                         .px_2()
                         .py_1()
-                        .rounded(px(8.0))
+                        .rounded(px(6.0))
+                        .border_l_2()
+                        .border_color(gpui::transparent_black())
+                        .aria_selected(is_selected)
                         .cursor_pointer()
                         .flex()
                         .flex_row()
@@ -12817,7 +12821,9 @@ impl Render for ShellState {
                         .gap_2()
                         .when(is_selected, |this| {
                             this.bg(col(palette.selection_fill()))
+                                .border_color(col(palette.accent_text()))
                                 .text_color(col(palette.text))
+                                .hover(|style| style.border_color(col(palette.text)))
                         })
                         .when(!is_selected, |this| {
                             this.text_color(col(palette.secondary_text()))
@@ -12999,6 +13005,7 @@ impl Render for ShellState {
                             })
                             .role(gpui::Role::Button)
                             .aria_label(format!("Voice channel {name}"))
+                            .aria_selected(in_call)
                             .focusable()
                             .tab_stop(true)
                             .w_full()
@@ -13013,6 +13020,7 @@ impl Render for ShellState {
                             .when(in_call, |this| {
                                 this.bg(col(palette.selection_fill()))
                                     .text_color(col(palette.text))
+                                    .hover(|style| style.bg(col(palette.hover())))
                             })
                             .when(!in_call, |this| {
                                 this.text_color(col(palette.secondary_text()))
@@ -13041,7 +13049,16 @@ impl Render for ShellState {
                                     } else {
                                         palette.muted()
                                     }))
-                                    .child(if in_call { "●" } else { "○" }),
+                                    .child(
+                                        gpui::svg()
+                                            .data(include_bytes!("../assets/volume-2.svg"))
+                                            .size(px(14.0))
+                                            .text_color(col(if in_call {
+                                                palette.success()
+                                            } else {
+                                                palette.muted()
+                                            })),
+                                    ),
                             )
                             .child(
                                 div()
@@ -13065,26 +13082,12 @@ impl Render for ShellState {
                                         this.bg(col(palette.surface))
                                             .text_color(col(palette.success()))
                                     })
-                                    .when(!in_call, |this| {
-                                        this.border_1()
-                                            .border_color(col(palette.hairline()))
-                                            .text_color(col(palette.muted()))
-                                    })
+                                    .when(!in_call, |this| this.text_color(col(palette.muted())))
                                     .child(if in_call { "In call" } else { "Join" }),
                             ),
                     );
                     if let Some((_, Some(parts))) = presence_rows.iter().find(|(pid, _)| pid == id)
                     {
-                        if parts.is_empty() {
-                            sidebar = sidebar.child(
-                                div()
-                                    .px_6()
-                                    .py_1()
-                                    .text_xs()
-                                    .text_color(col(palette.muted()))
-                                    .child("Empty"),
-                            );
-                        }
                         let roster_server = self.selected.and_then(|index| self.servers.get(index));
                         for (member_id, display_name, speaking, muted) in parts {
                             let avatar =
@@ -13157,7 +13160,8 @@ impl Render for ShellState {
                 let mut members_sidebar = div()
                     .id("members-sidebar")
                     .debug_selector(|| "members-sidebar".into())
-                    .w(px(208.0))
+                    .w(px(184.0))
+                    .flex_none()
                     .h_full()
                     .min_h_0()
                     .flex()
@@ -13327,120 +13331,77 @@ impl Render for ShellState {
             if self.servers.is_empty() {
                 div().flex().flex_col().flex_1().min_h_0().child(pane)
             } else {
-                let mut top = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .bg(col(default.window_fill()))
-                    .border_b_1()
-                    .border_color(col(default.hairline()))
-                    .child(
-                        div()
-                            .size(px(30.0))
-                            .rounded(px(9.0))
-                            .bg(col(default.accent))
-                            .text_color(col(default.accent_ink()))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("V"),
-                    );
-                top = top.child(
-                    div()
-                        .id("dm-view-narrow")
-                        .debug_selector(|| "dm-view-narrow".into())
-                        .role(gpui::Role::Button)
-                        .aria_label("Direct messages")
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_ring(default)
-                        .cursor_pointer()
-                        .rounded(px(9.0))
-                        .border_1()
-                        .px_3()
-                        .py_1()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .when(self.dm_view, |this| {
-                            this.bg(col(default.selection_fill()))
-                                .border_color(col(default.accent))
-                                .text_color(col(default.text))
-                        })
-                        .when(!self.dm_view, |this| {
-                            this.bg(col(default.raised()))
-                                .border_color(col(default.hairline()))
-                                .text_color(col(default.secondary_text()))
-                                .hover(|style| {
-                                    style
-                                        .bg(col(default.hover()))
-                                        .border_color(col(default.outline()))
-                                })
-                        })
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.open_dm_view(cx);
-                        }))
-                        .child("DMs"),
-                );
-                for index in 0..self.servers.len() {
-                    top = top.child(tile(self, index, cx));
-                }
                 let compact_server_admin = self
                     .selected
                     .and_then(|index| self.servers.get(index))
                     .and_then(|server| server.membership.as_ref())
                     .is_some_and(|membership| membership.is_admin);
-                if compact_server_admin {
-                    top = top.child(
-                        ui::icon_button(
-                            default,
-                            "open-server-settings",
-                            include_bytes!("../assets/settings.svg"),
-                            "Server settings",
-                            false,
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.open_server_settings(window, cx);
-                        })),
-                    );
-                }
-                top = top
-                    .child(div().flex_1())
+                let top = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .bg(col(default.canvas()))
+                    .border_b_1()
+                    .border_color(col(default.hairline()))
                     .child(
-                        ui::button(
-                            default,
-                            "add-server-narrow",
-                            "Add server",
-                            ui::ButtonKind::Secondary,
-                        )
-                        .when(self.show_join, |this| ui::disabled(this, default))
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            if !this.show_join {
-                                this.open_join(cx);
-                            }
-                        })),
+                        rail_button("dm-view-narrow", "Direct messages", self.dm_view)
+                            .child("V")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_dm_view(cx))),
                     )
                     .child(
-                        ui::button(
-                            default,
-                            "settings-open-narrow",
-                            "Settings",
-                            ui::ButtonKind::Secondary,
+                        div()
+                            .id("compact-server-scroll")
+                            .debug_selector(|| "compact-server-scroll".into())
+                            .track_scroll(&self.server_rail_scroll[rail_scroll])
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_1()
+                            .py_1()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .children((0..self.servers.len()).map(|index| tile(self, index, cx))),
+                    )
+                    .when(compact_server_admin, |this| {
+                        this.child(
+                            rail_button("open-server-settings", "Server settings", false)
+                                .child(
+                                    gpui::svg()
+                                        .data(include_bytes!("../assets/settings.svg"))
+                                        .size(px(16.0))
+                                        .text_color(col(default.secondary_text())),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_server_settings(window, cx)
+                                })),
                         )
-                        .focusable()
-                        .when(self.show_settings, |this| {
-                            this.bg(col(default.selection_fill()))
-                                .border_color(col(default.accent))
-                                .text_color(col(default.text))
-                        })
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.toggle_settings(window, cx);
-                        })),
+                    })
+                    .child(
+                        rail_button("add-server-narrow", "Add server", false)
+                            .when(self.show_join, |button| ui::disabled(button, default))
+                            .text_lg()
+                            .child("+")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.show_join {
+                                    this.open_join(cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        rail_button("settings-open-narrow", "Settings", self.show_settings)
+                            .child(
+                                gpui::svg()
+                                    .data(include_bytes!("../assets/settings.svg"))
+                                    .size(px(16.0))
+                                    .text_color(col(default.secondary_text())),
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
+                            ),
                     );
                 let compact_status = self
                     .selected
@@ -13858,7 +13819,7 @@ impl Render for ShellState {
 
         div()
             .track_focus(&self.image_modal_focus)
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key != "tab" {
                     return;
                 }
@@ -13874,10 +13835,20 @@ impl Render for ShellState {
                     return;
                 } else if this.show_join && !this.joining {
                     this.focus_join_form(event.keystroke.modifiers.shift, window, cx);
-                } else if event.keystroke.modifiers.shift {
-                    window.focus_prev(cx);
                 } else {
-                    window.focus_next(cx);
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    if let Some(focused) = window.focused(cx)
+                        && let Some(index) = this
+                            .server_tile_focus
+                            .iter()
+                            .position(|tile| *tile == focused)
+                    {
+                        this.server_rail_scroll[rail_scroll].scroll_to_item(index);
+                    }
                 }
                 window.prevent_default();
                 cx.stop_propagation();

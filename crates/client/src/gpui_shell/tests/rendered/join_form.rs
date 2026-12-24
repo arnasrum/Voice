@@ -6,7 +6,7 @@ fn rendered_join_form_is_modern_and_tab_traverses_visible_fields(cx: &mut gpui::
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
     state.update(cx, |state, cx| {
         state.open_join(cx);
-        state.join_error = Some("Invite code is invalid.".into());
+        state.join_error = Some((JoinField::Invite, "Invite code is invalid.".into()));
         cx.notify();
     });
     let window = cx.open_window(size(px(700.0), px(750.0)), |_, _| {
@@ -87,6 +87,51 @@ fn rendered_join_form_is_modern_and_tab_traverses_visible_fields(cx: &mut gpui::
     window
         .update(cx, |_, window, cx| {
             assert_eq!(window.focused(cx), Some(handles.3.clone()));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn rendered_short_join_form_scrolls_to_keyboard_focus(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| state.open_join(cx));
+    let window = cx.open_window(size(px(350.0), px(345.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    let card = view.debug_bounds("join-card").unwrap();
+    assert!(view.debug_bounds("join-submit").unwrap().bottom() > card.bottom());
+
+    view.simulate_keystrokes("tab tab tab tab tab");
+    view.run_until_parked();
+    assert!(view.debug_bounds("join-submit").unwrap().bottom() <= card.bottom());
+    view.simulate_keystrokes("enter");
+    view.simulate_event(KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    view.run_until_parked();
+    let error = view.debug_bounds("join-error").unwrap();
+    assert!(error.top() >= card.top() && error.bottom() <= card.bottom());
+    view.simulate_keystrokes("shift-tab");
+    view.run_until_parked();
+    assert!(view.debug_bounds("join-tab-Sign in").unwrap().top() >= card.top());
+
+    click(&mut view, "join-tab-Reset password");
+    expect_controls(
+        &mut view,
+        &["join-reset-token-input"],
+        &["join-invite-input"],
+    );
+    view.simulate_keystrokes("tab tab");
+    view.run_until_parked();
+    let reset = state.read_with(cx, |state, app| {
+        state.join_reset_token.read(app).focus_handle(app)
+    });
+    window
+        .update(cx, |_, window, cx| {
+            assert_eq!(window.focused(cx), Some(reset))
         })
         .unwrap();
 }

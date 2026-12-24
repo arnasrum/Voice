@@ -13,9 +13,10 @@ pub(super) trait FocusRing {
 
 impl FocusRing for gpui::Stateful<Div> {
     fn focus_ring(self, palette: Palette) -> gpui::Stateful<Div> {
-        self.focus(move |style| {
-            style.border_color(col(palette.text)).shadow(vec![
-                gpui::BoxShadow::new(px(0.0), px(0.0), col(palette.text)).spread_radius(px(1.5)),
+        self.focus_visible(move |style| {
+            let ring = col(palette.accent_text());
+            style.border_color(ring).shadow(vec![
+                gpui::BoxShadow::new(px(0.0), px(0.0), ring).spread_radius(px(1.0)),
             ])
         })
     }
@@ -53,7 +54,7 @@ fn button_base(
         .rounded(px(8.0))
         .border_1()
         .text_sm()
-        .font_weight(gpui::FontWeight::BOLD)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(label);
     let styled = match kind {
         ButtonKind::Primary => base
@@ -63,12 +64,9 @@ fn button_base(
             .hover(|this| this.opacity(0.9)),
         ButtonKind::Secondary => base
             .bg(col(palette.surface))
-            .border_color(col(palette.outline()))
+            .border_color(col(palette.hairline()))
             .text_color(col(palette.text))
-            .hover(|this| {
-                this.bg(col(palette.hover()))
-                    .border_color(col(palette.outline()))
-            }),
+            .hover(|this| this.bg(col(palette.hover()))),
         ButtonKind::Danger => base
             .bg(col(palette.danger()))
             .border_color(col(palette.danger()))
@@ -99,14 +97,25 @@ pub(super) fn focusable_button(
 pub(super) fn disabled(button: gpui::Stateful<Div>, palette: Palette) -> gpui::Stateful<Div> {
     button
         .tab_stop(false)
-        .on_key_down(|event, window, cx| {
+        .cursor_default()
+        .capture_any_mouse_down(|_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .capture_key_down(|event, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
+        .capture_key_up(|event, window, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 window.prevent_default();
                 cx.stop_propagation();
             }
         })
         .bg(col(palette.input_bg()))
-        .border_color(col(palette.outline()))
+        .border_color(col(palette.hairline()))
         .text_color(col(palette.muted()))
 }
 
@@ -184,11 +193,12 @@ pub(super) fn icon_button(
             .cursor_pointer()
             .bg(col(palette.selection_fill()))
             .border_color(col(palette.accent_text()))
-            .text_color(col(palette.text));
+            .text_color(col(palette.text))
+            .hover(|style| style.border_color(col(palette.text)));
     } else {
         button = button
             .cursor_pointer()
-            .border_color(col(palette.outline()))
+            .border_color(gpui::transparent_black())
             .text_color(col(palette.secondary_text()))
             .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)));
     }
@@ -252,20 +262,22 @@ pub(super) fn icon_button_sized(
                     .cursor_pointer()
                     .bg(col(palette.accent))
                     .border_color(col(palette.accent))
-                    .text_color(col(palette.accent_ink()));
+                    .text_color(col(palette.accent_ink()))
+                    .hover(|style| style.opacity(0.9));
             }
             ButtonKind::Secondary if active => {
                 button = button
                     .cursor_pointer()
                     .bg(col(palette.selection_fill()))
                     .border_color(col(palette.accent_text()))
-                    .text_color(col(palette.text));
+                    .text_color(col(palette.text))
+                    .hover(|style| style.border_color(col(palette.text)));
             }
             ButtonKind::Secondary => {
                 button = button
                     .cursor_pointer()
                     .bg(col(palette.surface))
-                    .border_color(col(palette.outline()))
+                    .border_color(col(palette.hairline()))
                     .text_color(col(palette.secondary_text()))
                     .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)));
             }
@@ -273,7 +285,8 @@ pub(super) fn icon_button_sized(
                 button = button
                     .cursor_pointer()
                     .bg(col(palette.danger()))
-                    .border_color(col(palette.danger()));
+                    .border_color(col(palette.danger()))
+                    .hover(|style| style.opacity(0.9));
             }
         }
     }

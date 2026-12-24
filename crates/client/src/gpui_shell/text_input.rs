@@ -114,6 +114,8 @@ pub(super) struct TextInput {
     accent: Rgb,
     selection: Rgb,
     outline: Rgb,
+    hover: Rgb,
+    hover_outline: Rgb,
     undo_stack: Vec<(String, usize)>,
     hscroll: ScrollHandle,
     pub(super) vscroll: ScrollHandle,
@@ -122,13 +124,14 @@ pub(super) struct TextInput {
     framed: bool,
     accepts_file_paste: bool,
     element_id: &'static str,
+    label: Option<&'static str>,
 }
 
 impl TextInput {
     pub(super) fn new(cx: &mut App) -> Self {
         let default = Palette::DEFAULT;
         Self {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             content: String::new(),
             cursor: 0,
             anchor: None,
@@ -137,9 +140,11 @@ impl TextInput {
             surface: default.input_bg(),
             text_rgb: default.text,
             muted: default.muted(),
-            accent: default.accent,
+            accent: default.accent_text(),
             selection: default.selection_fill(),
-            outline: default.outline(),
+            outline: default.hairline(),
+            hover: default.hover(),
+            hover_outline: default.outline(),
             undo_stack: Vec::new(),
             hscroll: ScrollHandle::new(),
             vscroll: ScrollHandle::new(),
@@ -148,6 +153,7 @@ impl TextInput {
             framed: true,
             accepts_file_paste: false,
             element_id: "composer-input",
+            label: None,
         }
     }
 
@@ -167,6 +173,10 @@ impl TextInput {
         self.element_id = id;
     }
 
+    pub(super) fn set_label(&mut self, label: &'static str) {
+        self.label = Some(label);
+    }
+
     pub(super) fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
     }
@@ -175,9 +185,11 @@ impl TextInput {
         self.surface = palette.input_bg();
         self.text_rgb = palette.text;
         self.muted = palette.muted();
-        self.accent = palette.accent;
+        self.accent = palette.accent_text();
         self.selection = palette.selection_fill();
-        self.outline = palette.outline();
+        self.outline = palette.hairline();
+        self.hover = palette.hover();
+        self.hover_outline = palette.outline();
     }
 
     pub(super) fn value(&self) -> &str {
@@ -771,13 +783,21 @@ impl Focusable for TextInput {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let framed = self.framed;
         let element_id = self.element_id;
         let mut input = div()
             .id(element_id)
             .debug_selector(move || element_id.into())
             .track_focus(&self.focus)
-            .tab_stop(true)
+            .role(if self.masked {
+                gpui::Role::PasswordInput
+            } else if self.multiline {
+                gpui::Role::MultilineTextInput
+            } else {
+                gpui::Role::TextInput
+            })
+            .when_some(self.label, |input, label| input.aria_label(label))
+            .aria_placeholder(self.placeholder.clone())
+            .cursor_text()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key(event, Some(window), cx)
             }))
@@ -789,7 +809,25 @@ impl Render for TextInput {
                 }),
             )
             .w_full()
-            .text_size(px(15.0));
+            .text_size(px(if self.framed && !self.multiline {
+                14.0
+            } else {
+                15.0
+            }));
+        if self.framed {
+            let hover = self.hover;
+            let hover_outline = self.hover_outline;
+            input = input
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(col(if focused { self.accent } else { self.outline }))
+                .bg(col(self.surface))
+                .when(!focused, |this| {
+                    this.hover(move |style| style.bg(col(hover)).border_color(col(hover_outline)))
+                })
+                .px_3()
+                .when(self.multiline, |this| this.py_2());
+        }
         if self.multiline {
             let line_height = px(20.0);
             let max_height = px(120.0);
@@ -961,17 +999,12 @@ impl Render for TextInput {
                 .min_w_0()
                 .child(viewport)
                 .child(scrollbar);
-            input = input.flex().flex_col().min_w_0().line_height(line_height);
-            if framed {
-                input = input
-                    .rounded(px(9.0))
-                    .border_1()
-                    .border_color(col(if focused { self.accent } else { self.outline }))
-                    .bg(col(self.surface))
-                    .px_3()
-                    .py_2();
-            }
-            input.child(viewport_wrap)
+            input
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .line_height(line_height)
+                .child(viewport_wrap)
         } else {
             let (sel_start, sel_end) = self.selected_range();
             let mut segments: Vec<gpui::AnyElement> = Vec::new();
@@ -1037,18 +1070,9 @@ impl Render for TextInput {
                 .items_center()
                 .track_scroll(&self.hscroll)
                 .overflow_x_scroll();
-            if framed {
-                input = input
-                    .rounded(px(9.0))
-                    .border_1()
-                    .border_color(col(if focused { self.accent } else { self.outline }))
-                    .bg(col(self.surface))
-                    .px_3()
-                    .py_2();
-            } else {
-                input = input.h(px(20.0));
-            }
-            input.child(div().flex().flex_row().items_center().children(segments))
+            input
+                .h(px(if self.framed { 34.0 } else { 20.0 }))
+                .child(div().flex().flex_row().items_center().children(segments))
         }
     }
 }

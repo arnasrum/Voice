@@ -48,8 +48,8 @@ impl ShellState {
                     .gap_2()
                     .px_4()
                     .py_2()
-                    .min_h(px(52.0))
-                    .bg(col(palette.surface))
+                    .min_h(px(46.0))
+                    .bg(col(palette.window_fill()))
                     .border_b_1()
                     .border_color(col(palette.hairline()))
                     .child(
@@ -58,6 +58,12 @@ impl ShellState {
                             .debug_selector(move || format!("dm-author-avatar-{index}"))
                             .cursor_pointer()
                             .rounded_full()
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("View {other_name}'s profile"))
+                            .focusable()
+                            .tab_stop(true)
+                            .hover(|style| style.opacity(0.8))
+                            .focus_ring(palette)
                             .on_click(cx.listener(
                                 move |this, event: &gpui::ClickEvent, _window, cx| {
                                     this.open_profile_popup(
@@ -100,20 +106,15 @@ impl ShellState {
                             .child(other_name.clone()),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(col(if available {
-                                palette.muted()
-                            } else {
-                                palette.danger()
-                            }))
-                            .child(if available {
-                                "Direct message"
-                            } else {
-                                "Member unavailable"
-                            }),
-                    ),
+                    .when(!available, |header| {
+                        header.child(
+                            div()
+                                .text_xs()
+                                .text_color(col(palette.danger()))
+                                .child("Member unavailable"),
+                        )
+                    })
+                    .child(switch_conversation_button(palette, cx)),
             );
             match &server.chat.connection {
                 Conn::Connecting => {
@@ -565,9 +566,9 @@ impl ShellState {
                     .rounded(px(9.0))
                     .border_1()
                     .border_color(col(if composer_focused {
-                        palette.accent
+                        palette.accent_text()
                     } else {
-                        palette.outline()
+                        palette.hairline()
                     }))
                     .bg(col(palette.input_bg()))
                     .pl_3()
@@ -660,38 +661,39 @@ impl ShellState {
                 .unwrap_or_default()
                 .to_owned();
             let archived = server.selected_channel_archived();
-            column =
-                column.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_2()
-                        .min_h(px(52.0))
-                        .bg(col(palette.surface))
-                        .border_b_1()
-                        .border_color(col(palette.hairline()))
-                        .child(div().text_lg().text_color(col(palette.muted())).child("#"))
-                        .child(
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .min_h(px(46.0))
+                    .bg(col(palette.window_fill()))
+                    .border_b_1()
+                    .border_color(col(palette.hairline()))
+                    .child(div().text_lg().text_color(col(palette.muted())).child("#"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(col(palette.text))
+                            .child(channel_name),
+                    )
+                    .child(div().flex_1())
+                    .when(archived, |header| {
+                        header.child(
                             div()
-                                .min_w_0()
-                                .truncate()
-                                .text_lg()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(col(palette.text))
-                                .child(channel_name),
+                                .text_xs()
+                                .text_color(col(palette.muted()))
+                                .child("Archived"),
                         )
-                        .child(div().flex_1())
-                        .child(div().text_xs().text_color(col(palette.muted())).child(
-                            if archived {
-                                "Archived channel"
-                            } else {
-                                "Text channel"
-                            },
-                        )),
-                );
+                    })
+                    .child(switch_conversation_button(palette, cx)),
+            );
             match &server.chat.connection {
                 Conn::Connecting => {
                     column = column.child(ui::notice(
@@ -1175,9 +1177,9 @@ impl ShellState {
                     .rounded(px(9.0))
                     .border_1()
                     .border_color(col(if composer_focused {
-                        palette.accent
+                        palette.accent_text()
                     } else {
-                        palette.outline()
+                        palette.hairline()
                     }))
                     .bg(col(palette.input_bg()))
                     .pl_3()
@@ -1427,6 +1429,26 @@ fn unread_divider_element(palette: Palette, message_id: i64) -> gpui::AnyElement
         )
         .child(div().flex_1().h(px(1.0)).bg(col(palette.accent)))
         .into_any_element()
+}
+
+fn switch_conversation_button(
+    palette: Palette,
+    cx: &mut Context<ShellState>,
+) -> gpui::Stateful<Div> {
+    let label = if cfg!(target_os = "macos") {
+        "Switch conversations (⌘K)"
+    } else {
+        "Switch conversations (Ctrl+K)"
+    };
+    ui::icon_button(
+        palette,
+        "conversation-switcher-button",
+        include_bytes!("../../assets/search.svg"),
+        label,
+        false,
+        false,
+    )
+    .on_click(cx.listener(|this, _, window, cx| this.open_quick_switcher(window, cx)))
 }
 
 fn jump_present_label(unseen: usize) -> String {

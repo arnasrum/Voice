@@ -19,8 +19,7 @@ impl ShellState {
                     membership.is_admin.then(|| {
                         (
                             server.origin.clone(),
-                            server_display_label(server),
-                            server.emotes.clone(),
+                            &server.emotes,
                             server.tile_label(),
                             server
                                 .server_icon
@@ -31,24 +30,8 @@ impl ShellState {
                     })
                 })
             });
-        let Some((origin, server_label, selected_emotes, icon_label, icon_image)) = selected else {
+        let Some((origin, selected_emotes, icon_label, icon_image)) = selected else {
             return div().into_any_element();
-        };
-        let label = |text: &'static str| ui::section_label(palette.muted(), text).px_0().pt_0();
-        let field = |label: &'static str, input: Entity<TextInput>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .w_full()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(col(palette.secondary_text()))
-                        .child(label),
-                )
-                .child(input)
         };
         let mut panel = div()
             .id("settings-server")
@@ -56,20 +39,7 @@ impl ShellState {
             .flex()
             .flex_col()
             .gap_4()
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(label("Administrator"))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child(format!("Manage {server_label}.")),
-                    ),
-            );
+            .w_full();
 
         let latest_release = self
             .release_manifest
@@ -141,20 +111,9 @@ impl ShellState {
                 "Latest published server release unavailable.".to_owned(),
             ),
         };
-        let mut release = div()
+        let mut release = settings_section(palette, "Server updates", "")
             .id("settings-server-release")
-            .debug_selector(|| "settings-server-release".into())
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .min_w_0()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
-            .child(label("Server updates"));
+            .debug_selector(|| "settings-server-release".into());
         if let Some(latest) = &latest_release {
             release = release.child(
                 div()
@@ -188,6 +147,7 @@ impl ShellState {
                         "Open server update instructions",
                         ui::ButtonKind::Secondary,
                     )
+                    .self_start()
                     .on_click(cx.listener(move |_this, _ev, _w, cx| {
                         open_external_url(cx, &url);
                     })),
@@ -216,6 +176,7 @@ impl ShellState {
                     },
                     ui::ButtonKind::Secondary,
                 )
+                .self_start()
                 .when(release_loading, |this| ui::disabled(this, palette))
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     this.start_release_manifest_check(cx);
@@ -233,17 +194,7 @@ impl ShellState {
         }
         panel = panel.child(release);
 
-        let mut appearance = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
-            .child(label("Server appearance"));
+        let mut appearance = settings_section(palette, "Appearance", "");
         let icon_preview = if let Some(icon) = icon_image.as_ref() {
             img(icon.clone())
                 .size(px(48.0))
@@ -270,11 +221,11 @@ impl ShellState {
             .selected
             .and_then(|index| self.servers.get(index))
             .is_some_and(|server| server.server_icon.is_some());
-        let mut icon_buttons = div().flex().flex_col().gap_1().child(
+        let mut icon_buttons = settings_actions().child(
             ui::focusable_button(
                 palette,
                 "server-icon-upload",
-                "Upload server icon",
+                "Upload thumbnail",
                 ui::ButtonKind::Secondary,
             )
             .when(appearance_locked, |this| ui::disabled(this, palette))
@@ -292,7 +243,7 @@ impl ShellState {
                 ui::focusable_button(
                     palette,
                     "server-icon-remove",
-                    "Remove server icon",
+                    "Remove thumbnail",
                     ui::ButtonKind::Secondary,
                 )
                 .when(appearance_locked, |this| ui::disabled(this, palette))
@@ -306,12 +257,12 @@ impl ShellState {
             );
         }
         appearance = appearance.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(icon_preview)
+            settings_row(palette)
+                .child(
+                    settings_actions()
+                        .child(icon_preview)
+                        .child(settings_label("Server thumbnail")),
+                )
                 .child(icon_buttons),
         );
         if let Some((error_origin, kind, error)) = &self.appearance_error
@@ -341,24 +292,47 @@ impl ShellState {
             );
         }
         appearance = appearance
-            .child(label("Server theme"))
-            .child(field("Accent", self.theme_accent.clone()))
-            .child(field("Background", self.theme_background.clone()))
-            .child(field("Surface", self.theme_surface.clone()))
-            .child(field("Text", self.theme_text.clone()));
+            .child(
+                settings_row(palette)
+                    .child(settings_label("Server theme"))
+                    .child(settings_description(palette, "Enter hex colors.").w_full()),
+            )
+            .child(
+                settings_actions()
+                    .child(
+                        settings_field("Accent", self.theme_accent.clone())
+                            .flex_1()
+                            .min_w(px(140.0)),
+                    )
+                    .child(
+                        settings_field("Background", self.theme_background.clone())
+                            .flex_1()
+                            .min_w(px(140.0)),
+                    ),
+            )
+            .child(
+                settings_actions()
+                    .child(
+                        settings_field("Surface", self.theme_surface.clone())
+                            .flex_1()
+                            .min_w(px(140.0)),
+                    )
+                    .child(
+                        settings_field("Text", self.theme_text.clone())
+                            .flex_1()
+                            .min_w(px(140.0)),
+                    ),
+            );
         let apply_origin = origin.clone();
         let clear_origin = origin.clone();
         appearance = appearance.child(
-            div()
-                .flex()
-                .flex_row()
-                .gap_2()
+            settings_actions()
                 .child(
                     ui::focusable_button(
                         palette,
                         "theme-apply",
                         "Apply theme",
-                        ui::ButtonKind::Secondary,
+                        ui::ButtonKind::Primary,
                     )
                     .when(appearance_locked, |this| ui::disabled(this, palette))
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -425,31 +399,24 @@ impl ShellState {
 
         let limits_loaded = self.admin_attachment_limits_for.as_ref() == Some(&origin);
         let limits_origin = origin.clone();
-        let mut limits = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
-            .child(label("Attachment limits"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(col(palette.muted()))
-                    .child("Limits are in MiB and apply to new uploads. ZIP archives are accepted; 0 storage disables uploads."),
-            )
-            .child(field(
-                "Per-file upload limit (MiB)",
-                self.attachment_upload_limit.clone(),
-            ))
-            .child(field(
-                "Storage limit (MiB, 0 disables uploads)",
-                self.attachment_storage_limit.clone(),
-            ));
+        let mut limits = settings_section(
+            palette,
+            "Attachment limits",
+            "Limits apply to new uploads, including ZIP archives. Set storage to 0 to disable uploads.",
+        )
+        .child(
+            settings_actions()
+                .child(
+                    settings_field("Per-file limit (MiB)", self.attachment_upload_limit.clone())
+                        .flex_1()
+                        .min_w(px(152.0)),
+                )
+                .child(
+                    settings_field("Storage limit (MiB)", self.attachment_storage_limit.clone())
+                        .flex_1()
+                        .min_w(px(152.0)),
+                ),
+        );
         if let Some(error) = &self.admin_attachment_error {
             limits = limits.child(
                 div()
@@ -475,8 +442,9 @@ impl ShellState {
                 palette,
                 "attachment-limits-save",
                 "Save limits",
-                ui::ButtonKind::Secondary,
+                ui::ButtonKind::Primary,
             )
+            .self_start()
             .when(!limits_loaded, |this| ui::disabled(this, palette))
             .on_click(cx.listener(move |this, _ev, _w, cx| {
                 this.submit_attachment_limits(limits_origin.clone(), cx);
@@ -486,45 +454,27 @@ impl ShellState {
 
         let admin_channel_busy = self.admin_channel_busy.is_some();
         let admin_channel_locked = self.admin_channel_locked();
-        let admin_channels_frozen = self.admin_channels.clone();
-        let mut channels_section = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
-            .child(label("Channels"));
-        let mut create_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.admin_channel_create_name.clone()),
-            );
+        let mut channels_section = settings_section(
+            palette,
+            "Channels",
+            "Create text and voice channels, or manage existing channels below.",
+        )
+        .child(settings_field(
+            "New channel name",
+            self.admin_channel_create_name.clone(),
+        ));
+        let mut kinds = settings_actions().gap_1();
         for (kind, slug, title) in [
             (ChannelKind::Text, "text", "Text"),
             (ChannelKind::Voice, "voice", "Voice"),
         ] {
             let selected_kind = self.admin_channel_create_kind == kind;
-            create_row = create_row.child(
-                ui::focusable_button(
+            kinds = kinds.child(
+                settings_option(
                     palette,
                     format!("admin-channel-kind-{slug}"),
                     title,
-                    if selected_kind {
-                        ui::ButtonKind::Primary
-                    } else {
-                        ui::ButtonKind::Secondary
-                    },
+                    selected_kind,
                 )
                 .aria_label(format!("Create a {title} channel"))
                 .when(admin_channel_locked, |this| ui::disabled(this, palette))
@@ -533,19 +483,27 @@ impl ShellState {
                 })),
             );
         }
-        create_row = create_row.child(
-            ui::focusable_button(
-                palette,
-                "admin-channel-create",
-                "Create channel",
-                ui::ButtonKind::Primary,
-            )
-            .when(admin_channel_locked, |this| ui::disabled(this, palette))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.submit_admin_channel_create(cx);
-            })),
+        channels_section = channels_section.child(
+            settings_actions()
+                .justify_between()
+                .child(
+                    settings_actions()
+                        .child(settings_label("Type"))
+                        .child(kinds),
+                )
+                .child(
+                    ui::focusable_button(
+                        palette,
+                        "admin-channel-create",
+                        "Create channel",
+                        ui::ButtonKind::Primary,
+                    )
+                    .when(admin_channel_locked, |this| ui::disabled(this, palette))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.submit_admin_channel_create(cx);
+                    })),
+                ),
         );
-        channels_section = channels_section.child(create_row);
         if admin_channel_busy {
             channels_section = channels_section.child(
                 div()
@@ -593,12 +551,13 @@ impl ShellState {
                         "Retry",
                         ui::ButtonKind::Secondary,
                     )
+                    .self_start()
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.retry_admin_channels(cx);
                     })),
                 );
             }
-        } else if admin_channels_frozen.is_empty() {
+        } else if self.admin_channels.is_empty() {
             channels_section = channels_section.child(
                 div()
                     .text_sm()
@@ -606,8 +565,8 @@ impl ShellState {
                     .child("No channels."),
             );
         } else {
-            let mut list = div().flex().flex_col().gap_2().w_full();
-            for channel in &admin_channels_frozen {
+            let mut list = div().flex().flex_col().gap_3().w_full();
+            for channel in &self.admin_channels {
                 let kind = match channel.kind {
                     ChannelKind::Text => "Text",
                     ChannelKind::Voice => "Voice",
@@ -625,22 +584,17 @@ impl ShellState {
                     .flex_col()
                     .gap_2()
                     .w_full()
-                    .rounded(px(8.0))
-                    .border_1()
+                    .border_t_1()
                     .border_color(col(palette.hairline()))
-                    .p_2();
+                    .pt_3();
                 if renaming {
-                    row = row.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .w_full()
+                    row = row.child(settings_field(
+                        "Rename channel",
+                        settings_actions()
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(120.0))
                                     .child(self.admin_channel_rename_input.clone()),
                             )
                             .child(
@@ -671,13 +625,13 @@ impl ShellState {
                                     },
                                 )),
                             ),
-                    );
+                    ));
                 } else {
                     let restore_origin = origin.clone();
                     let restore_id = channel.id.clone();
                     let archive_confirm_id = channel.id.clone();
                     let rename_id = channel.id.clone();
-                    let mut buttons = div().flex().flex_row().flex_wrap().gap_2();
+                    let mut buttons = settings_actions();
                     buttons = buttons.child(
                         ui::focusable_button(
                             palette,
@@ -734,22 +688,17 @@ impl ShellState {
                         );
                     }
                     row = row.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
+                        settings_actions()
                             .justify_between()
-                            .gap_2()
-                            .w_full()
                             .child(
                                 div()
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
+                                    .flex_col()
+                                    .flex_auto()
                                     .min_w_0()
-                                    .child(div().text_sm().child(channel.name.clone()))
-                                    .child(div().text_xs().text_color(col(palette.muted())).child(
+                                    .child(settings_label(channel.name.clone()))
+                                    .child(settings_description(
+                                        palette,
                                         format!(
                                             "{kind}{}",
                                             if channel.archived { " · Archived" } else { "" }
@@ -763,21 +712,19 @@ impl ShellState {
                         let confirm_id = channel.id.clone();
                         let cancel_id = channel.id.clone();
                         row = row.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .w_full()
+                            settings_actions()
+                                .rounded(px(6.0))
+                                .bg(col(palette.input_bg()))
+                                .p_2()
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .text_sm()
-                                        .text_color(col(palette.muted()))
-                                        .child(format!(
+                                    settings_description(
+                                        palette,
+                                        format!(
                                             "Archive #{}? Active voice sessions will end.",
                                             channel.name
-                                        )),
+                                        ),
+                                    )
+                                    .w_full(),
                                 )
                                 .child(
                                     ui::focusable_button(
@@ -821,29 +768,17 @@ impl ShellState {
         panel = panel.child(channels_section);
 
         let emote_busy = self.admin_emote_busy.is_some() || self.admin_emote_picking;
-        let mut emotes_section = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
-            .child(label("Custom emotes"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(col(palette.muted()))
-                    .child("Up to 64 active emotes. PNG, JPEG, or WebP at most 256 KiB and 256×256; names match [a-z][a-z0-9_]{1,31}."),
-            );
+        let mut emotes_section = settings_section(
+            palette,
+            "Custom emotes",
+            "Up to 64 active emotes. PNG, JPEG, or WebP at most 256 KiB and 256×256; names match [a-z][a-z0-9_]{1,31}.",
+        );
         let mut emote_list = div()
             .id("admin-emote-list")
             .debug_selector(|| "admin-emote-list".into())
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_3()
             .w_full();
         if selected_emotes.is_empty() {
             emote_list = emote_list.child(
@@ -853,7 +788,7 @@ impl ShellState {
                     .child("No active emotes yet."),
             );
         }
-        for emote in &selected_emotes {
+        for emote in selected_emotes {
             let emote_id = emote.id.clone();
             let emote_name = emote.name.clone();
             let preview = if let Some(image) = self.thumbnails.get(&emote.url) {
@@ -869,65 +804,57 @@ impl ShellState {
                     .border_color(col(palette.hairline()))
                     .into_any_element()
             };
-            let mut row = div()
+            let mut row = settings_row(palette)
                 .id(format!("admin-emote-row-{emote_id}"))
                 .debug_selector({
                     let emote_id = emote_id.clone();
                     move || format!("admin-emote-row-{emote_id}")
                 })
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .py_1()
-                .w_full()
-                .child(preview)
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .child(format!(":{emote_name}:")),
+                    settings_actions()
+                        .flex_auto()
+                        .child(preview)
+                        .child(settings_label(format!(":{emote_name}:"))),
                 );
             if self.admin_emote_delete_confirm.as_deref() == Some(emote_id.as_str()) {
-                row = row.child(
-                    div()
-                        .text_xs()
-                        .text_color(col(palette.muted()))
-                        .child("Delete this emote?"),
-                );
                 let confirm_origin = origin.clone();
                 let confirm_id = emote_id.clone();
-                row = row
-                    .child(
-                        ui::focusable_button(
-                            palette,
-                            format!("emote-delete-confirm-{emote_id}"),
-                            "Confirm delete",
-                            ui::ButtonKind::Danger,
+                row = row.child(
+                    settings_actions()
+                        .child(settings_description(palette, "Delete this emote?"))
+                        .child(
+                            ui::focusable_button(
+                                palette,
+                                format!("emote-delete-confirm-{emote_id}"),
+                                "Confirm delete",
+                                ui::ButtonKind::Danger,
+                            )
+                            .when(emote_busy, |this| ui::disabled(this, palette))
+                            .on_click(cx.listener(
+                                move |this, _ev, _w, cx| {
+                                    this.submit_admin_emote_delete(
+                                        confirm_origin.clone(),
+                                        confirm_id.clone(),
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
-                        .when(emote_busy, |this| ui::disabled(this, palette))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.submit_admin_emote_delete(
-                                confirm_origin.clone(),
-                                confirm_id.clone(),
-                                cx,
-                            );
-                        })),
-                    )
-                    .child(
-                        ui::focusable_button(
-                            palette,
-                            format!("emote-delete-cancel-{emote_id}"),
-                            "Cancel",
-                            ui::ButtonKind::Secondary,
-                        )
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.admin_emote_delete_confirm = None;
-                            cx.notify();
-                        })),
-                    );
+                        .child(
+                            ui::focusable_button(
+                                palette,
+                                format!("emote-delete-cancel-{emote_id}"),
+                                "Cancel",
+                                ui::ButtonKind::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _ev, _w, cx| {
+                                    this.admin_emote_delete_confirm = None;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                );
             } else {
                 let delete_id = emote_id.clone();
                 row = row.child(
@@ -954,20 +881,10 @@ impl ShellState {
             .unwrap_or_else(|| "No image chosen".to_owned());
         let pick_origin = origin.clone();
         emotes_section = emotes_section
+            .child(settings_row(palette).child(settings_label("Upload an emote")))
+            .child(settings_field("Emote name", self.admin_emote_name.clone()))
             .child(
-                div()
-                    .text_sm()
-                    .text_color(col(palette.muted()))
-                    .child("Emote name"),
-            )
-            .child(self.admin_emote_name.clone())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .w_full()
+                settings_actions()
                     .child(
                         ui::focusable_button(
                             palette,
@@ -989,9 +906,10 @@ impl ShellState {
                             .id("emote-file-selected")
                             .debug_selector(|| "emote-file-selected".into())
                             .min_w_0()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(col(palette.muted()))
+                            .flex_auto()
+                            .truncate()
+                            .text_sm()
+                            .text_color(col(palette.secondary_text()))
                             .child(file_label),
                     ),
             );
@@ -1003,6 +921,7 @@ impl ShellState {
                 "Upload emote",
                 ui::ButtonKind::Primary,
             )
+            .self_start()
             .when(emote_busy, |this| ui::disabled(this, palette))
             .on_click(cx.listener(move |this, _ev, _w, cx| {
                 this.submit_admin_emote(upload_origin.clone(), cx);
@@ -1035,29 +954,11 @@ impl ShellState {
             .and_then(|index| self.servers.get(index))
             .map(|server| server.self_id.clone())
             .unwrap_or_default();
-        let members: Vec<(String, String, Option<String>, bool)> = self
-            .admin_members
-            .iter()
-            .map(|member| {
-                (
-                    member.id.clone(),
-                    member.display_name.clone(),
-                    member.username.clone(),
-                    member.is_admin,
-                )
-            })
-            .collect();
-        let mut members_section = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(col(palette.hairline()))
-            .bg(col(palette.window_fill()))
-            .p_4()
-            .child(label("Members"));
+        let mut members_section = settings_section(
+            palette,
+            "Members",
+            "Manage server access, administrator roles, and password resets.",
+        );
         if let Some(error) = &self.admin_error {
             members_section = members_section.child(
                 div()
@@ -1083,41 +984,35 @@ impl ShellState {
                         "Done",
                         ui::ButtonKind::Secondary,
                     )
+                    .self_start()
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.admin_token = None;
                         cx.notify();
                     })),
                 );
         }
-        for (id, display_name, username, member_admin) in members {
-            let own = id == own_id;
-            let enabled = !own && username.is_some();
-            let mut row =
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(display_name),
-                    )
-                    .child(div().text_sm().text_color(col(palette.muted())).child(
-                        match &username {
-                            Some(username) => format!("@{username}"),
-                            None => "no username".to_owned(),
-                        },
-                    ))
-                    .when(member_admin, |this| {
-                        this.child(
-                            div()
-                                .text_sm()
-                                .text_color(col(palette.muted()))
-                                .child("(administrator)"),
-                        )
-                    });
+        for member in &self.admin_members {
+            let id = &member.id;
+            let own = id == &own_id;
+            let enabled = !own && member.username.is_some();
+            let member_admin = member.is_admin;
+            let identity = div()
+                .flex()
+                .flex_col()
+                .flex_auto()
+                .min_w_0()
+                .child(settings_label(member.display_name.clone()))
+                .child(settings_description(
+                    palette,
+                    match &member.username {
+                        Some(username) => format!("@{username}"),
+                        None => "No username".to_owned(),
+                    },
+                ))
+                .when(member_admin, |identity| {
+                    identity.child(settings_description(palette, "Administrator"))
+                });
+            let mut row = settings_actions();
             let reset_origin = origin.clone();
             let reset_id = id.clone();
             row = row.child(
@@ -1223,7 +1118,8 @@ impl ShellState {
                     })),
                 );
             }
-            members_section = members_section.child(row);
+            members_section =
+                members_section.child(settings_row(palette).child(identity).child(row));
         }
         if self.admin_members.is_empty() && self.admin_error.is_none() {
             members_section = members_section.child(
@@ -1240,6 +1136,7 @@ impl ShellState {
                 "Refresh members",
                 ui::ButtonKind::Secondary,
             )
+            .self_start()
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.admin_origin = None;
                 cx.notify();

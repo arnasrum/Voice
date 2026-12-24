@@ -84,9 +84,7 @@ fn quick_switcher_filters_selects_and_esc_preserves_draft(cx: &mut gpui::TestApp
         cx.notify();
     });
     view.run_until_parked();
-    click(&mut view, "composer-input");
-    view.simulate_keystrokes(open_switcher);
-    view.run_until_parked();
+    click(&mut view, "conversation-switcher-button");
     expect_controls(&mut view, &["quick-switcher"], &[]);
     view.simulate_keystrokes("escape");
     view.run_until_parked();

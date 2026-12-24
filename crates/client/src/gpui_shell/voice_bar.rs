@@ -29,100 +29,105 @@ impl ShellState {
             .flex()
             .flex_col()
             .gap_2()
-            .px_4()
+            .px(px(if wide { 16.0 } else { 12.0 }))
             .py_2()
             .bg(col(bar_fill))
             .border_t_1()
             .border_color(col(call_palette.hairline()))
             .text_color(col(call_palette.text));
         if let Some(call) = self.voice.active() {
-            let other_server = self
-                .selected
-                .and_then(|index| self.servers.get(index))
-                .is_some_and(|s| s.origin != call.origin);
-            let address = call.origin.as_str().trim_end_matches('/');
+            let show_call_server = self.dm_view
+                || self.show_join
+                || self
+                    .selected
+                    .and_then(|index| self.servers.get(index))
+                    .is_none_or(|s| s.origin != call.origin);
             let microphone = self.voice.microphone();
             let mic_state = match microphone {
-                Microphone::Muted => "Microphone muted".to_owned(),
-                Microphone::Open => "Microphone unmuted".to_owned(),
-                Microphone::PushToTalkLive => "Microphone live (push to talk)".to_owned(),
+                Microphone::Muted => "Mic muted".into(),
+                Microphone::Open => "Mic open".into(),
+                Microphone::PushToTalkLive => "Push to talk live".into(),
                 Microphone::PushToTalkIdle => {
                     let key = self.audio_settings.push_to_talk_shortcut.label();
-                    format!("Microphone idle (hold {key})")
+                    format!("Hold {key} to talk")
                 }
             };
-            let speaker_state = if call.deafened {
-                "Deafened — incoming audio off"
-            } else {
-                "Listening"
-            };
-            let state_line = format!("{address} · {mic_state} · {speaker_state}");
-            let in_use = self
+            let (input_in_use, output_in_use) = self
                 .call_devices
-                .clone()
-                .unwrap_or_else(|| ("System default".into(), "System default".into()));
-            let device_line = format!("In use: {} → {}", in_use.0, in_use.1);
-            let status_id = if !call.connected {
-                "voice-status-joining"
+                .as_ref()
+                .map(|(input, output)| (input.as_str(), output.as_str()))
+                .unwrap_or(("System default", "System default"));
+            let (status_id, status, status_color) = if !call.connected {
+                ("voice-status-joining", "Joining…", call_palette.muted())
             } else if call.deafened {
-                "voice-status-connected-deafened"
+                (
+                    "voice-status-connected-deafened",
+                    "Deafened",
+                    call_palette.danger(),
+                )
             } else {
-                "voice-status-connected"
+                (
+                    "voice-status-connected",
+                    "Connected",
+                    call_palette.success(),
+                )
             };
-            let mut info = div()
+            let info = div()
                 .flex()
                 .flex_col()
-                .gap_1()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(208.0))
                 .child(
                     div()
                         .flex()
-                        .flex_row()
                         .items_center()
                         .gap_2()
                         .child(
                             div()
-                                .id(status_id)
-                                .debug_selector(move || status_id.into())
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(col(if call.deafened {
-                                    call_palette.danger()
-                                } else {
-                                    call_palette.success()
-                                }))
-                                .child(if !call.connected {
-                                    "JOINING VOICE…"
-                                } else if call.deafened {
-                                    "VOICE CONNECTED · DEAFENED"
-                                } else {
-                                    "VOICE CONNECTED"
-                                }),
-                        )
-                        .child(
-                            div()
+                                .id("voice-channel-name")
+                                .debug_selector(|| "voice-channel-name".into())
+                                .tooltip(ui::tooltip(call.channel.name.clone(), call_palette))
+                                .min_w_0()
+                                .truncate()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(format!("{} / {}", call.server_name, call.channel.name)),
-                        ),
+                                .child(call.channel.name.clone()),
+                        )
+                        .when(show_call_server, |row| {
+                            row.child(
+                                div()
+                                    .id("voice-other-server")
+                                    .debug_selector(|| "voice-other-server".into())
+                                    .tooltip(ui::tooltip(
+                                        format!("{} · {}", call.server_name, call.origin.as_str()),
+                                        call_palette,
+                                    ))
+                                    .max_w(px(132.0))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(col(call_palette.muted()))
+                                    .child(format!("on {}", call.server_name)),
+                            )
+                        }),
                 )
-                .child(div().text_xs().text_color(col(call_palette.muted())).child(
-                    if other_server {
-                        format!("{state_line} · Other server")
-                    } else {
-                        state_line
-                    },
-                ))
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .text_xs()
                         .text_color(col(call_palette.muted()))
-                        .child(device_line),
+                        .child(
+                            div()
+                                .id(status_id)
+                                .debug_selector(move || status_id.into())
+                                .flex_shrink_0()
+                                .text_color(col(status_color))
+                                .child(status),
+                        )
+                        .child(div().min_w_0().truncate().child(format!("· {mic_state}"))),
                 );
-            if !wide {
-                info = info.flex_shrink_0();
-            }
             let mute_label = if microphone == Microphone::Muted {
                 "Unmute microphone"
             } else {
@@ -184,17 +189,82 @@ impl ShellState {
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.leave_voice(cx);
             }));
-            let row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .child(info)
-                .child(mute_button)
-                .child(deafen_button)
-                .child(leave_button);
-            bar = bar.child(row);
+            let device_button = |id, icon, label, open| {
+                ui::icon_button_sized(
+                    call_palette,
+                    id,
+                    icon,
+                    label,
+                    ui::ButtonKind::Secondary,
+                    open,
+                    false,
+                    34.0,
+                )
+                .w(px(42.0))
+                .gap_1()
+                .when(!open, |button| {
+                    button.border_color(col(call_palette.hairline()))
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(col(call_palette.muted()))
+                        .child("▾"),
+                )
+            };
+            let input_button = device_button(
+                "voice-input-device-btn",
+                include_bytes!("../../assets/mic.svg").as_slice(),
+                format!("Choose microphone for next call. In use: {input_in_use}"),
+                self.call_device_menu == Some(CallDeviceKind::Input),
+            )
+            .track_focus(&self.voice_input_device_focus)
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                this.device_lists = Some(audio::list_devices());
+                this.call_device_menu = if this.call_device_menu == Some(CallDeviceKind::Input) {
+                    None
+                } else {
+                    Some(CallDeviceKind::Input)
+                };
+                cx.notify();
+            }));
+            let output_button = device_button(
+                "voice-output-device-btn",
+                include_bytes!("../../assets/volume-2.svg").as_slice(),
+                format!("Choose speakers for next call. In use: {output_in_use}"),
+                self.call_device_menu == Some(CallDeviceKind::Output),
+            )
+            .track_focus(&self.voice_output_device_focus)
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                this.device_lists = Some(audio::list_devices());
+                this.call_device_menu = if this.call_device_menu == Some(CallDeviceKind::Output) {
+                    None
+                } else {
+                    Some(CallDeviceKind::Output)
+                };
+                cx.notify();
+            }));
+            bar = bar.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(info)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .flex_wrap()
+                            .max_w(gpui::relative(1.0))
+                            .gap_1()
+                            .child(mute_button)
+                            .child(deafen_button)
+                            .child(leave_button)
+                            .child(input_button)
+                            .child(output_button),
+                    ),
+            );
             if let Some(warning) = &self.device_rejoin_warning {
                 bar = bar.child(
                     div()
@@ -212,69 +282,6 @@ impl ShellState {
                         .child(warning.clone()),
                 );
             }
-            let input_open = self.call_device_menu == Some(CallDeviceKind::Input);
-            let output_open = self.call_device_menu == Some(CallDeviceKind::Output);
-            bar = bar.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .w_full()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(col(call_palette.muted()))
-                            .child("Next-call devices:"),
-                    )
-                    .child(
-                        ui::icon_button_sized(
-                            call_palette,
-                            "voice-input-device-btn",
-                            include_bytes!("../../assets/mic.svg").as_slice(),
-                            format!("Choose microphone for next call. In use: {}", in_use.0),
-                            ui::ButtonKind::Secondary,
-                            input_open,
-                            false,
-                            34.0,
-                        )
-                        .track_focus(&self.voice_input_device_focus)
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.device_lists = Some(audio::list_devices());
-                            this.call_device_menu =
-                                if this.call_device_menu == Some(CallDeviceKind::Input) {
-                                    None
-                                } else {
-                                    Some(CallDeviceKind::Input)
-                                };
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        ui::icon_button_sized(
-                            call_palette,
-                            "voice-output-device-btn",
-                            include_bytes!("../../assets/volume-2.svg").as_slice(),
-                            format!("Choose speakers for next call. In use: {}", in_use.1),
-                            ui::ButtonKind::Secondary,
-                            output_open,
-                            false,
-                            34.0,
-                        )
-                        .track_focus(&self.voice_output_device_focus)
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.device_lists = Some(audio::list_devices());
-                            this.call_device_menu =
-                                if this.call_device_menu == Some(CallDeviceKind::Output) {
-                                    None
-                                } else {
-                                    Some(CallDeviceKind::Output)
-                                };
-                            cx.notify();
-                        })),
-                    ),
-            );
             if let Some(kind) = self.call_device_menu {
                 let lists = self.device_lists.clone().unwrap_or(DeviceLists {
                     inputs: Vec::new(),
@@ -287,13 +294,13 @@ impl ShellState {
                         true,
                         &self.audio_settings.input,
                         &lists.inputs,
-                        in_use.0.clone(),
+                        input_in_use,
                     ),
                     CallDeviceKind::Output => (
                         false,
                         &self.audio_settings.output,
                         &lists.outputs,
-                        in_use.1.clone(),
+                        output_in_use,
                     ),
                 };
                 let picker_label = if is_input {
