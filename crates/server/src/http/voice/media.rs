@@ -12,7 +12,7 @@ use webrtc::{
     api::{
         API, APIBuilder,
         interceptor_registry::register_default_interceptors,
-        media_engine::{MIME_TYPE_OPUS, MediaEngine},
+        media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine},
         setting_engine::SettingEngine,
     },
     ice::{
@@ -29,7 +29,7 @@ use webrtc::{
         peer_connection_state::RTCPeerConnectionState, policy::bundle_policy::RTCBundlePolicy,
     },
     rtp_transceiver::{
-        RTCRtpTransceiverInit,
+        RTCPFeedback, RTCRtpTransceiverInit,
         rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
         rtp_sender::RTCRtpSender,
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
@@ -61,6 +61,15 @@ impl Media {
                 ..Default::default()
             },
             RTPCodecType::Audio,
+        )?;
+        // Registering the codec does not add a video m-line to an audio-only peer.
+        codecs.register_codec(
+            RTCRtpCodecParameters {
+                capability: vp8(),
+                payload_type: 96,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
         )?;
         let interceptors = register_default_interceptors(Registry::new(), &mut codecs)?;
         let socket = UdpSocket::bind(settings.listen)
@@ -357,9 +366,24 @@ fn opus() -> RTCRtpCodecCapability {
     }
 }
 
+fn vp8() -> RTCRtpCodecCapability {
+    RTCRtpCodecCapability {
+        mime_type: MIME_TYPE_VP8.into(),
+        clock_rate: 90_000,
+        rtcp_feedback: vec![RTCPFeedback {
+            typ: "nack".into(),
+            parameter: "pli".into(),
+        }],
+        ..Default::default()
+    }
+}
+
 fn transceiver_init(direction: RTCRtpTransceiverDirection) -> RTCRtpTransceiverInit {
     RTCRtpTransceiverInit {
         direction,
         send_encodings: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod tests;
