@@ -39,11 +39,18 @@ fn unique_code() -> String {
 }
 
 fn unique_name(tag: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    format!("{tag}{}", nanos % 1_000_000)
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let value = nanos
+        .wrapping_mul(1_000_003)
+        .wrapping_add(u128::from(sequence))
+        % 10_000_000_000_000_000_000;
+    format!("{tag}{value:019}")
 }
 
 async fn signup(

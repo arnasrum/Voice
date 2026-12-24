@@ -140,7 +140,11 @@ async fn live_text_delivery_sends_selected_message_and_unselected_activity() {
     };
     assert_eq!(original.mentions, vec![b.to_string()]);
 
-    let live = next_ws_event(&mut a_socket).await;
+    let live = wait_ws_event(
+        &mut a_socket,
+        |event| matches!(event, TextEvent::Message { message } if message.id == original.id),
+    )
+    .await;
     match live {
         TextEvent::Message { message } => {
             assert_eq!(message.id, original.id);
@@ -148,7 +152,11 @@ async fn live_text_delivery_sends_selected_message_and_unselected_activity() {
         }
         other => panic!("selected channel expected full message, got {other:?}"),
     }
-    let activity = next_ws_event(&mut b_socket).await;
+    let activity = wait_ws_event(&mut b_socket, |event| {
+        matches!(event, TextEvent::ChannelActivity { channel_id, message_id, .. }
+            if channel_id == &channel.id && *message_id == original.id)
+    })
+    .await;
     let activity_json = serde_json::to_string(&activity).unwrap();
     assert!(activity_json.contains("\"body\":\"hello\""));
     match activity {
@@ -201,7 +209,11 @@ async fn live_text_delivery_sends_selected_message_and_unselected_activity() {
         Some(original.id)
     );
 
-    let live = next_ws_event(&mut a_socket).await;
+    let live = wait_ws_event(
+        &mut a_socket,
+        |event| matches!(event, TextEvent::Message { message } if message.id == reply_message.id),
+    )
+    .await;
     match live {
         TextEvent::Message { message } => {
             assert_eq!(message.id, reply_message.id);
@@ -230,9 +242,13 @@ async fn live_text_delivery_sends_selected_message_and_unselected_activity() {
         |event| matches!(event, TextEvent::Accepted { send_id: id, .. } if id == &follow_send_id),
     )
     .await;
-    // B's own reply must not produce activity; the next activity is A's
-    // follow-up (not mentioning B).
-    let activity = next_ws_event(&mut b_socket).await;
+    // B's own reply must not produce activity; the next activity in this
+    // channel is A's follow-up (not mentioning B). Ignore unrelated channel
+    // events caused by other tests sharing the Postgres NOTIFY channel.
+    let activity = wait_ws_event(&mut b_socket, |event| {
+        matches!(event, TextEvent::ChannelActivity { channel_id, .. } if channel_id == &channel.id)
+    })
+    .await;
     match activity {
         TextEvent::ChannelActivity {
             channel_id,
