@@ -1,0 +1,45 @@
+# Desktop polish follow-up
+
+Status: ready-for-agent
+
+Design follow-up after the 0.7 release work. The desktop client is functional,
+but recent UI feedback found several remaining rough edges: text-heavy voice
+controls, keyboard behavior gaps in forms and text fields, and an unfinished
+join/account flow. Fix these before moving on to new feature work.
+
+Tickets: [01](issues/01-voice-bar-icon-controls.md),
+[02](issues/02-form-tab-traversal.md),
+[03](issues/03-text-editing-shortcuts.md),
+[04](issues/04-join-form-redesign.md).
+
+## Decisions
+
+- **Voice controls are icons.** The active call bar's mute/unmute, deafen/
+  undeafen, leave, microphone-device and speaker-device controls use compact
+  icon buttons instead of visible button text. Keep clear active/disabled/
+  danger styling, tooltips and accessible labels; device picker contents stay
+  readable text.
+- **Forms are keyboard-complete.** Tab and Shift+Tab move through visible
+  fields and actions in a logical order on macOS and Linux. Enter submits where
+  expected, disabled controls are skipped, and modal/form focus stays inside the
+  active surface. This includes join/sign-in/reset, upgrade, display-name and
+  admin/settings forms.
+- **Text editing matches desktop expectations.** The shared custom text input
+  supports standard macOS and Linux editing shortcuts rather than only single
+  character movement and deletion: word jumps, word/line deletion and selection
+  variants, with predictable behavior in both the composer and form fields.
+- **Join and account forms get the same design quality as the rest of the app.**
+  Replace the bare stacked join/sign-in/reset pane with a restrained centered
+  card, clear hierarchy, deliberate spacing, strong submit action and readable
+  error/loading states, while preserving all existing behavior and control ids.
+- **No new backend or product scope.** These tickets are interaction and visual
+  polish only; no protocol/API changes or new account features.
+
+## Out of scope
+
+- Screen sharing, new settings categories, new auth providers or server/API
+  behavior changes.
+- Replacing the GPUI stack or introducing a large icon/UI dependency. Reuse
+  the existing SVG asset approach and `Palette` tokens.
+- Broad redesign of the chat timeline or navigation; only the surfaces named
+  in the tickets.
