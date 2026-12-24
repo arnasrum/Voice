@@ -113,7 +113,7 @@ settings:
 tagged release. If Apple signing/notarization secrets are absent, the macOS
 job still packages an unsigned, unnotarized app and logs that signing and
 notarization were skipped; configure the Apple secrets for production builds.
-The macOS job expects an arm64 runner (`macos-14`) and fails clearly otherwise.
+The macOS job expects an arm64 runner (`macos-15`) and fails clearly otherwise.
 Windows packages are currently unsigned; code signing is still pending.
 The GitHub package registry must allow the workflow token to publish
 `ghcr.io/<owner>/voice-server`.
