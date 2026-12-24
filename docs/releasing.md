@@ -39,6 +39,7 @@ git tag v0.7.0
 git push origin v0.7.0
 ```
 
+Until such a tag exists, the Auto release workflow skips instead of failing.
 That push also starts a normal `0.7.0` tagged release. The workflow pushes to
 `main` with `GITHUB_TOKEN`, so `main` must not require pull requests or checks
 for the bot commit. To retry, dispatch the **Auto release** workflow manually;

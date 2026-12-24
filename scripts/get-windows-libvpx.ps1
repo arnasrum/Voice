@@ -27,9 +27,29 @@ if ($LASTEXITCODE -ne 0) {
     throw "vcpkg could not install libvpx:$Triplet."
 }
 
-$root = (& $vcpkg root | Select-Object -First 1).Trim()
-$prefix = Join-Path $root "installed/$Triplet"
-$include = Join-Path $prefix "include"
+$roots = @()
+if ($vcpkg) {
+    $roots += Split-Path -Parent $vcpkg
+}
+foreach ($candidate in @($env:VCPKG_ROOT, $env:VCPKG_INSTALLATION_ROOT)) {
+    if ($candidate) {
+        $roots += $candidate
+    }
+}
+$prefix = $null
+$include = $null
+foreach ($root in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
+    $candidatePrefix = Join-Path $root "installed/$Triplet"
+    $candidateInclude = Join-Path $candidatePrefix "include"
+    if (Test-Path (Join-Path $candidateInclude "vpx/vpx_encoder.h")) {
+        $prefix = $candidatePrefix
+        $include = $candidateInclude
+        break
+    }
+}
+if (-not $prefix) {
+    throw "Could not find the installed libvpx package under $Triplet in: $($roots -join ', ')."
+}
 $header = Join-Path $include "vpx/vpx_encoder.h"
 if (-not (Test-Path $header)) {
     throw "The libvpx package is missing vpx/vpx_encoder.h under $prefix."
