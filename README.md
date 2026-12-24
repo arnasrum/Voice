@@ -1,0 +1,78 @@
+# Voice
+
+Voice is a self-hosted desktop app for text chat, direct messages, and voice calls. You can join multiple independent servers from one client. Your account is specific to each server; there is no global Voice account.
+
+## Get the desktop client
+
+If a packaged build is available, install it. On Apple Silicon Macs, open the `.dmg` and drag `Voice.app` into Applications. Otherwise, build from this checkout on Apple Silicon macOS or x86-64 Linux. Install Rust and the [native build dependencies](docs/local-development.md) first, including the Metal Toolchain on macOS.
+
+```sh
+cargo build --locked --release -p voice-client
+./target/release/voice-client
+```
+
+If you don't have a server yet, [try one locally](#try-voice-on-your-machine) or [host one for your group](#host-a-server-for-your-group).
+
+## Join a server
+
+1. Ask your host for the server's HTTPS address and an invite code. An invite is single-use and normally expires after 24 hours.
+2. Open Voice. If you already belong to a server, click **+** to add another.
+3. Choose **Use invite**, enter the server address and invite code, then choose a display name, username, and password. Click **Join server**. Your display name is what other members see; your username is what you use to sign in.
+4. If you already have an account on that server, choose **Sign in** instead. If you forgot the password, ask a server administrator for a reset token, then choose **Reset** on the join screen.
+
+## Chat and call
+
+- **Text channels:** Select a channel to read and send messages. Press **Enter** to send or **Shift+Enter** for a new line. Use the paperclip to attach a file or right-click a message for actions such as **Reply**.
+- **Direct messages:** Click the **V** logo, then open an existing conversation or select **New** and pick a member. Direct messages belong to the server you share with that member.
+- **Voice channels:** Select a voice channel to join. You start muted; click the microphone to speak. The headphones button turns incoming audio off or back on, and the hang-up button leaves the call. Switching text channels or servers doesn't move your active call.
+- **Audio settings:** Open **Settings → Audio** to pick a microphone and playback device, test them locally, or enable noise suppression. The call strip also has device pickers. If you change devices mid-call, **leave and rejoin** to use the new selection.
+- **Push-to-talk:** Turn it on in **Settings → Audio**. Unmute, then hold the configured key to speak. Change mute, deafen, and push-to-talk bindings under **Voice shortcuts** on the same page. Voice shortcuts are app-local and don't fire while you're typing or while a modal is open.
+
+### Default shortcuts
+
+| Action | macOS | Linux |
+| --- | --- | --- |
+| Switch servers, channels, or direct messages | `Cmd+K` | `Ctrl+K` |
+| Open Settings | `Cmd+,` | `Ctrl+,` |
+| Toggle microphone mute | `Cmd+Shift+M` | `Ctrl+Shift+M` |
+| Toggle deafen | `Cmd+Shift+D` | `Ctrl+Shift+D` |
+| Talk when push-to-talk is enabled | Hold `V` | Hold `V` |
+| Move forward or backward through form controls | `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` |
+
+The magnifying glass in the conversation header also opens the quick switcher. **Settings → Shortcuts** shows the current bindings.
+
+## Try Voice on your machine
+
+The local stack runs the server, PostgreSQL, and Caddy on your machine. It doesn't need a domain or a public certificate. Install Docker Compose and the [client build dependencies](docs/local-development.md). The client launcher currently calls `docker-compose`, so that command must also be on your `PATH`.
+
+From the repository root:
+
+```sh
+docker compose -f compose.dev.yaml up --build --wait
+docker compose -f compose.dev.yaml exec -T server voice-server invite create
+./scripts/dev-client
+```
+
+Join `https://localhost:8443` using the `code` field from the invite output. Try **General** under both text channels and voice channels. The launcher uses a separate development profile and trusts the local CA only for the client process.
+
+To test with two members, create another invite with the same command and run `./scripts/dev-client --profile .dev/client-b`. Choose a different username and display name. Use headphones or leave one mic muted to avoid feedback. Stop the stack with `docker compose -f compose.dev.yaml down`; this keeps the database and local CA for next time.
+
+## Host a server for your group
+
+On a fresh Linux VPS, point a public hostname at the server and allow TCP **80 and 443** and UDP **8444**. From the checkout on that VPS, run:
+
+```sh
+sudo ./scripts/setup-server --hostname voice.example.com
+```
+
+Replace `voice.example.com` with your hostname. The setup starts the stack and prints the first invite code for a new server. To create more invites, run this from the deployment directory:
+
+```sh
+docker compose run --rm --no-deps server invite create
+```
+
+Share the HTTPS address and each invite's `code` privately. Administrators open **Server settings** from the server header to manage members, channels, appearance, attachment limits, and emotes. The separate **Settings** gear is for preferences on this client.
+
+For backups, updates, external PostgreSQL, and firewall troubleshooting, see [Self-hosting](docs/self-hosting.md). If text works but voice doesn't, check that the server's advertised UDP media port is reachable. If nobody can hear you, check that you're unmuted, that Voice has microphone permission, and that the correct input was selected before joining.
+
+For building and testing from source, see [Local development](docs/local-development.md). For version compatibility and update behavior, see [Release updates](docs/release-updates.md).
