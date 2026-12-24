@@ -2,8 +2,8 @@ use caseless::Caseless;
 use unicode_normalization::UnicodeNormalization;
 
 use super::{
-    AdminOutcome, AttachmentTarget, ChangeNameOutcome, HomeContents, MembershipAccess, ResetOutcome,
-    SignupError, Store, TextError, UpgradeOutcome, UploadError,
+    AdminOutcome, AttachmentTarget, ChangeNameOutcome, HomeContents, MembershipAccess,
+    ResetOutcome, SignupError, Store, TextError, UpgradeOutcome, UploadError,
 };
 use crate::secret::{Digest, provided_digest};
 use uuid::Uuid;

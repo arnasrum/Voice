@@ -9,9 +9,7 @@ fn attachment_only_messages_hide_the_empty_body_bubble() {
 }
 
 #[gpui::test]
-fn attachment_staging_limits_removal_switching_and_archived_rules(
-    cx: &mut gpui::TestAppContext,
-) {
+fn attachment_staging_limits_removal_switching_and_archived_rules(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
     let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());

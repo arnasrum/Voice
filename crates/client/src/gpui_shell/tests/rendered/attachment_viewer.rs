@@ -19,10 +19,9 @@ fn rendered_image_modal_is_fullscreen_and_closes_with_button_escape_and_backdrop
             )]),
             cx,
         );
-        state.media_images.insert(
-            attachment_media_key(&origin, &attachment.id),
-            image.clone(),
-        );
+        state
+            .media_images
+            .insert(attachment_media_key(&origin, &attachment.id), image.clone());
         state.composer.update(cx, |input, cx| {
             input.set_content("draft".into(), "Message".into(), cx)
         });
@@ -80,9 +79,7 @@ fn rendered_image_modal_is_fullscreen_and_closes_with_button_escape_and_backdrop
 }
 
 #[gpui::test]
-fn rendered_image_download_saves_exact_bytes_and_reports_errors(
-    cx: &mut gpui::TestAppContext,
-) {
+fn rendered_image_download_saves_exact_bytes_and_reports_errors(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let save_dir = tempfile::tempdir().unwrap();
     let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
@@ -203,7 +200,10 @@ fn rendered_image_download_saves_exact_bytes_and_reports_errors(
             Some("That attachment is no longer available.")
         );
     });
-    assert!(view.debug_bounds("image-download-error-0-1-download-pic").is_some());
+    assert!(
+        view.debug_bounds("image-download-error-0-1-download-pic")
+            .is_some()
+    );
 
     // File write failure.
     let unwritable = save_dir.path().join("missing").join("failed.png");
@@ -234,7 +234,10 @@ fn rendered_image_download_saves_exact_bytes_and_reports_errors(
         );
     });
     assert!(!unwritable.exists());
-    assert!(view.debug_bounds("image-download-error-0-1-download-pic").is_some());
+    assert!(
+        view.debug_bounds("image-download-error-0-1-download-pic")
+            .is_some()
+    );
 
     // Directory selection is rejected before a fetch starts.
     start_download(&mut view);
@@ -249,7 +252,10 @@ fn rendered_image_download_saves_exact_bytes_and_reports_errors(
         );
     });
     assert!(commands.try_recv().is_err());
-    assert!(view.debug_bounds("image-download-error-0-1-download-pic").is_some());
+    assert!(
+        view.debug_bounds("image-download-error-0-1-download-pic")
+            .is_some()
+    );
 }
 
 #[gpui::test]
@@ -289,7 +295,9 @@ fn rendered_zip_card_offers_download_of_exact_bytes(cx: &mut gpui::TestAppContex
     click(&mut view, "download-0-1-archive");
     view.run_until_parked();
     assert!(cx.did_prompt_for_new_path());
-    state.read_with(cx, |state, _| assert!(state.download_pending.contains(&key)));
+    state.read_with(cx, |state, _| {
+        assert!(state.download_pending.contains(&key))
+    });
     let destination = save_dir.path().join("archive.zip");
     cx.simulate_new_path_selection(|_| Some(destination.clone()));
     view.run_until_parked();
@@ -324,9 +332,7 @@ fn rendered_zip_card_offers_download_of_exact_bytes(cx: &mut gpui::TestAppContex
 }
 
 #[gpui::test]
-fn rendered_video_card_offers_download_and_keeps_play_controls(
-    cx: &mut gpui::TestAppContext,
-) {
+fn rendered_video_card_offers_download_and_keeps_play_controls(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
     let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
@@ -360,7 +366,9 @@ fn rendered_video_card_offers_download_and_keeps_play_controls(
     click(&mut view, "download-0-1-clip");
     view.run_until_parked();
     assert!(cx.did_prompt_for_new_path());
-    state.read_with(cx, |state, _| assert!(state.download_pending.contains(&key)));
+    state.read_with(cx, |state, _| {
+        assert!(state.download_pending.contains(&key))
+    });
     cx.simulate_new_path_selection(|_| None);
     view.run_until_parked();
     state.read_with(cx, |state, _| {

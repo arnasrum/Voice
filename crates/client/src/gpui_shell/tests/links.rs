@@ -125,8 +125,7 @@ fn links_and_preview_cards_are_safe_bounded_and_fallback_to_plain_links() {
         preview_card_data(&link_preview("example.com", "Bad", "javascript:alert(1)")).is_none()
     );
     assert!(
-        preview_card_data(&link_preview("example.com", "Bad", "https://exa mple.com"))
-            .is_none()
+        preview_card_data(&link_preview("example.com", "Bad", "https://exa mple.com")).is_none()
     );
     assert_eq!(
         preview_card_data(&link_preview(
@@ -180,8 +179,7 @@ fn preview_updates_update_existing_cards_without_duplicates_or_scrolling(
     let dir = tempfile::tempdir().unwrap();
     let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
     let preview = link_preview("example.com", "Example title", "https://example.com/page");
-    let expired_preview =
-        link_preview("expired.example", "Expired", "https://expired.example/x");
+    let expired_preview = link_preview("expired.example", "Expired", "https://expired.example/x");
     state.update(cx, |state, cx| {
         state.servers[0].channels = vec![text_channel("general", "General", false)];
         let mut expired = channel_message(
@@ -259,11 +257,7 @@ fn preview_updates_update_existing_cards_without_duplicates_or_scrolling(
             TextEvent::PreviewUpdated {
                 channel_id: "general".into(),
                 message_id: 1,
-                preview: link_preview(
-                    "example.com",
-                    "Updated title",
-                    "https://example.com/page",
-                ),
+                preview: link_preview("example.com", "Updated title", "https://example.com/page"),
             },
             cx,
         );

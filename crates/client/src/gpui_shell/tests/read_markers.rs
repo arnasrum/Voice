@@ -154,9 +154,7 @@ fn channel_markers_track_selected_reads_activity_persistence_and_origins(
             TextEvent::History {
                 channel_id: "random".into(),
                 before: None,
-                messages: vec![
-                    channel_message(4, "random", "bob", "Bob", "earlier", None).message,
-                ],
+                messages: vec![channel_message(4, "random", "bob", "Bob", "earlier", None).message],
                 has_more: false,
             },
             cx,
@@ -263,9 +261,7 @@ fn channel_markers_track_selected_reads_activity_persistence_and_origins(
             TextEvent::History {
                 channel_id: "general".into(),
                 before: None,
-                messages: vec![
-                    channel_message(14, "general", "bob", "Bob", "newer", None).message,
-                ],
+                messages: vec![channel_message(14, "general", "bob", "Bob", "newer", None).message],
                 has_more: false,
             },
             cx,
@@ -296,9 +292,7 @@ fn channel_markers_track_selected_reads_activity_persistence_and_origins(
             TextEvent::History {
                 channel_id: "old".into(),
                 before: None,
-                messages: vec![
-                    channel_message(7, "old", "bob", "Bob", "archived", None).message,
-                ],
+                messages: vec![channel_message(7, "old", "bob", "Bob", "archived", None).message],
                 has_more: false,
             },
             cx,
@@ -379,9 +373,7 @@ fn channel_markers_track_selected_reads_activity_persistence_and_origins(
 }
 
 #[gpui::test]
-fn legacy_read_files_migrate_once_without_becoming_source_of_truth(
-    cx: &mut gpui::TestAppContext,
-) {
+fn legacy_read_files_migrate_once_without_becoming_source_of_truth(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let origin = Origin::parse("https://dm.example").unwrap();
     let channel_legacy = HashMap::from([
@@ -711,9 +703,7 @@ fn selected_channel_views_send_read_markers_but_offline_views_do_not(
             TextEvent::History {
                 channel_id: "general".into(),
                 before: None,
-                messages: vec![
-                    channel_message(10, "general", "bob", "Bob", "seen", None).message,
-                ],
+                messages: vec![channel_message(10, "general", "bob", "Bob", "seen", None).message],
                 has_more: false,
             },
             cx,
@@ -1001,9 +991,7 @@ fn in_flight_channel_history_does_not_mark_read_while_dm_open(cx: &mut gpui::Tes
             TextEvent::History {
                 channel_id: "general".into(),
                 before: None,
-                messages: vec![
-                    channel_message(10, "general", "bob", "Bob", "late", None).message,
-                ],
+                messages: vec![channel_message(10, "general", "bob", "Bob", "late", None).message],
                 has_more: false,
             },
             cx,
@@ -1059,9 +1047,7 @@ fn dm_list_view_without_open_dm_does_not_mark_channel_read(cx: &mut gpui::TestAp
             TextEvent::History {
                 channel_id: "general".into(),
                 before: None,
-                messages: vec![
-                    channel_message(10, "general", "bob", "Bob", "late", None).message,
-                ],
+                messages: vec![channel_message(10, "general", "bob", "Bob", "late", None).message],
                 has_more: false,
             },
             cx,

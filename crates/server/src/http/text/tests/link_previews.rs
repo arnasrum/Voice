@@ -13,8 +13,7 @@ impl PreviewFetcher for ImmediateFetcher {
     fn fetch_once<'a>(
         &'a self,
         url: Url,
-    ) -> Pin<Box<dyn Future<Output = Result<PreviewResponse, PreviewError>> + Send + 'a>>
-    {
+    ) -> Pin<Box<dyn Future<Output = Result<PreviewResponse, PreviewError>> + Send + 'a>> {
         let calls = Arc::clone(&self.calls);
         let title = self.title.clone();
         Box::pin(async move {
@@ -38,8 +37,7 @@ impl PreviewFetcher for GateFetcher {
     fn fetch_once<'a>(
         &'a self,
         url: Url,
-    ) -> Pin<Box<dyn Future<Output = Result<PreviewResponse, PreviewError>> + Send + 'a>>
-    {
+    ) -> Pin<Box<dyn Future<Output = Result<PreviewResponse, PreviewError>> + Send + 'a>> {
         let calls = Arc::clone(&self.calls);
         let mut gate = self.gate.clone();
         Box::pin(async move {
@@ -313,8 +311,7 @@ async fn previews_fetch_once_async_persist_and_respect_mode_and_attachments() {
         }
         other => panic!("expected direct accepted, got {other:?}"),
     };
-    let direct_preview =
-        wait_direct_preview(&enabled.store, b, &conversation.id, direct_id).await;
+    let direct_preview = wait_direct_preview(&enabled.store, b, &conversation.id, direct_id).await;
     assert_eq!(direct_preview.url, "https://dm.example/path");
     assert_eq!(direct_preview.domain, "dm.example");
     assert_eq!(calls.lock().unwrap().len(), 2);

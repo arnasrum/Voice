@@ -1,7 +1,11 @@
 use super::*;
 
 impl ShellState {
-    pub(super) fn server_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn server_panel(
+        &mut self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let appearance_locked = self.appearance_busy.is_some() || self.appearance_picking.is_some();
         let selected = self
             .selected

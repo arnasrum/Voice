@@ -9,7 +9,10 @@ fn message_timestamps_and_day_labels_use_local_time() {
         .unwrap()
         .assume_utc();
     let ms = instant.unix_timestamp() * 1000;
-    assert_eq!(short_local_timestamp(ms, offset).as_deref(), Some("9:05 PM"));
+    assert_eq!(
+        short_local_timestamp(ms, offset).as_deref(),
+        Some("9:05 PM")
+    );
     assert_eq!(
         full_local_timestamp(ms, offset),
         Some("Tuesday, December 22, 2026 at 9:05:09 PM UTC-05:00".to_owned())
@@ -75,9 +78,10 @@ fn rendered_history_groups_messages_and_marks_days_and_unread(cx: &mut gpui::Tes
         conversation.visit.refresh_marker(|| Some(2));
         conversation.visit.observe_history(
             None,
-            conversation.messages.values().map(|row| {
-                (row.message.id, row.message.author_id.as_str())
-            }),
+            conversation
+                .messages
+                .values()
+                .map(|row| (row.message.id, row.message.author_id.as_str())),
             "me",
         );
     });
@@ -119,7 +123,10 @@ fn history_captures_unread_divider_once_for_the_visit(cx: &mut gpui::TestAppCont
     state.update(cx, |state, cx| {
         state.servers[0].channels = vec![text_channel("general", "General", false)];
         state.servers[0].chat.connection = Conn::Online(1);
-        state.servers[0].chat.expected.push_back(Expected::History(1));
+        state.servers[0]
+            .chat
+            .expected
+            .push_back(Expected::History(1));
         state.servers[0].chat.conversation = Some(Conversation {
             channel_id: "general".into(),
             awaiting: Some(1),
@@ -167,7 +174,10 @@ fn history_captures_unread_divider_once_for_the_visit(cx: &mut gpui::TestAppCont
             Some(2)
         );
 
-        state.servers[0].chat.expected.push_back(Expected::History(2));
+        state.servers[0]
+            .chat
+            .expected
+            .push_back(Expected::History(2));
         state.servers[0].chat.conversation = Some(Conversation {
             channel_id: "general".into(),
             awaiting: Some(2),
@@ -212,12 +222,8 @@ fn rendered_direct_history_groups_messages_and_marks_days_and_unread(
     state.update(cx, |state, cx| {
         state.servers[0].chat.connection = Conn::Online(7);
         state.dm_view = true;
-        state.servers[0].chat.direct.conversations = vec![conversation(
-            "c-bob",
-            member("bob", "Bob"),
-            true,
-            None,
-        )];
+        state.servers[0].chat.direct.conversations =
+            vec![conversation("c-bob", member("bob", "Bob"), true, None)];
         let mut open = DirectChat::new("c-bob".into());
         open.loaded = true;
         open.messages.insert(
@@ -230,19 +236,14 @@ fn rendered_direct_history_groups_messages_and_marks_days_and_unread(
         );
         open.messages.insert(
             3,
-            DirectVisible::from(message(
-                3,
-                "c-bob",
-                "bob",
-                "Bob",
-                "Three",
-                base + day,
-            )),
+            DirectVisible::from(message(3, "c-bob", "bob", "Bob", "Three", base + day)),
         );
         open.visit.refresh_marker(|| Some(1));
         open.visit.observe_history(
             None,
-            open.messages.values().map(|row| (row.message.id, row.message.author_id.as_str())),
+            open.messages
+                .values()
+                .map(|row| (row.message.id, row.message.author_id.as_str())),
             "me",
         );
         state.servers[0].chat.direct.open = Some(open);
@@ -341,17 +342,25 @@ fn direct_read_ack_before_history_keeps_the_visit_divider(cx: &mut gpui::TestApp
         listed.last_read_message_id = Some(1);
         state.servers[0].chat.direct.conversations = vec![listed.clone()];
         state.select_dm(0, "c-bob".into(), cx);
-        assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
-            command,
-            Command::Text(_, _, text::Command::Request {
-                request: TextRequest::DirectMarkRead { conversation_id, message_id: Some(3) },
-                ..
-            }) if conversation_id == "c-bob"
-        )));
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok()).any(|command| matches!(
+                command,
+                Command::Text(_, _, text::Command::Request {
+                    request: TextRequest::DirectMarkRead { conversation_id, message_id: Some(3) },
+                    ..
+                }) if conversation_id == "c-bob"
+            ))
+        );
 
         listed.last_read_message_id = Some(3);
         listed.unread_count = 0;
-        state.apply_text_event(0, TextEvent::DirectConversationUpdated { conversation: listed }, cx);
+        state.apply_text_event(
+            0,
+            TextEvent::DirectConversationUpdated {
+                conversation: listed,
+            },
+            cx,
+        );
         state.apply_text_event(
             0,
             TextEvent::DirectHistory {
@@ -372,9 +381,7 @@ fn direct_read_ack_before_history_keeps_the_visit_divider(cx: &mut gpui::TestApp
 }
 
 #[gpui::test]
-fn rendered_jump_to_present_tracks_new_messages_while_scrolled_away(
-    cx: &mut gpui::TestAppContext,
-) {
+fn rendered_jump_to_present_tracks_new_messages_while_scrolled_away(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
     state.update(cx, |state, cx| {
@@ -411,7 +418,13 @@ fn rendered_jump_to_present_tracks_new_messages_while_scrolled_away(
 
     state.update(cx, |state, cx| {
         let message = channel_message(41, "general", "bob", "Bob", "Arrived while away", None);
-        state.apply_text_event(0, TextEvent::Message { message: message.message }, cx);
+        state.apply_text_event(
+            0,
+            TextEvent::Message {
+                message: message.message,
+            },
+            cx,
+        );
     });
     view.run_until_parked();
     state.read_with(cx, |state, _| {
@@ -440,7 +453,13 @@ fn rendered_jump_to_present_tracks_new_messages_while_scrolled_away(
 
     state.update(cx, |state, cx| {
         let message = channel_message(42, "general", "bob", "Bob", "At the bottom", None);
-        state.apply_text_event(0, TextEvent::Message { message: message.message }, cx);
+        state.apply_text_event(
+            0,
+            TextEvent::Message {
+                message: message.message,
+            },
+            cx,
+        );
     });
     view.run_until_parked();
     state.read_with(cx, |state, _| {
@@ -500,8 +519,7 @@ fn client_typing_updates_throttle_and_clear_on_changes(cx: &mut gpui::TestAppCon
         });
     });
     let mut initial = Vec::new();
-    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
-        commands.try_recv()
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) = commands.try_recv()
     {
         if let TextRequest::Typing { channel_id, typing } = request {
             initial.push((channel_id, typing));
@@ -515,8 +533,7 @@ fn client_typing_updates_throttle_and_clear_on_changes(cx: &mut gpui::TestAppCon
         });
     });
     let mut throttled = Vec::new();
-    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
-        commands.try_recv()
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) = commands.try_recv()
     {
         if let TextRequest::Typing { .. } = request {
             throttled.push(request);
@@ -526,13 +543,11 @@ fn client_typing_updates_throttle_and_clear_on_changes(cx: &mut gpui::TestAppCon
 
     state.update(cx, |state, cx| {
         let (target, _) = state.servers[0].chat.typing_sent.clone().unwrap();
-        state.servers[0].chat.typing_sent =
-            Some((target, Instant::now() - Duration::from_secs(3)));
+        state.servers[0].chat.typing_sent = Some((target, Instant::now() - Duration::from_secs(3)));
         state.periodic_tick(cx);
     });
     let mut refreshed = Vec::new();
-    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
-        commands.try_recv()
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) = commands.try_recv()
     {
         if let TextRequest::Typing { channel_id, typing } = request {
             refreshed.push((channel_id, typing));
@@ -546,8 +561,7 @@ fn client_typing_updates_throttle_and_clear_on_changes(cx: &mut gpui::TestAppCon
         });
     });
     let mut cleared = Vec::new();
-    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
-        commands.try_recv()
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) = commands.try_recv()
     {
         if let TextRequest::Typing { channel_id, typing } = request {
             cleared.push((channel_id, typing));
@@ -565,8 +579,7 @@ fn client_typing_updates_throttle_and_clear_on_changes(cx: &mut gpui::TestAppCon
         state.select_channel("random".into(), cx);
     });
     let mut switched = Vec::new();
-    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
-        commands.try_recv()
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) = commands.try_recv()
     {
         if let TextRequest::Typing { channel_id, typing } = request {
             switched.push((channel_id, typing));
@@ -576,20 +589,15 @@ fn client_typing_updates_throttle_and_clear_on_changes(cx: &mut gpui::TestAppCon
 
     state.update(cx, |state, cx| {
         state.dm_view = true;
-        state.servers[0].chat.direct.conversations = vec![conversation(
-            "c-bob",
-            member("bob", "Bob"),
-            true,
-            None,
-        )];
+        state.servers[0].chat.direct.conversations =
+            vec![conversation("c-bob", member("bob", "Bob"), true, None)];
         state.select_dm(0, "c-bob".into(), cx);
         state.composer.update(cx, |input, cx| {
             input.set_content("dm typing".into(), String::new(), cx);
         });
     });
     let mut direct_started = Vec::new();
-    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
-        commands.try_recv()
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) = commands.try_recv()
     {
         if let TextRequest::DirectTyping {
             conversation_id,
@@ -606,8 +614,7 @@ fn client_typing_updates_throttle_and_clear_on_changes(cx: &mut gpui::TestAppCon
         });
     });
     let mut direct_stopped = Vec::new();
-    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) =
-        commands.try_recv()
+    while let Ok(Command::Text(_, _, text::Command::Request { request, .. })) = commands.try_recv()
     {
         if let TextRequest::DirectTyping {
             conversation_id,
@@ -627,10 +634,7 @@ fn client_typing_peers_show_for_selected_channel_and_clear(cx: &mut gpui::TestAp
     state.update(cx, |state, cx| {
         show_channel(
             state,
-            BTreeMap::from([(
-                1,
-                channel_message(1, "general", "me", "Me", "Mine", None),
-            )]),
+            BTreeMap::from([(1, channel_message(1, "general", "me", "Me", "Mine", None))]),
             cx,
         );
         let self_id = state.servers[0].self_id.clone();
@@ -659,8 +663,7 @@ fn client_typing_peers_show_for_selected_channel_and_clear(cx: &mut gpui::TestAp
             typing_status(&state.servers[0].chat.typing_peers).as_deref(),
             Some("Bob is typing…")
         );
-        state
-            .servers[0]
+        state.servers[0]
             .chat
             .typing_peers
             .get_mut("bob")
@@ -680,7 +683,13 @@ fn client_typing_peers_show_for_selected_channel_and_clear(cx: &mut gpui::TestAp
             cx,
         );
         let message = channel_message(2, "general", "bob", "Bob", "Done", None);
-        state.apply_text_event(0, TextEvent::Message { message: message.message }, cx);
+        state.apply_text_event(
+            0,
+            TextEvent::Message {
+                message: message.message,
+            },
+            cx,
+        );
         assert!(state.servers[0].chat.typing_peers.is_empty());
 
         state.apply_text_event(
@@ -701,12 +710,8 @@ fn client_typing_peers_show_for_selected_channel_and_clear(cx: &mut gpui::TestAp
     state.update(cx, |state, cx| {
         state.servers[0].chat.connection = Conn::Online(8);
         state.dm_view = true;
-        state.servers[0].chat.direct.conversations = vec![conversation(
-            "c-bob",
-            member("bob", "Bob"),
-            true,
-            None,
-        )];
+        state.servers[0].chat.direct.conversations =
+            vec![conversation("c-bob", member("bob", "Bob"), true, None)];
         state.select_dm(0, "c-bob".into(), cx);
         state.apply_text_event(
             0,

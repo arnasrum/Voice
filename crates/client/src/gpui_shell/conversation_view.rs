@@ -146,9 +146,7 @@ impl ShellState {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(col(palette.danger()))
-                                    .child(
-                                        "Text disconnected — reconnecting automatically",
-                                    ),
+                                    .child("Text disconnected — reconnecting automatically"),
                             )
                             .child(
                                 ui::button(
@@ -157,15 +155,15 @@ impl ShellState {
                                     "Reconnect now",
                                     ui::ButtonKind::Secondary,
                                 )
-                                .on_click(
-                                    cx.listener(move |this, _ev, _w, _cx| {
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, _cx| {
                                         let _ = this.commands.send(Command::Text(
                                             reconnect_origin.clone(),
                                             generation,
                                             text::Command::Reconnect,
                                         ));
-                                    }),
-                                ),
+                                    },
+                                )),
                             ),
                     );
                     if !reason.is_empty() {
@@ -210,13 +208,12 @@ impl ShellState {
                 .values()
                 .map(|visible| {
                     let author_id = visible.message.author_id.clone();
-                    let avatar =
-                        member_avatar_image(Some(server), &self.thumbnails, &author_id)
-                            .or_else(|| {
-                                (author_id == other_id)
-                                    .then(|| other_avatar.clone())
-                                    .flatten()
-                            });
+                    let avatar = member_avatar_image(Some(server), &self.thumbnails, &author_id)
+                        .or_else(|| {
+                            (author_id == other_id)
+                                .then(|| other_avatar.clone())
+                                .flatten()
+                        });
                     MessageRowSnapshot {
                         origin: server.origin.clone(),
                         id: visible.message.id,
@@ -235,8 +232,7 @@ impl ShellState {
                 })
                 .collect();
             let today = local_today();
-            let presentations =
-                row_presentations(&visible, open.visit.unread_divider(), today);
+            let presentations = row_presentations(&visible, open.visit.unread_divider(), today);
             let at_bottom = open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
             let anchors: Rc<HashMap<i64, ScrollAnchor>> = Rc::new(
                 open.messages
@@ -245,61 +241,52 @@ impl ShellState {
                     .collect(),
             );
             let online = matches!(server.chat.connection, Conn::Online(_));
-            let pending_rows: Vec<(
-                String,
-                String,
-                Vec<PendingAttachmentDisplay>,
-                String,
-                bool,
-            )> = server
-                .chat
-                .pending
-                .iter()
-                .filter(|item| item.is_for_direct(&conversation_id))
-                .map(|item| {
-                    let (text, retryable) = match &item.status {
-                        SendStatus::Uploading => {
-                            ("Uploading attachments…".to_owned(), false)
-                        }
-                        SendStatus::Pending(_) => {
-                            ("Pending — waiting for confirmation".to_owned(), false)
-                        }
-                        SendStatus::Unconfirmed => {
-                            ("Unconfirmed — not yet confirmed".to_owned(), true)
-                        }
-                        SendStatus::Failed(message) => {
-                            (format!("Failed — {message}"), true)
-                        }
-                    };
-                    (
-                        item.id.clone(),
-                        item.body.clone(),
-                        item.attachments
-                            .iter()
-                            .map(|attachment| {
-                                let (status, failed) = attachment.display_state();
-                                PendingAttachmentDisplay {
-                                    id: attachment.id.clone(),
-                                    name: attachment.name.clone(),
-                                    size: attachment.size_bytes(),
-                                    status,
-                                    failed,
-                                    can_retry: online
-                                        && available
-                                        && attachment.failed.is_some()
-                                        && !attachment.uploading
-                                        && attachment.uploaded.is_none(),
-                                    can_cancel: online
-                                        && available
-                                        && attachment.uploaded.is_none(),
-                                }
-                            })
-                            .collect(),
-                        text,
-                        retryable && available,
-                    )
-                })
-                .collect();
+            let pending_rows: Vec<(String, String, Vec<PendingAttachmentDisplay>, String, bool)> =
+                server
+                    .chat
+                    .pending
+                    .iter()
+                    .filter(|item| item.is_for_direct(&conversation_id))
+                    .map(|item| {
+                        let (text, retryable) = match &item.status {
+                            SendStatus::Uploading => ("Uploading attachments…".to_owned(), false),
+                            SendStatus::Pending(_) => {
+                                ("Pending — waiting for confirmation".to_owned(), false)
+                            }
+                            SendStatus::Unconfirmed => {
+                                ("Unconfirmed — not yet confirmed".to_owned(), true)
+                            }
+                            SendStatus::Failed(message) => (format!("Failed — {message}"), true),
+                        };
+                        (
+                            item.id.clone(),
+                            item.body.clone(),
+                            item.attachments
+                                .iter()
+                                .map(|attachment| {
+                                    let (status, failed) = attachment.display_state();
+                                    PendingAttachmentDisplay {
+                                        id: attachment.id.clone(),
+                                        name: attachment.name.clone(),
+                                        size: attachment.size_bytes(),
+                                        status,
+                                        failed,
+                                        can_retry: online
+                                            && available
+                                            && attachment.failed.is_some()
+                                            && !attachment.uploading
+                                            && attachment.uploaded.is_none(),
+                                        can_cancel: online
+                                            && available
+                                            && attachment.uploaded.is_none(),
+                                    }
+                                })
+                                .collect(),
+                            text,
+                            retryable && available,
+                        )
+                    })
+                    .collect();
             let timeline = open.viewport.render(
                 &open.scroll,
                 open.messages.keys().copied(),
@@ -324,14 +311,12 @@ impl ShellState {
                             ui::ButtonKind::Secondary,
                         )
                         .when(!online, |this| ui::disabled(this, palette))
-                        .on_click(cx.listener(
-                            move |this, _ev, _w, cx| {
-                                if let Some(index) = this.selected {
-                                    this.read_direct(index, Some(oldest));
-                                    cx.notify();
-                                }
-                            },
-                        )),
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(index) = this.selected {
+                                this.read_direct(index, Some(oldest));
+                                cx.notify();
+                            }
+                        })),
                     );
                 }
             } else if !open.loaded && server.chat.direct.warning.is_some() {
@@ -344,14 +329,12 @@ impl ShellState {
                         ui::ButtonKind::Secondary,
                     )
                     .when(!online, |this| ui::disabled(this, palette))
-                    .on_click(cx.listener(
-                        move |this, _ev, _w, cx| {
-                            if let Some(index) = this.selected {
-                                this.read_direct(index, None);
-                                cx.notify();
-                            }
-                        },
-                    )),
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if let Some(index) = this.selected {
+                            this.read_direct(index, None);
+                            cx.notify();
+                        }
+                    })),
                 );
             }
             if open.loaded && open.messages.is_empty() {
@@ -370,8 +353,7 @@ impl ShellState {
                 .map(|focus| focus.id)
                 .or_else(|| visible.last().map(|row| row.id));
             let keyboard_message_focus = self.message_focus.contains_focused(window, cx);
-            let actions_enabled =
-                online && self.editing.is_none() && !self.attachment_picking;
+            let actions_enabled = online && self.editing.is_none() && !self.attachment_picking;
             for (row, presentation) in visible.into_iter().zip(presentations) {
                 let id = row.id;
                 let tab_stop = active_message_id == Some(id);
@@ -455,14 +437,12 @@ impl ShellState {
                             ui::ButtonKind::Secondary,
                         )
                         .when(!online, |this| ui::disabled(this, palette))
-                        .on_click(cx.listener(
-                            move |this, _ev, _w, cx| {
-                                if let Some(index) = this.selected {
-                                    this.retry_pending(index, &retry_id);
-                                    cx.notify();
-                                }
-                            },
-                        )),
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(index) = this.selected {
+                                this.retry_pending(index, &retry_id);
+                                cx.notify();
+                            }
+                        })),
                     );
                 }
                 messages_column = messages_column.child(row);
@@ -477,12 +457,10 @@ impl ShellState {
                         .track_scroll(&open.scroll)
                         .overflow_y_scroll()
                         .flex_1()
-                        .on_scroll(cx.listener(
-                            move |this, _ev: &ScrollEvent, _window, cx| {
-                                this.note_scrolled(index);
-                                cx.notify();
-                            },
-                        )),
+                        .on_scroll(cx.listener(move |this, _ev: &ScrollEvent, _window, cx| {
+                            this.note_scrolled(index);
+                            cx.notify();
+                        })),
                     messages_column,
                 ),
             );
@@ -495,14 +473,12 @@ impl ShellState {
                             jump_present_label(open.visit.unseen_count()),
                             ui::ButtonKind::Secondary,
                         )
-                        .on_click(cx.listener(
-                            move |this, _ev, _w, cx| {
-                                if let Some(index) = this.selected {
-                                    this.jump_to_present(index);
-                                    cx.notify();
-                                }
-                            },
-                        )),
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(index) = this.selected {
+                                this.jump_to_present(index);
+                                cx.notify();
+                            }
+                        })),
                     ),
                 );
             }
@@ -684,37 +660,38 @@ impl ShellState {
                 .unwrap_or_default()
                 .to_owned();
             let archived = server.selected_channel_archived();
-            column = column.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
-                    .min_h(px(52.0))
-                    .bg(col(palette.surface))
-                    .border_b_1()
-                    .border_color(col(palette.hairline()))
-                    .child(div().text_lg().text_color(col(palette.muted())).child("#"))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(col(palette.text))
-                            .child(channel_name),
-                    )
-                    .child(div().flex_1())
-                    .child(div().text_xs().text_color(col(palette.muted())).child(
-                        if archived {
-                            "Archived channel"
-                        } else {
-                            "Text channel"
-                        },
-                    )),
-            );
+            column =
+                column.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .min_h(px(52.0))
+                        .bg(col(palette.surface))
+                        .border_b_1()
+                        .border_color(col(palette.hairline()))
+                        .child(div().text_lg().text_color(col(palette.muted())).child("#"))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(col(palette.text))
+                                .child(channel_name),
+                        )
+                        .child(div().flex_1())
+                        .child(div().text_xs().text_color(col(palette.muted())).child(
+                            if archived {
+                                "Archived channel"
+                            } else {
+                                "Text channel"
+                            },
+                        )),
+                );
             match &server.chat.connection {
                 Conn::Connecting => {
                     column = column.child(ui::notice(
@@ -746,9 +723,7 @@ impl ShellState {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(col(palette.danger()))
-                                    .child(
-                                        "Text disconnected — reconnecting automatically",
-                                    ),
+                                    .child("Text disconnected — reconnecting automatically"),
                             )
                             .child(
                                 ui::button(
@@ -757,15 +732,15 @@ impl ShellState {
                                     "Reconnect now",
                                     ui::ButtonKind::Secondary,
                                 )
-                                .on_click(
-                                    cx.listener(move |this, _ev, _w, _cx| {
+                                .on_click(cx.listener(
+                                    move |this, _ev, _w, _cx| {
                                         let _ = this.commands.send(Command::Text(
                                             origin.clone(),
                                             generation,
                                             text::Command::Reconnect,
                                         ));
-                                    }),
-                                ),
+                                    },
+                                )),
                             ),
                     );
                     if !reason.is_empty() {
@@ -804,8 +779,7 @@ impl ShellState {
                 ));
             }
             if let Some(notice) = &server.chat.notice {
-                column =
-                    column.child(ui::notice(palette, ui::NoticeTone::Info, notice.clone()));
+                column = column.child(ui::notice(palette, ui::NoticeTone::Info, notice.clone()));
             }
 
             // Snapshot rows (owned) so listeners can borrow freely.
@@ -841,8 +815,8 @@ impl ShellState {
             let today = local_today();
             let presentations =
                 row_presentations(&visible, conversation.visit.unread_divider(), today);
-            let at_bottom = server.chat.scroll.offset().y
-                <= -server.chat.scroll.max_offset().y + px(2.0);
+            let at_bottom =
+                server.chat.scroll.offset().y <= -server.chat.scroll.max_offset().y + px(2.0);
             let anchors: Rc<HashMap<i64, ScrollAnchor>> = Rc::new(
                 conversation
                     .messages
@@ -851,61 +825,52 @@ impl ShellState {
                     .collect(),
             );
             let online = matches!(server.chat.connection, Conn::Online(_));
-            let pending_rows: Vec<(
-                String,
-                String,
-                Vec<PendingAttachmentDisplay>,
-                String,
-                bool,
-            )> = server
-                .chat
-                .pending
-                .iter()
-                .filter(|item| item.is_for_channel(&channel_id))
-                .map(|item| {
-                    let (text, retryable) = match &item.status {
-                        SendStatus::Uploading => {
-                            ("Uploading attachments…".to_owned(), false)
-                        }
-                        SendStatus::Pending(_) => {
-                            ("Pending — waiting for confirmation".to_owned(), false)
-                        }
-                        SendStatus::Unconfirmed => {
-                            ("Unconfirmed — not yet confirmed".to_owned(), true)
-                        }
-                        SendStatus::Failed(message) => {
-                            (format!("Failed — {message}"), true)
-                        }
-                    };
-                    (
-                        item.id.clone(),
-                        item.body.clone(),
-                        item.attachments
-                            .iter()
-                            .map(|attachment| {
-                                let (status, failed) = attachment.display_state();
-                                PendingAttachmentDisplay {
-                                    id: attachment.id.clone(),
-                                    name: attachment.name.clone(),
-                                    size: attachment.size_bytes(),
-                                    status,
-                                    failed,
-                                    can_retry: online
-                                        && !archived
-                                        && attachment.failed.is_some()
-                                        && !attachment.uploading
-                                        && attachment.uploaded.is_none(),
-                                    can_cancel: online
-                                        && !archived
-                                        && attachment.uploaded.is_none(),
-                                }
-                            })
-                            .collect(),
-                        text,
-                        retryable && !archived,
-                    )
-                })
-                .collect();
+            let pending_rows: Vec<(String, String, Vec<PendingAttachmentDisplay>, String, bool)> =
+                server
+                    .chat
+                    .pending
+                    .iter()
+                    .filter(|item| item.is_for_channel(&channel_id))
+                    .map(|item| {
+                        let (text, retryable) = match &item.status {
+                            SendStatus::Uploading => ("Uploading attachments…".to_owned(), false),
+                            SendStatus::Pending(_) => {
+                                ("Pending — waiting for confirmation".to_owned(), false)
+                            }
+                            SendStatus::Unconfirmed => {
+                                ("Unconfirmed — not yet confirmed".to_owned(), true)
+                            }
+                            SendStatus::Failed(message) => (format!("Failed — {message}"), true),
+                        };
+                        (
+                            item.id.clone(),
+                            item.body.clone(),
+                            item.attachments
+                                .iter()
+                                .map(|attachment| {
+                                    let (status, failed) = attachment.display_state();
+                                    PendingAttachmentDisplay {
+                                        id: attachment.id.clone(),
+                                        name: attachment.name.clone(),
+                                        size: attachment.size_bytes(),
+                                        status,
+                                        failed,
+                                        can_retry: online
+                                            && !archived
+                                            && attachment.failed.is_some()
+                                            && !attachment.uploading
+                                            && attachment.uploaded.is_none(),
+                                        can_cancel: online
+                                            && !archived
+                                            && attachment.uploaded.is_none(),
+                                    }
+                                })
+                                .collect(),
+                            text,
+                            retryable && !archived,
+                        )
+                    })
+                    .collect();
             let timeline = server.chat.viewport.render(
                 &server.chat.scroll,
                 conversation.messages.keys().copied(),
@@ -930,15 +895,13 @@ impl ShellState {
                             ui::ButtonKind::Secondary,
                         )
                         .when(!online, |this| ui::disabled(this, palette))
-                        .on_click(cx.listener(
-                            move |this, _ev, _w, cx| {
-                                if let Some(idx) = this.selected {
-                                    this.read_page(idx, Some(oldest));
-                                    this.reconcile_server(idx);
-                                    cx.notify();
-                                }
-                            },
-                        )),
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(idx) = this.selected {
+                                this.read_page(idx, Some(oldest));
+                                this.reconcile_server(idx);
+                                cx.notify();
+                            }
+                        })),
                     );
                 }
             } else if !conversation.loaded && server.chat.warning.is_some() {
@@ -951,15 +914,13 @@ impl ShellState {
                         ui::ButtonKind::Secondary,
                     )
                     .when(!online, |this| ui::disabled(this, palette))
-                    .on_click(cx.listener(
-                        move |this, _ev, _w, cx| {
-                            if let Some(idx) = this.selected {
-                                this.read_page(idx, None);
-                                this.reconcile_server(idx);
-                                cx.notify();
-                            }
-                        },
-                    )),
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if let Some(idx) = this.selected {
+                            this.read_page(idx, None);
+                            this.reconcile_server(idx);
+                            cx.notify();
+                        }
+                    })),
                 );
             }
             if conversation.loaded && conversation.messages.is_empty() {
@@ -978,8 +939,7 @@ impl ShellState {
                 .map(|focus| focus.id)
                 .or_else(|| visible.last().map(|row| row.id));
             let keyboard_message_focus = self.message_focus.contains_focused(window, cx);
-            let actions_enabled =
-                online && self.editing.is_none() && !self.attachment_picking;
+            let actions_enabled = online && self.editing.is_none() && !self.attachment_picking;
             for (row, presentation) in visible.into_iter().zip(presentations) {
                 let id = row.id;
                 let tab_stop = active_message_id == Some(id);
@@ -1063,14 +1023,12 @@ impl ShellState {
                             ui::ButtonKind::Secondary,
                         )
                         .when(!online, |this| ui::disabled(this, palette))
-                        .on_click(cx.listener(
-                            move |this, _ev, _w, cx| {
-                                if let Some(idx) = this.selected {
-                                    this.retry_pending(idx, &retry_id);
-                                    cx.notify();
-                                }
-                            },
-                        )),
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(idx) = this.selected {
+                                this.retry_pending(idx, &retry_id);
+                                cx.notify();
+                            }
+                        })),
                     );
                 }
                 messages_column = messages_column.child(row);
@@ -1087,12 +1045,10 @@ impl ShellState {
                         .track_scroll(&server.chat.scroll)
                         .overflow_y_scroll()
                         .flex_1()
-                        .on_scroll(cx.listener(
-                            move |this, _ev: &ScrollEvent, _window, cx| {
-                                this.note_scrolled(index);
-                                cx.notify();
-                            },
-                        )),
+                        .on_scroll(cx.listener(move |this, _ev: &ScrollEvent, _window, cx| {
+                            this.note_scrolled(index);
+                            cx.notify();
+                        })),
                     messages_column,
                 ),
             );
@@ -1105,14 +1061,12 @@ impl ShellState {
                             jump_present_label(conversation.visit.unseen_count()),
                             ui::ButtonKind::Secondary,
                         )
-                        .on_click(cx.listener(
-                            move |this, _ev, _w, cx| {
-                                if let Some(index) = this.selected {
-                                    this.jump_to_present(index);
-                                    cx.notify();
-                                }
-                            },
-                        )),
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(index) = this.selected {
+                                this.jump_to_present(index);
+                                cx.notify();
+                            }
+                        })),
                     ),
                 );
             }

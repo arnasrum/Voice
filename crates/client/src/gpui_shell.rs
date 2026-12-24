@@ -17,9 +17,10 @@ use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Div, Entity, ExternalPaths, FileDropEvent, FocusHandle, Focusable, Hsla,
     Image, ImageFormat, InteractiveText, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point, QuitMode, RenderImage, ScrollAnchor,
-    ScrollEvent, ScrollHandle, StyledImage, Task, TitlebarOptions, UnderlineStyle, Window,
-    WindowBounds, WindowOptions, anchored, canvas, deferred, div, img, point, px, quad, rgb, size,
+    MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point, QuitMode, RenderImage,
+    ScrollAnchor, ScrollEvent, ScrollHandle, StyledImage, Task, TitlebarOptions, UnderlineStyle,
+    Window, WindowBounds, WindowOptions, anchored, canvas, deferred, div, img, point, px, quad,
+    rgb, size,
 };
 use gpui_platform::application;
 use time::{Date, OffsetDateTime, UtcOffset};
@@ -5446,7 +5447,10 @@ impl ShellState {
             self.pending_mentions.clear();
             Vec::new()
         } else {
-            self.pending_mentions.drain(..).map(|chip| chip.id).collect()
+            self.pending_mentions
+                .drain(..)
+                .map(|chip| chip.id)
+                .collect()
         };
         let reply_to_id = self.pending_reply.take().map(|reply| reply.id);
         self.begin_pending_send(index, epoch, target, body, reply_to_id, mentions);
@@ -5553,7 +5557,8 @@ impl ShellState {
             .filter(|c| c.channel_id == message.channel_id && c.loaded)
             .map(|c| {
                 c.messages.insert(message.id, message.into());
-                c.visit.note_live_message(own || was_bottom, channel_visible);
+                c.visit
+                    .note_live_message(own || was_bottom, channel_visible);
             })
             .is_some();
         if inserted {
@@ -6039,7 +6044,8 @@ impl ShellState {
                             .iter()
                             .find(|c| c.id == open.conversation_id);
                         // Use the list snapshot, not individual read acknowledgements.
-                        open.visit.refresh_marker(|| listed.and_then(|c| c.last_read_message_id));
+                        open.visit
+                            .refresh_marker(|| listed.and_then(|c| c.last_read_message_id));
                         let conversation = listed.filter(|c| c.unread_count > 0)?;
                         let message = conversation.last_message.as_ref()?;
                         Some((conversation.id.clone(), message.id))
@@ -7320,7 +7326,10 @@ impl ShellState {
 
     fn apply_push_to_talk_settings(&mut self, cx: &mut Context<Self>) {
         self.apply_audio_settings(cx);
-        if let Some(command) = self.voice.configure_push_to_talk(self.audio_settings.push_to_talk) {
+        if let Some(command) = self
+            .voice
+            .configure_push_to_talk(self.audio_settings.push_to_talk)
+        {
             let _ = self.commands.send(command);
         }
     }

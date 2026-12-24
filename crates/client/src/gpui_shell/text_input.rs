@@ -193,7 +193,12 @@ impl TextInput {
         cx.notify();
     }
 
-    pub(super) fn set_content(&mut self, content: String, placeholder: String, cx: &mut Context<Self>) {
+    pub(super) fn set_content(
+        &mut self,
+        content: String,
+        placeholder: String,
+        cx: &mut Context<Self>,
+    ) {
         self.undo_stack.clear();
         self.content = content;
         self.cursor = self.content.len();
@@ -210,7 +215,13 @@ impl TextInput {
         cx.notify();
     }
 
-    pub(super) fn replace_range(&mut self, start: usize, end: usize, text: &str, cx: &mut Context<Self>) {
+    pub(super) fn replace_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
         let start = start.min(self.content.len());
         let end = end.min(self.content.len()).max(start);
         if !self.content.is_char_boundary(start) || !self.content.is_char_boundary(end) {

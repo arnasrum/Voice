@@ -6,7 +6,9 @@ fn quick_switcher_filters_selects_and_esc_preserves_draft(cx: &mut gpui::TestApp
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
     state.update(cx, |state, cx| {
         show_channel(state, BTreeMap::new(), cx);
-        state.servers[0].channels.push(text_channel("random", "Random", false));
+        state.servers[0]
+            .channels
+            .push(text_channel("random", "Random", false));
         state.servers[0].channels.push(Channel {
             id: "voice".into(),
             name: "Lounge".into(),
@@ -136,7 +138,9 @@ fn unread_cycling_and_context_menu_mark_read_unread(cx: &mut gpui::TestAppContex
     let other_origin = Origin::parse("https://other.example").unwrap();
     state.update(cx, |state, cx| {
         show_channel(state, BTreeMap::new(), cx);
-        state.servers[0].channels.push(text_channel("random", "Random", false));
+        state.servers[0]
+            .channels
+            .push(text_channel("random", "Random", false));
         state.apply_text_event(
             0,
             TextEvent::ChannelSummaries {
@@ -161,12 +165,8 @@ fn unread_cycling_and_context_menu_mark_read_unread(cx: &mut gpui::TestAppContex
             },
             cx,
         );
-        state.servers[0].chat.direct.conversations = vec![conversation(
-            "c-bob",
-            member("bob", "Bob"),
-            true,
-            None,
-        )];
+        state.servers[0].chat.direct.conversations =
+            vec![conversation("c-bob", member("bob", "Bob"), true, None)];
         state.servers[0].chat.direct.conversations[0].unread_count = 1;
         let mut other = server(&Options {
             origin: other_origin.clone(),
@@ -263,14 +263,21 @@ fn unread_cycling_and_context_menu_mark_read_unread(cx: &mut gpui::TestAppContex
     right_click(&mut view, "channel-general");
     click(&mut view, "conversation-mark-unread");
     state.read_with(cx, |state, _| {
-        assert_eq!(state.channel_marker(0, "general"), Some(ChannelMarker::Unread));
+        assert_eq!(
+            state.channel_marker(0, "general"),
+            Some(ChannelMarker::Unread)
+        );
     });
     assert!(matches!(
         receiver.try_recv(),
-        Ok(Command::Text(_, _, text::Command::Request {
-            request: TextRequest::MarkUnread { .. },
-            ..
-        }))
+        Ok(Command::Text(
+            _,
+            _,
+            text::Command::Request {
+                request: TextRequest::MarkUnread { .. },
+                ..
+            }
+        ))
     ));
     right_click(&mut view, "channel-general");
     click(&mut view, "conversation-mark-read");
@@ -279,10 +286,14 @@ fn unread_cycling_and_context_menu_mark_read_unread(cx: &mut gpui::TestAppContex
     });
     assert!(matches!(
         receiver.try_recv(),
-        Ok(Command::Text(_, _, text::Command::Request {
-            request: TextRequest::MarkRead { .. },
-            ..
-        }))
+        Ok(Command::Text(
+            _,
+            _,
+            text::Command::Request {
+                request: TextRequest::MarkRead { .. },
+                ..
+            }
+        ))
     ));
 
     // DM menu toggles read/unread as well.
@@ -311,10 +322,14 @@ fn unread_cycling_and_context_menu_mark_read_unread(cx: &mut gpui::TestAppContex
     });
     assert!(matches!(
         receiver.try_recv(),
-        Ok(Command::Text(_, _, text::Command::Request {
-            request: TextRequest::DirectMarkUnread { .. },
-            ..
-        }))
+        Ok(Command::Text(
+            _,
+            _,
+            text::Command::Request {
+                request: TextRequest::DirectMarkUnread { .. },
+                ..
+            }
+        ))
     ));
     right_click(&mut view, "dm-c-bob");
     click(&mut view, "conversation-mark-read");
@@ -330,10 +345,14 @@ fn unread_cycling_and_context_menu_mark_read_unread(cx: &mut gpui::TestAppContex
     });
     assert!(matches!(
         receiver.try_recv(),
-        Ok(Command::Text(_, _, text::Command::Request {
-            request: TextRequest::DirectMarkRead { .. },
-            ..
-        }))
+        Ok(Command::Text(
+            _,
+            _,
+            text::Command::Request {
+                request: TextRequest::DirectMarkRead { .. },
+                ..
+            }
+        ))
     ));
 
     state.update(cx, |state, cx| {
@@ -351,7 +370,10 @@ fn unread_cycling_and_context_menu_mark_read_unread(cx: &mut gpui::TestAppContex
             position: gpui::point(px(0.0), px(0.0)),
         };
         assert!(state.mark_channel_conversation_unread(0, "general", cx));
-        assert_eq!(state.channel_marker(0, "general"), Some(ChannelMarker::Unread));
+        assert_eq!(
+            state.channel_marker(0, "general"),
+            Some(ChannelMarker::Unread)
+        );
         state.apply_text_event(
             0,
             TextEvent::ReadMarkerRejected {
@@ -362,7 +384,13 @@ fn unread_cycling_and_context_menu_mark_read_unread(cx: &mut gpui::TestAppContex
             cx,
         );
         assert_eq!(state.channel_marker(0, "general"), None);
-        assert!(state.servers[0].chat.notice.as_deref().is_some_and(|notice| notice.contains("Cannot")));
+        assert!(
+            state.servers[0]
+                .chat
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Cannot"))
+        );
         state.servers[0].chat.connection = Conn::Offline("offline".into());
         assert!(!state.conversation_menu_can_toggle(&menu));
     });
@@ -404,10 +432,14 @@ fn keyboard_shortcut_toggles_selected_conversation_unread(cx: &mut gpui::TestApp
     view.run_until_parked();
     let mut marked = false;
     while let Ok(command) = commands.try_recv() {
-        if let Command::Text(_, _, text::Command::Request {
-            request: TextRequest::MarkRead { channel_id, .. },
-            ..
-        }) = command
+        if let Command::Text(
+            _,
+            _,
+            text::Command::Request {
+                request: TextRequest::MarkRead { channel_id, .. },
+                ..
+            },
+        ) = command
             && channel_id == "general"
         {
             marked = true;

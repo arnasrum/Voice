@@ -94,9 +94,10 @@ async fn live_text_delivery_sends_selected_message_and_unselected_activity() {
         },
     )
     .await;
-    wait_ws_event(&mut a_socket, |event| {
-        matches!(event, TextEvent::History { channel_id, .. } if channel_id == &channel.id)
-    })
+    wait_ws_event(
+        &mut a_socket,
+        |event| matches!(event, TextEvent::History { channel_id, .. } if channel_id == &channel.id),
+    )
     .await;
     send_ws(
         &mut b_socket,
@@ -106,9 +107,10 @@ async fn live_text_delivery_sends_selected_message_and_unselected_activity() {
         },
     )
     .await;
-    wait_ws_event(&mut b_socket, |event| {
-        matches!(event, TextEvent::History { channel_id, .. } if channel_id == &other.id)
-    })
+    wait_ws_event(
+        &mut b_socket,
+        |event| matches!(event, TextEvent::History { channel_id, .. } if channel_id == &other.id),
+    )
     .await;
 
     let send_id = Uuid::new_v4().to_string();
@@ -182,9 +184,10 @@ async fn live_text_delivery_sends_selected_message_and_unselected_activity() {
         },
     )
     .await;
-    let accepted = wait_ws_event(&mut b_socket, |event| {
-        matches!(event, TextEvent::Accepted { send_id: id, .. } if id == &reply_send_id)
-    })
+    let accepted = wait_ws_event(
+        &mut b_socket,
+        |event| matches!(event, TextEvent::Accepted { send_id: id, .. } if id == &reply_send_id),
+    )
     .await;
     let reply_message = match accepted {
         TextEvent::Accepted {
@@ -222,9 +225,10 @@ async fn live_text_delivery_sends_selected_message_and_unselected_activity() {
         },
     )
     .await;
-    let _ = wait_ws_event(&mut a_socket, |event| {
-        matches!(event, TextEvent::Accepted { send_id: id, .. } if id == &follow_send_id)
-    })
+    let _ = wait_ws_event(
+        &mut a_socket,
+        |event| matches!(event, TextEvent::Accepted { send_id: id, .. } if id == &follow_send_id),
+    )
     .await;
     // B's own reply must not produce activity; the next activity is A's
     // follow-up (not mentioning B).

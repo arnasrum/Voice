@@ -1,7 +1,11 @@
 use super::*;
 
 impl ShellState {
-    pub(super) fn account_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn account_panel(
+        &mut self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         self.account_ensure(cx);
         let appearance_locked = self.appearance_busy.is_some() || self.appearance_picking.is_some();
         let selected_index = self.selected;
@@ -546,7 +550,11 @@ impl ShellState {
         panel.into_any_element()
     }
 
-    pub(super) fn update_panel(&mut self, palette: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn update_panel(
+        &mut self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let version = update::current_version();
         let in_call = self.voice.target().is_some();
         let mut panel = div()

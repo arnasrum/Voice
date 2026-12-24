@@ -204,18 +204,16 @@ impl ShellState {
                             in_use.0
                         ))
                         .track_focus(&self.voice_input_device_focus)
-                        .on_click(cx.listener(
-                            |this, _ev, _w, cx| {
-                                this.device_lists = Some(audio::list_devices());
-                                this.call_device_menu =
-                                    if this.call_device_menu == Some(CallDeviceKind::Input) {
-                                        None
-                                    } else {
-                                        Some(CallDeviceKind::Input)
-                                    };
-                                cx.notify();
-                            },
-                        )),
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.device_lists = Some(audio::list_devices());
+                            this.call_device_menu =
+                                if this.call_device_menu == Some(CallDeviceKind::Input) {
+                                    None
+                                } else {
+                                    Some(CallDeviceKind::Input)
+                                };
+                            cx.notify();
+                        })),
                     )
                     .child(
                         ui::focusable_button(
@@ -233,18 +231,16 @@ impl ShellState {
                             in_use.1
                         ))
                         .track_focus(&self.voice_output_device_focus)
-                        .on_click(cx.listener(
-                            |this, _ev, _w, cx| {
-                                this.device_lists = Some(audio::list_devices());
-                                this.call_device_menu =
-                                    if this.call_device_menu == Some(CallDeviceKind::Output) {
-                                        None
-                                    } else {
-                                        Some(CallDeviceKind::Output)
-                                    };
-                                cx.notify();
-                            },
-                        )),
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.device_lists = Some(audio::list_devices());
+                            this.call_device_menu =
+                                if this.call_device_menu == Some(CallDeviceKind::Output) {
+                                    None
+                                } else {
+                                    Some(CallDeviceKind::Output)
+                                };
+                            cx.notify();
+                        })),
                     ),
             );
             if let Some(kind) = self.call_device_menu {

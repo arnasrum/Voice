@@ -105,7 +105,9 @@ fn notification_badge_tracks_server_unread_and_mentions(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
-fn notification_activation_navigates_to_channel_and_direct_conversation(cx: &mut gpui::TestAppContext) {
+fn notification_activation_navigates_to_channel_and_direct_conversation(
+    cx: &mut gpui::TestAppContext,
+) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
     let second_origin = Origin::parse("https://second.example").unwrap();
@@ -113,12 +115,7 @@ fn notification_activation_navigates_to_channel_and_direct_conversation(cx: &mut
         origin: second_origin.clone(),
     });
     second.channels = vec![text_channel("lobby", "Lobby", false)];
-    second.chat.direct.conversations = vec![conversation(
-        "dm-1",
-        member("bob", "Bob"),
-        true,
-        None,
-    )];
+    second.chat.direct.conversations = vec![conversation("dm-1", member("bob", "Bob"), true, None)];
     state.update(cx, |state, _cx| {
         state.servers.push(second);
     });
@@ -191,9 +188,9 @@ fn channel_activity_notifies_for_unselected_mentions_and_suppresses_duplicates(
     cx.update(|app| app.set_app_identity("local.voice.desktop", "Voice"));
     state.update(cx, |state, cx| {
         state.servers[0].channels = vec![text_channel("general", "General", false)];
-        state.notifications.set_permission_for_test(
-            crate::notifications::NotificationPermission::Authorized,
-        );
+        state
+            .notifications
+            .set_permission_for_test(crate::notifications::NotificationPermission::Authorized);
         state.apply_text_event(
             0,
             TextEvent::ChannelActivity {
@@ -254,9 +251,9 @@ fn direct_list_and_updates_notify_only_when_last_message_advances(cx: &mut gpui:
     cx.update(|app| app.set_app_identity("local.voice.desktop", "Voice"));
     let bob = member("bob", "Bob");
     state.update(cx, |state, cx| {
-        state.notifications.set_permission_for_test(
-            crate::notifications::NotificationPermission::Authorized,
-        );
+        state
+            .notifications
+            .set_permission_for_test(crate::notifications::NotificationPermission::Authorized);
         state.apply_text_event(
             0,
             TextEvent::DirectConversations {

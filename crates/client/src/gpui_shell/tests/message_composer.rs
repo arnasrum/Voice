@@ -196,9 +196,11 @@ fn reply_composer_channel_and_dm_retries_and_clears_on_switch(cx: &mut gpui::Tes
             cx,
         );
         let pending = &state.servers[0].chat.pending;
-        assert!(pending.iter().any(
-            |item| item.id == send_id && matches!(item.status, SendStatus::Pending(_))
-        ));
+        assert!(
+            pending
+                .iter()
+                .any(|item| item.id == send_id && matches!(item.status, SendStatus::Pending(_)))
+        );
         assert!(pending.iter().any(|item| {
             item.id == dm_send_id
                 && matches!(&item.status, SendStatus::Failed(message) if message == "dm rejected")

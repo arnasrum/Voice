@@ -36,9 +36,7 @@ fn rendered_wide_composer_controls_share_height(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-fn rendered_compact_shell_chips_and_composer_controls_share_height(
-    cx: &mut gpui::TestAppContext,
-) {
+fn rendered_compact_shell_chips_and_composer_controls_share_height(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
     state.update(cx, |state, cx| {
@@ -189,7 +187,11 @@ fn rendered_multiline_composer_grows_wraps_caps_and_scrolls(cx: &mut gpui::TestA
     state.update(cx, |state, cx| {
         state.servers[0].chat.connection = Conn::Offline("Offline".into());
         state.composer.update(cx, |input, cx| {
-            input.set_content("offline one\noffline two".into(), "Message #General".into(), cx);
+            input.set_content(
+                "offline one\noffline two".into(),
+                "Message #General".into(),
+                cx,
+            );
         });
         cx.notify();
     });
@@ -207,18 +209,13 @@ fn rendered_multiline_composer_grows_wraps_caps_and_scrolls(cx: &mut gpui::TestA
     view.simulate_keystrokes("enter");
     view.run_until_parked();
     state.read_with(cx, |state, app| {
-        assert_eq!(
-            state.composer.read(app).content,
-            "offline one\noffline two"
-        );
+        assert_eq!(state.composer.read(app).content, "offline one\noffline two");
         assert!(state.servers[0].chat.pending.is_empty());
     });
 }
 
 #[gpui::test]
-fn rendered_multiline_composer_edits_across_lines_and_limits_chars(
-    cx: &mut gpui::TestAppContext,
-) {
+fn rendered_multiline_composer_edits_across_lines_and_limits_chars(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
     state.update(cx, |state, cx| {
@@ -308,10 +305,11 @@ fn rendered_multiline_composer_edits_across_lines_and_limits_chars(
     view.run_until_parked();
     view.simulate_keystrokes(copy_key);
     view.run_until_parked();
-    assert!(cx
-        .read_from_clipboard()
-        .and_then(|item| item.text())
-        .is_some_and(|text| !text.is_empty() && text.starts_with("word")));
+    assert!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|text| !text.is_empty() && text.starts_with("word"))
+    );
 
     state.update(cx, |state, cx| {
         state.composer.update(cx, |input, cx| {
@@ -351,10 +349,7 @@ fn rendered_multiline_composer_scrolls_caret_into_view(cx: &mut gpui::TestAppCon
     let mut view = VisualTestContext::from_window(*window, cx);
     view.run_until_parked();
     state.read_with(cx, |state, app| {
-        assert_eq!(
-            state.composer.read(app).vscroll.offset().y,
-            px(-40.0)
-        );
+        assert_eq!(state.composer.read(app).vscroll.offset().y, px(-40.0));
     });
     click(&mut view, "composer-input");
     view.simulate_keystrokes("up up up up up up");
@@ -397,7 +392,10 @@ fn rendered_multiline_edit_composer_and_enter_to_send(cx: &mut gpui::TestAppCont
     state.update(cx, |state, cx| {
         show_channel(
             state,
-            BTreeMap::from([(1, channel_message(1, "general", "me", "Me", "Original", None))]),
+            BTreeMap::from([(
+                1,
+                channel_message(1, "general", "me", "Me", "Original", None),
+            )]),
             cx,
         );
     });
@@ -523,10 +521,19 @@ fn up_in_empty_composer_edits_latest_own_message(cx: &mut gpui::TestAppContext) 
         show_channel(
             state,
             BTreeMap::from([
-                (1, channel_message(1, "general", "me", "Me", "First mine", None)),
+                (
+                    1,
+                    channel_message(1, "general", "me", "Me", "First mine", None),
+                ),
                 (2, channel_message(2, "general", "bob", "Bob", "His", None)),
-                (3, channel_message(3, "general", "me", "Me", "Latest mine", None)),
-                (4, channel_message(4, "general", "bob", "Bob", "Latest his", None)),
+                (
+                    3,
+                    channel_message(3, "general", "me", "Me", "Latest mine", None),
+                ),
+                (
+                    4,
+                    channel_message(4, "general", "bob", "Bob", "Latest his", None),
+                ),
             ]),
             cx,
         );
@@ -582,10 +589,8 @@ fn up_in_empty_composer_edits_latest_own_message(cx: &mut gpui::TestAppContext) 
             vec![conversation("c-bob", member("bob", "Bob"), true, None)];
         let mut open = DirectChat::new("c-bob".into());
         open.loaded = true;
-        open.messages.insert(
-            5,
-            message(5, "c-bob", "me", "Me", "Latest DM", 50).into(),
-        );
+        open.messages
+            .insert(5, message(5, "c-bob", "me", "Me", "Latest DM", 50).into());
         state.servers[0].chat.direct.open = Some(open);
         cx.notify();
     });
@@ -599,11 +604,7 @@ fn up_in_empty_composer_edits_latest_own_message(cx: &mut gpui::TestAppContext) 
     });
 }
 
-fn type_composer_text(
-    state: &Entity<ShellState>,
-    cx: &mut gpui::TestAppContext,
-    text: &str,
-) {
+fn type_composer_text(state: &Entity<ShellState>, cx: &mut gpui::TestAppContext, text: &str) {
     for character in text.chars() {
         let key = if character == ' ' {
             "space".to_owned()
@@ -664,10 +665,7 @@ fn rendered_inline_autocomplete_filters_selects_and_gates_offline_archived(
     expect_controls(
         &mut view,
         &["inline-mention-option-carol"],
-        &[
-            "inline-mention-option-bob",
-            "inline-mention-option-dave",
-        ],
+        &["inline-mention-option-bob", "inline-mention-option-dave"],
     );
     view.simulate_keystrokes("enter");
     view.run_until_parked();
@@ -841,7 +839,10 @@ fn drafts_persist_debounced_restore_and_clear_only_on_confirmed_send(
     });
     let stored: HashMap<String, String> =
         serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
-    assert_eq!(stored.get(&key).map(String::as_str), Some("persisted draft"));
+    assert_eq!(
+        stored.get(&key).map(String::as_str),
+        Some("persisted draft")
+    );
 
     let (restored, _restored_commands) = state_with_server(cx, dir.path(), HashMap::new());
     restored.update(cx, |state, cx| {
@@ -913,7 +914,8 @@ fn late_send_receipt_preserves_a_newer_draft(cx: &mut gpui::TestAppContext) {
             request: TextRequest::Send { send_id, .. },
             ..
         },
-    )) = commands.try_recv() else {
+    )) = commands.try_recv()
+    else {
         panic!("expected a text channel send");
     };
     state.update(cx, |state, cx| {
@@ -922,7 +924,14 @@ fn late_send_receipt_preserves_a_newer_draft(cx: &mut gpui::TestAppContext) {
         });
         state.submit_composer(cx);
         state.flush_drafts(cx);
-        state.apply_text_event(0, TextEvent::Accepted { send_id, message: None }, cx);
+        state.apply_text_event(
+            0,
+            TextEvent::Accepted {
+                send_id,
+                message: None,
+            },
+            cx,
+        );
     });
     assert!(matches!(
         commands.try_recv(),
@@ -954,7 +963,11 @@ fn retrying_an_older_pending_send_preserves_the_newer_draft(cx: &mut gpui::TestA
         state.submit_composer(cx);
         state.servers[0].chat.pending[0].id.clone()
     });
-    let Ok(Command::UploadAttachment { client_id: older_file, .. }) = commands.try_recv() else {
+    let Ok(Command::UploadAttachment {
+        client_id: older_file,
+        ..
+    }) = commands.try_recv()
+    else {
         panic!("expected the older attachment upload");
     };
     state.update(cx, |state, cx| {
@@ -1001,7 +1014,10 @@ fn retrying_an_older_pending_send_preserves_the_newer_draft(cx: &mut gpui::TestA
         ));
         state.apply_text_event(
             0,
-            TextEvent::Accepted { send_id: older_send, message: None },
+            TextEvent::Accepted {
+                send_id: older_send,
+                message: None,
+            },
             cx,
         );
         state.flush_drafts(cx);
@@ -1025,9 +1041,13 @@ fn draft_cleanup_removes_stale_channels_directs_and_servers(cx: &mut gpui::TestA
     state.update(cx, |state, cx| {
         show_channel(state, BTreeMap::new(), cx);
         state.drafts.insert(general.clone(), "keep".into());
-        state.drafts.insert(stale_channel.clone(), "gone channel".into());
+        state
+            .drafts
+            .insert(stale_channel.clone(), "gone channel".into());
         state.drafts.insert(stale_dm.clone(), "gone dm".into());
-        state.drafts.insert(stale_server.clone(), "gone server".into());
+        state
+            .drafts
+            .insert(stale_server.clone(), "gone server".into());
         state.apply_text_event(
             0,
             TextEvent::Channels {
@@ -1041,12 +1061,7 @@ fn draft_cleanup_removes_stale_channels_directs_and_servers(cx: &mut gpui::TestA
         state.apply_text_event(
             0,
             TextEvent::DirectConversations {
-                conversations: vec![conversation(
-                    "c-bob",
-                    member("bob", "Bob"),
-                    true,
-                    None,
-                )],
+                conversations: vec![conversation("c-bob", member("bob", "Bob"), true, None)],
             },
             cx,
         );
@@ -1083,17 +1098,15 @@ fn drafts_survive_server_switches_and_dm_view(cx: &mut gpui::TestAppContext) {
             input.set_content("first draft".into(), "Message #General".into(), cx)
         });
         state.note_draft_content("first draft".into());
-        state.drafts.insert(second_key.clone(), "second draft".into());
+        state
+            .drafts
+            .insert(second_key.clone(), "second draft".into());
         let mut second = server(&Options {
             origin: second_origin.clone(),
         });
         second.chat.connection = Conn::Online(8);
         state.servers.push(second);
-        state.set_channels(
-            1,
-            vec![text_channel("general", "General", false)],
-            cx,
-        );
+        state.set_channels(1, vec![text_channel("general", "General", false)], cx);
         assert_eq!(
             state.drafts.get(&second_key).map(String::as_str),
             Some("second draft")
@@ -1104,7 +1117,10 @@ fn drafts_survive_server_switches_and_dm_view(cx: &mut gpui::TestAppContext) {
         assert_eq!(state.composer.read(cx).content, "first draft");
         state.open_dm_view(cx);
         assert_eq!(
-            state.drafts.get(&ShellState::draft_key(&origin, "general")).map(String::as_str),
+            state
+                .drafts
+                .get(&ShellState::draft_key(&origin, "general"))
+                .map(String::as_str),
             Some("first draft")
         );
         state.leave_dm_view(cx);
@@ -1119,7 +1135,10 @@ fn drafts_survive_server_switches_and_dm_view(cx: &mut gpui::TestAppContext) {
             .map(String::as_str),
         Some("first draft")
     );
-    assert_eq!(stored.get(&second_key).map(String::as_str), Some("second draft"));
+    assert_eq!(
+        stored.get(&second_key).map(String::as_str),
+        Some("second draft")
+    );
 }
 
 #[gpui::test]

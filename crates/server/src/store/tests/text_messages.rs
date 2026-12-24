@@ -67,7 +67,11 @@ async fn text_history_paginates_only_retained_messages() {
         .unwrap();
     assert!(!older.has_more);
     assert_eq!(
-        older.messages.iter().map(|message| message.id).collect::<Vec<_>>(),
+        older
+            .messages
+            .iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>(),
         ids[..1]
     );
 }

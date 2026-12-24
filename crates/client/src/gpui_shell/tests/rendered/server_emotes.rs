@@ -54,15 +54,10 @@ fn emote_catalog_refreshes_from_home_and_fetches_only_hash_versioned_server_asse
         url: "/v1/server-icon/e2?v=deadbeef".into(),
     };
     state.update(cx, |state, cx| {
-        state.servers[0]
-            .emotes
-            .push(party.clone());
+        state.servers[0].emotes.push(party.clone());
         state.thumbnails.insert(
             "/v1/emotes/removed?v=aaaa".into(),
-            Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                tiny_attachment_png(),
-            )),
+            Arc::new(Image::from_bytes(ImageFormat::Png, tiny_attachment_png())),
         );
         state.upsert_home(
             origin.clone(),
@@ -75,9 +70,7 @@ fn emote_catalog_refreshes_from_home_and_fetches_only_hash_versioned_server_asse
         );
         assert_eq!(state.servers[0].emotes.len(), 2);
         assert_eq!(state.servers[0].emotes[0].name, "party");
-        assert!(!state
-            .thumbnails
-            .contains_key("/v1/emotes/removed?v=aaaa"));
+        assert!(!state.thumbnails.contains_key("/v1/emotes/removed?v=aaaa"));
         state.ensure_thumbnails();
     });
     let mut fetched = Vec::new();
@@ -86,12 +79,8 @@ fn emote_catalog_refreshes_from_home_and_fetches_only_hash_versioned_server_asse
             fetched.push((origin, url));
         }
     }
-    assert!(fetched
-        .iter()
-        .any(|(_, url)| url == &party.url));
-    assert!(!fetched
-        .iter()
-        .any(|(_, url)| url == &invalid.url));
+    assert!(fetched.iter().any(|(_, url)| url == &party.url));
+    assert!(!fetched.iter().any(|(_, url)| url == &invalid.url));
 
     let replacement = test_emote("e3", "wave", "0123");
     state.update(cx, |state, cx| {
@@ -115,7 +104,8 @@ fn rendered_markdown_emotes_protect_urls_and_previews_and_keep_fallbacks_literal
     let party = test_emote("e1", "party", "abcdef");
     let images = emote_images(&party);
     let view = cx.new(|_| EmoteBodyView {
-        body: ":party: :unknown: https://example.com/:party: [link](https://example.com/:party:)".into(),
+        body: ":party: :unknown: https://example.com/:party: [link](https://example.com/:party:)"
+            .into(),
         emotes: vec![party.clone()],
         images,
     });
@@ -143,7 +133,10 @@ fn rendered_markdown_emotes_protect_urls_and_previews_and_keep_fallbacks_literal
         cx.notify();
     });
     visual.run_until_parked();
-    assert!(visual.debug_bounds("emote-party").is_none(), "deleted emote must stay literal");
+    assert!(
+        visual.debug_bounds("emote-party").is_none(),
+        "deleted emote must stay literal"
+    );
 
     let mut broken = view.read_with(cx, |view, _| view.emotes.clone());
     broken.push(party.clone());
@@ -153,7 +146,10 @@ fn rendered_markdown_emotes_protect_urls_and_previews_and_keep_fallbacks_literal
         cx.notify();
     });
     visual.run_until_parked();
-    assert!(visual.debug_bounds("emote-party").is_none(), "failed image must stay literal");
+    assert!(
+        visual.debug_bounds("emote-party").is_none(),
+        "failed image must stay literal"
+    );
 }
 
 #[gpui::test]
@@ -199,12 +195,7 @@ fn custom_emotes_render_in_channels_and_direct_messages(cx: &mut gpui::TestAppCo
         state.apply_text_event(
             0,
             TextEvent::DirectConversations {
-                conversations: vec![conversation(
-                    "c-bob",
-                    member("bob", "Bob"),
-                    true,
-                    None,
-                )],
+                conversations: vec![conversation("c-bob", member("bob", "Bob"), true, None)],
             },
             cx,
         );
@@ -214,7 +205,14 @@ fn custom_emotes_render_in_channels_and_direct_messages(cx: &mut gpui::TestAppCo
             TextEvent::DirectHistory {
                 conversation_id: "c-bob".into(),
                 before: None,
-                messages: vec![message(2, "c-bob", "bob", "Bob", "dm :party:", 1_700_000_002_000)],
+                messages: vec![message(
+                    2,
+                    "c-bob",
+                    "bob",
+                    "Bob",
+                    "dm :party:",
+                    1_700_000_002_000,
+                )],
                 has_more: false,
             },
             cx,
@@ -225,9 +223,7 @@ fn custom_emotes_render_in_channels_and_direct_messages(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
-fn emote_picker_searches_inserts_and_hides_for_archived_channels(
-    cx: &mut gpui::TestAppContext,
-) {
+fn emote_picker_searches_inserts_and_hides_for_archived_channels(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
     let party = test_emote("e1", "party", "abcdef");
@@ -252,7 +248,11 @@ fn emote_picker_searches_inserts_and_hides_for_archived_channels(
     );
     view.simulate_keystrokes("s m i l e");
     view.run_until_parked();
-    expect_controls(&mut view, &["emote-option-builtin-smile"], &["emote-option-custom-party"]);
+    expect_controls(
+        &mut view,
+        &["emote-option-builtin-smile"],
+        &["emote-option-custom-party"],
+    );
     view.simulate_keystrokes("enter");
     view.run_until_parked();
     state.read_with(cx, |state, app| {
@@ -298,7 +298,11 @@ fn emote_picker_searches_inserts_and_hides_for_archived_channels(
         cx.notify();
     });
     view.run_until_parked();
-    expect_controls(&mut view, &[], &["emote-btn", "emote-picker", "composer-frame"]);
+    expect_controls(
+        &mut view,
+        &[],
+        &["emote-btn", "emote-picker", "composer-frame"],
+    );
 }
 
 #[gpui::test]
@@ -349,10 +353,12 @@ fn admin_emotes_visibility_upload_delete_and_errors(cx: &mut gpui::TestAppContex
         });
         state.admin_emote_file = Some(("bad.png".into(), tiny_attachment_png()));
         state.submit_admin_emote(origin.clone(), cx);
-        assert!(state
-            .admin_emote_error
-            .as_deref()
-            .is_some_and(|error| error.contains("Emote names must match")));
+        assert!(
+            state
+                .admin_emote_error
+                .as_deref()
+                .is_some_and(|error| error.contains("Emote names must match"))
+        );
     });
     assert!(commands.try_recv().is_err());
 
@@ -363,7 +369,11 @@ fn admin_emotes_visibility_upload_delete_and_errors(cx: &mut gpui::TestAppContex
         state.submit_admin_emote(origin.clone(), cx);
     });
     match commands.try_recv() {
-        Ok(Command::UploadEmote { origin: o, name, bytes }) => {
+        Ok(Command::UploadEmote {
+            origin: o,
+            name,
+            bytes,
+        }) => {
             assert!(o == origin);
             assert_eq!(name, "party");
             assert!(!bytes.is_empty());
@@ -445,12 +455,7 @@ fn emote_picker_is_available_in_direct_messages(cx: &mut gpui::TestAppContext) {
         state.apply_text_event(
             0,
             TextEvent::DirectConversations {
-                conversations: vec![conversation(
-                    "c-bob",
-                    member("bob", "Bob"),
-                    true,
-                    None,
-                )],
+                conversations: vec![conversation("c-bob", member("bob", "Bob"), true, None)],
             },
             cx,
         );

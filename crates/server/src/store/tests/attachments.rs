@@ -387,12 +387,11 @@ async fn attachments_are_scoped_attached_once_and_fetched_by_active_members() {
         .await;
     assert!(matches!(expired_send, Err(TextError::Rejected(_))));
     store.prune_expired_attachment_drafts().await.unwrap();
-    let expired_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE id = $1")
-            .bind(Uuid::parse_str(&expired_draft.id).unwrap())
-            .fetch_one(&store.0)
-            .await
-            .unwrap();
+    let expired_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE id = $1")
+        .bind(Uuid::parse_str(&expired_draft.id).unwrap())
+        .fetch_one(&store.0)
+        .await
+        .unwrap();
     assert_eq!(expired_rows, 0);
 
     // A removed partner blocks new drafts, while the remaining participant
@@ -665,12 +664,11 @@ async fn attachment_quota_counts_pending_and_concurrent_uploads_and_frees_on_ret
         .await
         .unwrap();
     store.prune_expired_attachment_drafts().await.unwrap();
-    let expired_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE id = $1")
-            .bind(Uuid::parse_str(&expired.id).unwrap())
-            .fetch_one(&store.0)
-            .await
-            .unwrap();
+    let expired_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE id = $1")
+        .bind(Uuid::parse_str(&expired.id).unwrap())
+        .fetch_one(&store.0)
+        .await
+        .unwrap();
     assert_eq!(expired_rows, 0);
     remove_attachment(&store, &fresh.id).await;
 

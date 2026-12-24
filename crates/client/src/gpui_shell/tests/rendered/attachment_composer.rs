@@ -2,9 +2,7 @@ use super::*;
 use gpui::{ClipboardEntry, ClipboardItem};
 
 #[gpui::test]
-fn pasted_clipboard_image_stages_attachment_and_text_still_pastes(
-    cx: &mut gpui::TestAppContext,
-) {
+fn pasted_clipboard_image_stages_attachment_and_text_still_pastes(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
     state.update(cx, |state, cx| {
@@ -38,23 +36,19 @@ fn pasted_clipboard_image_stages_attachment_and_text_still_pastes(
     view.run_until_parked();
     state.read_with(cx, |state, _| {
         assert_eq!(state.staged_attachments.len(), 1);
-        assert!(state
-            .attachment_error
-            .as_deref()
-            .is_some_and(|error| error.contains("not supported")));
+        assert!(
+            state
+                .attachment_error
+                .as_deref()
+                .is_some_and(|error| error.contains("not supported"))
+        );
     });
 
-    let jpeg = Image::from_bytes(
-        ImageFormat::Jpeg,
-        vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10],
-    );
+    let jpeg = Image::from_bytes(ImageFormat::Jpeg, vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
     cx.write_to_clipboard(ClipboardItem::new_image(&jpeg));
     view.simulate_keystrokes(paste);
     view.run_until_parked();
-    let webp = Image::from_bytes(
-        ImageFormat::Webp,
-        b"RIFF\x04\x00\x00\x00WEBPVP8 ".to_vec(),
-    );
+    let webp = Image::from_bytes(ImageFormat::Webp, b"RIFF\x04\x00\x00\x00WEBPVP8 ".to_vec());
     cx.write_to_clipboard(ClipboardItem::new_image(&webp));
     view.simulate_keystrokes(paste);
     view.run_until_parked();
@@ -82,9 +76,10 @@ fn pasted_image_while_editing_reports_the_edit_error(cx: &mut gpui::TestAppConte
     state.update(cx, |state, cx| {
         show_channel(
             state,
-            BTreeMap::from([(1, channel_message(
-                1, "general", "me", "Me", "Original", None,
-            ))]),
+            BTreeMap::from([(
+                1,
+                channel_message(1, "general", "me", "Me", "Original", None),
+            )]),
             cx,
         );
     });
@@ -111,9 +106,7 @@ fn pasted_image_while_editing_reports_the_edit_error(cx: &mut gpui::TestAppConte
 }
 
 #[gpui::test]
-fn pasted_and_dropped_files_stage_with_validation_and_drop_hover(
-    cx: &mut gpui::TestAppContext,
-) {
+fn pasted_and_dropped_files_stage_with_validation_and_drop_hover(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let files = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
@@ -289,13 +282,7 @@ fn pending_attachments_show_state_cancel_and_retry_without_duplicates(
         assert_eq!(item.attachments.len(), 2);
         assert!(item.attachments[0].uploaded.is_some());
         assert!(item.attachments[1].failed.is_some());
-        assert!(
-            state
-                .composer
-                .read(app)
-                .content
-                .is_empty()
-        );
+        assert!(state.composer.read(app).content.is_empty());
     });
     state.update(cx, |state, _cx| {
         state.retry_pending_attachment(0, &send_id, &second, _cx);
@@ -304,7 +291,10 @@ fn pending_attachments_show_state_cancel_and_retry_without_duplicates(
         Ok(Command::UploadAttachment { client_id, .. }) => assert_eq!(client_id, second),
         _ => panic!("expected retry of only failed upload"),
     }
-    assert!(receiver.try_recv().is_err(), "must not duplicate uploaded files");
+    assert!(
+        receiver.try_recv().is_err(),
+        "must not duplicate uploaded files"
+    );
     state.update(cx, |state, cx| {
         state.apply(
             Reply::AttachmentUploaded {
@@ -377,7 +367,10 @@ fn pending_attachments_show_state_cancel_and_retry_without_duplicates(
             _,
             _,
             text::Command::Request {
-                request: TextRequest::Send { body, attachments, .. },
+                request:
+                    TextRequest::Send {
+                        body, attachments, ..
+                    },
                 ..
             },
         ) = command

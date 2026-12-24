@@ -750,7 +750,8 @@ async fn query_direct_conversations(
     Ok(rows
         .into_iter()
         .map(|row| {
-            let (attachments, preview) = row.message_id.map(|id| media.take(id)).unwrap_or_default();
+            let (attachments, preview) =
+                row.message_id.map(|id| media.take(id)).unwrap_or_default();
             row.into_conversation(attachments, preview)
         })
         .collect())

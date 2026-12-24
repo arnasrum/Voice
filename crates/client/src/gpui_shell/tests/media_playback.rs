@@ -66,10 +66,7 @@ impl media::AudioControl for FakeAudioControl {
     }
 }
 
-fn fake_audio_start(
-    _bytes: Vec<u8>,
-    _volume: f32,
-) -> Result<Box<dyn media::AudioControl>, String> {
+fn fake_audio_start(_bytes: Vec<u8>, _volume: f32) -> Result<Box<dyn media::AudioControl>, String> {
     Ok(Box::new(FakeAudioControl))
 }
 
@@ -425,25 +422,23 @@ fn rendered_mp4_plays_and_replays_inline_without_opening_another_window(
         });
     };
     fetch_complete(cx, "inline-clip");
-    let wait_for =
-        |view: &mut gpui::VisualTestContext, stage, ready: &mut dyn FnMut() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                view.run_until_parked();
-                if ready() {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "MP4 failed to reach {stage}");
-                std::thread::sleep(Duration::from_millis(5));
+    let wait_for = |view: &mut gpui::VisualTestContext, stage, ready: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            view.run_until_parked();
+            if ready() {
+                break;
             }
-        };
+            assert!(Instant::now() < deadline, "MP4 failed to reach {stage}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
     let shows_red = |cx: &gpui::TestAppContext| {
         state.read_with(cx, |state, app| {
             state.inline_video.as_ref().is_some_and(|(_, player)| {
                 let player = player.read(app);
                 assert_eq!(player.error, None);
-                let center =
-                    ((video::HEIGHT / 2 * video::WIDTH + video::WIDTH / 2) * 4) as usize;
+                let center = ((video::HEIGHT / 2 * video::WIDTH + video::WIDTH / 2) * 4) as usize;
                 player
                     .frame
                     .as_ref()
@@ -597,9 +592,7 @@ fn rendered_mp4_plays_and_replays_inline_without_opening_another_window(
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn rendered_audio_sliders_are_visible_and_volume_works_before_play(
-    cx: &mut gpui::TestAppContext,
-) {
+fn rendered_audio_sliders_are_visible_and_volume_works_before_play(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
     let audio = test_attachment("idle-audio", AttachmentKind::Audio);
@@ -1040,13 +1033,7 @@ fn async_audio_and_video_player_failures_are_polled(cx: &mut gpui::TestAppContex
             channel_id: "general".into(),
             messages: BTreeMap::from([(
                 1,
-                attached_text_message(
-                    1,
-                    "general",
-                    "",
-                    vec![audio.clone(), video.clone()],
-                    None,
-                ),
+                attached_text_message(1, "general", "", vec![audio.clone(), video.clone()], None),
             )]),
             loaded: true,
             ..Conversation::default()

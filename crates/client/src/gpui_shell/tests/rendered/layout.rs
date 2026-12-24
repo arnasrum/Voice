@@ -7,19 +7,15 @@ fn rendered_member_status_and_profile_popup_actions(cx: &mut gpui::TestAppContex
     state.update(cx, |state, cx| {
         state.servers[0].members[1].username = Some("bob".into());
         state.servers[0].members[1].is_admin = true;
-        state.servers[0].chat.online_members =
-            Some(["bob".to_string()].into_iter().collect());
-        state.servers[0].chat.direct.conversations = vec![conversation(
-            "c-bob",
-            member("bob", "Bob"),
-            true,
-            None,
-        )];
+        state.servers[0].chat.online_members = Some(["bob".to_string()].into_iter().collect());
+        state.servers[0].chat.direct.conversations =
+            vec![conversation("c-bob", member("bob", "Bob"), true, None)];
         show_channel(
             state,
-            BTreeMap::from([(1, channel_message(
-                1, "general", "bob", "Bob", "Hello", None,
-            ))]),
+            BTreeMap::from([(
+                1,
+                channel_message(1, "general", "bob", "Bob", "Hello", None),
+            )]),
             cx,
         );
     });
@@ -234,7 +230,12 @@ fn rendered_long_names_stay_inside_wide_window(cx: &mut gpui::TestAppContext) {
     assert!(channel.left() >= sidebar.left() && channel.right() <= sidebar.right());
     let message = view.debug_bounds("message-0-1").unwrap();
     assert!(message.left() >= sidebar.right() && message.right() <= members.left());
-    for id in ["sidebar-scroll", "members-sidebar", "composer-frame", "send-btn"] {
+    for id in [
+        "sidebar-scroll",
+        "members-sidebar",
+        "composer-frame",
+        "send-btn",
+    ] {
         let bounds = view.debug_bounds(id).unwrap();
         assert!(
             bounds.left() >= px(0.0)
@@ -278,11 +279,7 @@ fn rendered_empty_states_are_explicit_in_channel_dm_and_member_surfaces(
         state.open_dm_view(cx);
     });
     view.run_until_parked();
-    expect_controls(
-        &mut view,
-        &["dm-empty-state"],
-        &["members-empty-state"],
-    );
+    expect_controls(&mut view, &["dm-empty-state"], &["members-empty-state"]);
 }
 
 #[test]
@@ -315,7 +312,6 @@ fn focus_ring_tokens_contrast_across_default_light_and_saturated_themes() {
         );
     }
 }
-
 
 #[gpui::test]
 fn rendered_compact_empty_channel_and_voice_states_are_explicit(cx: &mut gpui::TestAppContext) {

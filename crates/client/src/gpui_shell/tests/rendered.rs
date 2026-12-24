@@ -44,9 +44,7 @@ fn settings_scroll_to(
             break;
         };
         let scroll = view.debug_bounds("settings-scroll").unwrap();
-        if bounds.top() >= scroll.top() + px(4.0)
-            && bounds.bottom() <= scroll.bottom() - px(4.0)
-        {
+        if bounds.top() >= scroll.top() + px(4.0) && bounds.bottom() <= scroll.bottom() - px(4.0) {
             break;
         }
         let delta = if bounds.center().y < scroll.top() {
@@ -65,11 +63,7 @@ fn settings_scroll_to(
     }
 }
 
-fn settings_click(
-    view: &mut VisualTestContext,
-    state: &Entity<ShellState>,
-    control: &'static str,
-) {
+fn settings_click(view: &mut VisualTestContext, state: &Entity<ShellState>, control: &'static str) {
     settings_scroll_to(view, state, control);
     click(view, control);
 }
@@ -123,9 +117,6 @@ fn test_emote(id: &str, name: &str, hash: &str) -> Emote {
 fn emote_images(emote: &Emote) -> HashMap<String, Arc<Image>> {
     HashMap::from([(
         emote.url.clone(),
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            tiny_attachment_png(),
-        )),
+        Arc::new(Image::from_bytes(ImageFormat::Png, tiny_attachment_png())),
     )])
 }

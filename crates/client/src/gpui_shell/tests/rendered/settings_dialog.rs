@@ -84,11 +84,7 @@ fn rendered_settings_dialog_groups_sections_preserves_state_and_admin_visibility
         cx.notify();
     });
     view.run_until_parked();
-    expect_controls(
-        &mut view,
-        &["server-theme-error"],
-        &["avatar-error"],
-    );
+    expect_controls(&mut view, &["server-theme-error"], &["avatar-error"]);
     state.update(cx, |state, cx| {
         state.appearance_error = None;
         cx.notify();
@@ -150,9 +146,7 @@ fn rendered_settings_dialog_groups_sections_preserves_state_and_admin_visibility
 }
 
 #[gpui::test]
-fn rendered_settings_dialog_compact_navigation_stays_inside_window(
-    cx: &mut gpui::TestAppContext,
-) {
+fn rendered_settings_dialog_compact_navigation_stays_inside_window(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
     state.update(cx, |state, cx| {
@@ -224,7 +218,11 @@ fn rendered_settings_sign_out_confirms_and_reports_errors(cx: &mut gpui::TestApp
         &["sign-out"],
     );
     settings_click(&mut view, &state, "sign-out-cancel");
-    expect_controls(&mut view, &["sign-out"], &["sign-out-confirm", "sign-out-cancel"]);
+    expect_controls(
+        &mut view,
+        &["sign-out"],
+        &["sign-out-confirm", "sign-out-cancel"],
+    );
     assert!(commands.try_recv().is_err());
 
     settings_click(&mut view, &state, "sign-out");
@@ -246,7 +244,9 @@ fn rendered_settings_sign_out_confirms_and_reports_errors(cx: &mut gpui::TestApp
             },
             cx,
         );
-        state.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        state
+            .settings_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         cx.notify();
     });
     view.run_until_parked();
@@ -272,7 +272,9 @@ fn rendered_settings_sign_out_confirms_and_reports_errors(cx: &mut gpui::TestApp
             },
             cx,
         );
-        state.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        state
+            .settings_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         cx.notify();
     });
     view.run_until_parked();
@@ -292,19 +294,13 @@ fn rendered_settings_sign_out_confirms_and_reports_errors(cx: &mut gpui::TestApp
         assert!(state.join_mode == JoinMode::SignIn);
     });
     view.update(|window, cx| {
-        let expected = state
-            .read(cx)
-            .join_username
-            .read(cx)
-            .focus_handle(cx);
+        let expected = state.read(cx).join_username.read(cx).focus_handle(cx);
         assert_eq!(window.focused(cx), Some(expected));
     });
 }
 
 #[gpui::test]
-fn rendered_settings_admin_member_remove_requires_confirmation(
-    cx: &mut gpui::TestAppContext,
-) {
+fn rendered_settings_admin_member_remove_requires_confirmation(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
     let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
@@ -346,9 +342,7 @@ fn rendered_settings_admin_member_remove_requires_confirmation(
 }
 
 #[gpui::test]
-fn rendered_settings_escape_and_close_restore_focus_to_opener(
-    cx: &mut gpui::TestAppContext,
-) {
+fn rendered_settings_escape_and_close_restore_focus_to_opener(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
     let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
@@ -368,7 +362,9 @@ fn rendered_settings_escape_and_close_restore_focus_to_opener(
         view.simulate_keystrokes("tab");
         view.update(|window, cx| {
             let settings_focus = state.read(cx).settings_focus.clone();
-            let focused = window.focused(cx).expect("Tab should focus a dialog control");
+            let focused = window
+                .focused(cx)
+                .expect("Tab should focus a dialog control");
             assert!(
                 focused == settings_focus || settings_focus.contains(&focused, window),
                 "Tab escaped the settings dialog"
@@ -379,7 +375,9 @@ fn rendered_settings_escape_and_close_restore_focus_to_opener(
         view.simulate_keystrokes("shift-tab");
         view.update(|window, cx| {
             let settings_focus = state.read(cx).settings_focus.clone();
-            let focused = window.focused(cx).expect("Shift+Tab should focus a dialog control");
+            let focused = window
+                .focused(cx)
+                .expect("Shift+Tab should focus a dialog control");
             assert!(
                 focused == settings_focus || settings_focus.contains(&focused, window),
                 "Shift+Tab escaped the settings dialog"
@@ -502,7 +500,12 @@ fn rendered_admin_channel_management_actions_and_errors(cx: &mut gpui::TestAppCo
     view.run_until_parked();
     state.read_with(cx, |state, _| {
         assert!(state.admin_channel_busy.is_none());
-        assert!(state.admin_channels.iter().any(|channel| channel.id == "new"));
+        assert!(
+            state
+                .admin_channels
+                .iter()
+                .any(|channel| channel.id == "new")
+        );
     });
     let create_cleared = state.read_with(cx, |state, app| {
         state.admin_channel_create_name.read(app).value().is_empty()
@@ -515,7 +518,10 @@ fn rendered_admin_channel_management_actions_and_errors(cx: &mut gpui::TestAppCo
     view.run_until_parked();
     expect_controls(
         &mut view,
-        &["admin-channel-archive-confirm-general", "admin-channel-archive-cancel-general"],
+        &[
+            "admin-channel-archive-confirm-general",
+            "admin-channel-archive-cancel-general",
+        ],
         &["admin-channel-archive-general"],
     );
     settings_click(&mut view, &state, "admin-channel-archive-confirm-general");
@@ -552,7 +558,11 @@ fn rendered_admin_channel_management_actions_and_errors(cx: &mut gpui::TestAppCo
     view.run_until_parked();
     expect_controls(
         &mut view,
-        &["admin-channel-rename-input", "admin-channel-rename-save", "admin-channel-rename-cancel"],
+        &[
+            "admin-channel-rename-input",
+            "admin-channel-rename-save",
+            "admin-channel-rename-cancel",
+        ],
         &["admin-channel-rename-general"],
     );
     state.update(cx, |state, cx| {
@@ -586,7 +596,10 @@ fn rendered_admin_channel_management_actions_and_errors(cx: &mut gpui::TestAppCo
     view.run_until_parked();
     expect_controls(
         &mut view,
-        &["admin-channel-restore-general", "admin-channel-rename-general"],
+        &[
+            "admin-channel-restore-general",
+            "admin-channel-rename-general",
+        ],
         &["admin-channel-rename-input"],
     );
 
@@ -614,7 +627,9 @@ fn rendered_admin_channel_management_actions_and_errors(cx: &mut gpui::TestAppCo
         );
     });
     state.update(&mut view.cx, |state, cx| {
-        state.settings_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        state
+            .settings_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         cx.notify();
     });
     view.run_until_parked();
@@ -630,7 +645,11 @@ fn rendered_admin_channel_management_actions_and_errors(cx: &mut gpui::TestAppCo
     expect_controls(
         &mut view,
         &["settings-tab-Account"],
-        &["settings-server", "admin-channel-create", "admin-channel-row-general"],
+        &[
+            "settings-server",
+            "admin-channel-create",
+            "admin-channel-row-general",
+        ],
     );
 }
 

@@ -106,7 +106,13 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
     });
     click(&mut view, "voice-deafen-btn");
     match commands.try_recv() {
-        Ok(Command::Voice(_, _, voice::Command::SetDeafened { deafened: false, .. })) => {}
+        Ok(Command::Voice(
+            _,
+            _,
+            voice::Command::SetDeafened {
+                deafened: false, ..
+            },
+        )) => {}
         _ => panic!("expected undeafen command"),
     }
     state.read_with(cx, |state, _| {
@@ -128,7 +134,11 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
     expect_controls(
         &mut view,
         &["voice-rejoin-btn"],
-        &["voice-mute-btn", "voice-deafen-btn", "voice-input-device-btn"],
+        &[
+            "voice-mute-btn",
+            "voice-deafen-btn",
+            "voice-input-device-btn",
+        ],
     );
     state.update(cx, |state, cx| {
         state.servers[0].generation = 9;
@@ -215,13 +225,21 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
         assert!(state.handle_push_to_talk_key_down(&down, cx));
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: false, .. }))
+            Ok(Command::Voice(
+                _,
+                _,
+                voice::Command::SetMuted { muted: false, .. }
+            ))
         ));
         state.periodic_tick(cx);
         assert_eq!(state.voice.microphone(), Microphone::PushToTalkIdle);
         assert!(matches!(
             commands.try_recv(),
-            Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: true, .. }))
+            Ok(Command::Voice(
+                _,
+                _,
+                voice::Command::SetMuted { muted: true, .. }
+            ))
         ));
         assert!(!state.handle_push_to_talk_key_up(&up, cx));
 
@@ -409,10 +427,7 @@ fn rendered_voice_device_pickers_show_in_use_choices_and_errors(cx: &mut gpui::T
             DeviceChoice::Named("Mic B".into())
         );
         assert!(state.call_device_menu.is_none());
-        assert_eq!(
-            state.call_devices,
-            Some(("Mic A".into(), "Out A".into()))
-        );
+        assert_eq!(state.call_devices, Some(("Mic A".into(), "Out A".into())));
     });
     match commands.try_recv() {
         Ok(Command::SetAudioDevices(settings)) => {

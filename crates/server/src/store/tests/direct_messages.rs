@@ -716,13 +716,11 @@ async fn message_mutations_enforce_direct_participants_and_retention() {
             .is_none()
     );
 
-    sqlx::query(
-        "UPDATE direct_messages SET created_at = now() - interval '2 days' WHERE id = $1",
-    )
-    .bind(first.id)
-    .execute(&store.0)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE direct_messages SET created_at = now() - interval '2 days' WHERE id = $1")
+        .bind(first.id)
+        .execute(&store.0)
+        .await
+        .unwrap();
     assert!(matches!(
         store
             .edit_direct(a, &ab.id, first.id, "Expired".into(), Some(1))
