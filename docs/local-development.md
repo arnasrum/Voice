@@ -17,15 +17,23 @@ sudo apt-get install -y build-essential clang cmake pkg-config \
 
 The Linux client requires a current stable Rust toolchain (GPUI's macros use an API that landed after Rust 1.96) and a Wayland or X11 session. Its runtime also needs the usual desktop libraries (`libwayland-client`, `libxkbcommon`, an OpenGL/Vulkan driver, `xdg-open`, and `libmpv.so.2`) plus a working XDG notification service for desktop notifications.
 
-On Windows, install the Rust stable **MSVC** toolchain, Visual Studio Build Tools with Desktop development with C++, and CMake. Voice links dynamically to libmpv; provide a 64-bit import library named `mpv.lib` and put its directory in `MPV_LIB_DIR`. Copy `mpv-2.dll` beside `voice-client.exe` (or onto `PATH`) when running. GPUI uses Direct3D 11, and credentials use Windows Credential Manager.
+On Windows, install the Rust stable **MSVC** toolchain, Visual Studio Build Tools with Desktop development with C++, and CMake. Voice links dynamically to libmpv. Fetch the pinned 64-bit libmpv development package and prepare its import library with:
 
 ```powershell
-$env:MPV_LIB_DIR = 'C:\dev\mpv\lib'
-cargo build --locked --release -p voice-client
-.\target\release\voice-client.exe
+.\scripts\get-windows-mpv.ps1 -Destination C:\dev\mpv
+$env:MPV_LIB_DIR = 'C:\dev\mpv'
+$env:MPV_DLL = 'C:\dev\mpv\libmpv-2.dll'
 ```
 
-The Windows client cross-compiles and is covered by a Windows CI compile check; native Windows runtime, packaging, signing, and installer testing are still pending. Report platform failures with the build output.
+The script downloads the package, verifies its SHA-256, and copies `libmpv.dll.a` to `mpv.lib` for the MSVC linker. Keep `libmpv-2.dll` beside `voice-client.exe` (or on `PATH`) when running. GPUI uses Direct3D 11, and credentials use Windows Credential Manager.
+
+```powershell
+cargo build --locked --release -p voice-client
+.\target\release\voice-client.exe
+python scripts/package-windows.py --binary target\release\voice-client.exe --output dist
+```
+
+The packaged zip contains `voice-client.exe` and `libmpv-2.dll`; the standalone `voice-client-x86_64-pc-windows-msvc.exe` is the update-feed asset. Windows CI builds and links the client; native Windows runtime, signing, and installer testing remain pending. Report platform failures with the build output.
 
 Inline MP4 playback needs libmpv 2.x (mpv 0.35 or later): install `mpv` with
 Homebrew on macOS, or `libmpv-dev` on Debian or Ubuntu. Keep the shared library

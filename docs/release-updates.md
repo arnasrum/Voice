@@ -103,6 +103,11 @@ The payload:
         "url": "https://github.com/owner/voice/releases/download/v0.7.1/voice-client-aarch64-apple-darwin",
         "sha256": "<64 hex characters>",
         "format": "binary"
+      },
+      "x86_64-pc-windows-msvc": {
+        "url": "https://github.com/owner/voice/releases/download/v0.7.1/voice-client-x86_64-pc-windows-msvc.exe",
+        "sha256": "<64 hex characters>",
+        "format": "binary"
       }
     }
   }
@@ -114,7 +119,8 @@ The payload:
   `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and
   `aarch64-pc-windows-msvc`.
 - `format` is `binary` for a standalone executable (replaces the running
-  executable; Windows requires the `.exe` binary) or `app-tar-gz` for a macOS
+  executable; Windows requires the `.exe` binary and keeps `libmpv-2.dll`
+  beside it) or `app-tar-gz` for a macOS
   `.app` archive (the archive must contain exactly one `.app` directory with
   `Contents/MacOS/<executable>`; the whole bundle is replaced on restart).
 - `url` must be HTTPS without credentials; `sha256` is checked on download and
@@ -132,9 +138,10 @@ Keep the private key out of the repository and CI logs.
 
 ## Current limits
 
-- macOS is the verified update path; Linux/Windows GUI verification is
-  deferred.
+- macOS is the verified update path. Windows x64 release artifacts can be
+  built and published, but native Windows GUI and update execution have not
+  been verified; Linux GUI verification is deferred.
 - The updater verifies the Ed25519 feed signature and the asset SHA-256 but
   does not replace an operating-system code-signing/notarization identity.
-  Sign and notarize the packaged app in the release pipeline before shipping
-  broader builds.
+  Sign and notarize the packaged macOS app, and sign the Windows executable,
+  before shipping broader builds.

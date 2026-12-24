@@ -43,6 +43,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", default="dist")
     parser.add_argument("--client-asset", required=True)
     parser.add_argument("--client-dmg", required=True)
+    parser.add_argument("--windows-asset", default="")
+    parser.add_argument("--windows-zip", default="")
     parser.add_argument("--server-image", default="")
     parser.add_argument("--server-digest", default="")
     parser.add_argument("--notes-file", default="")
@@ -84,6 +86,12 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit(f"Client asset not found: {args.client_asset}")
     if not Path(args.client_dmg).is_file():
         raise SystemExit(f"Client DMG not found: {args.client_dmg}")
+    if bool(args.windows_asset) != bool(args.windows_zip):
+        raise SystemExit("--windows-asset and --windows-zip must be provided together.")
+    if args.windows_asset and not Path(args.windows_asset).is_file():
+        raise SystemExit(f"Windows client asset not found: {args.windows_asset}")
+    if args.windows_zip and not Path(args.windows_zip).is_file():
+        raise SystemExit(f"Windows client archive not found: {args.windows_zip}")
     if args.date:
         try:
             args.released = datetime.fromisoformat(args.date.replace("Z", "+00:00"))
@@ -158,23 +166,52 @@ def main() -> None:
     dmg_sha = sha256_file(client_dmg)
     dmg_size = client_dmg.stat().st_size
 
-    checksums = (
-        f"{asset_sha}  {asset_name}\n"
-        f"{dmg_sha}  {dmg_name}\n"
-    )
+    windows_asset_name = "voice-client-x86_64-pc-windows-msvc.exe"
+    windows_zip_name = f"Voice-{args.version}-windows-x64.zip"
+    windows_asset = Path(args.windows_asset) if args.windows_asset else None
+    windows_zip = Path(args.windows_zip) if args.windows_zip else None
+    if windows_asset is not None:
+        if windows_asset.name != windows_asset_name:
+            raise SystemExit(f"Windows client asset must be named {windows_asset_name}.")
+        if windows_zip.name != windows_zip_name:
+            raise SystemExit(f"Windows client archive must be named {windows_zip_name}.")
+        windows_asset_url = f"{release_base}/{windows_asset_name}"
+        windows_zip_url = f"{release_base}/{windows_zip_name}"
+        windows_asset_sha = sha256_file(windows_asset)
+        windows_zip_sha = sha256_file(windows_zip)
+        windows_zip_size = windows_zip.stat().st_size
+    checksum_lines = [
+        f"{asset_sha}  {asset_name}",
+        f"{dmg_sha}  {dmg_name}",
+    ]
+    if windows_asset is not None:
+        checksum_lines.extend(
+            [
+                f"{windows_asset_sha}  {windows_asset_name}",
+                f"{windows_zip_sha}  {windows_zip_name}",
+            ]
+        )
+    checksums = "\n".join(checksum_lines) + "\n"
     (output / "checksums.txt").write_text(checksums)
 
+    assets_payload = {
+        "aarch64-apple-darwin": {
+            "url": asset_url,
+            "sha256": asset_sha,
+            "format": "app-tar-gz",
+        }
+    }
+    if windows_asset is not None:
+        assets_payload["x86_64-pc-windows-msvc"] = {
+            "url": windows_asset_url,
+            "sha256": windows_asset_sha,
+            "format": "binary",
+        }
     payload = {
         "client": {
             "version": args.version,
             "notes": notes,
-            "assets": {
-                "aarch64-apple-darwin": {
-                    "url": asset_url,
-                    "sha256": asset_sha,
-                    "format": "app-tar-gz",
-                }
-            },
+            "assets": assets_payload,
         }
     }
     payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
@@ -209,6 +246,9 @@ def main() -> None:
 """
     (output / "appcast.xml").write_text(appcast)
 
+    windows_download = (
+        f"\n- [Windows x64 ZIP]({windows_zip_url})" if windows_asset is not None else ""
+    )
     release_notes = f"""# Voice {args.version}
 
 Released {released_iso}
@@ -218,7 +258,7 @@ Released {released_iso}
 ## Downloads
 
 - [macOS (Apple Silicon) DMG]({dmg_url})
-- [macOS app archive]({asset_url})
+- [macOS app archive]({asset_url}){windows_download}
 - Server image: `{args.server_image}:{args.version}` (also `:stable`)
 
 ## Checksums
@@ -228,6 +268,29 @@ Released {released_iso}
 """
     (output / "release-notes.md").write_text(release_notes)
 
+    assets_manifest = {
+        "aarch64-apple-darwin": {
+            "url": asset_url,
+            "sha256": asset_sha,
+            "format": "app-tar-gz",
+            "dmg": {
+                "url": dmg_url,
+                "sha256": dmg_sha,
+                "size_bytes": dmg_size,
+            },
+        }
+    }
+    if windows_asset is not None:
+        assets_manifest["x86_64-pc-windows-msvc"] = {
+            "url": windows_asset_url,
+            "sha256": windows_asset_sha,
+            "format": "binary",
+            "zip": {
+                "url": windows_zip_url,
+                "sha256": windows_zip_sha,
+                "size_bytes": windows_zip_size,
+            },
+        }
     manifest = {
         "version": args.version,
         "tag": tag,
@@ -251,18 +314,7 @@ Released {released_iso}
             "version": args.version,
             "minimum_server_protocol": args.minimum_server_protocol,
             "minimum_server_version": args.minimum_server_version,
-            "assets": {
-                "aarch64-apple-darwin": {
-                    "url": asset_url,
-                    "sha256": asset_sha,
-                    "format": "app-tar-gz",
-                    "dmg": {
-                        "url": dmg_url,
-                        "sha256": dmg_sha,
-                        "size_bytes": dmg_size,
-                    },
-                }
-            },
+            "assets": assets_manifest,
         },
     }
     (output / "releases.json").write_text(json.dumps(manifest, indent=2) + "\n")

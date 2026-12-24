@@ -4,7 +4,7 @@ Voice is a self-hosted desktop app for text chat, direct messages, and voice cal
 
 ## Get the desktop client
 
-If a packaged build is available, install it. On Apple Silicon Macs, open the `.dmg` and drag `Voice.app` into Applications. Otherwise, build from this checkout on Apple Silicon macOS, Linux, or Windows. Install a current stable Rust toolchain and the [native build dependencies](docs/local-development.md) first, including the Metal Toolchain on macOS and libmpv on Windows.
+If a packaged build is available, install it. On Apple Silicon Macs, open the `.dmg` and drag `Voice.app` into Applications. On Windows, extract `Voice-<version>-windows-x64.zip` and run `voice-client.exe`; keep `libmpv-2.dll` beside it. Otherwise, build from this checkout on Apple Silicon macOS, Linux, or Windows. Install a current stable Rust toolchain and the [native build dependencies](docs/local-development.md) first, including the Metal Toolchain on macOS and libmpv on Windows.
 
 ```sh
 cargo build --locked --release -p voice-client
@@ -31,14 +31,14 @@ If you don't have a server yet, [try one locally](#try-voice-on-your-machine) or
 
 ### Default shortcuts
 
-| Action | macOS | Linux |
-| --- | --- | --- |
-| Switch servers, channels, or direct messages | `Cmd+K` | `Ctrl+K` |
-| Open Settings | `Cmd+,` | `Ctrl+,` |
-| Toggle microphone mute | `Cmd+Shift+M` | `Ctrl+Shift+M` |
-| Toggle deafen | `Cmd+Shift+D` | `Ctrl+Shift+D` |
-| Talk when push-to-talk is enabled | Hold `V` | Hold `V` |
-| Move forward or backward through form controls | `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` |
+| Action | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Switch servers, channels, or direct messages | `Cmd+K` | `Ctrl+K` | `Ctrl+K` |
+| Open Settings | `Cmd+,` | `Ctrl+,` | `Ctrl+,` |
+| Toggle microphone mute | `Cmd+Shift+M` | `Ctrl+Shift+M` | `Ctrl+Shift+M` |
+| Toggle deafen | `Cmd+Shift+D` | `Ctrl+Shift+D` | `Ctrl+Shift+D` |
+| Talk when push-to-talk is enabled | Hold `V` | Hold `V` | Hold `V` |
+| Move forward or backward through form controls | `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` |
 
 The magnifying glass in the conversation header also opens the quick switcher. **Settings → Shortcuts** shows the current bindings.
 

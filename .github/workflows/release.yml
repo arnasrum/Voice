@@ -220,8 +220,47 @@ jobs:
             dist/Voice-*.dmg
             dist/Voice-*.zip
 
+  windows-client:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libmpv
+        shell: pwsh
+        run: ./scripts/get-windows-mpv.ps1 -WriteEnvironment
+
+      - name: Build and package Windows client
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          VOICE_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/voice-update.json
+          VOICE_UPDATE_PUBLIC_KEY: ${{ vars.VOICE_UPDATE_PUBLIC_KEY }}
+          VOICE_BUILD_SHA: ${{ github.sha }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrEmpty($env:VOICE_UPDATE_PUBLIC_KEY)) {
+            throw "Set repository variable VOICE_UPDATE_PUBLIC_KEY before releasing."
+          }
+          cargo build --locked --release -p voice-client
+          python scripts/package-windows.py `
+            --binary target/release/voice-client.exe `
+            --mpv-dll $env:MPV_DLL `
+            --version $env:VERSION `
+            --output dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-client
+          path: |
+            dist/voice-client-x86_64-pc-windows-msvc.exe
+            dist/Voice-*-windows-x64.zip
+
   publish:
-    needs: [verify, server-image, macos-client]
+    needs: [verify, server-image, macos-client, windows-client]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -233,6 +272,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: macos-client
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-client
           path: dist
 
       - uses: actions/download-artifact@v4
@@ -267,6 +311,8 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --client-asset "dist/voice-client-aarch64-apple-darwin.app.tar.gz" \
             --client-dmg "dist/Voice-$VERSION.dmg" \
+            --windows-asset "dist/voice-client-x86_64-pc-windows-msvc.exe" \
+            --windows-zip "dist/Voice-$VERSION-windows-x64.zip" \
             --server-digest "$digest" \
             --notes-file "$notes" \
             --signing-key "$key" \
@@ -280,7 +326,9 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             "dist/Voice-$VERSION.dmg" \
             "dist/Voice-$VERSION.zip" \
+            "dist/Voice-$VERSION-windows-x64.zip" \
             "dist/voice-client-aarch64-apple-darwin.app.tar.gz" \
+            "dist/voice-client-x86_64-pc-windows-msvc.exe" \
             dist/voice-update.json \
             dist/appcast.xml \
             dist/releases.json \

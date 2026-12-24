@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/voice-package-windows-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+version=$("$root/scripts/verify-release-tag" --print-version)
+printf 'MZfake-windows-binary\n' > "$work/voice-client.exe"
+printf 'fake-libmpv-runtime\n' > "$work/libmpv-2.dll"
+
+python3 "$root/scripts/package-windows.py" \
+    --binary "$work/voice-client.exe" \
+    --mpv-dll "$work/libmpv-2.dll" \
+    --version "$version" \
+    --output "$work/dist"
+
+if [ ! -s "$work/dist/voice-client-x86_64-pc-windows-msvc.exe" ] ||
+    [ ! -s "$work/dist/Voice-$version-windows-x64.zip" ]; then
+    printf 'Windows package outputs are missing\n' >&2
+    exit 1
+fi
+python3 - "$work/dist/voice-client-x86_64-pc-windows-msvc.exe" \
+    "$work/dist/Voice-$version-windows-x64.zip" <<'PY'
+import pathlib
+import sys
+import zipfile
+
+asset = pathlib.Path(sys.argv[1])
+archive = pathlib.Path(sys.argv[2])
+assert asset.read_bytes() == b"MZfake-windows-binary\n"
+with zipfile.ZipFile(archive) as bundle:
+    names = sorted(bundle.namelist())
+    assert names == ["libmpv-2.dll", "voice-client.exe"], names
+    assert bundle.read("voice-client.exe") == b"MZfake-windows-binary\n"
+    assert bundle.read("libmpv-2.dll") == b"fake-libmpv-runtime\n"
+PY
+if python3 "$root/scripts/package-windows.py" \
+    --binary "$work/voice-client.exe" \
+    --mpv-dll "$work/libmpv-2.dll" \
+    --version 9.9.9 \
+    --output "$work/bad" >/dev/null 2>&1; then
+    printf 'package-windows accepted a mismatched version\n' >&2
+    exit 1
+fi
+printf 'all package-windows tests passed\n'

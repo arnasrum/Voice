@@ -823,7 +823,8 @@ pub fn cleanup_stale_artifacts(executable: &Path) {
             if name.starts_with(".voice-update-") {
                 let _ = fs::remove_dir_all(entry.path());
             } else if name.starts_with(".voice-bundle-old-")
-                || (name.starts_with('.') && name.contains(".voice-old-"))
+                || (name.starts_with('.')
+                    && (name.contains(".voice-old-") || name.contains(".voice-new-")))
             {
                 let path = entry.path();
                 if path.is_dir() {
@@ -1164,8 +1165,11 @@ mod tests {
             .flatten()
             .find(|entry| entry.file_name().to_string_lossy().contains(".voice-old-"))
             .unwrap();
+        let incomplete = dir.join(".voice-client.voice-new-interrupted");
+        fs::write(&incomplete, b"partial").unwrap();
         cleanup_stale_artifacts(&executable);
         assert!(!backup.path().exists());
+        assert!(!incomplete.exists());
 
         let damaged = dir.join("client-0.8.0.download");
         fs::write(&damaged, b"bad").unwrap();

@@ -45,6 +45,8 @@ openssl genpkey -algorithm ED25519 -out "$work/key.pem" >/dev/null 2>&1
 openssl pkey -in "$work/key.pem" -pubout -out "$work/public.pem" >/dev/null 2>&1
 printf 'asset-bytes-%s\n' "$version" > "$work/voice-client-aarch64-apple-darwin.app.tar.gz"
 printf 'dmg-bytes-%s\n' "$version" > "$work/Voice-$version.dmg"
+printf 'windows-exe-bytes-%s\n' "$version" > "$work/voice-client-x86_64-pc-windows-msvc.exe"
+printf 'windows-zip-bytes-%s\n' "$version" > "$work/Voice-$version-windows-x64.zip"
 printf -- '- Test release change\n' > "$work/notes.md"
 
 if python3 "$root/scripts/release_metadata.py" \
@@ -52,6 +54,8 @@ if python3 "$root/scripts/release_metadata.py" \
     --repo owner/voice \
     --client-asset "$work/voice-client-aarch64-apple-darwin.app.tar.gz" \
     --client-dmg "$work/Voice-$version.dmg" \
+    --windows-asset "$work/voice-client-x86_64-pc-windows-msvc.exe" \
+    --windows-zip "$work/Voice-$version-windows-x64.zip" \
     --server-digest sha256:0123456789abcdef \
     --notes-file "$work/notes.md" \
     --signing-key "$work/key.pem" \
@@ -89,16 +93,25 @@ assert asset["format"] == "app-tar-gz"
 assert asset["url"].endswith("/voice-client-aarch64-apple-darwin.app.tar.gz")
 assert asset["url"].startswith("https://github.com/owner/voice/releases/download/v")
 assert len(asset["sha256"]) == 64
+windows = document["client"]["assets"]["x86_64-pc-windows-msvc"]
+assert windows["format"] == "binary"
+assert windows["url"].endswith("/voice-client-x86_64-pc-windows-msvc.exe")
+assert len(windows["sha256"]) == 64
 manifest = json.loads(pathlib.Path(manifest_path).read_text())
 assert manifest["version"] == version
 assert manifest["server"]["version"] == version
 assert manifest["server"]["digest"] == "sha256:0123456789abcdef"
 assert manifest["client"]["assets"]["aarch64-apple-darwin"]["dmg"]["url"].endswith(f"/Voice-{version}.dmg")
+assert manifest["client"]["assets"]["x86_64-pc-windows-msvc"]["zip"]["url"].endswith(
+    f"/Voice-{version}-windows-x64.zip"
+)
 assert manifest["released_at"] == "2026-12-23T12:00:00Z"
 assert manifest["update"]["feed_url"].endswith("/releases/latest/download/voice-update.json")
 checksums = pathlib.Path(checksums_path).read_text()
 assert asset["sha256"] in checksums
 assert manifest["client"]["assets"]["aarch64-apple-darwin"]["dmg"]["sha256"] in checksums
+assert windows["sha256"] in checksums
+assert manifest["client"]["assets"]["x86_64-pc-windows-msvc"]["zip"]["sha256"] in checksums
 PY
 if openssl pkeyutl -verify -pubin -inkey "$work/public.pem" -rawin \
     -in "$work/payload" -sigfile "$work/feed-signature" >/dev/null 2>&1; then
@@ -153,7 +166,8 @@ fi
 
 if grep -q '^# Voice ' "$work/dist/release-notes.md" &&
     grep -q 'Test release change' "$work/dist/release-notes.md" &&
-    grep -q 'Voice-'$version'.dmg' "$work/dist/release-notes.md"; then
+    grep -q 'Voice-'$version'.dmg' "$work/dist/release-notes.md" &&
+    grep -q 'Voice-'$version'-windows-x64.zip' "$work/dist/release-notes.md"; then
     pass 'release notes include version, changes, and download links'
 else
     fail 'release notes are incomplete'

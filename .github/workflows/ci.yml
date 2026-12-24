@@ -68,5 +68,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check Windows client
+      - name: Install libmpv
+        shell: pwsh
+        run: ./scripts/get-windows-mpv.ps1 -WriteEnvironment
+
+      - name: Check Windows test targets
         run: cargo check -p voice-client --all-targets --locked
+
+      - name: Build Windows client
+        run: cargo build --locked -p voice-client

@@ -22,8 +22,8 @@ cargo check --workspace --all-targets --locked
 cargo test --workspace --locked
 ```
 
-A separate `windows-check` job compiles the client and its test targets on
-`windows-latest`.
+A separate `windows-check` job fetches the pinned libmpv development package,
+prepares its import library, and links the Windows client on `windows-latest`.
 
 ## Tagged releases
 
@@ -37,7 +37,9 @@ Pushing a `vX.Y.Z` tag starts `.github/workflows/release.yml`:
 3. **macos-client** builds the Apple Silicon client, packages `Voice.app`,
    signs/notarizes when Apple credentials are configured, and uploads the app
    archive, zip, and DMG.
-4. **publish** generates release notes, `checksums.txt`, Ed25519-signed
+4. **windows-client** builds and links the Windows x64 client with the pinned
+   libmpv package and uploads the standalone update executable and user zip.
+5. **publish** generates release notes, `checksums.txt`, Ed25519-signed
    `voice-update.json`, EdDSA-signed Sparkle `appcast.xml`, and `releases.json`,
    then creates the GitHub Release with all artifacts.
 
@@ -57,7 +59,7 @@ settings:
 
 | Name | Kind | Required | Purpose |
 | --- | --- | --- | --- |
-| `VOICE_UPDATE_PUBLIC_KEY` | Variable | Yes | 64 hex characters (32-byte Ed25519 public key) compiled into release clients and written to build metadata |
+| `VOICE_UPDATE_PUBLIC_KEY` | Variable | Yes | 64 hex characters (32-byte Ed25519 public key) compiled into release clients (macOS and Windows) and written to build metadata |
 | `VOICE_UPDATE_SIGNING_KEY` | Secret | Yes | Ed25519 private key in PEM form used to sign `voice-update.json` and `appcast.xml` |
 | `MACOS_SIGNING_CERTIFICATE_P12` | Secret | Apple signing only | Base64-encoded Developer ID Application `.p12` certificate |
 | `MACOS_SIGNING_CERTIFICATE_PASSWORD` | Secret | Apple signing only | Password for the `.p12` |
@@ -69,6 +71,7 @@ tagged release. If Apple signing/notarization secrets are absent, the macOS
 job still packages an unsigned, unnotarized app and logs that signing and
 notarization were skipped; configure the Apple secrets for production builds.
 The macOS job expects an arm64 runner (`macos-14`) and fails clearly otherwise.
+Windows packages are currently unsigned; code signing is still pending.
 The GitHub package registry must allow the workflow token to publish
 `ghcr.io/<owner>/voice-server`.
 
@@ -97,6 +100,20 @@ and the generated update archive `voice-client-aarch64-apple-darwin.app.tar.gz`,
 sets bundle id, short version, build number, minimum system version, icon, and
 `SUFeedURL`/`SUPublicEDKey` update-feed keys.
 
+To package an existing Windows build:
+
+```powershell
+python scripts/package-windows.py `
+  --binary target\release\voice-client.exe `
+  --mpv-dll C:\dev\mpv\libmpv-2.dll `
+  --output dist
+```
+
+This creates `dist/Voice-<version>-windows-x64.zip` (client plus
+`libmpv-2.dll`) and the standalone update asset
+`dist/voice-client-x86_64-pc-windows-msvc.exe`. The update asset is a bare
+executable, so the release feed can deliver it as `format: "binary"`.
+
 To generate signed metadata locally with a temporary key:
 
 ```sh
@@ -107,6 +124,8 @@ python3 scripts/release_metadata.py \
   --repo owner/voice \
   --client-asset dist/voice-client-aarch64-apple-darwin.app.tar.gz \
   --client-dmg "dist/Voice-$(./scripts/verify-release-tag --print-version).dmg" \
+  --windows-asset dist/voice-client-x86_64-pc-windows-msvc.exe \
+  --windows-zip "dist/Voice-$(./scripts/verify-release-tag --print-version)-windows-x64.zip" \
   --server-digest sha256:<digest> \
   --notes-file /tmp/voice-release-notes.md \
   --signing-key /tmp/voice-update-test.pem \
@@ -122,7 +141,7 @@ python3 scripts/release_metadata.py \
 - `releases.json` — latest client/server versions, immutable server image tag
   and digest, artifact URLs and SHA-256 checksums, minimum compatibility
   values, and release timestamp.
-- `checksums.txt` — SHA-256 checksums of the client app archive and DMG.
+- `checksums.txt` — SHA-256 checksums of the macOS and Windows client artifacts.
 - `release-notes.md` — release notes with download links and checksums.
 
 The script uses OpenSSL 3+ `pkeyutl -rawin` Ed25519 signing and Python's
@@ -130,8 +149,10 @@ standard library only.
 
 ## Limits
 
-- Client updates are packaged and verified for Apple Silicon macOS only;
-  Linux/Windows client auto-update remains deferred.
-- Real Developer ID signing, notarization, and GHCR publishing require
-  credentials not available in the repository; local checks cover unsigned
-  packaging, metadata generation, tag validation, and workflow syntax.
+- Client update packages exist for Apple Silicon macOS and Windows x64; macOS
+  is the verified update path, while Linux client auto-update remains deferred
+  and Windows native update execution has not yet been tested on Windows.
+- Real Developer ID signing, Windows code signing, notarization, and GHCR
+  publishing require credentials not available in the repository; local checks
+  cover unsigned packaging, metadata generation, tag validation, and workflow
+  syntax.
