@@ -34,4 +34,4 @@ Opening a server shows **Sign in** and **Join with an invite** as separate paths
 - **Lost-client identity:** no recovery in 0.4. A first-release member who loses their only signed-in client before upgrading is removed by the host and rejoins as a new identity.
 - **Host controls:** CLI (invite create, member remove, reset-token generation, admin grant) plus an in-app administrator section under the server's settings.
 
-Tickets: [01](issues/01-signup-with-invite-and-password.md), [02](issues/02-sign-in-on-client.md), [03](issues/03-upgrade-membership-in-place.md), [04](issues/04-admin-assisted-password-reset.md), [05](issues/05-admin-role-and-host-controls.md), [06](issues/06-verify-server-accounts.md).
+Tickets: [01](issues/01-signup-with-invite-and-password.md), [02](issues/02-sign-in-on-client.md), [03](issues/03-upgrade-membership-in-place.md), [04](issues/04-admin-assisted-password-reset.md), [05](issues/05-admin-role-and-host-controls.md), [06](issues/06-verify-server-accounts.md), [07](issues/07-per-ip-auth-rate-limit.md), [08](issues/08-per-account-signin-throttling.md).
