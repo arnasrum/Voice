@@ -2,7 +2,9 @@
 
 Server updates are described in [self-hosting](self-hosting.md#update-the-server).
 This page covers release version compatibility, the desktop client update feed
-and how to publish a release that clients can install.
+and how to publish a release that clients can install. Tagged CI publishing,
+local packaging helpers, and required repository secrets are documented in
+[releasing](releasing.md).
 
 ## Version and compatibility
 

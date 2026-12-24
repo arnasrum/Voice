@@ -1,0 +1,290 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: voice
+          POSTGRES_USER: voice
+          POSTGRES_PASSWORD: voice
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U voice -d voice"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://voice:voice@127.0.0.1:5432/voice?sslmode=disable
+      CARGO_TERM_COLOR: always
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config \
+            libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
+            libmpv-dev libopus-dev \
+            libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxrandr-dev libxi-dev \
+            libxcursor-dev libxinerama-dev libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify release tag matches workspace version
+        id: version
+        run: |
+          version=$(./scripts/verify-release-tag "$GITHUB_REF_NAME")
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'Release version %s\n' "$version"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check workspace
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  server-image:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve image reference
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          printf 'image=ghcr.io/%s/voice-server\n' "$owner" >> "$GITHUB_ENV"
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Refuse to overwrite an immutable image tag
+        run: |
+          if docker manifest inspect "$image:$version" >/dev/null 2>&1; then
+            printf '::error::Refusing to overwrite existing immutable image tag %s:%s\n' \
+              "$image" "$version" >&2
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push server image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.image }}:${{ env.version }}
+            ${{ env.image }}:stable
+          labels: |
+            org.opencontainers.image.title=voice-server
+            org.opencontainers.image.version=${{ env.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          build-args: |
+            VOICE_BUILD_SHA=${{ github.sha }}
+
+      - name: Record image digest
+        run: |
+          printf 'image=%s:%s\ndigest=%s\n' \
+            "$image" "$version" "${{ steps.build.outputs.digest }}" > server-image.txt
+          cat server-image.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-image
+          path: server-image.txt
+
+  macos-client:
+    needs: verify
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Apple Silicon runner
+        run: |
+          arch=$(uname -m)
+          printf 'Runner architecture: %s\n' "$arch"
+          if [ "$arch" != "arm64" ]; then
+            printf '::error::This job must run on an Apple Silicon (arm64) runner; got %s\n' "$arch" >&2
+            exit 1
+          fi
+
+      - name: Install macOS build dependencies
+        run: |
+          brew list opus >/dev/null 2>&1 || brew install opus
+          brew list mpv >/dev/null 2>&1 || brew install mpv
+          brew list pkg-config >/dev/null 2>&1 || brew install pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Import macOS signing certificate
+        env:
+          CERT_P12: ${{ secrets.MACOS_SIGNING_CERTIFICATE_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
+          SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          if [ -z "$CERT_P12" ] || [ -z "$CERT_PASSWORD" ] || [ -z "$SIGNING_IDENTITY" ]; then
+            printf 'No macOS signing certificate configured; packaging unsigned app.\n'
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/voice-signing.keychain-db"
+          printf '%s' "$CERT_P12" | base64 -D > "$RUNNER_TEMP/voice-signing.p12"
+          security create-keychain -p actions "$keychain"
+          security default-keychain -s "$keychain"
+          security unlock-keychain -p actions "$keychain"
+          security import "$RUNNER_TEMP/voice-signing.p12" -k "$keychain" \
+            -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: -s -k actions "$keychain" >/dev/null
+          printf 'MACOS_SIGNING_IDENTITY=%s\n' "$SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          printf 'VOICE_SIGNING_KEYCHAIN=%s\n' "$keychain" >> "$GITHUB_ENV"
+
+      - name: Build and package macOS app
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          VOICE_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/voice-update.json
+          VOICE_UPDATE_PUBLIC_KEY: ${{ vars.VOICE_UPDATE_PUBLIC_KEY }}
+          VOICE_UPDATE_APPCAST_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast.xml
+          VOICE_BUILD_SHA: ${{ github.sha }}
+          MACOS_NOTARY_PROFILE: ${{ secrets.MACOS_NOTARY_PROFILE }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: |
+          if [ -z "$VOICE_UPDATE_PUBLIC_KEY" ]; then
+            printf '::error::Set repository variable VOICE_UPDATE_PUBLIC_KEY before releasing.\n' >&2
+            exit 1
+          fi
+          ./scripts/package-macos \
+            --version "$VERSION" \
+            --build-number "${{ github.run_number }}" \
+            --output dist
+
+      - name: Remove temporary signing files
+        if: always()
+        run: |
+          if [ -n "${VOICE_SIGNING_KEYCHAIN-}" ]; then
+            security delete-keychain "$VOICE_SIGNING_KEYCHAIN" >/dev/null 2>&1 || true
+          fi
+          rm -f "$RUNNER_TEMP/voice-signing.p12"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-client
+          path: |
+            dist/voice-client-aarch64-apple-darwin.app.tar.gz
+            dist/Voice-*.dmg
+            dist/Voice-*.zip
+
+  publish:
+    needs: [verify, server-image, macos-client]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-client
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-image
+          path: server-artifact
+
+      - name: Generate signed release metadata
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          VOICE_UPDATE_SIGNING_KEY: ${{ secrets.VOICE_UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$VOICE_UPDATE_SIGNING_KEY" ]; then
+            printf '::error::Set secret VOICE_UPDATE_SIGNING_KEY before releasing.\n' >&2
+            exit 1
+          fi
+          notes="$RUNNER_TEMP/release-notes.md"
+          previous=$(git tag --sort=-version:refname | grep -vxF "$GITHUB_REF_NAME" | head -n 1 || true)
+          if [ -n "$previous" ]; then
+            git log --pretty=format:'- %s' "$previous..HEAD" > "$notes"
+          else
+            git log --pretty=format:'- %s' -20 > "$notes"
+          fi
+          printf '\n' >> "$notes"
+          key="$RUNNER_TEMP/voice-update-signing-key.pem"
+          trap 'rm -f "$key"' EXIT
+          umask 077
+          printf '%s\n' "$VOICE_UPDATE_SIGNING_KEY" > "$key"
+          digest=$(sed -n 's/^digest=//p' server-artifact/server-image.txt)
+          python3 scripts/release_metadata.py \
+            --version "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --client-asset "dist/voice-client-aarch64-apple-darwin.app.tar.gz" \
+            --client-dmg "dist/Voice-$VERSION.dmg" \
+            --server-digest "$digest" \
+            --notes-file "$notes" \
+            --signing-key "$key" \
+            --output dist
+
+      - name: Publish GitHub Release
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/Voice-$VERSION.dmg" \
+            "dist/Voice-$VERSION.zip" \
+            "dist/voice-client-aarch64-apple-darwin.app.tar.gz" \
+            dist/voice-update.json \
+            dist/appcast.xml \
+            dist/releases.json \
+            dist/checksums.txt \
+            dist/release-notes.md \
+            --title "Voice $VERSION" \
+            --notes-file dist/release-notes.md

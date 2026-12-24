@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Generate signed Voice release metadata and update feeds.
+
+Outputs: voice-update.json, appcast.xml, releases.json, checksums.txt, and
+release-notes.md. Uses OpenSSL 3+ for Ed25519 signing so no Python packages are
+needed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from email.utils import format_datetime
+from html import escape
+from pathlib import Path
+
+
+def workspace_version(root: Path) -> str:
+    section = False
+    for raw in (root / "Cargo.toml").read_text().splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            section = line == "[workspace.package]"
+            continue
+        if section and line.startswith("version"):
+            return line.split("=", 1)[1].strip().strip('"')
+    raise SystemExit("Could not find [workspace.package] version in Cargo.toml.")
+
+
+def parse_args() -> argparse.Namespace:
+    root = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", default="")
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    parser.add_argument("--tag", default="")
+    parser.add_argument("--output", default="dist")
+    parser.add_argument("--client-asset", required=True)
+    parser.add_argument("--client-dmg", required=True)
+    parser.add_argument("--server-image", default="")
+    parser.add_argument("--server-digest", default="")
+    parser.add_argument("--notes-file", default="")
+    parser.add_argument("--signing-key", default="")
+    parser.add_argument("--date", default="")
+    parser.add_argument("--minimum-client-protocol", type=int, default=1)
+    parser.add_argument("--minimum-client-version", default="")
+    parser.add_argument("--minimum-server-protocol", type=int, default=1)
+    parser.add_argument("--minimum-server-version", default="")
+    parser.add_argument("--appcast-minimum-system-version", default="13.0")
+    args = parser.parse_args()
+
+    args.version = args.version or workspace_version(root)
+    if args.version != workspace_version(root):
+        raise SystemExit(
+            f"Version {args.version} does not match workspace version "
+            f"{workspace_version(root)}."
+        )
+    parts = args.version.split(".")
+    if len(parts) != 3 or any(not part.isdigit() for part in parts):
+        raise SystemExit(f"Version {args.version} is not stable X.Y.Z format.")
+    if not args.repo or "/" not in args.repo:
+        raise SystemExit("Pass --repo owner/name or set GITHUB_REPOSITORY.")
+    args.tag = args.tag or f"v{args.version}"
+    if args.tag != f"v{args.version}":
+        raise SystemExit(f"Tag {args.tag} does not match version {args.version}.")
+    if not args.minimum_client_version:
+        args.minimum_client_version = args.version
+    if not args.minimum_server_version:
+        args.minimum_server_version = args.version
+    if not args.server_image:
+        owner = args.repo.split("/", 1)[0].lower()
+        args.server_image = f"ghcr.io/{owner}/voice-server"
+    if not args.signing_key:
+        raise SystemExit("Pass --signing-key with the Ed25519 PEM private key.")
+    if not Path(args.signing_key).is_file():
+        raise SystemExit(f"Signing key not found: {args.signing_key}")
+    if not Path(args.client_asset).is_file():
+        raise SystemExit(f"Client asset not found: {args.client_asset}")
+    if not Path(args.client_dmg).is_file():
+        raise SystemExit(f"Client DMG not found: {args.client_dmg}")
+    if args.date:
+        try:
+            args.released = datetime.fromisoformat(args.date.replace("Z", "+00:00"))
+        except ValueError as error:
+            raise SystemExit(f"Invalid --date: {error}") from error
+        if args.released.tzinfo is None:
+            args.released = args.released.replace(tzinfo=timezone.utc)
+    else:
+        args.released = datetime.now(timezone.utc).replace(microsecond=0)
+    return args
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def ed25519_sign(data: bytes, key_path: Path) -> bytes:
+    with tempfile.NamedTemporaryFile() as source:
+        source.write(data)
+        source.flush()
+        result = subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                str(key_path),
+                "-in",
+                source.name,
+            ],
+            check=False,
+            capture_output=True,
+        )
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise SystemExit(f"OpenSSL could not sign release metadata: {detail}")
+    return result.stdout
+
+
+def main() -> None:
+    args = parse_args()
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
+    client_asset = Path(args.client_asset)
+    client_dmg = Path(args.client_dmg)
+    key_path = Path(args.signing_key)
+    repo = args.repo
+    tag = args.tag
+    release_base = f"https://github.com/{repo}/releases/download/{tag}"
+    latest_base = f"https://github.com/{repo}/releases/latest/download"
+
+    notes = ""
+    if args.notes_file:
+        notes = Path(args.notes_file).read_text().strip()
+    released_iso = args.released.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace(
+        "+00:00", "Z"
+    )
+    asset_name = "voice-client-aarch64-apple-darwin.app.tar.gz"
+    dmg_name = f"Voice-{args.version}.dmg"
+    if client_asset.name != asset_name:
+        raise SystemExit(f"Client asset must be named {asset_name}.")
+    if client_dmg.name != dmg_name:
+        raise SystemExit(f"Client DMG must be named {dmg_name}.")
+    asset_url = f"{release_base}/{asset_name}"
+    dmg_url = f"{release_base}/{dmg_name}"
+    asset_sha = sha256_file(client_asset)
+    dmg_sha = sha256_file(client_dmg)
+    dmg_size = client_dmg.stat().st_size
+
+    checksums = (
+        f"{asset_sha}  {asset_name}\n"
+        f"{dmg_sha}  {dmg_name}\n"
+    )
+    (output / "checksums.txt").write_text(checksums)
+
+    payload = {
+        "client": {
+            "version": args.version,
+            "notes": notes,
+            "assets": {
+                "aarch64-apple-darwin": {
+                    "url": asset_url,
+                    "sha256": asset_sha,
+                    "format": "app-tar-gz",
+                }
+            },
+        }
+    }
+    payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
+    signature = ed25519_sign(payload_bytes, key_path)
+    feed = {
+        "payload": base64.b64encode(payload_bytes).decode(),
+        "signature": base64.b64encode(signature).decode(),
+    }
+    (output / "voice-update.json").write_text(json.dumps(feed, indent=2) + "\n")
+
+    dmg_signature = base64.b64encode(ed25519_sign(client_dmg.read_bytes(), key_path)).decode()
+    pub_date = format_datetime(args.released.astimezone(timezone.utc), usegmt=True)
+    description = escape(notes) if notes else escape(f"Voice {args.version}")
+    appcast = f"""<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Voice Releases</title>
+    <link>{escape(latest_base)}/appcast.xml</link>
+    <description>Voice desktop app releases</description>
+    <language>en</language>
+    <item>
+      <title>Voice {escape(args.version)}</title>
+      <pubDate>{pub_date}</pubDate>
+      <sparkle:version>{escape(args.version)}</sparkle:version>
+      <sparkle:shortVersionString>{escape(args.version)}</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>{escape(args.appcast_minimum_system_version)}</sparkle:minimumSystemVersion>
+      <description>{description}</description>
+      <enclosure url="{escape(dmg_url)}" sparkle:version="{escape(args.version)}" sparkle:shortVersionString="{escape(args.version)}" sparkle:minimumSystemVersion="{escape(args.appcast_minimum_system_version)}" sparkle:edSignature="{dmg_signature}" length="{dmg_size}" type="application/octet-stream"/>
+    </item>
+  </channel>
+</rss>
+"""
+    (output / "appcast.xml").write_text(appcast)
+
+    release_notes = f"""# Voice {args.version}
+
+Released {released_iso}
+
+{notes if notes else f"Voice {args.version}."}
+
+## Downloads
+
+- [macOS (Apple Silicon) DMG]({dmg_url})
+- [macOS app archive]({asset_url})
+- Server image: `{args.server_image}:{args.version}` (also `:stable`)
+
+## Checksums
+
+```
+{checksums}```
+"""
+    (output / "release-notes.md").write_text(release_notes)
+
+    manifest = {
+        "version": args.version,
+        "tag": tag,
+        "released_at": released_iso,
+        "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+        "update": {
+            "feed_url": f"{latest_base}/voice-update.json",
+            "appcast_url": f"{latest_base}/appcast.xml",
+            "manifest_url": f"{latest_base}/releases.json",
+        },
+        "server": {
+            "version": args.version,
+            "image": args.server_image,
+            "immutable_tag": args.version,
+            "stable_tag": "stable",
+            "digest": args.server_digest or None,
+            "minimum_client_protocol": args.minimum_client_protocol,
+            "minimum_client_version": args.minimum_client_version,
+        },
+        "client": {
+            "version": args.version,
+            "minimum_server_protocol": args.minimum_server_protocol,
+            "minimum_server_version": args.minimum_server_version,
+            "assets": {
+                "aarch64-apple-darwin": {
+                    "url": asset_url,
+                    "sha256": asset_sha,
+                    "format": "app-tar-gz",
+                    "dmg": {
+                        "url": dmg_url,
+                        "sha256": dmg_sha,
+                        "size_bytes": dmg_size,
+                    },
+                }
+            },
+        },
+    }
+    (output / "releases.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"Wrote release metadata for Voice {args.version} to {output}")
+
+
+if __name__ == "__main__":
+    main()

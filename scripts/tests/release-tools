@@ -1,0 +1,177 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/voice-release-tools.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    failures=$((failures + 1))
+}
+
+pass() {
+    printf 'ok: %s\n' "$1"
+}
+
+version=$("$root/scripts/verify-release-tag" --print-version)
+if [ "$version" = "0.7.0" ]; then
+    pass 'prints the workspace version'
+else
+    fail "unexpected workspace version: $version"
+fi
+if "$root/scripts/verify-release-tag" "v$version" >/dev/null; then
+    pass 'accepts a matching vX.Y.Z tag'
+else
+    fail 'matching tag was rejected'
+fi
+if output=$("$root/scripts/verify-release-tag" v9.9.9 2>&1); then
+    fail 'mismatched tag was accepted'
+elif printf '%s' "$output" | grep -q 'does not match workspace version'; then
+    pass 'rejects a mismatched tag clearly'
+else
+    fail "mismatch error was unclear: $output"
+fi
+if output=$("$root/scripts/verify-release-tag" "$version" 2>&1); then
+    fail 'tag without v prefix was accepted'
+elif printf '%s' "$output" | grep -q 'expected'; then
+    pass 'rejects a tag without the v prefix'
+else
+    fail "missing-v error was unclear: $output"
+fi
+
+openssl genpkey -algorithm ED25519 -out "$work/key.pem" >/dev/null 2>&1
+openssl pkey -in "$work/key.pem" -pubout -out "$work/public.pem" >/dev/null 2>&1
+printf 'asset-bytes-%s\n' "$version" > "$work/voice-client-aarch64-apple-darwin.app.tar.gz"
+printf 'dmg-bytes-%s\n' "$version" > "$work/Voice-$version.dmg"
+printf -- '- Test release change\n' > "$work/notes.md"
+
+if python3 "$root/scripts/release_metadata.py" \
+    --version "$version" \
+    --repo owner/voice \
+    --client-asset "$work/voice-client-aarch64-apple-darwin.app.tar.gz" \
+    --client-dmg "$work/Voice-$version.dmg" \
+    --server-digest sha256:0123456789abcdef \
+    --notes-file "$work/notes.md" \
+    --signing-key "$work/key.pem" \
+    --date 2026-12-23T12:00:00Z \
+    --output "$work/dist" >/dev/null; then
+    pass 'generates signed release metadata'
+else
+    fail 'release metadata generation failed'
+fi
+
+for file in voice-update.json appcast.xml releases.json checksums.txt release-notes.md; do
+    if [ -s "$work/dist/$file" ]; then
+        pass "writes $file"
+    else
+        fail "missing $file"
+    fi
+done
+
+python3 - "$work/dist/voice-update.json" "$work/dist/releases.json" "$work/dist/checksums.txt" "$work/payload" "$work/feed-signature" "$version" <<'PY'
+import base64
+import hashlib
+import json
+import pathlib
+import sys
+
+feed_path, manifest_path, checksums_path, payload_path, signature_path, version = sys.argv[1:]
+feed = json.loads(pathlib.Path(feed_path).read_text())
+payload = base64.b64decode(feed["payload"])
+pathlib.Path(payload_path).write_bytes(payload)
+pathlib.Path(signature_path).write_bytes(base64.b64decode(feed["signature"]))
+document = json.loads(payload)
+assert document["client"]["version"] == version
+asset = document["client"]["assets"]["aarch64-apple-darwin"]
+assert asset["format"] == "app-tar-gz"
+assert asset["url"].endswith("/voice-client-aarch64-apple-darwin.app.tar.gz")
+assert asset["url"].startswith("https://github.com/owner/voice/releases/download/v")
+assert len(asset["sha256"]) == 64
+manifest = json.loads(pathlib.Path(manifest_path).read_text())
+assert manifest["version"] == version
+assert manifest["server"]["version"] == version
+assert manifest["server"]["digest"] == "sha256:0123456789abcdef"
+assert manifest["client"]["assets"]["aarch64-apple-darwin"]["dmg"]["url"].endswith(f"/Voice-{version}.dmg")
+assert manifest["released_at"] == "2026-12-23T12:00:00Z"
+assert manifest["update"]["feed_url"].endswith("/releases/latest/download/voice-update.json")
+checksums = pathlib.Path(checksums_path).read_text()
+assert asset["sha256"] in checksums
+assert manifest["client"]["assets"]["aarch64-apple-darwin"]["dmg"]["sha256"] in checksums
+PY
+if openssl pkeyutl -verify -pubin -inkey "$work/public.pem" -rawin \
+    -in "$work/payload" -sigfile "$work/feed-signature" >/dev/null 2>&1; then
+    pass 'voice-update.json carries a valid Ed25519 signature'
+else
+    fail 'voice-update.json signature did not verify'
+fi
+
+python3 - "$work/dist/appcast.xml" "$work/appcast-signature" "$version" <<'PY'
+import pathlib
+import sys
+import xml.etree.ElementTree as ET
+
+path, signature_path, version = sys.argv[1:]
+root = ET.parse(path).getroot()
+assert root.tag == "rss"
+item = root.find("./channel/item")
+assert item is not None
+sparkle = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+assert item.findtext("title") == f"Voice {version}"
+assert item.findtext(f"{sparkle}shortVersionString") == version
+assert item.findtext(f"{sparkle}minimumSystemVersion") == "13.0"
+enclosure = item.find("enclosure")
+assert enclosure is not None
+assert enclosure.attrib["url"].endswith(f"/Voice-{version}.dmg")
+assert enclosure.attrib[f"{sparkle}edSignature"]
+pathlib.Path(signature_path).write_text(enclosure.attrib[f"{sparkle}edSignature"])
+PY
+openssl base64 -d -A -in "$work/appcast-signature" -out "$work/appcast-signature.bin"
+if openssl pkeyutl -verify -pubin -inkey "$work/public.pem" -rawin \
+    -in "$work/Voice-$version.dmg" -sigfile "$work/appcast-signature.bin" >/dev/null 2>&1; then
+    pass 'appcast.xml carries a valid Ed25519 signature'
+else
+    fail 'appcast.xml signature did not verify'
+fi
+
+if python3 - "$work/Voice-$version.dmg" "$work/voice-client-aarch64-apple-darwin.app.tar.gz" "$work/dist/checksums.txt" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+dmg, asset, checksums = map(pathlib.Path, sys.argv[1:])
+content = checksums.read_text()
+assert f"{hashlib.sha256(dmg.read_bytes()).hexdigest()}  {dmg.name}" in content
+assert f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}" in content
+PY
+then
+    pass 'checksums.txt matches the generated artifacts'
+else
+    fail 'checksums.txt did not match the artifacts'
+fi
+
+if grep -q '^# Voice ' "$work/dist/release-notes.md" &&
+    grep -q 'Test release change' "$work/dist/release-notes.md" &&
+    grep -q 'Voice-'$version'.dmg' "$work/dist/release-notes.md"; then
+    pass 'release notes include version, changes, and download links'
+else
+    fail 'release notes are incomplete'
+fi
+
+if command -v ruby >/dev/null 2>&1; then
+    if ruby -e 'require "yaml"; ARGV.each { |path| YAML.load_file(path) }' \
+        "$root/.github/workflows/ci.yml" "$root/.github/workflows/release.yml"; then
+        pass 'workflow YAML parses'
+    else
+        fail 'workflow YAML did not parse'
+    fi
+else
+    printf 'skip: ruby unavailable for workflow YAML parse\n'
+fi
+
+if [ "$failures" -ne 0 ]; then
+    printf '%s release tooling test(s) failed\n' "$failures" >&2
+    exit 1
+fi
+printf 'all release tooling tests passed\n'

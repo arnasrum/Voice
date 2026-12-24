@@ -1,0 +1,134 @@
+# Releasing Voice
+
+Release version `0.7.0` is defined once in the root `Cargo.toml` under
+`[workspace.package]`. The client and server inherit it, and the tag must
+exactly match `v<version>`. `scripts/verify-release-tag` prints the version and
+validates a tag locally:
+
+```sh
+version=$(./scripts/verify-release-tag --print-version)
+./scripts/verify-release-tag "v$version"
+```
+
+## CI checks
+
+`.github/workflows/ci.yml` runs on pushes and pull requests. It installs the
+Linux native build dependencies, starts PostgreSQL 17 with the `voice` database
+for the existing environment-guarded server tests, and runs:
+
+```sh
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
+```
+
+## Tagged releases
+
+Pushing a `vX.Y.Z` tag starts `.github/workflows/release.yml`:
+
+1. **verify** checks the tag against the workspace version and fails with a
+   clear mismatch error.
+2. **server-image** builds the `linux/amd64` server image, refuses to overwrite
+   an existing immutable `X.Y.Z` tag, and publishes both `X.Y.Z` and moving
+   `stable` tags to GHCR with OCI version, revision, source, and title labels.
+3. **macos-client** builds the Apple Silicon client, packages `Voice.app`,
+   signs/notarizes when Apple credentials are configured, and uploads the app
+   archive, zip, and DMG.
+4. **publish** generates release notes, `checksums.txt`, Ed25519-signed
+   `voice-update.json`, EdDSA-signed Sparkle `appcast.xml`, and `releases.json`,
+   then creates the GitHub Release with all artifacts.
+
+The release feed and manifest are published at stable URLs:
+
+- `https://github.com/OWNER/REPO/releases/latest/download/voice-update.json`
+- `https://github.com/OWNER/REPO/releases/latest/download/appcast.xml`
+- `https://github.com/OWNER/REPO/releases/latest/download/releases.json`
+
+Immutable artifact URLs use
+`https://github.com/OWNER/REPO/releases/download/vX.Y.Z/<artifact>`.
+
+### Required repository configuration
+
+Never commit keys or certificates. Configure these in GitHub repository
+settings:
+
+| Name | Kind | Required | Purpose |
+| --- | --- | --- | --- |
+| `VOICE_UPDATE_PUBLIC_KEY` | Variable | Yes | 64 hex characters (32-byte Ed25519 public key) compiled into release clients and written to build metadata |
+| `VOICE_UPDATE_SIGNING_KEY` | Secret | Yes | Ed25519 private key in PEM form used to sign `voice-update.json` and `appcast.xml` |
+| `MACOS_SIGNING_CERTIFICATE_P12` | Secret | Apple signing only | Base64-encoded Developer ID Application `.p12` certificate |
+| `MACOS_SIGNING_CERTIFICATE_PASSWORD` | Secret | Apple signing only | Password for the `.p12` |
+| `MACOS_SIGNING_IDENTITY` | Secret | Apple signing only | Developer ID Application identity name for `codesign` |
+| `MACOS_NOTARY_PROFILE` **or** `MACOS_NOTARY_APPLE_ID` + `MACOS_NOTARY_TEAM_ID` + `MACOS_NOTARY_PASSWORD` | Secrets | Apple notarization only | `notarytool` credentials |
+
+`VOICE_UPDATE_PUBLIC_KEY` and `VOICE_UPDATE_SIGNING_KEY` are required for a
+tagged release. If Apple signing/notarization secrets are absent, the macOS
+job still packages an unsigned, unnotarized app and logs that signing and
+notarization were skipped; configure the Apple secrets for production builds.
+The macOS job expects an arm64 runner (`macos-14`) and fails clearly otherwise.
+The GitHub package registry must allow the workflow token to publish
+`ghcr.io/<owner>/voice-server`.
+
+## Local packaging and dry run
+
+The local helpers work without Apple credentials. Signing occurs only when
+`MACOS_SIGNING_IDENTITY` (or `--identity`) is set, and notarization only when
+one of the notarization credential sets is present. Unsigned local package:
+
+```sh
+./scripts/package-macos \
+  --binary target/debug/voice-client \
+  --output dist \
+  --build-number 1 \
+  --update-url https://github.com/owner/voice/releases/latest/download/voice-update.json \
+  --update-public-key '<64 hex characters>' \
+  --appcast-url https://github.com/owner/voice/releases/latest/download/appcast.xml
+```
+
+Without `--binary`, the helper builds
+`cargo build --locked --release -p voice-client` on an Apple Silicon Mac. It
+creates `dist/Voice.app` with `Contents/MacOS/voice-client`,
+`Contents/Info.plist`, `Contents/PkgInfo`, `Contents/Resources/AppIcon.icns`,
+and the generated update archive `voice-client-aarch64-apple-darwin.app.tar.gz`,
+`Voice-<version>.zip`, and `Voice-<version>.dmg`. The generated `Info.plist`
+sets bundle id, short version, build number, minimum system version, icon, and
+`SUFeedURL`/`SUPublicEDKey` update-feed keys.
+
+To generate signed metadata locally with a temporary key:
+
+```sh
+openssl genpkey -algorithm ED25519 -out /tmp/voice-update-test.pem
+printf -- '- Local test release\n' > /tmp/voice-release-notes.md
+python3 scripts/release_metadata.py \
+  --version "$(./scripts/verify-release-tag --print-version)" \
+  --repo owner/voice \
+  --client-asset dist/voice-client-aarch64-apple-darwin.app.tar.gz \
+  --client-dmg "dist/Voice-$(./scripts/verify-release-tag --print-version).dmg" \
+  --server-digest sha256:<digest> \
+  --notes-file /tmp/voice-release-notes.md \
+  --signing-key /tmp/voice-update-test.pem \
+  --output dist
+```
+
+`scripts/release_metadata.py` writes:
+
+- `voice-update.json` — base64 payload + Ed25519 signature envelope consumed by
+  the client updater (see [release updates](release-updates.md)).
+- `appcast.xml` — Sparkle RSS feed with an EdDSA signature over the DMG
+  enclosure and minimum system version `13.0`.
+- `releases.json` — latest client/server versions, immutable server image tag
+  and digest, artifact URLs and SHA-256 checksums, minimum compatibility
+  values, and release timestamp.
+- `checksums.txt` — SHA-256 checksums of the client app archive and DMG.
+- `release-notes.md` — release notes with download links and checksums.
+
+The script uses OpenSSL 3+ `pkeyutl -rawin` Ed25519 signing and Python's
+standard library only.
+
+## Limits
+
+- Client updates are packaged and verified for Apple Silicon macOS only;
+  Linux/Windows client auto-update remains deferred.
+- Real Developer ID signing, notarization, and GHCR publishing require
+  credentials not available in the repository; local checks cover unsigned
+  packaging, metadata generation, tag validation, and workflow syntax.

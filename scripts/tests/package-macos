@@ -1,0 +1,89 @@
+#!/bin/sh
+set -eu
+
+if [ "$(uname -s)" != "Darwin" ]; then
+    printf 'skip: package-macos test requires macOS\n'
+    exit 0
+fi
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/voice-package-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+failures=0
+
+fail() {
+    printf 'FAIL: %s\n' "$1" >&2
+    failures=$((failures + 1))
+}
+
+pass() {
+    printf 'ok: %s\n' "$1"
+}
+
+fake_binary="$work/voice-client"
+printf '#!/bin/sh\nexit 0\n' > "$fake_binary"
+chmod 755 "$fake_binary"
+version=$("$root/scripts/verify-release-tag" --print-version)
+public_key=$(awk 'BEGIN { for (i = 0; i < 64; i++) printf "a" }')
+
+output=$("$root/scripts/package-macos" \
+    --binary "$fake_binary" \
+    --output "$work/dist" \
+    --version "$version" \
+    --build-number 42 \
+    --update-url 'https://github.com/owner/voice/releases/latest/download/voice-update.json' \
+    --update-public-key "$public_key" \
+    --appcast-url 'https://github.com/owner/voice/releases/latest/download/appcast.xml' 2>&1)
+printf '%s\n' "$output"
+if printf '%s' "$output" | grep -q 'Signing skipped'; then
+    pass 'local package works without signing credentials'
+else
+    fail 'unsigned package did not report skipped signing'
+fi
+
+app="$work/dist/Voice.app"
+asset="$work/dist/voice-client-aarch64-apple-darwin.app.tar.gz"
+zip_asset="$work/dist/Voice-$version.zip"
+dmg="$work/dist/Voice-$version.dmg"
+if [ -x "$app/Contents/MacOS/voice-client" ] &&
+    [ -f "$app/Contents/Info.plist" ] &&
+    [ -f "$app/Contents/PkgInfo" ] &&
+    [ -s "$app/Contents/Resources/AppIcon.icns" ]; then
+    pass 'app bundle contains binary, metadata, and icon'
+else
+    fail 'app bundle is incomplete'
+fi
+if plutil -lint "$app/Contents/Info.plist" >/dev/null; then
+    pass 'Info.plist is valid'
+else
+    fail 'Info.plist is invalid'
+fi
+if [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = "local.voice.desktop" ] &&
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version" ] &&
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "42" ] &&
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = "13.0" ] &&
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$app/Contents/Info.plist")" = "https://github.com/owner/voice/releases/latest/download/appcast.xml" ] &&
+    [ -n "$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$app/Contents/Info.plist")" ]; then
+    pass 'Info.plist has version, compatibility, and update-feed keys'
+else
+    fail 'Info.plist keys are missing or incorrect'
+fi
+if [ -s "$asset" ] && [ -s "$zip_asset" ] && [ -s "$dmg" ] &&
+    [ "$(tar -tzf "$asset" | grep -c '^Voice.app/$')" -eq 1 ] &&
+    tar -tzf "$asset" | grep -q '^Voice.app/Contents/MacOS/voice-client$' &&
+    hdiutil imageinfo "$dmg" >/dev/null 2>&1; then
+    pass 'update archive, zip, and DMG are valid'
+else
+    fail 'packaged archives are missing or invalid'
+fi
+if codesign -dv "$app" >/dev/null 2>&1; then
+    fail 'unsigned test package unexpectedly has a code signature'
+else
+    pass 'unsigned test package remains unsigned'
+fi
+
+if [ "$failures" -ne 0 ]; then
+    printf '%s package-macos test(s) failed\n' "$failures" >&2
+    exit 1
+fi
+printf 'all package-macos tests passed\n'
