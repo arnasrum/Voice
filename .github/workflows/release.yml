@@ -222,6 +222,50 @@ jobs:
             dist/Voice-*.dmg
             dist/Voice-*.zip
 
+  linux-client:
+    needs: verify
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config \
+            libasound2-dev libclang-dev libdbus-1-dev libfontconfig1-dev \
+            libfreetype6-dev libmpv-dev libopus-dev libpipewire-0.3-dev \
+            libvpx-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxrandr-dev libxi-dev \
+            libxcursor-dev libxinerama-dev libvulkan-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and package Linux client
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          VOICE_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/voice-update.json
+          VOICE_UPDATE_PUBLIC_KEY: ${{ vars.VOICE_UPDATE_PUBLIC_KEY }}
+          VOICE_BUILD_SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$VOICE_UPDATE_PUBLIC_KEY" ]; then
+            printf '::error::Set repository variable VOICE_UPDATE_PUBLIC_KEY before releasing.\n' >&2
+            exit 1
+          fi
+          python3 scripts/package-linux --version "$VERSION" --output dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-client
+          path: |
+            dist/voice-client-x86_64-unknown-linux-gnu
+            dist/Voice-*-linux-x64.tar.gz
+
   windows-client:
     needs: verify
     runs-on: windows-latest
@@ -269,7 +313,7 @@ jobs:
             dist/Voice-*-windows-x64.zip
 
   publish:
-    needs: [verify, server-image, macos-client, windows-client]
+    needs: [verify, server-image, macos-client, windows-client, linux-client]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -286,6 +330,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows-client
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-client
           path: dist
 
       - uses: actions/download-artifact@v4
@@ -322,6 +371,8 @@ jobs:
             --client-dmg "dist/Voice-$VERSION.dmg" \
             --windows-asset "dist/voice-client-x86_64-pc-windows-msvc.exe" \
             --windows-zip "dist/Voice-$VERSION-windows-x64.zip" \
+            --linux-asset "dist/voice-client-x86_64-unknown-linux-gnu" \
+            --linux-zip "dist/Voice-$VERSION-linux-x64.tar.gz" \
             --server-digest "$digest" \
             --notes-file "$notes" \
             --signing-key "$key" \
@@ -336,8 +387,10 @@ jobs:
             "dist/Voice-$VERSION.dmg" \
             "dist/Voice-$VERSION.zip" \
             "dist/Voice-$VERSION-windows-x64.zip" \
+            "dist/Voice-$VERSION-linux-x64.tar.gz" \
             "dist/voice-client-aarch64-apple-darwin.app.tar.gz" \
             "dist/voice-client-x86_64-pc-windows-msvc.exe" \
+            "dist/voice-client-x86_64-unknown-linux-gnu" \
             dist/voice-update.json \
             dist/appcast.xml \
             dist/releases.json \

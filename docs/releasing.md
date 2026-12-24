@@ -60,6 +60,10 @@ cargo test --workspace --locked
 A separate `windows-check` job fetches the pinned libmpv development package,
 prepares its import library, installs static libvpx with vcpkg, and links the
 Windows client on `windows-latest`.
+A `linux-client` release job builds the x86_64 Linux client on `ubuntu-latest`,
+packages the tar.gz and standalone update binary, and uploads them for the
+release. The packaged binary requires the Linux runtime libraries documented
+in [local development](local-development.md).
 
 ## Tagged releases
 
@@ -75,7 +79,10 @@ Pushing a `vX.Y.Z` tag starts `.github/workflows/release.yml`:
    archive, zip, and DMG.
 4. **windows-client** builds and links the Windows x64 client with the pinned
    libmpv package and uploads the standalone update executable and user zip.
-5. **publish** generates release notes, `checksums.txt`, Ed25519-signed
+5. **linux-client** builds the x86_64 Linux client, runs
+   `scripts/package-linux`, and uploads `Voice-<version>-linux-x64.tar.gz` and
+   the standalone update executable.
+6. **publish** generates release notes, `checksums.txt`, Ed25519-signed
    `voice-update.json`, EdDSA-signed Sparkle `appcast.xml`, and `releases.json`,
    then creates the GitHub Release with all artifacts.
 
@@ -136,6 +143,18 @@ and the generated update archive `voice-client-aarch64-apple-darwin.app.tar.gz`,
 sets bundle id, short version, build number, minimum system version, icon, and
 `SUFeedURL`/`SUPublicEDKey` update-feed keys.
 
+To package an existing Linux build (or build one on Linux):
+
+```sh
+python3 scripts/package-linux --binary target/release/voice-client --output dist
+# or, on Linux, build and package in one step:
+python3 scripts/package-linux --output dist
+```
+
+This creates `dist/Voice-<version>-linux-x64.tar.gz` (containing `voice-client`)
+and the standalone update asset
+`dist/voice-client-x86_64-unknown-linux-gnu`.
+
 To package an existing Windows build:
 
 ```powershell
@@ -162,6 +181,8 @@ python3 scripts/release_metadata.py \
   --client-dmg "dist/Voice-$(./scripts/verify-release-tag --print-version).dmg" \
   --windows-asset dist/voice-client-x86_64-pc-windows-msvc.exe \
   --windows-zip "dist/Voice-$(./scripts/verify-release-tag --print-version)-windows-x64.zip" \
+  --linux-asset dist/voice-client-x86_64-unknown-linux-gnu \
+  --linux-zip "dist/Voice-$(./scripts/verify-release-tag --print-version)-linux-x64.tar.gz" \
   --server-digest sha256:<digest> \
   --notes-file /tmp/voice-release-notes.md \
   --signing-key /tmp/voice-update-test.pem \
@@ -177,7 +198,7 @@ python3 scripts/release_metadata.py \
 - `releases.json` — latest client/server versions, immutable server image tag
   and digest, artifact URLs and SHA-256 checksums, minimum compatibility
   values, and release timestamp.
-- `checksums.txt` — SHA-256 checksums of the macOS and Windows client artifacts.
+- `checksums.txt` — SHA-256 checksums of the macOS, Windows, and Linux client artifacts.
 - `release-notes.md` — release notes with download links and checksums.
 
 The script uses OpenSSL 3+ `pkeyutl -rawin` Ed25519 signing and Python's
@@ -185,9 +206,9 @@ standard library only.
 
 ## Limits
 
-- Client update packages exist for Apple Silicon macOS and Windows x64; macOS
-  is the verified update path, while Linux client auto-update remains deferred
-  and Windows native update execution has not yet been tested on Windows.
+- Client packages exist for Apple Silicon macOS, Windows x64, and x86_64
+  Linux; macOS is the verified update path, while Windows and Linux native
+  update execution has not yet been verified on those desktops.
 - Real Developer ID signing, Windows code signing, notarization, and GHCR
   publishing require credentials not available in the repository; local checks
   cover unsigned packaging, metadata generation, tag validation, and workflow

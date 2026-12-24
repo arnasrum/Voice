@@ -45,6 +45,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--client-dmg", required=True)
     parser.add_argument("--windows-asset", default="")
     parser.add_argument("--windows-zip", default="")
+    parser.add_argument("--linux-asset", default="")
+    parser.add_argument("--linux-zip", default="")
     parser.add_argument("--server-image", default="")
     parser.add_argument("--server-digest", default="")
     parser.add_argument("--notes-file", default="")
@@ -92,6 +94,12 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit(f"Windows client asset not found: {args.windows_asset}")
     if args.windows_zip and not Path(args.windows_zip).is_file():
         raise SystemExit(f"Windows client archive not found: {args.windows_zip}")
+    if bool(args.linux_asset) != bool(args.linux_zip):
+        raise SystemExit("--linux-asset and --linux-zip must be provided together.")
+    if args.linux_asset and not Path(args.linux_asset).is_file():
+        raise SystemExit(f"Linux client asset not found: {args.linux_asset}")
+    if args.linux_zip and not Path(args.linux_zip).is_file():
+        raise SystemExit(f"Linux client archive not found: {args.linux_zip}")
     if args.date:
         try:
             args.released = datetime.fromisoformat(args.date.replace("Z", "+00:00"))
@@ -180,6 +188,20 @@ def main() -> None:
         windows_asset_sha = sha256_file(windows_asset)
         windows_zip_sha = sha256_file(windows_zip)
         windows_zip_size = windows_zip.stat().st_size
+    linux_asset_name = "voice-client-x86_64-unknown-linux-gnu"
+    linux_zip_name = f"Voice-{args.version}-linux-x64.tar.gz"
+    linux_asset = Path(args.linux_asset) if args.linux_asset else None
+    linux_zip = Path(args.linux_zip) if args.linux_zip else None
+    if linux_asset is not None:
+        if linux_asset.name != linux_asset_name:
+            raise SystemExit(f"Linux client asset must be named {linux_asset_name}.")
+        if linux_zip.name != linux_zip_name:
+            raise SystemExit(f"Linux client archive must be named {linux_zip_name}.")
+        linux_asset_url = f"{release_base}/{linux_asset_name}"
+        linux_zip_url = f"{release_base}/{linux_zip_name}"
+        linux_asset_sha = sha256_file(linux_asset)
+        linux_zip_sha = sha256_file(linux_zip)
+        linux_zip_size = linux_zip.stat().st_size
     checksum_lines = [
         f"{asset_sha}  {asset_name}",
         f"{dmg_sha}  {dmg_name}",
@@ -189,6 +211,13 @@ def main() -> None:
             [
                 f"{windows_asset_sha}  {windows_asset_name}",
                 f"{windows_zip_sha}  {windows_zip_name}",
+            ]
+        )
+    if linux_asset is not None:
+        checksum_lines.extend(
+            [
+                f"{linux_asset_sha}  {linux_asset_name}",
+                f"{linux_zip_sha}  {linux_zip_name}",
             ]
         )
     checksums = "\n".join(checksum_lines) + "\n"
@@ -205,6 +234,12 @@ def main() -> None:
         assets_payload["x86_64-pc-windows-msvc"] = {
             "url": windows_asset_url,
             "sha256": windows_asset_sha,
+            "format": "binary",
+        }
+    if linux_asset is not None:
+        assets_payload["x86_64-unknown-linux-gnu"] = {
+            "url": linux_asset_url,
+            "sha256": linux_asset_sha,
             "format": "binary",
         }
     payload = {
@@ -249,6 +284,9 @@ def main() -> None:
     windows_download = (
         f"\n- [Windows x64 ZIP]({windows_zip_url})" if windows_asset is not None else ""
     )
+    linux_download = (
+        f"\n- [Linux x64 tarball]({linux_zip_url})" if linux_asset is not None else ""
+    )
     release_notes = f"""# Voice {args.version}
 
 Released {released_iso}
@@ -258,7 +296,7 @@ Released {released_iso}
 ## Downloads
 
 - [macOS (Apple Silicon) DMG]({dmg_url})
-- [macOS app archive]({asset_url}){windows_download}
+- [macOS app archive]({asset_url}){windows_download}{linux_download}
 - Server image: `{args.server_image}:{args.version}` (also `:stable`)
 
 ## Checksums
@@ -289,6 +327,17 @@ Released {released_iso}
                 "url": windows_zip_url,
                 "sha256": windows_zip_sha,
                 "size_bytes": windows_zip_size,
+            },
+        }
+    if linux_asset is not None:
+        assets_manifest["x86_64-unknown-linux-gnu"] = {
+            "url": linux_asset_url,
+            "sha256": linux_asset_sha,
+            "format": "binary",
+            "tar_gz": {
+                "url": linux_zip_url,
+                "sha256": linux_zip_sha,
+                "size_bytes": linux_zip_size,
             },
         }
     manifest = {

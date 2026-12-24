@@ -47,6 +47,8 @@ printf 'asset-bytes-%s\n' "$version" > "$work/voice-client-aarch64-apple-darwin.
 printf 'dmg-bytes-%s\n' "$version" > "$work/Voice-$version.dmg"
 printf 'windows-exe-bytes-%s\n' "$version" > "$work/voice-client-x86_64-pc-windows-msvc.exe"
 printf 'windows-zip-bytes-%s\n' "$version" > "$work/Voice-$version-windows-x64.zip"
+printf 'linux-binary-bytes-%s\n' "$version" > "$work/voice-client-x86_64-unknown-linux-gnu"
+printf 'linux-tarball-bytes-%s\n' "$version" > "$work/Voice-$version-linux-x64.tar.gz"
 printf -- '- Test release change\n' > "$work/notes.md"
 
 if python3 "$root/scripts/release_metadata.py" \
@@ -56,6 +58,8 @@ if python3 "$root/scripts/release_metadata.py" \
     --client-dmg "$work/Voice-$version.dmg" \
     --windows-asset "$work/voice-client-x86_64-pc-windows-msvc.exe" \
     --windows-zip "$work/Voice-$version-windows-x64.zip" \
+    --linux-asset "$work/voice-client-x86_64-unknown-linux-gnu" \
+    --linux-zip "$work/Voice-$version-linux-x64.tar.gz" \
     --server-digest sha256:0123456789abcdef \
     --notes-file "$work/notes.md" \
     --signing-key "$work/key.pem" \
@@ -97,6 +101,10 @@ windows = document["client"]["assets"]["x86_64-pc-windows-msvc"]
 assert windows["format"] == "binary"
 assert windows["url"].endswith("/voice-client-x86_64-pc-windows-msvc.exe")
 assert len(windows["sha256"]) == 64
+linux = document["client"]["assets"]["x86_64-unknown-linux-gnu"]
+assert linux["format"] == "binary"
+assert linux["url"].endswith("/voice-client-x86_64-unknown-linux-gnu")
+assert len(linux["sha256"]) == 64
 manifest = json.loads(pathlib.Path(manifest_path).read_text())
 assert manifest["version"] == version
 assert manifest["server"]["version"] == version
@@ -105,6 +113,9 @@ assert manifest["client"]["assets"]["aarch64-apple-darwin"]["dmg"]["url"].endswi
 assert manifest["client"]["assets"]["x86_64-pc-windows-msvc"]["zip"]["url"].endswith(
     f"/Voice-{version}-windows-x64.zip"
 )
+assert manifest["client"]["assets"]["x86_64-unknown-linux-gnu"]["tar_gz"]["url"].endswith(
+    f"/Voice-{version}-linux-x64.tar.gz"
+)
 assert manifest["released_at"] == "2026-12-23T12:00:00Z"
 assert manifest["update"]["feed_url"].endswith("/releases/latest/download/voice-update.json")
 checksums = pathlib.Path(checksums_path).read_text()
@@ -112,6 +123,8 @@ assert asset["sha256"] in checksums
 assert manifest["client"]["assets"]["aarch64-apple-darwin"]["dmg"]["sha256"] in checksums
 assert windows["sha256"] in checksums
 assert manifest["client"]["assets"]["x86_64-pc-windows-msvc"]["zip"]["sha256"] in checksums
+assert linux["sha256"] in checksums
+assert manifest["client"]["assets"]["x86_64-unknown-linux-gnu"]["tar_gz"]["sha256"] in checksums
 PY
 if openssl pkeyutl -verify -pubin -inkey "$work/public.pem" -rawin \
     -in "$work/payload" -sigfile "$work/feed-signature" >/dev/null 2>&1; then
@@ -167,7 +180,8 @@ fi
 if grep -q '^# Voice ' "$work/dist/release-notes.md" &&
     grep -q 'Test release change' "$work/dist/release-notes.md" &&
     grep -q 'Voice-'$version'.dmg' "$work/dist/release-notes.md" &&
-    grep -q 'Voice-'$version'-windows-x64.zip' "$work/dist/release-notes.md"; then
+    grep -q 'Voice-'$version'-windows-x64.zip' "$work/dist/release-notes.md" &&
+    grep -q 'Voice-'$version'-linux-x64.tar.gz' "$work/dist/release-notes.md"; then
     pass 'release notes include version, changes, and download links'
 else
     fail 'release notes are incomplete'

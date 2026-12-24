@@ -20,6 +20,14 @@ The Linux client requires a current stable Rust toolchain (GPUI's macros use an 
 
 Linux screen sharing uses the `org.freedesktop.portal.ScreenCast` desktop portal and PipeWire, and encodes VP8 with libvpx. The runtime needs `pipewire`, a session manager such as `wireplumber`, `xdg-desktop-portal`, and a ScreenCast-capable portal backend for the desktop (for example `xdg-desktop-portal-gnome`, `xdg-desktop-portal-kde`, or `xdg-desktop-portal-wlr` on wlroots Wayland desktops). The sender requests only shared-memory frames (MemFd/MemPtr); a compositor or portal backend that offers only DMA-BUF frames reports an unsupported-buffer error instead of sharing. On Wayland and X11 desktops, pick the source in the portal dialog; canceling or denying it starts no capture. Linux Wayland and X11 verification on the release matrix is still pending, so the README continues to advertise macOS screen sharing only.
 
+To package an x86_64 Linux release binary:
+
+```sh
+python3 scripts/package-linux --output dist
+```
+
+This runs `cargo build --locked --release -p voice-client` when `--binary` is omitted and creates `dist/Voice-<version>-linux-x64.tar.gz` (containing `voice-client`) plus the standalone update asset `dist/voice-client-x86_64-unknown-linux-gnu`. The packaged binary links to system libraries, so Linux users need the runtime counterparts of the build dependencies above, including libmpv, libopus, libpipewire-0.3, libvpx, and the desktop Wayland/X11/Vulkan libraries.
+
 On Windows, install the Rust stable **MSVC** toolchain, Visual Studio Build Tools with Desktop development with C++, and CMake. Voice links dynamically to libmpv. Fetch the pinned 64-bit libmpv development package and prepare its import library with:
 
 ```powershell

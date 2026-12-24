@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/voice-package-linux-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+version=$("$root/scripts/verify-release-tag" --print-version)
+printf 'fake-linux-binary\n' > "$work/voice-client"
+chmod 755 "$work/voice-client"
+
+python3 "$root/scripts/package-linux" \
+    --binary "$work/voice-client" \
+    --version "$version" \
+    --output "$work/dist"
+
+if [ ! -s "$work/dist/voice-client-x86_64-unknown-linux-gnu" ] ||
+    [ ! -s "$work/dist/Voice-$version-linux-x64.tar.gz" ]; then
+    printf 'Linux package outputs are missing\n' >&2
+    exit 1
+fi
+python3 - "$work/dist/voice-client-x86_64-unknown-linux-gnu" \
+    "$work/dist/Voice-$version-linux-x64.tar.gz" <<'PY'
+import pathlib
+import sys
+import tarfile
+
+asset = pathlib.Path(sys.argv[1])
+archive = pathlib.Path(sys.argv[2])
+assert asset.read_bytes() == b"fake-linux-binary\n"
+assert asset.stat().st_mode & 0o111
+with tarfile.open(archive) as bundle:
+    members = bundle.getmembers()
+    assert [member.name for member in members] == ["voice-client"], members
+    member = members[0]
+    assert member.isfile() and member.mode & 0o111
+    assert bundle.extractfile(member).read() == b"fake-linux-binary\n"
+PY
+if python3 "$root/scripts/package-linux" \
+    --binary "$work/voice-client" \
+    --version 9.9.9 \
+    --output "$work/bad" >/dev/null 2>&1; then
+    printf 'package-linux accepted a mismatched version\n' >&2
+    exit 1
+fi
+printf 'all package-linux tests passed\n'

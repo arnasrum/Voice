@@ -108,6 +108,11 @@ The payload:
         "url": "https://github.com/owner/voice/releases/download/v0.7.1/voice-client-x86_64-pc-windows-msvc.exe",
         "sha256": "<64 hex characters>",
         "format": "binary"
+      },
+      "x86_64-unknown-linux-gnu": {
+        "url": "https://github.com/owner/voice/releases/download/v0.7.1/voice-client-x86_64-unknown-linux-gnu",
+        "sha256": "<64 hex characters>",
+        "format": "binary"
       }
     }
   }
@@ -138,9 +143,9 @@ Keep the private key out of the repository and CI logs.
 
 ## Current limits
 
-- macOS is the verified update path. Windows x64 release artifacts can be
-  built and published, but native Windows GUI and update execution have not
-  been verified; Linux GUI verification is deferred.
+- macOS is the verified update path. Windows x64 and x86_64 Linux release
+  artifacts can be built and published, but native Windows and Linux GUI and
+  update execution have not been verified.
 - The updater verifies the Ed25519 feed signature and the asset SHA-256 but
   does not replace an operating-system code-signing/notarization identity.
   Sign and notarize the packaged macOS app, and sign the Windows executable,

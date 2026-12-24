@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Package the Linux x64 Voice client for release.
+
+Creates the standalone executable used by the update feed and a user-facing
+tar.gz containing the executable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+from release_metadata import workspace_version
+
+LINUX_TARGET = "x86_64-unknown-linux-gnu"
+
+
+def parse_args() -> argparse.Namespace:
+    root = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", help="Existing voice-client ELF; builds a release binary when omitted")
+    parser.add_argument("--output", default="dist")
+    parser.add_argument("--version", default="")
+    args = parser.parse_args()
+    args.version = args.version or workspace_version(root)
+    if args.version != workspace_version(root):
+        raise SystemExit(
+            f"Version {args.version} does not match workspace version {workspace_version(root)}."
+        )
+    parts = args.version.split(".")
+    if len(parts) != 3 or any(not part.isdigit() for part in parts):
+        raise SystemExit(f"Version {args.version} is not stable X.Y.Z format.")
+    return args
+
+
+def find_binary(root: Path, binary: str | None) -> Path:
+    if binary:
+        path = Path(binary).resolve()
+    elif sys.platform.startswith("linux"):
+        subprocess.run(
+            ["cargo", "build", "--locked", "--release", "-p", "voice-client"],
+            cwd=root,
+            check=True,
+        )
+        path = root / "target" / "release" / "voice-client"
+    else:
+        raise SystemExit("Pass --binary when packaging from a host other than Linux.")
+    if not path.is_file():
+        raise SystemExit(f"Client binary not found: {path}")
+    return path
+
+
+def main() -> None:
+    args = parse_args()
+    root = Path(__file__).resolve().parent.parent
+    binary = find_binary(root, args.binary)
+    output = Path(args.output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    asset = output / f"voice-client-{LINUX_TARGET}"
+    archive = output / f"Voice-{args.version}-linux-x64.tar.gz"
+    shutil.copyfile(binary, asset)
+    asset.chmod(0o755)
+    with tarfile.open(archive, "w:gz") as bundle:
+        info = bundle.gettarinfo(str(binary), arcname="voice-client")
+        info.mode = 0o755
+        with binary.open("rb") as handle:
+            bundle.addfile(info, handle)
+    print(f"Created {asset}")
+    print(f"Created {archive}")
+
+
+if __name__ == "__main__":
+    main()
