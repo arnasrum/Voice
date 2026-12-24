@@ -149,5 +149,7 @@ Keep the private key out of the repository and CI logs.
   update execution have not been verified.
 - The updater verifies the Ed25519 feed signature and the asset SHA-256 but
   does not replace an operating-system code-signing/notarization identity.
-  Sign and notarize the packaged macOS app, and sign the Windows executable,
-  before shipping broader builds.
+  Without Apple Developer ID and notarization credentials, the packaged macOS
+  app is ad-hoc signed so its metadata and resources are valid, but Gatekeeper
+  still warns on download. Sign and notarize the packaged macOS app, and sign
+  the Windows executable, before shipping broader builds.

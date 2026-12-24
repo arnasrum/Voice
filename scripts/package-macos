@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build and package the macOS Apple Silicon Voice app bundle.
-# Works unsigned without credentials; signs and notarizes when configured.
+# Ad-hoc signs without credentials; signs and notarizes with credentials.
 set -eu
 
 usage() {
@@ -199,7 +199,9 @@ if [ -n "$identity" ]; then
     signed=1
     printf 'Signed Voice.app with %s.\n' "$identity"
 else
-    printf 'Signing skipped: no Developer ID identity configured (unsigned local package).\n'
+    codesign --force --deep --sign - "$app"
+    codesign --verify --deep --strict --verbose=2 "$app"
+    printf 'Ad-hoc signed Voice.app (no Developer ID identity configured; not notarized).\n'
 fi
 
 has_notary=0

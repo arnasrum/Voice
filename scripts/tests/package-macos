@@ -21,7 +21,8 @@ pass() {
 }
 
 fake_binary="$work/voice-client"
-printf '#!/bin/sh\nexit 0\n' > "$fake_binary"
+printf 'int main(void) { return 0; }\n' > "$work/voice-client.c"
+cc -o "$fake_binary" "$work/voice-client.c"
 chmod 755 "$fake_binary"
 version=$("$root/scripts/verify-release-tag" --print-version)
 public_key=$(awk 'BEGIN { for (i = 0; i < 64; i++) printf "a" }')
@@ -35,10 +36,10 @@ output=$("$root/scripts/package-macos" \
     --update-public-key "$public_key" \
     --appcast-url 'https://github.com/owner/voice/releases/latest/download/appcast.xml' 2>&1)
 printf '%s\n' "$output"
-if printf '%s' "$output" | grep -q 'Signing skipped'; then
-    pass 'local package works without signing credentials'
+if printf '%s' "$output" | grep -q 'Ad-hoc signed Voice.app'; then
+    pass 'local package ad-hoc signs without signing credentials'
 else
-    fail 'unsigned package did not report skipped signing'
+    fail 'local package did not report ad-hoc signing'
 fi
 
 app="$work/dist/Voice.app"
@@ -76,10 +77,19 @@ if [ -s "$asset" ] && [ -s "$zip_asset" ] && [ -s "$dmg" ] &&
 else
     fail 'packaged archives are missing or invalid'
 fi
-if codesign -dv "$app" >/dev/null 2>&1; then
-    fail 'unsigned test package unexpectedly has a code signature'
+if codesign --verify --deep --strict "$app" >/dev/null 2>&1 &&
+    codesign -dv "$app" 2>&1 | grep -q 'Signature=adhoc' &&
+    ! codesign -dv "$app" 2>&1 | grep -q 'Info.plist=not bound'; then
+    pass 'app bundle has a valid ad-hoc signature with sealed metadata'
 else
-    pass 'unsigned test package remains unsigned'
+    fail 'app bundle is not validly ad-hoc signed'
+fi
+mkdir -p "$work/unzip"
+ditto -x -k "$zip_asset" "$work/unzip"
+if codesign --verify --deep --strict "$work/unzip/Voice.app" >/dev/null 2>&1; then
+    pass 'zip preserves the signed app bundle'
+else
+    fail 'zip did not preserve the signed app bundle'
 fi
 
 if [ "$failures" -ne 0 ]; then

@@ -75,8 +75,8 @@ Pushing a `vX.Y.Z` tag starts `.github/workflows/release.yml`:
    an existing immutable `X.Y.Z` tag, and publishes both `X.Y.Z` and moving
    `stable` tags to GHCR with OCI version, revision, source, and title labels.
 3. **macos-client** builds the Apple Silicon client, packages `Voice.app`,
-   signs/notarizes when Apple credentials are configured, and uploads the app
-   archive, zip, and DMG.
+   ad-hoc signs locally or Developer ID signs/notarizes when Apple credentials
+   are configured, and uploads the app archive, zip, and DMG.
 4. **windows-client** builds and links the Windows x64 client with the pinned
    libmpv package and uploads the standalone update executable and user zip.
 5. **linux-client** builds the x86_64 Linux client, runs
@@ -111,8 +111,10 @@ settings:
 
 `VOICE_UPDATE_PUBLIC_KEY` and `VOICE_UPDATE_SIGNING_KEY` are required for a
 tagged release. If Apple signing/notarization secrets are absent, the macOS
-job still packages an unsigned, unnotarized app and logs that signing and
-notarization were skipped; configure the Apple secrets for production builds.
+job ad-hoc signs the app bundle and logs that Developer ID signing and
+notarization were skipped. Ad-hoc signing seals app metadata and resources so
+the package is valid, but Gatekeeper still warns on download; configure the
+Apple secrets for production builds.
 The macOS job expects an arm64 runner (`macos-15`) and fails clearly otherwise.
 Windows packages are currently unsigned; code signing is still pending.
 The GitHub package registry must allow the workflow token to publish
@@ -120,9 +122,12 @@ The GitHub package registry must allow the workflow token to publish
 
 ## Local packaging and dry run
 
-The local helpers work without Apple credentials. Signing occurs only when
-`MACOS_SIGNING_IDENTITY` (or `--identity`) is set, and notarization only when
-one of the notarization credential sets is present. Unsigned local package:
+The local helpers work without Apple credentials. Without
+`MACOS_SIGNING_IDENTITY` (or `--identity`), `package-macos` ad-hoc signs the
+completed app bundle so its metadata and resources are sealed, but does not
+notarize it. Developer ID signing occurs when `MACOS_SIGNING_IDENTITY` (or
+`--identity`) is set, and notarization only when one of the notarization
+credential sets is present. Local package without Apple credentials:
 
 ```sh
 ./scripts/package-macos \
@@ -211,5 +216,5 @@ standard library only.
   update execution has not yet been verified on those desktops.
 - Real Developer ID signing, Windows code signing, notarization, and GHCR
   publishing require credentials not available in the repository; local checks
-  cover unsigned packaging, metadata generation, tag validation, and workflow
+  cover ad-hoc-signed packaging, metadata generation, tag validation, and workflow
   syntax.
