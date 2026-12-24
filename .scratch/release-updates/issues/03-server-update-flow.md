@@ -7,7 +7,7 @@ opt-in override enables automatic stable updates. See the
 
 **Blocked by:** 02.
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Change production `compose.yaml` to run the published server image with a
       configurable version/tag (default `stable`), keeping
