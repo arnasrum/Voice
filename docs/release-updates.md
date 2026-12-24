@@ -147,6 +147,9 @@ Keep the private key out of the repository and CI logs.
 - macOS is the verified update path. Windows x64 and x86_64 Linux release
   artifacts can be built and published, but native Windows and Linux GUI and
   update execution have not been verified.
+- The Linux release is built against a Debian 12 (glibc 2.36) baseline with
+  static libvpx, targeting Debian 12+, Ubuntu 24.04+, and Arch Linux. Ubuntu
+  22.04 is not supported because it lacks libmpv 2.x.
 - The updater verifies the Ed25519 feed signature and the asset SHA-256 but
   does not replace an operating-system code-signing/notarization identity.
   Without Apple Developer ID and notarization credentials, the packaged macOS

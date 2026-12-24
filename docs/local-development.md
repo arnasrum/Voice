@@ -16,7 +16,33 @@ sudo apt-get install -y build-essential clang cmake pkg-config \
   libxcursor-dev libxinerama-dev libvulkan-dev
 ```
 
-The Linux client requires a current stable Rust toolchain (GPUI's macros use an API that landed after Rust 1.96) and a Wayland or X11 session. Its runtime also needs the usual desktop libraries (`libwayland-client`, `libxkbcommon`, an OpenGL/Vulkan driver, `xdg-open`, and `libmpv.so.2`) plus a working XDG notification service for desktop notifications.
+The Linux release build targets Debian 12 (bookworm) and newer, Ubuntu 24.04 LTS and newer, and Arch Linux on x86_64. It uses a Debian 12 glibc 2.36 baseline and statically links libvpx, so the same binary runs against the Debian 12+ and Arch `libmpv.so.2`/`libpipewire-0.3.so.0` libraries. Ubuntu 22.04 is not supported because it lacks libmpv 2.x. The Linux client requires a current stable Rust toolchain (GPUI's macros use an API that landed after Rust 1.96) and a Wayland or X11 session.
+
+### Linux runtime packages
+
+The packaged Linux client links to system libraries and does not bundle them. Install the runtime packages before running the extracted `voice-client`.
+
+On Debian 12 x86_64:
+
+```sh
+sudo apt-get install -y libmpv2 libopus0 libpipewire-0.3-0 \
+  libdbus-1-3 libasound2 libxcb1 libxcb-render0 libxcb-shape0 \
+  libxcb-xfixes0 libx11-6 libx11-xcb1 libxkbcommon0 libxkbcommon-x11-0 \
+  libwayland-client0 libfreetype6 libfontconfig1 libxrandr2 libxi6 \
+  libxcursor1 libxinerama1 libvulkan1 libgl1 libegl1 xdg-utils
+```
+
+On Ubuntu 24.04 x86_64, use the same command with `libasound2t64` instead of `libasound2` (newer Ubuntu releases may also rename libpipewire to `libpipewire-0.3-0t64`).
+
+On Arch Linux:
+
+```sh
+sudo pacman -S --needed mpv pipewire dbus opus alsa-lib libxcb \
+  libxkbcommon libxkbcommon-x11 freetype2 fontconfig wayland libx11 \
+  libxrandr libxi libxcursor libxinerama vulkan-icd-loader libglvnd xdg-utils
+```
+
+libvpx is linked statically into the Linux release binary. Other runtime needs are a working OpenGL/Vulkan GPU driver, an XDG notification service for desktop notifications, and for screen sharing `pipewire`, a session manager such as `wireplumber`, `xdg-desktop-portal`, and a ScreenCast-capable portal backend for the desktop.
 
 Linux screen sharing uses the `org.freedesktop.portal.ScreenCast` desktop portal and PipeWire, and encodes VP8 with libvpx. The runtime needs `pipewire`, a session manager such as `wireplumber`, `xdg-desktop-portal`, and a ScreenCast-capable portal backend for the desktop (for example `xdg-desktop-portal-gnome`, `xdg-desktop-portal-kde`, or `xdg-desktop-portal-wlr` on wlroots Wayland desktops). The sender requests only shared-memory frames (MemFd/MemPtr); a compositor or portal backend that offers only DMA-BUF frames reports an unsupported-buffer error instead of sharing. On Wayland and X11 desktops, pick the source in the portal dialog; canceling or denying it starts no capture. Linux Wayland and X11 verification on the release matrix is still pending, so the README continues to advertise macOS screen sharing only.
 
@@ -26,7 +52,7 @@ To package an x86_64 Linux release binary:
 python3 scripts/package-linux --output dist
 ```
 
-This runs `cargo build --locked --release -p voice-client` when `--binary` is omitted and creates `dist/Voice-<version>-linux-x64.tar.gz` (containing `voice-client`) plus the standalone update asset `dist/voice-client-x86_64-unknown-linux-gnu`. The packaged binary links to system libraries, so Linux users need the runtime counterparts of the build dependencies above, including libmpv, libopus, libpipewire-0.3, libvpx, and the desktop Wayland/X11/Vulkan libraries.
+This runs `cargo build --locked --release -p voice-client` when `--binary` is omitted and creates `dist/Voice-<version>-linux-x64.tar.gz` (containing `voice-client`) plus the standalone update asset `dist/voice-client-x86_64-unknown-linux-gnu`. The release workflow builds this in a Debian 12 container. The packaged binary links statically to libvpx and dynamically to system libraries, so Linux users need the runtime packages above, including libmpv2, libopus0, libpipewire-0.3, and the desktop Wayland/X11/Vulkan libraries.
 
 On Windows, install the Rust stable **MSVC** toolchain, Visual Studio Build Tools with Desktop development with C++, and CMake. Voice links dynamically to libmpv. Fetch the pinned 64-bit libmpv development package and prepare its import library with:
 

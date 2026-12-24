@@ -60,10 +60,16 @@ cargo test --workspace --locked
 A separate `windows-check` job fetches the pinned libmpv development package,
 prepares its import library, installs static libvpx with vcpkg, and links the
 Windows client on `windows-latest`.
-A `linux-client` release job builds the x86_64 Linux client on `ubuntu-latest`,
-packages the tar.gz and standalone update binary, and uploads them for the
-release. The packaged binary requires the Linux runtime libraries documented
-in [local development](local-development.md).
+A `linux-client` release job runs in a Debian 12 (bookworm) container on the
+pinned `ubuntu-24.04` host runner, statically links libvpx, checks the result
+is compatible with the Debian 12 glibc baseline, packages the tar.gz and
+standalone update binary, and uploads them for the release. This produces one
+binary compatible with Debian 12+, Ubuntu 24.04+, and Arch Linux. Pin the
+base explicitly: `ubuntu-latest` moved to Ubuntu 26.04, which produces
+binaries requiring glibc 2.43 and a newer libvpx. The packaged binary requires
+the runtime libraries documented in
+[local development](local-development.md#linux-runtime-packages).
+Ubuntu 22.04 is not supported because it lacks libmpv 2.x.
 
 ## Tagged releases
 

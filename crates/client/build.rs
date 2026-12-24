@@ -90,6 +90,12 @@ fn main() {
             .include(&include)
             .compile("voice_vpx");
         println!("cargo:rustc-link-search=native={libdir}");
-        println!("cargo:rustc-link-lib=vpx");
+        if linux {
+            // Ubuntu 24.04 ships libvpx.so.9 while 26.04 ships libvpx.so.12;
+            // link static libvpx so one release works on both.
+            println!("cargo:rustc-link-lib=static=vpx");
+        } else {
+            println!("cargo:rustc-link-lib=vpx");
+        }
     }
 }

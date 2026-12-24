@@ -33,7 +33,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -78,7 +78,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve image reference
         env:
@@ -89,7 +89,7 @@ jobs:
           printf 'version=%s\n' "$VERSION" >> "$GITHUB_ENV"
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -103,11 +103,11 @@ jobs:
             exit 1
           fi
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Build and push server image
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64
@@ -129,7 +129,7 @@ jobs:
             "$image" "$version" "${{ steps.build.outputs.digest }}" > server-image.txt
           cat server-image.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: server-image
           path: server-image.txt
@@ -138,7 +138,7 @@ jobs:
     needs: verify
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -215,7 +215,7 @@ jobs:
           fi
           rm -f "$RUNNER_TEMP/voice-signing.p12"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-client
           path: |
@@ -225,23 +225,26 @@ jobs:
 
   linux-client:
     needs: verify
-    runs-on: ubuntu-latest
+    # Build on Debian 12 (bookworm) so the binary targets glibc 2.36 and
+    # libmpv.so.2, covering Debian 12+, Ubuntu 24.04+, and Arch Linux.
+    runs-on: ubuntu-24.04
+    container: debian:bookworm
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Linux build dependencies
+      - name: Install container tools and Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang cmake pkg-config \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates curl python3 build-essential binutils clang cmake pkg-config \
             libasound2-dev libclang-dev libdbus-1-dev libfontconfig1-dev \
             libfreetype6-dev libmpv-dev libopus-dev libpipewire-0.3-dev \
             libvpx-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libxrandr-dev libxi-dev \
             libxcursor-dev libxinerama-dev libvulkan-dev
+
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -260,7 +263,22 @@ jobs:
           fi
           python3 scripts/package-linux --version "$VERSION" --output dist
 
-      - uses: actions/upload-artifact@v4
+      - name: Check Linux release baseline
+        run: |
+          binary=dist/voice-client-x86_64-unknown-linux-gnu
+          glibc=$(readelf --version-info "$binary" |
+            grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1)
+          printf 'Highest GLIBC requirement: %s\n' "$glibc"
+          if [ "$(printf '%s\n%s\n' GLIBC_2.36 "$glibc" | sort -V | tail -1)" != "GLIBC_2.36" ]; then
+            printf '::error::Linux binary requires %s, newer than the Debian 12 baseline (GLIBC_2.36).\n' "$glibc" >&2
+            exit 1
+          fi
+          if readelf -d "$binary" | grep -q 'NEEDED.*libvpx'; then
+            printf '::error::Linux binary still dynamically links libvpx.\n' >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-client
           path: |
@@ -274,7 +292,7 @@ jobs:
       # audiopus_sys's bundled Opus still declares CMake < 3.5 minimums.
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -306,7 +324,7 @@ jobs:
             --version $env:VERSION `
             --output dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-client
           path: |
@@ -319,26 +337,26 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: macos-client
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: windows-client
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: linux-client
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: server-image
           path: server-artifact
