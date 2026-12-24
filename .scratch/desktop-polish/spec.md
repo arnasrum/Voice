@@ -31,9 +31,12 @@ Tickets: [01](issues/01-voice-bar-icon-controls.md),
   character movement and deletion: word jumps, word/line deletion and selection
   variants, with predictable behavior in both the composer and form fields.
 - **Join and account forms get the same design quality as the rest of the app.**
-  Replace the bare stacked join/sign-in/reset pane with a restrained centered
-  card, clear hierarchy, deliberate spacing, strong submit action and readable
-  error/loading states, while preserving all existing behavior and control ids.
+  Replace the bare stacked join/sign-in/reset pane with a modern credential
+  experience: centered bounded card, cohesive segmented mode switcher, compact
+  well-grouped fields with subtle surfaces/focus treatment, clear primary
+  submit action and readable error/loading states. This is a structural
+  redesign, not only border/spacing tweaks; preserve all existing behavior and
+  control ids.
 - **One rail rhythm and logo-as-DM entry.** The brand mark matches server tile
   dimensions, and clicking the logo opens Direct Messages; the separate DM
   tile is removed so the rail has a cleaner, uniform column.
