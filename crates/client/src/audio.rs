@@ -53,8 +53,187 @@ pub(crate) enum DeviceChoice {
     Named(String),
 }
 
-pub(crate) fn default_push_to_talk_key() -> String {
-    "v".to_owned()
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Shortcut {
+    pub key: String,
+    #[serde(default)]
+    pub control: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub platform: bool,
+    #[serde(default)]
+    pub shift: bool,
+}
+
+impl Default for Shortcut {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            control: false,
+            alt: false,
+            platform: false,
+            shift: false,
+        }
+    }
+}
+
+impl Shortcut {
+    pub(crate) fn key(key: impl Into<String>) -> Self {
+        Self {
+            key: normalize_shortcut_key(&key.into()),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn from_parts(
+        key: impl Into<String>,
+        control: bool,
+        alt: bool,
+        platform: bool,
+        shift: bool,
+    ) -> Self {
+        Self {
+            key: normalize_shortcut_key(&key.into()),
+            control,
+            alt,
+            platform,
+            shift,
+        }
+    }
+
+    pub(crate) fn is_usable(&self) -> bool {
+        !self.key.is_empty() && !is_modifier_key(&self.key)
+    }
+
+    pub(crate) fn matches_parts(
+        &self,
+        key: &str,
+        control: bool,
+        alt: bool,
+        platform: bool,
+        shift: bool,
+    ) -> bool {
+        self.key == normalize_shortcut_key(key)
+            && self.control == control
+            && self.alt == alt
+            && self.platform == platform
+            && self.shift == shift
+    }
+
+    pub(crate) fn matches_key(&self, key: &str) -> bool {
+        self.key == normalize_shortcut_key(key)
+    }
+
+    pub(crate) fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.control {
+            parts.push("Ctrl".to_owned());
+        }
+        if self.platform {
+            parts.push(if cfg!(target_os = "macos") {
+                "Cmd".to_owned()
+            } else {
+                "Super".to_owned()
+            });
+        }
+        if self.alt {
+            parts.push("Alt".to_owned());
+        }
+        if self.shift {
+            parts.push("Shift".to_owned());
+        }
+        if !self.key.is_empty() {
+            parts.push(shortcut_key_label(&self.key));
+        }
+        parts.join("+")
+    }
+}
+
+impl<'de> Deserialize<'de> for Shortcut {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Key(String),
+            Chord {
+                #[serde(default)]
+                key: String,
+                #[serde(default)]
+                control: bool,
+                #[serde(default)]
+                alt: bool,
+                #[serde(default)]
+                platform: bool,
+                #[serde(default)]
+                shift: bool,
+            },
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Key(key) => Shortcut::key(key),
+            Repr::Chord {
+                key,
+                control,
+                alt,
+                platform,
+                shift,
+            } => Shortcut::from_parts(key, control, alt, platform, shift),
+        })
+    }
+}
+
+pub(crate) fn normalize_shortcut_key(value: &str) -> String {
+    value.trim().to_lowercase()
+}
+
+pub(crate) fn is_modifier_key(key: &str) -> bool {
+    matches!(
+        normalize_shortcut_key(key).as_str(),
+        "shift" | "control" | "alt" | "platform" | "meta" | "command" | "super" | "cmd"
+    )
+}
+
+pub(crate) fn shortcut_key_label(key: &str) -> String {
+    match normalize_shortcut_key(key).as_str() {
+        "space" => "Space".to_owned(),
+        "enter" => "Enter".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "escape" => "Esc".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "delete" => "Delete".to_owned(),
+        "up" => "↑".to_owned(),
+        "down" => "↓".to_owned(),
+        "left" => "←".to_owned(),
+        "right" => "→".to_owned(),
+        other if other.chars().count() == 1 => other.to_uppercase(),
+        other => other.to_owned(),
+    }
+}
+
+fn primary_shortcut(key: &str, shift: bool) -> Shortcut {
+    let mut shortcut = Shortcut::key(key);
+    if cfg!(target_os = "macos") {
+        shortcut.platform = true;
+    } else {
+        shortcut.control = true;
+    }
+    shortcut.shift = shift;
+    shortcut
+}
+
+pub(crate) fn default_push_to_talk_shortcut() -> Shortcut {
+    Shortcut::key("v")
+}
+
+pub(crate) fn default_toggle_mute_shortcut() -> Shortcut {
+    primary_shortcut("m", true)
+}
+
+pub(crate) fn default_toggle_deafen_shortcut() -> Shortcut {
+    primary_shortcut("d", true)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,8 +244,12 @@ pub(crate) struct AudioSettings {
     pub noise_suppression: bool,
     #[serde(default)]
     pub push_to_talk: bool,
-    #[serde(default = "default_push_to_talk_key")]
-    pub push_to_talk_key: String,
+    #[serde(default = "default_push_to_talk_shortcut", alias = "push_to_talk_key")]
+    pub push_to_talk_shortcut: Shortcut,
+    #[serde(default = "default_toggle_mute_shortcut")]
+    pub toggle_mute_shortcut: Shortcut,
+    #[serde(default = "default_toggle_deafen_shortcut")]
+    pub toggle_deafen_shortcut: Shortcut,
 }
 
 impl Default for AudioSettings {
@@ -76,7 +259,9 @@ impl Default for AudioSettings {
             output: DeviceChoice::default(),
             noise_suppression: false,
             push_to_talk: false,
-            push_to_talk_key: default_push_to_talk_key(),
+            push_to_talk_shortcut: default_push_to_talk_shortcut(),
+            toggle_mute_shortcut: default_toggle_mute_shortcut(),
+            toggle_deafen_shortcut: default_toggle_deafen_shortcut(),
         }
     }
 }

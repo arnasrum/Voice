@@ -402,7 +402,32 @@ mod tests {
             .unwrap_or_else(|error| panic!("{}", error.message()));
         assert!(!settings.noise_suppression);
         assert!(!settings.push_to_talk);
-        assert_eq!(settings.push_to_talk_key, "v");
+        assert_eq!(
+            settings.push_to_talk_shortcut,
+            crate::audio::Shortcut::key("v")
+        );
+        assert_eq!(
+            settings.toggle_mute_shortcut,
+            crate::audio::default_toggle_mute_shortcut()
+        );
+    }
+
+    #[test]
+    fn legacy_push_to_talk_key_is_migrated_to_a_shortcut() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("settings.json"),
+            r#"{"input":"SystemDefault","output":"SystemDefault","push_to_talk":true,"push_to_talk_key":"Space"}"#,
+        )
+        .unwrap();
+        let settings = Profile::new(directory.path().to_owned())
+            .load_audio_settings()
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        assert!(settings.push_to_talk);
+        assert_eq!(
+            settings.push_to_talk_shortcut,
+            crate::audio::Shortcut::key("space")
+        );
     }
 
     #[test]

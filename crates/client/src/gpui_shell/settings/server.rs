@@ -43,8 +43,9 @@ impl ShellState {
                 .w_full()
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(col(palette.secondary_text()))
                         .child(label),
                 )
                 .child(input)

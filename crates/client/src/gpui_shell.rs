@@ -1300,6 +1300,23 @@ enum CallDeviceKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceShortcutAction {
+    ToggleMute,
+    ToggleDeafen,
+    PushToTalk,
+}
+
+impl VoiceShortcutAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ToggleMute => "Toggle mute",
+            Self::ToggleDeafen => "Toggle deafen",
+            Self::PushToTalk => "Push-to-talk",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChannelAdminRequest {
     Create,
     Rename,
@@ -1319,6 +1336,8 @@ struct ShellState {
     join_mode: JoinMode,
     join_error: Option<String>,
     focus_join: Option<JoinField>,
+    join_submit_focus: FocusHandle,
+    join_tab_focuses: [FocusHandle; 3],
     focus_upgrade: Option<UpgradeField>,
     join_origin: Entity<TextInput>,
     join_invite: Entity<TextInput>,
@@ -1401,11 +1420,13 @@ struct ShellState {
     focus_composer: bool,
     voice: VoiceBar,
     call_devices: Option<(String, String)>,
+    device_rejoin_warning: Option<String>,
     call_device_menu: Option<CallDeviceKind>,
     focus_call_device_button: Option<CallDeviceKind>,
     voice_input_device_focus: FocusHandle,
     voice_output_device_focus: FocusHandle,
-    capture_push_to_talk_key: bool,
+    capture_voice_shortcut: Option<VoiceShortcutAction>,
+    shortcut_error: Option<String>,
     show_settings: bool,
     settings_section: SettingsSection,
     settings_focus: FocusHandle,
@@ -1780,11 +1801,13 @@ impl ShellState {
             focus_composer: false,
             voice: VoiceBar::new(audio_settings.push_to_talk),
             call_devices: None,
+            device_rejoin_warning: None,
             call_device_menu: None,
             focus_call_device_button: None,
             voice_input_device_focus: cx.focus_handle(),
             voice_output_device_focus: cx.focus_handle(),
-            capture_push_to_talk_key: false,
+            capture_voice_shortcut: None,
+            shortcut_error: None,
             // Smoke-test aid: VOICE_GPUI_OPEN_SETTINGS=1 opens Settings
             // (Audio tab); =account, =notifications or =server opens that
             // section; VOICE_GPUI_OPEN_DMS=1 opens the top-level DM view.
@@ -7362,6 +7385,7 @@ impl ShellState {
         self.call_device_menu = None;
         self.device_lists = Some(audio::list_devices());
         self.call_devices = Some(self.resolve_call_devices());
+        self.device_rejoin_warning = None;
         let command = self.voice.join(origin, generation, server_name, channel);
         let _ = self.commands.send(command);
         cx.notify();
@@ -7372,12 +7396,14 @@ impl ShellState {
             let _ = self.commands.send(command);
         }
         self.call_devices = None;
+        self.device_rejoin_warning = None;
         self.call_device_menu = None;
         cx.notify();
     }
 
     fn rejoin_voice(&mut self, cx: &mut Context<Self>) {
         self.call_device_menu = None;
+        self.device_rejoin_warning = None;
         self.device_lists = Some(audio::list_devices());
         let generation = self.voice.notice().and_then(|notice| {
             self.servers
@@ -7397,8 +7423,79 @@ impl ShellState {
         cx.notify();
     }
 
-    fn push_to_talk_key(&self) -> String {
-        normalize_push_to_talk_key(&self.audio_settings.push_to_talk_key)
+    fn shortcut_for(&self, action: VoiceShortcutAction) -> &audio::Shortcut {
+        match action {
+            VoiceShortcutAction::ToggleMute => &self.audio_settings.toggle_mute_shortcut,
+            VoiceShortcutAction::ToggleDeafen => &self.audio_settings.toggle_deafen_shortcut,
+            VoiceShortcutAction::PushToTalk => &self.audio_settings.push_to_talk_shortcut,
+        }
+    }
+
+    fn set_voice_shortcut(&mut self, action: VoiceShortcutAction, shortcut: audio::Shortcut) {
+        match action {
+            VoiceShortcutAction::ToggleMute => {
+                self.audio_settings.toggle_mute_shortcut = shortcut;
+            }
+            VoiceShortcutAction::ToggleDeafen => {
+                self.audio_settings.toggle_deafen_shortcut = shortcut;
+            }
+            VoiceShortcutAction::PushToTalk => {
+                self.audio_settings.push_to_talk_shortcut = shortcut;
+            }
+        }
+    }
+
+    fn default_voice_shortcut(action: VoiceShortcutAction) -> audio::Shortcut {
+        match action {
+            VoiceShortcutAction::ToggleMute => audio::default_toggle_mute_shortcut(),
+            VoiceShortcutAction::ToggleDeafen => audio::default_toggle_deafen_shortcut(),
+            VoiceShortcutAction::PushToTalk => audio::default_push_to_talk_shortcut(),
+        }
+    }
+
+    fn apply_voice_shortcut(&mut self, action: VoiceShortcutAction, cx: &mut Context<Self>) {
+        if action == VoiceShortcutAction::PushToTalk {
+            self.apply_push_to_talk_settings(cx);
+        } else {
+            self.apply_audio_settings(cx);
+        }
+    }
+
+    fn validate_voice_shortcut(
+        &self,
+        action: VoiceShortcutAction,
+        candidate: &audio::Shortcut,
+    ) -> Result<(), String> {
+        if !candidate.is_usable() {
+            return Err("Press a key or a modifier+key combination.".to_owned());
+        }
+        for other in [
+            VoiceShortcutAction::ToggleMute,
+            VoiceShortcutAction::ToggleDeafen,
+            VoiceShortcutAction::PushToTalk,
+        ] {
+            if other != action && self.shortcut_for(other) == candidate {
+                return Err(format!(
+                    "That shortcut is already assigned to {}.",
+                    other.label()
+                ));
+            }
+        }
+        let (ctrl, _, cmd, _) = if cfg!(target_os = "macos") {
+            (false, false, true, false)
+        } else {
+            (true, false, false, false)
+        };
+        let conflicts_with_shell = candidate.matches_parts("k", ctrl, false, cmd, false)
+            || candidate.matches_parts(",", ctrl, false, cmd, false)
+            || candidate.matches_parts("comma", ctrl, false, cmd, false)
+            || candidate.matches_parts("m", false, true, false, true)
+            || candidate.matches_parts("up", false, true, false, true)
+            || candidate.matches_parts("down", false, true, false, true);
+        if conflicts_with_shell {
+            return Err("That shortcut is reserved for another app action.".to_owned());
+        }
+        Ok(())
     }
 
     fn apply_push_to_talk_settings(&mut self, cx: &mut Context<Self>) {
@@ -7423,6 +7520,47 @@ impl ShellState {
             let _ = self.commands.send(command);
         }
         cx.notify();
+    }
+
+    fn focus_join_form(&self, shift: bool, window: &mut Window, cx: &mut App) {
+        let mut order = vec![
+            self.join_tab_focuses[0].clone(),
+            self.join_tab_focuses[1].clone(),
+            self.join_tab_focuses[2].clone(),
+            self.join_origin.read(cx).focus_handle(cx),
+        ];
+        match self.join_mode {
+            JoinMode::Join => {
+                order.push(self.join_invite.read(cx).focus_handle(cx));
+                order.push(self.join_display_name.read(cx).focus_handle(cx));
+                order.push(self.join_username.read(cx).focus_handle(cx));
+                order.push(self.join_password.read(cx).focus_handle(cx));
+            }
+            JoinMode::SignIn => {
+                order.push(self.join_username.read(cx).focus_handle(cx));
+                order.push(self.join_password.read(cx).focus_handle(cx));
+            }
+            JoinMode::ResetPassword => {
+                order.push(self.join_username.read(cx).focus_handle(cx));
+                order.push(self.join_reset_token.read(cx).focus_handle(cx));
+                order.push(self.join_password.read(cx).focus_handle(cx));
+            }
+        }
+        order.push(self.join_submit_focus.clone());
+        if order.len() == 0 {
+            return;
+        }
+        let current = window.focused(cx);
+        let index = current
+            .as_ref()
+            .and_then(|focused| order.iter().position(|handle| handle == focused));
+        let next = match (index, shift) {
+            (Some(0), true) | (None, true) => order.len() - 1,
+            (Some(index), true) => index - 1,
+            (Some(index), false) => (index + 1) % order.len(),
+            (None, false) => 0,
+        };
+        window.focus(&order[next], cx);
     }
 
     fn text_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -7456,62 +7594,102 @@ impl ShellState {
         .any(|input| input.read(cx).focus_handle(cx) == focused)
     }
 
-    fn handle_push_to_talk_key_down(
+    fn handle_voice_shortcut_key_down(
         &mut self,
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) -> bool {
-        let key = event.keystroke.key.to_lowercase();
-        if self.capture_push_to_talk_key {
+        let key = audio::normalize_shortcut_key(&event.keystroke.key);
+        if let Some(action) = self.capture_voice_shortcut {
             if key == "escape" {
-                self.capture_push_to_talk_key = false;
+                self.capture_voice_shortcut = None;
+                self.shortcut_error = None;
                 cx.notify();
                 return true;
             }
-            if key.is_empty()
-                || key.len() > 32
-                || matches!(
-                    key.as_str(),
-                    "shift"
-                        | "control"
-                        | "alt"
-                        | "platform"
-                        | "meta"
-                        | "command"
-                        | "super"
-                        | "space"
-                        | "enter"
-                        | "tab"
-                        | "backspace"
-                        | "delete"
-                        | "up"
-                        | "down"
-                        | "left"
-                        | "right"
-                )
-            {
+            if key.is_empty() || key.len() > 32 || audio::is_modifier_key(&key) {
                 return true;
             }
-            self.audio_settings.push_to_talk_key = normalize_push_to_talk_key(&key);
-            self.capture_push_to_talk_key = false;
-            self.apply_push_to_talk_settings(cx);
+            if matches!(
+                key.as_str(),
+                "space"
+                    | "enter"
+                    | "tab"
+                    | "backspace"
+                    | "delete"
+                    | "up"
+                    | "down"
+                    | "left"
+                    | "right"
+            ) {
+                self.shortcut_error = Some("That key is reserved; use a letter, number or function key with optional modifiers.".to_owned());
+                cx.notify();
+                return true;
+            }
+            let modifiers = &event.keystroke.modifiers;
+            let candidate = audio::Shortcut::from_parts(
+                key,
+                modifiers.control,
+                modifiers.alt,
+                modifiers.platform,
+                modifiers.shift,
+            );
+            match self.validate_voice_shortcut(action, &candidate) {
+                Ok(()) => {
+                    self.set_voice_shortcut(action, candidate);
+                    self.capture_voice_shortcut = None;
+                    self.shortcut_error = None;
+                    self.apply_voice_shortcut(action, cx);
+                }
+                Err(error) => {
+                    self.shortcut_error = Some(error);
+                    cx.notify();
+                }
+            }
             return true;
         }
-        if !self.audio_settings.push_to_talk
-            || event.keystroke.modifiers.platform
-            || event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || key != self.push_to_talk_key()
+        let modifiers = &event.keystroke.modifiers;
+        if self.audio_settings.push_to_talk
+            && self.audio_settings.push_to_talk_shortcut.matches_parts(
+                &key,
+                modifiers.control,
+                modifiers.alt,
+                modifiers.platform,
+                modifiers.shift,
+            )
         {
-            return false;
+            return self.route_push_to_talk_key(true, cx);
         }
-        self.route_push_to_talk_key(true, cx)
+        if self.audio_settings.toggle_mute_shortcut.matches_parts(
+            &key,
+            modifiers.control,
+            modifiers.alt,
+            modifiers.platform,
+            modifiers.shift,
+        ) {
+            self.toggle_mute_voice(cx);
+            return true;
+        }
+        if self.audio_settings.toggle_deafen_shortcut.matches_parts(
+            &key,
+            modifiers.control,
+            modifiers.alt,
+            modifiers.platform,
+            modifiers.shift,
+        ) {
+            self.toggle_deafen_voice(cx);
+            return true;
+        }
+        false
     }
 
     fn handle_push_to_talk_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) -> bool {
         !self.capture_push_to_talk_key
             && self.audio_settings.push_to_talk
-            && event.keystroke.key.to_lowercase() == self.push_to_talk_key()
+            && self
+                .audio_settings
+                .push_to_talk_shortcut
+                .matches_key(&event.keystroke.key)
             && self.route_push_to_talk_key(false, cx)
     }
 
@@ -7535,7 +7713,8 @@ impl ShellState {
     fn dismiss_settings(&mut self) {
         let was_open = self.show_settings;
         self.show_settings = false;
-        self.capture_push_to_talk_key = false;
+        self.capture_voice_shortcut = None;
+        self.shortcut_error = None;
         if was_open {
             self.stop_device_tests();
         }
@@ -7611,6 +7790,40 @@ impl ShellState {
                 break;
             }
         }
+    }
+
+    fn open_server_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected_admin = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .and_then(|server| server.membership.as_ref())
+            .is_some_and(|membership| membership.is_admin);
+        if !selected_admin {
+            return;
+        }
+        if self.quick_switcher.open {
+            self.close_quick_switcher(window, cx);
+        }
+        let restore = window.focused(cx);
+        self.leave_dm_view(cx);
+        self.message_menu = None;
+        self.profile_popup = None;
+        self.conversation_menu = None;
+        self.attachment_drop_hovered = false;
+        self.show_settings = true;
+        self.settings_section = SettingsSection::Server;
+        self.settings_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.settings_return_focus = restore;
+        self.focus_settings = true;
+        self.capture_voice_shortcut = None;
+        self.shortcut_error = None;
+        self.notifications.refresh_permission();
+        self.show_join = false;
+        self.account_checked_origin = None;
+        self.device_lists = Some(audio::list_devices());
+        self.sync_theme_form(cx);
+        cx.notify();
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7793,13 +8006,14 @@ impl ShellState {
         let palette = self.palette();
         let mode = self.join_mode;
         if self.joining {
-            // egui replaces the form with a loading view while joining.
             return div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .bg(col(palette.surface))
+                .items_center()
+                .justify_center()
+                .bg(col(palette.canvas()))
                 .text_color(col(palette.text))
                 .child(div().p_6().child("Joining server…"));
         }
@@ -7833,46 +8047,44 @@ impl ShellState {
                 .w_full()
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(col(palette.muted()))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(col(palette.secondary_text()))
                         .child(label),
                 )
                 .child(input.clone())
         };
-        let mut content = div().flex().flex_col().gap_2().w_full().max_w(px(560.0));
-        content = content
-            .child(div().text_xl().child(match mode {
-                JoinMode::Join => "Join a server",
-                JoinMode::SignIn => "Sign in",
-                JoinMode::ResetPassword => "Reset password",
-            }))
-            .child(div().text_color(col(palette.muted())).child(match mode {
-                JoinMode::Join => "Use the server address and invite code from your host.",
-                JoinMode::SignIn => "Use your username and password for this server.",
-                JoinMode::ResetPassword => {
-                    "Use your username, reset token from your administrator, and a new password."
-                }
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(tab("Sign in", JoinMode::SignIn, cx))
-                    .child(tab("Join with an invite", JoinMode::Join, cx))
-                    .child(tab("Reset password", JoinMode::ResetPassword, cx)),
-            )
+        let section = |title: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(col(palette.muted()))
+                .child(title)
+        };
+        let title = match mode {
+            JoinMode::Join => "Join a server",
+            JoinMode::SignIn => "Sign in",
+            JoinMode::ResetPassword => "Reset password",
+        };
+        let subtitle = match mode {
+            JoinMode::Join => "Use the server address and invite code from your host.",
+            JoinMode::SignIn => "Use your username and password for this server.",
+            JoinMode::ResetPassword => {
+                "Use your username, reset token from your administrator, and a new password."
+            }
+        };
+        let mut fields = div().flex().flex_col().gap_3().w_full();
+        fields = fields
+            .child(section("SERVER DETAILS"))
             .child(field("Server address", &self.join_origin));
         if mode == JoinMode::Join {
-            content = content
-                .child(field("Invite code", &self.join_invite))
-                .child(field("Display name", &self.join_display_name));
+            fields = fields.child(field("Invite code", &self.join_invite));
         }
         content = content.child(field("Username", &self.join_username));
         if mode == JoinMode::ResetPassword {
-            content = content.child(field("Reset token", &self.join_reset_token));
+            fields = fields.child(field("Reset token", &self.join_reset_token));
         }
-        content = content.child(field(
+        fields = fields.child(field(
             if mode == JoinMode::ResetPassword {
                 "New password"
             } else {
@@ -7881,10 +8093,19 @@ impl ShellState {
             &self.join_password,
         ));
         if let Some(error) = &self.join_error {
-            content = content.child(
+            fields = fields.child(
                 div()
+                    .id("join-error")
+                    .debug_selector(|| "join-error".into())
+                    .w_full()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(col(mix(palette.surface, palette.danger(), 0.45)))
+                    .bg(col(mix(palette.surface, palette.danger(), 0.12)))
+                    .px_3()
+                    .py_2()
                     .text_sm()
-                    .text_color(col((219, 105, 105)))
+                    .text_color(col(palette.danger()))
                     .child(error.clone()),
             );
         }
@@ -7893,44 +8114,134 @@ impl ShellState {
             JoinMode::SignIn => "Sign in",
             JoinMode::ResetPassword => "Reset password",
         };
-        content = content.child(
+        let submit = ui::button(
+            palette,
+            "join-submit",
+            submit_label,
+            ui::ButtonKind::Primary,
+        )
+        .track_focus(&self.join_submit_focus)
+        .w_full()
+        .h(px(42.0))
+        .on_click(cx.listener(|this, _ev, _w, cx| {
+            this.submit_join(cx);
+        }));
+        let mut card = div()
+            .id("join-card")
+            .debug_selector(|| "join-card".into())
+            .w_full()
+            .max_w(px(460.0))
+            .flex()
+            .flex_col()
+            .gap_5()
+            .rounded(px(18.0))
+            .border_1()
+            .border_color(col(palette.hairline()))
+            .bg(col(palette.window_fill()))
+            .p_6()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(32.0))
+                            .rounded(px(9.0))
+                            .bg(col(palette.accent))
+                            .text_color(col(palette.accent_ink()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("V"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(col(palette.secondary_text()))
+                            .child("Voice"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .p_1()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.input_bg()))
+                    .child(tab(
+                        "Sign in",
+                        JoinMode::SignIn,
+                        &self.join_tab_focuses[0],
+                        cx,
+                    ))
+                    .child(tab(
+                        "Join with an invite",
+                        JoinMode::Join,
+                        &self.join_tab_focuses[1],
+                        cx,
+                    ))
+                    .child(tab(
+                        "Reset password",
+                        JoinMode::ResetPassword,
+                        &self.join_tab_focuses[2],
+                        cx,
+                    )),
+            )
+            .child(fields)
+            .child(submit);
+        card = card.child(
             div()
-                .id("join-submit")
-                .cursor_pointer()
-                .rounded_md()
-                .w(px(180.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(col(palette.selection_fill()))
-                .border_1()
-                .border_color(col(palette.outline()))
-                .text_color(col(palette.text))
-                .px_3()
-                .py_2()
-                .on_click(cx.listener(|this, _ev, _w, cx| {
-                    this.submit_join(cx);
-                }))
-                .child(submit_label),
+                .text_xs()
+                .text_color(col(palette.muted()))
+                .child("Your server address is remembered for this profile."),
         );
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .bg(col(palette.surface))
+            .bg(col(palette.canvas()))
             .text_color(col(palette.text))
             .child(
                 div()
                     .id("join-scroll")
+                    .debug_selector(|| "join-scroll".into())
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .flex()
                     .flex_row()
                     .justify_center()
+                    .items_start()
                     .p_6()
-                    .child(content),
+                    .child(card),
             )
     }
 
@@ -9263,6 +9574,7 @@ fn device_rows(
         let id = format!("{prefix}-{}-{label}", if is_input { "in" } else { "out" });
         let debug_id = id.clone();
         let device_role = if is_input { "microphone" } else { "speakers" };
+        let notice_label = label.clone();
         rows.push(
             div()
                 .id(id)
@@ -9278,6 +9590,13 @@ fn device_rows(
                 .rounded_md()
                 .cursor_pointer()
                 .when(selected, |this| this.bg(col(palette.selection_fill())))
+                .when(!selected, |this| {
+                    this.hover(|style| {
+                        style
+                            .bg(col(palette.hover()))
+                            .text_color(col(palette.text))
+                    })
+                })
                 .text_color(col(palette.text))
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                     if is_input {
@@ -9295,7 +9614,22 @@ fn device_rows(
                             CallDeviceKind::Output
                         });
                     }
+                    if this.voice.active().is_some() {
+                        let selected = this.resolve_call_devices();
+                        this.device_rejoin_warning = if this.call_devices.as_ref()
+                            == Some(&selected)
+                        {
+                            None
+                        } else {
+                            Some(format!(
+                                "Audio device saved. Leave and rejoin the active call to use {notice_label} as the {device_role}."
+                            ))
+                        };
+                    } else {
+                        this.device_rejoin_warning = None;
+                    }
                     this.apply_audio_settings(cx);
+                    cx.notify();
                 }))
                 .child(label)
                 .into_any_element(),
@@ -10270,25 +10604,6 @@ fn server_status_label(status: &str, loading: &'static str) -> &'static str {
         "Loading" => loading,
         "Text offline" => "Text offline",
         _ => loading,
-    }
-}
-
-fn normalize_push_to_talk_key(value: &str) -> String {
-    let key = value.trim().to_lowercase();
-    if key.is_empty() {
-        audio::default_push_to_talk_key()
-    } else {
-        key
-    }
-}
-
-fn push_to_talk_key_label(value: &str) -> String {
-    match normalize_push_to_talk_key(value).as_str() {
-        "space" => "Space".to_owned(),
-        "tab" => "Tab".to_owned(),
-        "enter" => "Enter".to_owned(),
-        key if key.chars().count() == 1 => key.to_uppercase(),
-        key => key.to_owned(),
     }
 }
 
@@ -11410,19 +11725,20 @@ impl Render for ShellState {
             }
         }
         if let Some(field) = self.focus_join.take() {
-            let entity = match field {
-                JoinField::Origin => &self.join_origin,
-                JoinField::Invite => &self.join_invite,
-                JoinField::DisplayName => &self.join_display_name,
-                JoinField::Username => &self.join_username,
-                JoinField::ResetToken => &self.join_reset_token,
-                JoinField::Password => &self.join_password,
-                JoinField::Submit => {
-                    window.focus(&self.join_password.read(cx).focus_handle(cx), cx);
-                    &self.join_password
-                }
-            };
-            window.focus(&entity.read(cx).focus_handle(cx), cx);
+            if field == JoinField::Submit {
+                window.focus(&self.join_submit_focus, cx);
+            } else {
+                let entity = match field {
+                    JoinField::Origin => &self.join_origin,
+                    JoinField::Invite => &self.join_invite,
+                    JoinField::DisplayName => &self.join_display_name,
+                    JoinField::Username => &self.join_username,
+                    JoinField::ResetToken => &self.join_reset_token,
+                    JoinField::Password => &self.join_password,
+                    JoinField::Submit => unreachable!(),
+                };
+                window.focus(&entity.read(cx).focus_handle(cx), cx);
+            }
         }
         if let Some(field) = self.focus_upgrade.take() {
             let entity = match field {
@@ -12102,20 +12418,6 @@ impl Render for ShellState {
                 div().flex().flex_col().flex_1().min_h_0().child(pane)
             } else {
                 let mut rail_children = vec![
-                    div()
-                        .size(px(34.0))
-                        .rounded(px(10.0))
-                        .bg(col(default.accent))
-                        .text_color(col(default.accent_ink()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child("V")
-                        .into_any_element(),
-                ];
-                rail_children.push(
                     ui::focus_ring(
                         div()
                             .id("dm-view-rail")
@@ -12129,7 +12431,7 @@ impl Render for ShellState {
                             .bg(col(if self.dm_view {
                                 default.selection_fill()
                             } else {
-                                default.raised()
+                                default.accent
                             }))
                             .when(self.dm_view, |this| {
                                 this.border_2().border_color(col(default.accent))
@@ -12138,7 +12440,7 @@ impl Render for ShellState {
                                 this.border_1().border_color(col(default.hairline())).hover(
                                     |style| {
                                         style
-                                            .bg(col(default.hover()))
+                                            .bg(col(default.selection_fill()))
                                             .border_color(col(default.outline()))
                                     },
                                 )
@@ -12150,18 +12452,18 @@ impl Render for ShellState {
                             .text_color(col(if self.dm_view {
                                 default.text
                             } else {
-                                default.secondary_text()
+                                default.accent_ink()
                             }))
-                            .text_xs()
+                            .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.open_dm_view(cx);
                             }))
-                            .child("DM"),
+                            .child("V"),
                         default,
                     )
                     .into_any_element(),
-                );
+                ];
                 for index in 0..self.servers.len() {
                     rail_children.push(tile(self, index, cx).into_any_element());
                 }
@@ -12318,6 +12620,11 @@ impl Render for ShellState {
                     .selected
                     .and_then(|index| self.servers.get(index))
                     .and_then(|server| server.status());
+                let sidebar_admin = self
+                    .selected
+                    .and_then(|index| self.servers.get(index))
+                    .and_then(|server| server.membership.as_ref())
+                    .is_some_and(|membership| membership.is_admin);
                 let sidebar_initial = sidebar_name
                     .chars()
                     .find(|c| c.is_alphanumeric())
@@ -12369,13 +12676,31 @@ impl Render for ShellState {
                             })
                             .child(
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(col(palette.text))
                                     .child(sidebar_name.clone()),
-                            ),
+                            )
+                            .when(sidebar_admin, |this| {
+                                this.child(
+                                    ui::icon_button(
+                                        default,
+                                        "open-server-settings",
+                                        include_bytes!("../assets/settings.svg"),
+                                        "Server settings",
+                                        false,
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _ev, window, cx| {
+                                            this.open_server_settings(window, cx);
+                                        },
+                                    )),
+                                )
+                            }),
                     )
                     .child(ui::section_label(palette.muted(), "TEXT CHANNELS"));
                 if text_rows.is_empty() {
@@ -12919,7 +13244,8 @@ impl Render for ShellState {
                             .h_full()
                             .min_h_0()
                             .min_w_0()
-                            .child(pane),
+                            .child(pane)
+                            .child(self.render_voice_bar(palette, true, cx)),
                     )
                     .when(!self.show_join && !self.dm_view, |this| {
                         this.child(members_sidebar)
@@ -12990,6 +13316,26 @@ impl Render for ShellState {
                 );
                 for index in 0..self.servers.len() {
                     top = top.child(tile(self, index, cx));
+                }
+                let compact_server_admin = self
+                    .selected
+                    .and_then(|index| self.servers.get(index))
+                    .and_then(|server| server.membership.as_ref())
+                    .is_some_and(|membership| membership.is_admin);
+                if compact_server_admin {
+                    top = top.child(
+                        ui::icon_button(
+                            default,
+                            "open-server-settings",
+                            include_bytes!("../assets/settings.svg"),
+                            "Server settings",
+                            false,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.open_server_settings(window, cx);
+                        })),
+                    );
                 }
                 top = top
                     .child(div().flex_1())
@@ -13349,10 +13695,9 @@ impl Render for ShellState {
                         this.child(voice_section)
                     })
                     .child(div().flex().flex_col().flex_1().min_h_0().child(pane))
+                    .child(self.render_voice_bar(palette, false, cx))
             }
         };
-
-        let voice_bar = self.render_voice_bar(palette, wide, cx);
 
         let mut overlays: Vec<gpui::AnyElement> = Vec::new();
         if let Some(menu) = self.message_menu.clone()
@@ -13441,6 +13786,30 @@ impl Render for ShellState {
 
         div()
             .track_focus(&self.image_modal_focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "tab" {
+                    return;
+                }
+                if this.conversation_menu.is_some() {
+                    window.focus(&this.conversation_mark_focus, cx);
+                } else if this.show_settings {
+                    this.trap_settings_tab(event.keystroke.modifiers.shift, window, cx);
+                } else if this.quick_switcher.open
+                    || this.message_menu.is_some()
+                    || this.profile_popup.is_some()
+                    || this.image_modal.is_some()
+                {
+                    return;
+                } else if this.show_join && !this.joining {
+                    this.focus_join_form(event.keystroke.modifiers.shift, window, cx);
+                } else if event.keystroke.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if (this.capture_push_to_talk_key || !this.text_input_focused(window, cx))
                     && this.handle_push_to_talk_key_down(event, cx)
@@ -13579,21 +13948,9 @@ impl Render for ShellState {
                     cx.stop_propagation();
                     return;
                 }
-                if key == "tab" {
-                    if this.conversation_menu.is_some() {
-                        window.focus(&this.conversation_mark_focus, cx);
-                    } else if this.show_settings {
-                        this.trap_settings_tab(event.keystroke.modifiers.shift, window, cx);
-                    } else if event.keystroke.modifiers.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
-                    }
-                    cx.stop_propagation();
-                }
             }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
-                if this.handle_push_to_talk_key_up(event, cx) {
+                if this.handle_voice_shortcut_key_up(event, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -13615,7 +13972,6 @@ impl Render for ShellState {
             .text_color(col(palette.text))
             .child(body)
             .children(overlays)
-            .child(voice_bar)
     }
 }
 

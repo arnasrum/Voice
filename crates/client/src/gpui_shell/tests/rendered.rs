@@ -97,6 +97,7 @@ fn expect_controls(view: &mut VisualTestContext, shown: &[&'static str], hidden:
 mod attachment_composer;
 mod attachment_viewer;
 mod compose;
+mod join_form;
 mod layout;
 mod message_interactions;
 mod navigation;

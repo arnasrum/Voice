@@ -470,9 +470,13 @@ impl TextInput {
     ) {
         let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
-        let command = keystroke.modifiers.control || keystroke.modifiers.platform;
+        let control = keystroke.modifiers.control;
+        let platform = keystroke.modifiers.platform;
+        let alt = keystroke.modifiers.alt;
+        let command = control || platform;
         let shift = keystroke.modifiers.shift;
-        if keystroke.modifiers.alt && !command && matches!(key, "up" | "down") {
+        let word_modifier = alt || (control && !platform);
+        if alt && !command && matches!(key, "up" | "down") {
             cx.stop_propagation();
             return;
         }
@@ -487,29 +491,51 @@ impl TextInput {
             "escape" => cx.emit(Dismiss),
             "backspace" => {
                 let (start, end) = self.selected_range();
-                if start == end {
-                    let prev = self.previous_boundary(self.cursor);
-                    if prev != end {
-                        self.snapshot();
-                        self.anchor = None;
-                        self.cursor = prev;
-                        self.content.replace_range(prev..end, "");
-                    }
-                } else {
+                if start != end {
                     self.replace_selection("");
+                } else if word_modifier {
+                    let target = self.previous_word_boundary(self.cursor);
+                    self.delete_range(target, self.cursor);
+                } else if platform {
+                    let (line_start, _) = self.line_bounds(self.cursor);
+                    self.delete_range(line_start, self.cursor);
+                } else {
+                    let prev = self.previous_boundary(self.cursor);
+                    self.delete_range(prev, self.cursor);
                 }
             }
             "delete" => {
                 let (start, end) = self.selected_range();
-                if start == end {
-                    let next = self.next_boundary(self.cursor);
-                    if next != start {
-                        self.snapshot();
-                        self.content.replace_range(start..next, "");
-                    }
-                } else {
+                if start != end {
                     self.replace_selection("");
+                } else if word_modifier {
+                    let target = self.next_delete_word_boundary(self.cursor);
+                    self.delete_range(self.cursor, target);
+                } else if platform {
+                    let (_, line_end) = self.line_bounds(self.cursor);
+                    self.delete_range(self.cursor, line_end);
+                } else {
+                    let next = self.next_boundary(self.cursor);
+                    self.delete_range(self.cursor, next);
                 }
+            }
+            "left" if word_modifier => {
+                let (start, end) = self.selected_range();
+                let target = if start != end && !shift {
+                    start
+                } else {
+                    self.previous_word_boundary(self.cursor)
+                };
+                self.move_cursor(target, shift);
+            }
+            "right" if word_modifier => {
+                let (start, end) = self.selected_range();
+                let target = if start != end && !shift {
+                    end
+                } else {
+                    self.next_word_boundary(self.cursor)
+                };
+                self.move_cursor(target, shift);
             }
             "left" => {
                 let (start, end) = self.selected_range();
@@ -544,6 +570,18 @@ impl TextInput {
             "end" if command => self.move_cursor(self.content.len(), shift),
             "home" => self.move_line_edge(window, false, shift),
             "end" => self.move_line_edge(window, true, shift),
+            "e" if control && !platform => {
+                let (_, line_end) = self.line_bounds(self.cursor);
+                self.move_cursor(line_end, shift);
+            }
+            "k" if control && !platform => {
+                let (_, line_end) = self.line_bounds(self.cursor);
+                self.delete_range(self.cursor, line_end);
+            }
+            "w" if control && !platform => {
+                let target = self.previous_word_boundary(self.cursor);
+                self.delete_range(target, self.cursor);
+            }
             "a" if command => {
                 self.anchor = Some(0);
                 self.cursor = self.content.len();
@@ -617,6 +655,10 @@ impl TextInput {
         cx.emit(Edited);
         cx.notify();
     }
+}
+
+fn is_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
 }
 
 impl Focusable for TextInput {
@@ -914,19 +956,41 @@ impl Render for TextInput {
 mod tests {
     use super::*;
 
-    fn key_event(key: &str, key_char: Option<&str>, control: bool, shift: bool) -> KeyDownEvent {
+    fn key_event_with(
+        key: &str,
+        key_char: Option<&str>,
+        modifiers: gpui::Modifiers,
+    ) -> KeyDownEvent {
         KeyDownEvent {
             keystroke: gpui::Keystroke {
-                modifiers: gpui::Modifiers {
-                    control,
-                    shift,
-                    ..Default::default()
-                },
+                modifiers,
                 key: key.into(),
                 key_char: key_char.map(Into::into),
             },
             is_held: false,
             prefer_character_input: false,
+        }
+    }
+
+    fn key_event(key: &str, key_char: Option<&str>, control: bool, shift: bool) -> KeyDownEvent {
+        key_event_with(
+            key,
+            key_char,
+            gpui::Modifiers {
+                control,
+                shift,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn modifiers(control: bool, alt: bool, platform: bool, shift: bool) -> gpui::Modifiers {
+        gpui::Modifiers {
+            control,
+            alt,
+            platform,
+            shift,
+            ..Default::default()
         }
     }
 
@@ -953,6 +1017,153 @@ mod tests {
             assert_eq!(input.content, "x");
             input.handle_key(&key_event("z", None, true, false), None, cx);
             assert_eq!(input.content, "hell");
+        });
+    }
+
+    #[gpui::test]
+    fn word_navigation_selection_and_utf8_boundaries(cx: &mut gpui::TestAppContext) {
+        let input = cx.new(|cx| TextInput::new(cx));
+        input.update(cx, |input, cx| {
+            input.set_content("hello world again".into(), String::new(), cx);
+            input.handle_key(
+                &key_event_with("left", None, modifiers(false, true, false, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.cursor, 12);
+            input.handle_key(
+                &key_event_with("left", None, modifiers(true, false, false, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.cursor, 6);
+            input.handle_key(
+                &key_event_with("left", None, modifiers(false, true, false, true)),
+                None,
+                cx,
+            );
+            assert_eq!(input.cursor, 0);
+            assert_eq!(input.selected_range(), (0, 6));
+            input.handle_key(
+                &key_event_with("right", None, modifiers(true, false, false, true)),
+                None,
+                cx,
+            );
+            assert_eq!(input.cursor, 6);
+            assert_eq!(input.selected_range(), (6, 6));
+
+            input.set_content("héllo wörld".into(), String::new(), cx);
+            input.handle_key(
+                &key_event_with("left", None, modifiers(false, true, false, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.cursor, "héllo ".len());
+            input.handle_key(
+                &key_event_with("right", None, modifiers(false, true, false, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.cursor, input.content.len());
+        });
+    }
+
+    #[gpui::test]
+    fn word_line_deletion_and_selection_shortcuts(cx: &mut gpui::TestAppContext) {
+        let input = cx.new(|cx| TextInput::new(cx));
+        input.update(cx, |input, cx| {
+            input.set_content("hello world".into(), String::new(), cx);
+            input.handle_key(
+                &key_event_with("backspace", None, modifiers(false, true, false, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.content, "hello ");
+            input.handle_key(
+                &key_event_with("backspace", None, modifiers(true, false, false, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.content, "");
+            input.handle_key(&key_event("z", None, true, false), None, cx);
+            assert_eq!(input.content, "hello ");
+
+            input.set_content("hello world".into(), String::new(), cx);
+            input.cursor = 5;
+            input.handle_key(
+                &key_event_with("delete", None, modifiers(true, false, false, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.content, "hello");
+
+            input.set_content("one\ntwo three".into(), String::new(), cx);
+            input.handle_key(
+                &key_event_with("backspace", None, modifiers(false, false, true, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.content, "one\n");
+            input.set_content("abc\ndef".into(), String::new(), cx);
+            input.cursor = 2;
+            input.handle_key(
+                &key_event_with("delete", None, modifiers(false, false, true, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.content, "ab\ndef");
+
+            input.set_content("abc def\nghi".into(), String::new(), cx);
+            input.cursor = 2;
+            input.handle_key(
+                &key_event_with("k", None, modifiers(true, false, false, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.content, "ab\nghi");
+            input.set_content("hello world".into(), String::new(), cx);
+            input.handle_key(
+                &key_event_with("w", None, modifiers(true, false, false, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.content, "hello ");
+
+            input.set_multiline();
+            input.set_content("abc\ndef".into(), String::new(), cx);
+            input.cursor = 1;
+            input.handle_key(
+                &key_event_with("end", None, modifiers(false, false, false, true)),
+                None,
+                cx,
+            );
+            assert_eq!(input.selected_range(), (1, 3));
+            input.handle_key(&key_event("home", None, false, false), None, cx);
+            assert_eq!(input.cursor, 0);
+        });
+    }
+
+    #[gpui::test]
+    fn multiline_vertical_selection_and_ctrl_e(cx: &mut gpui::TestAppContext) {
+        let input = cx.new(|cx| TextInput::new(cx));
+        input.update(cx, |input, cx| {
+            input.set_multiline();
+            input.set_content("one\ntwo".into(), String::new(), cx);
+            input.cursor = 1;
+            input.anchor = None;
+            input.handle_key(
+                &key_event_with("down", None, modifiers(false, false, false, true)),
+                None,
+                cx,
+            );
+            assert_eq!(input.cursor, 5);
+            assert_eq!(input.selected_range(), (1, 5));
+            input.handle_key(
+                &key_event_with("e", None, modifiers(true, false, false, false)),
+                None,
+                cx,
+            );
+            assert_eq!(input.cursor, input.content.len());
         });
     }
 }

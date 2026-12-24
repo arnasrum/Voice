@@ -27,18 +27,23 @@ fn rendered_settings_dialog_groups_sections_preserves_state_and_admin_visibility
             "settings-tab-Account",
             "settings-tab-Audio",
             "settings-tab-Notifications",
-            "settings-tab-Server",
+            "settings-tab-Shortcuts",
             "noise-toggle",
         ],
-        &["remember-me", "admin-emote-list"],
+        &[
+            "settings-tab-Server",
+            "remember-me",
+            "admin-emote-list",
+            "settings-server",
+        ],
     );
     let account_tab = view.debug_bounds("settings-tab-Account").unwrap();
     let audio_tab = view.debug_bounds("settings-tab-Audio").unwrap();
     let notifications_tab = view.debug_bounds("settings-tab-Notifications").unwrap();
-    let server_tab = view.debug_bounds("settings-tab-Server").unwrap();
+    let shortcuts_tab = view.debug_bounds("settings-tab-Shortcuts").unwrap();
     assert!(account_tab.top() < audio_tab.top());
     assert!(audio_tab.top() < notifications_tab.top());
-    assert!(notifications_tab.top() < server_tab.top());
+    assert!(notifications_tab.top() < shortcuts_tab.top());
     assert_eq!(account_tab.left(), audio_tab.left());
 
     click(&mut view, "settings-tab-Account");
@@ -73,8 +78,26 @@ fn rendered_settings_dialog_groups_sections_preserves_state_and_admin_visibility
     });
     view.run_until_parked();
     expect_controls(&mut view, &["avatar-error"], &["server-theme-error"]);
-    click(&mut view, "settings-tab-Server");
-    expect_controls(&mut view, &[], &["avatar-error", "server-theme-error"]);
+    click(&mut view, "settings-close");
+    expect_controls(
+        &mut view,
+        &["open-server-settings"],
+        &["settings-dialog", "settings-tab-Server"],
+    );
+    click(&mut view, "open-server-settings");
+    expect_controls(
+        &mut view,
+        &["settings-dialog", "settings-server"],
+        &[
+            "avatar-error",
+            "server-theme-error",
+            "settings-tab-Account",
+            "settings-tab-Audio",
+            "settings-tab-Notifications",
+            "settings-tab-Shortcuts",
+            "settings-tab-Server",
+        ],
+    );
     state.update(cx, |state, cx| {
         state.appearance_error = Some((
             state.servers[0].origin.clone(),
@@ -116,6 +139,7 @@ fn rendered_settings_dialog_groups_sections_preserves_state_and_admin_visibility
             "settings-tab-Account",
             "settings-tab-Audio",
             "settings-tab-Notifications",
+            "settings-tab-Shortcuts",
             "remember-me",
         ],
         &[
@@ -135,7 +159,7 @@ fn rendered_settings_dialog_groups_sections_preserves_state_and_admin_visibility
     expect_controls(
         &mut view,
         &[
-            "settings-tab-Server",
+            "settings-tab-Shortcuts",
             "settings-notifications",
             "notifications-server-0-all",
             "notifications-server-0-mentions-dms",
@@ -167,7 +191,7 @@ fn rendered_settings_dialog_compact_navigation_stays_inside_window(cx: &mut gpui
         "settings-tab-Account",
         "settings-tab-Audio",
         "settings-tab-Notifications",
-        "settings-tab-Server",
+        "settings-tab-Shortcuts",
     ] {
         let tab = view.debug_bounds(id).unwrap();
         assert!(tab.left() >= dialog.left() && tab.right() <= dialog.right());
@@ -181,11 +205,23 @@ fn rendered_settings_dialog_compact_navigation_stays_inside_window(cx: &mut gpui
     assert!(remember.left() >= dialog.left() && remember.right() <= dialog.right());
     let scroll = view.debug_bounds("settings-scroll").unwrap();
     assert!(scroll.size.width > px(0.0) && scroll.right() <= dialog.right());
-    click(&mut view, "settings-tab-Server");
+    click(&mut view, "settings-close");
+    click(&mut view, "open-server-settings");
     expect_controls(
         &mut view,
         &["settings-server", "server-icon-upload", "settings-scroll"],
-        &["remember-me"],
+        &[
+            "remember-me",
+            "settings-tab-Account",
+            "settings-tab-Audio",
+            "settings-tab-Notifications",
+            "settings-tab-Shortcuts",
+        ],
+    );
+    let server_dialog = view.debug_bounds("settings-dialog").unwrap();
+    assert!(
+        server_dialog.left() >= px(0.0) && server_dialog.right() <= px(700.0),
+        "compact server settings escaped the dialog"
     );
 }
 

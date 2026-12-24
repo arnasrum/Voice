@@ -175,7 +175,7 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
             _ => unreachable!(),
         };
         state.audio_settings.push_to_talk = true;
-        state.audio_settings.push_to_talk_key = "v".into();
+        state.audio_settings.push_to_talk_shortcut = audio::Shortcut::key("v");
         state.apply_push_to_talk_settings(cx);
         state.apply(
             Reply::Voice {
@@ -198,7 +198,7 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
         prefer_character_input: false,
     };
     state.update(cx, |state, cx| {
-        assert!(state.handle_push_to_talk_key_down(&down, cx));
+        assert!(state.handle_voice_shortcut_key_down(&down, cx));
         assert_eq!(state.voice.microphone(), Microphone::PushToTalkLive);
     });
     match commands.try_recv() {
@@ -213,7 +213,7 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
         },
     };
     state.update(cx, |state, cx| {
-        assert!(state.handle_push_to_talk_key_up(&up, cx));
+        assert!(state.handle_voice_shortcut_key_up(&up, cx));
         assert_eq!(state.voice.microphone(), Microphone::PushToTalkIdle);
     });
     match commands.try_recv() {
@@ -222,7 +222,7 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
     }
 
     state.update(cx, |state, cx| {
-        assert!(state.handle_push_to_talk_key_down(&down, cx));
+        assert!(state.handle_voice_shortcut_key_down(&down, cx));
         assert!(matches!(
             commands.try_recv(),
             Ok(Command::Voice(
@@ -241,23 +241,23 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
                 voice::Command::SetMuted { muted: true, .. }
             ))
         ));
-        assert!(!state.handle_push_to_talk_key_up(&up, cx));
+        assert!(!state.handle_voice_shortcut_key_up(&up, cx));
 
         // Losing focus must also clear a press blocked by manual mute.
         state.toggle_mute_voice(cx);
         while commands.try_recv().is_ok() {}
-        assert!(state.handle_push_to_talk_key_down(&down, cx));
+        assert!(state.handle_voice_shortcut_key_down(&down, cx));
         assert_eq!(state.voice.microphone(), Microphone::Muted);
         assert!(commands.try_recv().is_err());
         state.periodic_tick(cx);
-        assert!(state.handle_push_to_talk_key_down(&down, cx));
+        assert!(state.handle_voice_shortcut_key_down(&down, cx));
         assert!(commands.try_recv().is_err());
     });
     while commands.try_recv().is_ok() {}
 
     // Capturing a new key updates the persisted setting.
     state.update(cx, |state, cx| {
-        state.capture_push_to_talk_key = true;
+        state.capture_voice_shortcut = Some(VoiceShortcutAction::PushToTalk);
         let space = KeyDownEvent {
             keystroke: gpui::Keystroke {
                 modifiers: gpui::Modifiers::default(),
@@ -286,16 +286,16 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
     let mut saved = false;
     while let Ok(command) = commands.try_recv() {
         if let Command::SetAudioDevices(settings) = command {
-            assert_eq!(settings.push_to_talk_key, "b");
+            assert_eq!(settings.push_to_talk_shortcut, audio::Shortcut::key("b"));
             assert!(settings.push_to_talk);
             saved = true;
         }
     }
     assert!(saved);
     state.update(cx, |state, _cx| {
-        state.capture_push_to_talk_key = true;
+        state.capture_voice_shortcut = Some(VoiceShortcutAction::PushToTalk);
         state.dismiss_settings();
-        assert!(!state.capture_push_to_talk_key);
+        assert!(state.capture_voice_shortcut.is_none());
     });
 }
 
@@ -315,7 +315,14 @@ fn rendered_audio_settings_exposes_ptt_controls(cx: &mut gpui::TestAppContext) {
     view.run_until_parked();
     expect_controls(
         &mut view,
-        &["ptt-toggle", "ptt-key-capture", "noise-toggle"],
+        &[
+            "ptt-toggle",
+            "ptt-key-capture",
+            "mute-shortcut-capture",
+            "deafen-shortcut-capture",
+            "noise-toggle",
+            "voice-shortcuts",
+        ],
         &["settings-notifications"],
     );
     settings_click(&mut view, &state, "ptt-toggle");

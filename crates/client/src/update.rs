@@ -19,7 +19,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::{
     digest,
-    signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey},
+    signature::{ED25519, UnparsedPublicKey},
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -864,7 +864,7 @@ pub fn schedule_relaunch(executable: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use ring::rand::SystemRandom;
-    use ring::signature::KeyPair;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);

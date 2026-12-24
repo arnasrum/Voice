@@ -356,3 +356,82 @@ fn rendered_dm_failure_state_is_not_shown_as_loading(cx: &mut gpui::TestAppConte
         &["dm-empty-state"],
     );
 }
+
+#[gpui::test]
+fn rendered_rail_logo_matches_server_tile_size_and_opens_dm(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "dm-view-rail",
+            "gpui-tile-0",
+            "add-server-rail",
+            "settings-open-rail",
+        ],
+        &[],
+    );
+    let logo = view.debug_bounds("dm-view-rail").unwrap();
+    let tile = view.debug_bounds("gpui-tile-0").unwrap();
+    let add = view.debug_bounds("add-server-rail").unwrap();
+    assert_eq!(logo.size, tile.size);
+    assert_eq!(logo.size, add.size);
+    assert_eq!(logo.left(), tile.left());
+    click(&mut view, "dm-view-rail");
+    state.read_with(cx, |state, _| assert!(state.dm_view));
+    click(&mut view, "gpui-tile-0");
+    state.read_with(cx, |state, _| assert!(!state.dm_view));
+    click(&mut view, "dm-view-rail");
+    state.read_with(cx, |state, _| assert!(state.dm_view));
+    click(&mut view, "dm-view-rail");
+    state.read_with(cx, |state, _| assert!(state.dm_view));
+}
+
+#[gpui::test]
+fn rendered_wide_voice_bar_stays_in_content_column(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        let command = state.voice.join(
+            origin,
+            3,
+            "Server".into(),
+            VoiceChannel {
+                id: "voice-1".into(),
+                name: "Lounge".into(),
+            },
+        );
+        let id = match command {
+            Command::Voice(_, _, voice::Command::Join { id, .. }) => id,
+            _ => unreachable!(),
+        };
+        state.apply(
+            Reply::Voice {
+                id,
+                update: voice::Update::Connected,
+            },
+            cx,
+        );
+        state.call_devices = Some(("Mic A".into(), "Out A".into()));
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(760.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    let sidebar = view.debug_bounds("sidebar-scroll").unwrap();
+    let members = view.debug_bounds("members-sidebar").unwrap();
+    let voice_bar = view.debug_bounds("voice-bar").unwrap();
+    assert_eq!(sidebar.bottom(), px(760.0));
+    assert_eq!(members.bottom(), px(760.0));
+    assert!(voice_bar.left() >= sidebar.right());
+    assert!(voice_bar.right() <= members.left());
+    assert_eq!(voice_bar.bottom(), px(760.0));
+}

@@ -47,7 +47,7 @@ impl ShellState {
                 Microphone::Open => "Microphone unmuted".to_owned(),
                 Microphone::PushToTalkLive => "Microphone live (push to talk)".to_owned(),
                 Microphone::PushToTalkIdle => {
-                    let key = push_to_talk_key_label(&self.push_to_talk_key());
+                    let key = self.audio_settings.push_to_talk_shortcut.label();
                     format!("Microphone idle (hold {key})")
                 }
             };
@@ -133,45 +133,30 @@ impl ShellState {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_3()
+                .gap_2()
                 .w_full()
                 .child(info)
-                .child(
-                    ui::focusable_button(
-                        call_palette,
-                        "voice-mute-btn",
-                        mute_label,
-                        ui::ButtonKind::Secondary,
-                    )
-                    .when(!call.connected, |this| ui::disabled(this, call_palette))
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.toggle_mute_voice(cx);
-                    })),
-                )
-                .child(
-                    ui::focusable_button(
-                        call_palette,
-                        "voice-deafen-btn",
-                        deafen_label,
-                        ui::ButtonKind::Secondary,
-                    )
-                    .when(!call.connected, |this| ui::disabled(this, call_palette))
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.toggle_deafen_voice(cx);
-                    })),
-                )
-                .child(
-                    ui::focusable_button(
-                        call_palette,
-                        "voice-leave-btn",
-                        "Leave voice",
-                        ui::ButtonKind::Danger,
-                    )
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.leave_voice(cx);
-                    })),
-                );
+                .child(mute_button)
+                .child(deafen_button)
+                .child(leave_button);
             bar = bar.child(row);
+            if let Some(warning) = &self.device_rejoin_warning {
+                bar = bar.child(
+                    div()
+                        .id("device-rejoin-warning")
+                        .debug_selector(|| "device-rejoin-warning".into())
+                        .w_full()
+                        .rounded(px(9.0))
+                        .border_1()
+                        .border_color(col(mix(call_palette.surface, call_palette.warning(), 0.45)))
+                        .bg(col(mix(call_palette.surface, call_palette.warning(), 0.12)))
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(col(call_palette.warning()))
+                        .child(warning.clone()),
+                );
+            }
             let input_open = self.call_device_menu == Some(CallDeviceKind::Input);
             let output_open = self.call_device_menu == Some(CallDeviceKind::Output);
             bar = bar.child(
@@ -189,7 +174,7 @@ impl ShellState {
                             .child("Next-call devices:"),
                     )
                     .child(
-                        ui::focusable_button(
+                        ui::icon_button_sized(
                             call_palette,
                             "voice-input-device-btn",
                             format!("Microphone: {}", in_use.0),
@@ -199,10 +184,6 @@ impl ShellState {
                                 ui::ButtonKind::Secondary
                             },
                         )
-                        .aria_label(format!(
-                            "Choose microphone for next call. In use: {}",
-                            in_use.0
-                        ))
                         .track_focus(&self.voice_input_device_focus)
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.device_lists = Some(audio::list_devices());
@@ -216,20 +197,16 @@ impl ShellState {
                         })),
                     )
                     .child(
-                        ui::focusable_button(
+                        ui::icon_button_sized(
                             call_palette,
                             "voice-output-device-btn",
-                            format!("Speakers: {}", in_use.1),
-                            if output_open {
-                                ui::ButtonKind::Primary
-                            } else {
-                                ui::ButtonKind::Secondary
-                            },
+                            include_bytes!("../../assets/volume-2.svg").as_slice(),
+                            format!("Choose speakers for next call. In use: {}", in_use.1),
+                            ui::ButtonKind::Secondary,
+                            output_open,
+                            false,
+                            34.0,
                         )
-                        .aria_label(format!(
-                            "Choose speakers for next call. In use: {}",
-                            in_use.1
-                        ))
                         .track_focus(&self.voice_output_device_focus)
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.device_lists = Some(audio::list_devices());

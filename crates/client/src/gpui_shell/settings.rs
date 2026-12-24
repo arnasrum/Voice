@@ -23,6 +23,12 @@ impl ShellState {
         if section == SettingsSection::Server && !selected_is_admin {
             section = SettingsSection::Account;
         }
+        let server_mode = section == SettingsSection::Server;
+        let server_name = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .map(server_display_label)
+            .unwrap_or_else(|| "Server".to_owned());
         let nav_button =
             |label: &'static str, target: SettingsSection, cx: &mut Context<ShellState>| {
                 let active = section == target;
@@ -66,7 +72,8 @@ impl ShellState {
                             if this.settings_section == SettingsSection::Audio {
                                 this.stop_device_tests();
                             }
-                            this.capture_push_to_talk_key = false;
+                            this.capture_voice_shortcut = None;
+                            this.shortcut_error = None;
                             this.settings_section = target;
                             this.settings_scroll
                                 .set_offset(gpui::point(px(0.0), px(0.0)));
@@ -104,9 +111,6 @@ impl ShellState {
                 cx,
             ))
             .child(nav_button("Shortcuts", SettingsSection::Shortcuts, cx));
-        if selected_is_admin {
-            nav = nav.child(nav_button("Server", SettingsSection::Server, cx));
-        }
 
         let mut content = div()
             .id("settings-content")
@@ -136,7 +140,9 @@ impl ShellState {
             .overflow_y_scroll()
             .p_5()
             .child(content);
-        let body = if compact {
+        let body = if server_mode {
+            div().flex().flex_col().flex_1().min_h_0().child(scroll)
+        } else if compact {
             div()
                 .flex()
                 .flex_col()
@@ -184,7 +190,6 @@ impl ShellState {
                                 SettingsSection::Shortcuts => {
                                     "Quick switcher and keyboard shortcuts"
                                 }
-                                SettingsSection::Server => "Server administration",
                             },
                         )),
                 )
@@ -203,7 +208,11 @@ impl ShellState {
             .id("settings-dialog")
             .debug_selector(|| "settings-dialog".into())
             .role(gpui::Role::Dialog)
-            .aria_label("Settings")
+            .aria_label(if server_mode {
+                "Server settings"
+            } else {
+                "Settings"
+            })
             .track_focus(&self.settings_focus)
             .tab_group()
             .tab_stop(true)
@@ -230,7 +239,13 @@ impl ShellState {
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    this.close_settings(window, cx);
+                    if this.capture_voice_shortcut.is_some() {
+                        this.capture_voice_shortcut = None;
+                        this.shortcut_error = None;
+                        cx.notify();
+                    } else {
+                        this.close_settings(window, cx);
+                    }
                     cx.stop_propagation();
                 }
             }))
@@ -336,6 +351,23 @@ impl ShellState {
                 cx,
             ));
         content = content.child(devices);
+        if let Some(warning) = &self.device_rejoin_warning {
+            content = content.child(
+                div()
+                    .id("audio-rejoin-warning")
+                    .debug_selector(|| "audio-rejoin-warning".into())
+                    .w_full()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(col(mix(palette.surface, palette.warning(), 0.45)))
+                    .bg(col(mix(palette.surface, palette.warning(), 0.12)))
+                    .px_3()
+                    .py_2()
+                    .text_sm()
+                    .text_color(col(palette.warning()))
+                    .child(warning.clone()),
+            );
+        }
 
         let noise_on = self.audio_settings.noise_suppression;
         let noise = div()
@@ -348,7 +380,6 @@ impl ShellState {
             .border_color(col(palette.hairline()))
             .bg(col(palette.window_fill()))
             .p_4()
-            .child(label("Noise suppression"))
             .child(
                 div()
                     .id("noise-toggle")
@@ -363,22 +394,53 @@ impl ShellState {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .rounded(px(8.0))
+                    .w_full()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.input_bg()))
+                    .px_3()
+                    .py_2()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .focus_ring(palette)
+                    .justify_between()
+                    .gap_3()
+                    .hover(|style| style.bg(col(palette.hover())))
+                    .focus(|style| {
+                        style
+                            .border_color(col(palette.accent))
+                            .bg(col(palette.hover()))
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Noise suppression"),
+                    )
                     .child(
                         div()
                             .size(px(18.0))
-                            .border_1()
-                            .border_color(col(palette.outline()))
                             .rounded_md()
+                            .border_1()
+                            .border_color(col(if noise_on {
+                                palette.accent
+                            } else {
+                                palette.outline()
+                            }))
+                            .bg(col(if noise_on {
+                                palette.accent
+                            } else {
+                                palette.input_bg()
+                            }))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(col(palette.accent_text()))
+                            .text_color(col(if noise_on {
+                                palette.accent_ink()
+                            } else {
+                                palette.text
+                            }))
                             .when(noise_on, |this| this.child("✓")),
                     )
                     .on_click(cx.listener(|this, _ev, _w, cx| {
@@ -393,8 +455,6 @@ impl ShellState {
         content = content.child(noise);
 
         let ptt_on = self.audio_settings.push_to_talk;
-        let ptt_key = push_to_talk_key_label(&self.push_to_talk_key());
-        let capturing_ptt = self.capture_push_to_talk_key;
         let ptt = div()
             .flex()
             .flex_col()
@@ -405,7 +465,6 @@ impl ShellState {
             .border_color(col(palette.hairline()))
             .bg(col(palette.window_fill()))
             .p_4()
-            .child(label("Push to talk"))
             .child(
                 div()
                     .id("ptt-toggle")
@@ -420,60 +479,75 @@ impl ShellState {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .rounded(px(8.0))
+                    .w_full()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.input_bg()))
+                    .px_3()
+                    .py_2()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .focus_ring(palette)
+                    .justify_between()
+                    .gap_3()
+                    .hover(|style| style.bg(col(palette.hover())))
+                    .focus(|style| {
+                        style
+                            .border_color(col(palette.accent))
+                            .bg(col(palette.hover()))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("Push to talk"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(col(palette.muted()))
+                                    .child("Hold the shortcut to transmit when not muted"),
+                            ),
+                    )
                     .child(
                         div()
                             .size(px(18.0))
-                            .border_1()
-                            .border_color(col(palette.outline()))
                             .rounded_md()
+                            .border_1()
+                            .border_color(col(if ptt_on {
+                                palette.accent
+                            } else {
+                                palette.outline()
+                            }))
+                            .bg(col(if ptt_on {
+                                palette.accent
+                            } else {
+                                palette.input_bg()
+                            }))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(col(palette.accent_text()))
+                            .text_color(col(if ptt_on {
+                                palette.accent_ink()
+                            } else {
+                                palette.text
+                            }))
                             .when(ptt_on, |this| this.child("✓")),
                     )
-                    .child("Hold the push-to-talk key to transmit when not muted")
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.audio_settings.push_to_talk = !this.audio_settings.push_to_talk;
-                        this.capture_push_to_talk_key = false;
+                        this.capture_voice_shortcut = None;
+                        this.shortcut_error = None;
                         this.apply_push_to_talk_settings(cx);
                     })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
-                            .child("Push-to-talk key"),
-                    )
-                    .child(
-                        ui::focusable_button(
-                            palette,
-                            "ptt-key-capture",
-                            if capturing_ptt {
-                                "Press a key… (Esc to cancel)".to_owned()
-                            } else {
-                                format!("Set key ({ptt_key})")
-                            },
-                            ui::ButtonKind::Secondary,
-                        )
-                        .aria_label(format!("Push-to-talk key: {ptt_key}"))
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.capture_push_to_talk_key = true;
-                            cx.notify();
-                        })),
-                    ),
             )
             .child(
                 div()
@@ -1047,6 +1121,18 @@ impl ShellState {
         let shortcuts = [
             (format!("{primary}+K"), "Open quick switcher"),
             (format!("{primary}+,"), "Open settings"),
+            (
+                self.audio_settings.toggle_mute_shortcut.label(),
+                "Toggle mute voice",
+            ),
+            (
+                self.audio_settings.toggle_deafen_shortcut.label(),
+                "Toggle deafen voice",
+            ),
+            (
+                self.audio_settings.push_to_talk_shortcut.label(),
+                "Push-to-talk (hold)",
+            ),
             ("Alt+Shift+Down".to_owned(), "Next unread conversation"),
             ("Alt+Shift+Up".to_owned(), "Previous unread conversation"),
             (

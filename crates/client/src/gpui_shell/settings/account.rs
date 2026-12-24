@@ -43,12 +43,24 @@ impl ShellState {
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
-                    .rounded(px(8.0))
+                    .w_full()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.input_bg()))
+                    .px_3()
+                    .py_2()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .focus_ring(palette)
+                    .justify_between()
+                    .gap_3()
+                    .hover(|style| style.bg(col(palette.hover())))
+                    .focus(|style| {
+                        style
+                            .border_color(col(palette.accent))
+                            .bg(col(palette.hover()))
+                    })
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.remember_me = !this.remember_me;
                         if !this.remember_me {
@@ -61,16 +73,28 @@ impl ShellState {
                     .child(
                         div()
                             .size(px(18.0))
-                            .border_1()
-                            .border_color(col(palette.outline()))
                             .rounded_md()
+                            .border_1()
+                            .border_color(col(if remember {
+                                palette.accent
+                            } else {
+                                palette.outline()
+                            }))
+                            .bg(col(if remember {
+                                palette.accent
+                            } else {
+                                palette.input_bg()
+                            }))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(col(palette.accent_text()))
+                            .text_color(col(if remember {
+                                palette.accent_ink()
+                            } else {
+                                palette.text
+                            }))
                             .when(remember, |this| this.child("✓")),
-                    )
-                    .child(div().child("Remember me on this device")),
+                    ),
             );
         if self.remember_me {
             for origin in &self.plaintext_credentials {
@@ -309,8 +333,9 @@ impl ShellState {
                     .w_full()
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(col(palette.muted()))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(col(palette.secondary_text()))
                             .child("Display name"),
                     )
                     .child(
@@ -372,8 +397,9 @@ impl ShellState {
                                 .w_full()
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .text_color(col(palette.muted()))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(col(palette.secondary_text()))
                                         .child("Username"),
                                 )
                                 .child(self.upgrade_username.clone()),
@@ -386,8 +412,9 @@ impl ShellState {
                                 .w_full()
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .text_color(col(palette.muted()))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(col(palette.secondary_text()))
                                         .child("Password"),
                                 )
                                 .child(self.upgrade_password.clone()),
@@ -407,7 +434,7 @@ impl ShellState {
                             palette,
                             "upgrade-submit",
                             "Add username and password",
-                            ui::ButtonKind::Secondary,
+                            ui::ButtonKind::Primary,
                         )
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.submit_upgrade(cx);

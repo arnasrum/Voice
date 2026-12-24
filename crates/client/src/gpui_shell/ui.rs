@@ -110,6 +110,40 @@ pub(super) fn disabled(button: gpui::Stateful<Div>, palette: Palette) -> gpui::S
         .text_color(col(palette.muted()))
 }
 
+struct TooltipLabel {
+    text: String,
+    palette: Palette,
+}
+
+impl Render for TooltipLabel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(col(self.palette.outline()))
+            .bg(col(self.palette.raised()))
+            .px_2()
+            .py_1()
+            .text_xs()
+            .text_color(col(self.palette.text))
+            .child(self.text.clone())
+    }
+}
+
+pub(super) fn tooltip(
+    text: impl Into<String>,
+    palette: Palette,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| {
+        cx.new(|_| TooltipLabel {
+            text: text.clone(),
+            palette,
+        })
+        .into()
+    }
+}
+
 pub(super) fn icon_button(
     palette: Palette,
     id: impl Into<String>,
@@ -131,6 +165,7 @@ pub(super) fn icon_button(
         .id(id)
         .debug_selector(move || debug_id.clone().into())
         .aria_label(label)
+        .tooltip(tooltip(label, palette))
         .role(gpui::Role::Button)
         .when(!disabled, |this| this.focusable().tab_stop(true))
         .size(px(28.0))
@@ -164,6 +199,91 @@ pub(super) fn icon_button(
                 .size(px(16.0))
                 .flex_none()
                 .text_color(icon_color),
+        ),
+        palette,
+    )
+}
+
+pub(super) fn icon_button_sized(
+    palette: Palette,
+    id: impl Into<String>,
+    icon: &'static [u8],
+    label: impl Into<String>,
+    kind: ButtonKind,
+    active: bool,
+    disabled: bool,
+    size: f32,
+) -> gpui::Stateful<Div> {
+    let id = id.into();
+    let debug_id = id.clone();
+    let label = label.into();
+    let tooltip_text = label.clone();
+    let icon_color = if disabled {
+        palette.muted()
+    } else if matches!(kind, ButtonKind::Danger) {
+        ink_on(palette.danger())
+    } else if active {
+        palette.text
+    } else {
+        palette.secondary_text()
+    };
+    let mut button = div()
+        .id(id)
+        .debug_selector(move || debug_id.clone().into())
+        .aria_label(label)
+        .tooltip(tooltip(tooltip_text, palette))
+        .role(gpui::Role::Button)
+        .when(!disabled, |this| this.focusable().tab_stop(true))
+        .size(px(size))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(if size >= 32.0 { 9.0 } else { 6.0 }))
+        .border_1();
+    if disabled {
+        button = button
+            .bg(col(palette.surface))
+            .border_color(col(palette.hairline()));
+    } else {
+        match kind {
+            ButtonKind::Primary => {
+                button = button
+                    .cursor_pointer()
+                    .bg(col(palette.accent))
+                    .border_color(col(palette.accent))
+                    .text_color(col(palette.accent_ink()));
+            }
+            ButtonKind::Secondary if active => {
+                button = button
+                    .cursor_pointer()
+                    .bg(col(palette.selection_fill()))
+                    .border_color(col(palette.accent_text()))
+                    .text_color(col(palette.text));
+            }
+            ButtonKind::Secondary => {
+                button = button
+                    .cursor_pointer()
+                    .bg(col(palette.surface))
+                    .border_color(col(palette.outline()))
+                    .text_color(col(palette.secondary_text()))
+                    .hover(|style| style.bg(col(palette.hover())).text_color(col(palette.text)));
+            }
+            ButtonKind::Danger => {
+                button = button
+                    .cursor_pointer()
+                    .bg(col(palette.danger()))
+                    .border_color(col(palette.danger()));
+            }
+        }
+    }
+    focus_ring(
+        button.child(
+            gpui::svg()
+                .data(icon)
+                .size(px((size * 0.47).max(16.0)))
+                .flex_none()
+                .text_color(col(icon_color)),
         ),
         palette,
     )
