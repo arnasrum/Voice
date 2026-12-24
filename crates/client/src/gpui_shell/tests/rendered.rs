@@ -102,6 +102,7 @@ mod layout;
 mod message_interactions;
 mod navigation;
 mod notifications;
+mod screen_viewer;
 mod server_emotes;
 mod settings_dialog;
 mod timeline;

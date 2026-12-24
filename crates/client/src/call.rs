@@ -49,6 +49,8 @@ pub(crate) struct Call {
     manual_mute: bool,
     talk_key: TalkKey,
     pub(crate) deafened: bool,
+    pub(crate) screen: voice::ScreenView,
+    pub(crate) screen_task: Option<gpui::Task<()>>,
 }
 
 impl Call {
@@ -104,6 +106,8 @@ impl VoiceBar {
             manual_mute: true,
             talk_key: TalkKey::Released,
             deafened: false,
+            screen: voice::ScreenView::default(),
+            screen_task: None,
         });
         self.notice = None;
         Command::Voice(origin, generation, voice::Command::Join { id, channel_id })
@@ -111,6 +115,10 @@ impl VoiceBar {
 
     pub(crate) fn active(&self) -> Option<&Call> {
         self.active.as_ref()
+    }
+
+    pub(crate) fn active_mut(&mut self) -> Option<&mut Call> {
+        self.active.as_mut()
     }
 
     pub(crate) fn notice(&self) -> Option<&VoiceNotice> {
@@ -216,6 +224,7 @@ impl VoiceBar {
                 call.connected = true;
                 Some(call.mute_command(self.push_to_talk))
             }
+            voice::Update::Screen(_) => None,
             voice::Update::Ended(end) => {
                 self.notice = self.active.take().map(|call| VoiceNotice {
                     origin: call.origin,

@@ -2096,6 +2096,21 @@ impl State {
                     voice.session.set_deafened(deafened);
                 }
             }
+            voice::Command::WatchScreen { id, share_id } => {
+                if let Some(voice) = self.voice.as_ref().filter(|voice| {
+                    voice.origin == origin && voice.session.id == id && !voice.session.is_stopping()
+                }) && let Ok(share_id) = Uuid::parse_str(&share_id)
+                {
+                    voice.session.watch_screen(Some(share_id));
+                }
+            }
+            voice::Command::StopWatchingScreen { id } => {
+                if let Some(voice) = self.voice.as_ref().filter(|voice| {
+                    voice.origin == origin && voice.session.id == id && !voice.session.is_stopping()
+                }) {
+                    voice.session.watch_screen(None);
+                }
+            }
             voice::Command::Leave { id } => {
                 if let Some(voice) = self
                     .voice
@@ -2110,7 +2125,7 @@ impl State {
 
     fn voice_update(&mut self, update: voice::Update) {
         match update {
-            voice::Update::Connected => {
+            voice::Update::Connected | voice::Update::Screen(_) => {
                 let voice = self.voice.as_ref().expect("voice session sent an update");
                 if !voice.session.is_stopping() {
                     self.reply(Reply::Voice {

@@ -1,3 +1,6 @@
+mod screen;
+pub(crate) use screen::ScreenView;
+
 use std::{
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
@@ -22,8 +25,8 @@ use tokio_tungstenite::{
 use url::Url;
 use uuid::Uuid;
 use voice_protocol::{
-    CLIENT_VERSION_HEADER, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, VoiceEvent,
-    VoiceRequest,
+    CLIENT_VERSION_HEADER, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, ScreenCapabilities,
+    VoiceEvent, VoiceRequest,
 };
 use webrtc::{
     api::{
@@ -78,11 +81,14 @@ pub enum Command {
     Join { id: Uuid, channel_id: String },
     SetMuted { id: Uuid, muted: bool },
     SetDeafened { id: Uuid, deafened: bool },
+    WatchScreen { id: Uuid, share_id: String },
+    StopWatchingScreen { id: Uuid },
     Leave { id: Uuid },
 }
 
 pub enum Update {
     Connected,
+    Screen(watch::Receiver<ScreenView>),
     Ended(End),
 }
 
@@ -104,6 +110,7 @@ pub struct Session {
     pub id: Uuid,
     muted: watch::Sender<bool>,
     deafened: watch::Sender<bool>,
+    watching: watch::Sender<Option<Uuid>>,
     stop: Option<oneshot::Sender<()>>,
     updates: mpsc::UnboundedReceiver<Update>,
     task: JoinHandle<()>,
@@ -137,6 +144,7 @@ impl Session {
         let (muted, mute_changes) = watch::channel(true);
         let (deafened, deafen_changes) = watch::channel(false);
         let (speaking, speaking_changes) = watch::channel(false);
+        let (watching, watch_requests) = watch::channel(None);
         let (stop, stopping) = oneshot::channel();
         let (events, updates) = mpsc::unbounded_channel();
         let gain_origin = membership.origin.as_str().to_owned();
@@ -157,6 +165,7 @@ impl Session {
                 noise_suppression,
                 gains,
                 gain_origin,
+                watch_requests,
                 stopping,
                 &events,
             )
@@ -167,6 +176,7 @@ impl Session {
             id,
             muted,
             deafened,
+            watching,
             stop: Some(stop),
             updates,
             task,
@@ -179,6 +189,10 @@ impl Session {
 
     pub fn set_deafened(&self, deafened: bool) {
         self.deafened.send_replace(deafened);
+    }
+
+    pub fn watch_screen(&self, share: Option<Uuid>) {
+        self.watching.send_replace(share);
     }
 
     pub fn stop(&mut self) {
@@ -206,6 +220,7 @@ async fn run(
     noise_suppression: Arc<AtomicBool>,
     gains: audio::GainTable,
     gain_origin: String,
+    watch_requests: watch::Receiver<Option<Uuid>>,
     mut stop: oneshot::Receiver<()>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> End {
@@ -247,13 +262,23 @@ async fn run(
         Box::pin(async {})
     }));
     let (track_tx, tracks) = mpsc::unbounded_channel();
-    peer.on_track(Box::new(move |track, _, _| {
-        let _ = track_tx.send(track);
+    let (video_tx, video_tracks) = mpsc::channel(1);
+    peer.on_track(Box::new(move |track, receiver, _| {
+        match track.kind() {
+            RTPCodecType::Audio => {
+                let _ = track_tx.send(track);
+            }
+            RTPCodecType::Video => {
+                let _ = video_tx.try_send((track, receiver));
+            }
+            _ => {}
+        }
         Box::pin(async {})
     }));
     let sender = uplink.sender().await;
     let mut starting_audio = None;
     let mut active_audio = None;
+    let (mut screen, video) = screen::watch_session(watch_requests, video_tracks);
     let end = {
         let signaling_muted = muted.clone();
         let media = Media {
@@ -279,10 +304,14 @@ async fn run(
                 channel_id,
                 signaling_muted,
                 speaking_changes,
+                &mut screen,
+                updates,
             ) => end,
             end = media.run(updates, &mut starting_audio, &mut active_audio) => end,
+            () = video.run(&peer) => unreachable!("screen reader runs until the voice session stops"),
         }
     };
+    screen.clear();
     if let Some(audio) = &active_audio {
         audio.stop();
     }
@@ -366,6 +395,7 @@ async fn new_peer() -> webrtc::error::Result<(RTCPeerConnection, Arc<TrackLocalS
         },
         RTPCodecType::Audio,
     )?;
+    screen::register(&mut engine)?;
     let mut settings = SettingEngine::default();
     settings.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
     settings.set_include_loopback_candidate(true);
@@ -392,12 +422,17 @@ async fn signaling(
     channel_id: String,
     mut muted: watch::Receiver<bool>,
     mut speaking: watch::Receiver<bool>,
+    screen: &mut screen::Signaling,
+    updates: &mpsc::UnboundedSender<Update>,
 ) -> End {
     if let Err(end) = send(
         socket,
         VoiceRequest::Join {
             channel_id,
-            screen: Default::default(),
+            screen: ScreenCapabilities {
+                publish: false,
+                watch: true,
+            },
         },
     )
     .await
@@ -469,6 +504,13 @@ async fn signaling(
                     }
                 }
             }
+            changed = screen.requests.changed() => {
+                if changed.is_err() {
+                    return End::Left;
+                }
+                screen.requested();
+            }
+            Some((target, error)) = screen.failures.recv() => screen.failed(target, error),
             frame = socket.next() => {
                 idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
                 match frame {
@@ -484,9 +526,9 @@ async fn signaling(
                             answered = true;
                         }
                         Ok(VoiceEvent::Ended { message }) => return End::Server(message),
-                        Ok(VoiceEvent::ScreenCapabilities { .. }
-                            | VoiceEvent::ScreenState { .. }
-                            | VoiceEvent::ScreenError { .. }) => {},
+                        Ok(VoiceEvent::ScreenCapabilities { screen: caps }) => screen.enable(caps.watch, updates),
+                        Ok(VoiceEvent::ScreenState { share, watching }) => screen.state(share, watching),
+                        Ok(VoiceEvent::ScreenError { message }) => screen.rejected(message),
                         Err(_) => return End::unavailable(SIGNAL_UNEXPECTED),
                     },
                     Some(Ok(Message::Ping(_))) => {
@@ -503,6 +545,11 @@ async fn signaling(
                     Some(Ok(_)) => return End::unavailable(SIGNAL_UNEXPECTED),
                 }
             }
+        }
+        if let Some(request) = screen.next_request()
+            && let Err(end) = send(socket, request).await
+        {
+            return end;
         }
     }
 }

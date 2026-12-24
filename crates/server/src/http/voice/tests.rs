@@ -1,3 +1,5 @@
+mod native_watch;
+
 use std::{
     net::SocketAddr,
     sync::{Arc, RwLock},

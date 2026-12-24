@@ -1,0 +1,348 @@
+use std::{future::pending, sync::Arc, time::Duration};
+
+use tokio::{
+    sync::{mpsc, watch},
+    time::{Instant, sleep, sleep_until, timeout},
+};
+use webrtc::{
+    api::media_engine::MIME_TYPE_VP8,
+    peer_connection::RTCPeerConnection,
+    rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication,
+    rtp::{codecs::vp8::Vp8Packet, packet::Packet, packetizer::Depacketizer},
+    rtp_transceiver::rtp_receiver::RTCRtpReceiver,
+    track::track_remote::TrackRemote,
+};
+
+use super::{SCREEN_SHARE_RTP_EXTENSION, ScreenView, Target};
+use crate::video::{ScreenPlayback, decode_screen};
+
+const MAX_FRAME: usize = 2 * 1024 * 1024;
+const PLI_INTERVAL: Duration = Duration::from_millis(500);
+const CORRUPT_TRACK: &str = "The screen video stopped. Start watching again to retry.";
+
+type Size = (u16, u16);
+
+pub(in crate::voice) type Incoming = (Arc<TrackRemote>, Arc<RTCRtpReceiver>);
+
+pub(in crate::voice) struct Video {
+    pub(super) tracks: mpsc::Receiver<Incoming>,
+    pub(super) selection: watch::Receiver<Option<Target>>,
+    pub(super) view: watch::Sender<ScreenView>,
+    pub(super) failed: mpsc::Sender<(Target, String)>,
+}
+
+struct Remote {
+    track: Arc<TrackRemote>,
+    extension: u8,
+}
+
+struct Decoder {
+    size: Size,
+    playback: ScreenPlayback,
+}
+
+impl Video {
+    pub(in crate::voice) async fn run(mut self, peer: &RTCPeerConnection) {
+        let mut target = *self.selection.borrow_and_update();
+        let mut remote: Option<Remote> = None;
+        let mut tracks_open = true;
+        let mut frames = Frames::default();
+        let mut decoder: Option<Decoder> = None;
+        let mut request_pli = false;
+        let mut next_pli = Instant::now();
+        let mut frame_budget = FrameBudget {
+            tokens: 3.0,
+            updated: Instant::now(),
+        };
+        let mut bytes = [0_u8; 1500];
+        loop {
+            tokio::select! {
+                biased;
+                changed = self.selection.changed() => {
+                    if changed.is_err() {
+                        decoder.take();
+                        pending::<()>().await;
+                    }
+                    target = *self.selection.borrow_and_update();
+                    frames = Frames::default();
+                    decoder = None;
+                    request_pli = target.is_some();
+                }
+                incoming = self.tracks.recv(), if tracks_open => {
+                    let Some((track, receiver)) = incoming else {
+                        tracks_open = false;
+                        continue;
+                    };
+                    let extension = receiver.get_parameters().await.header_extensions.into_iter()
+                        .find(|ext| ext.uri == SCREEN_SHARE_RTP_EXTENSION)
+                        .and_then(|ext| u8::try_from(ext.id).ok()).filter(|id| *id != 0);
+                    if let Some(extension) = extension
+                        && track.codec().capability.mime_type.eq_ignore_ascii_case(MIME_TYPE_VP8)
+                    {
+                        remote = Some(Remote { track, extension });
+                        decoder = None;
+                        frames = Frames::default();
+                        request_pli = target.is_some();
+                    } else if let Some(target) = target {
+                        self.report(target, "The server did not negotiate the screen video format.".into());
+                    }
+                }
+                decoded = async {
+                    let updates = &mut decoder.as_mut().unwrap().playback.updates;
+                    updates.changed().await.map_err(|_| CORRUPT_TRACK.to_owned())?;
+                    updates.borrow_and_update().clone()
+                }, if decoder.is_some() => {
+                    let Some(target) = target.filter(|target| *self.selection.borrow() == Some(*target)) else { continue };
+                    match decoded {
+                        Ok(Some(frame)) => self.view.send_modify(|view| view.frame = Some(frame)),
+                        Ok(None) => {},
+                        Err(error) => {
+                            decoder = None;
+                            self.report(target, error);
+                        }
+                    }
+                }
+                _ = sleep_until(next_pli), if target.is_some() && remote.is_some() && request_pli => {
+                    let ssrc = remote.as_ref().unwrap().track.ssrc();
+                    let request: [Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>; 1] = [Box::new(PictureLossIndication { sender_ssrc: 0, media_ssrc: ssrc })];
+                    let _ = timeout(Duration::from_millis(100), peer.write_rtcp(&request)).await;
+                    // Keep asking at a bounded rate until a new keyframe restores decoding.
+                    request_pli = decoder.is_none();
+                    next_pli = Instant::now() + PLI_INTERVAL;
+                }
+                packet = async { remote.as_ref().unwrap().track.read(&mut bytes).await }, if remote.is_some() => {
+                    let (packet, _) = match packet {
+                        Ok(packet) => packet,
+                        Err(webrtc::error::Error::ErrCodecNotFound) => {
+                            frames.recover();
+                            decoder = None;
+                            request_pli = target.is_some();
+                            sleep(Duration::from_millis(1)).await;
+                            continue;
+                        }
+                        Err(_) => {
+                            remote = None;
+                            decoder = None;
+                            if let Some(target) = target {
+                                self.report(target, CORRUPT_TRACK.into());
+                            }
+                            continue;
+                        }
+                    };
+                    let Some(target) = target else { continue };
+                    if !packet.header.get_extension(remote.as_ref().unwrap().extension)
+                        .is_some_and(|id| id.as_ref() == target.id.as_bytes())
+                    {
+                        continue;
+                    }
+                    let (frame, lost) = frames.push(packet);
+                    if lost {
+                        decoder = None;
+                        request_pli = true;
+                    }
+                    let Some(Frame { size, data }) = frame else { continue };
+                    if !frame_budget.take() {
+                        decoder = None;
+                        frames.recover();
+                        request_pli = true;
+                        continue;
+                    }
+                    if decoder.as_ref().is_none_or(|decoder| decoder.size != size) {
+                        decoder = None;
+                        match decode_screen(size.0, size.1) {
+                            Ok(playback) => decoder = Some(Decoder { size, playback }),
+                            Err(error) => {
+                                self.report(target, error);
+                                continue;
+                            }
+                        }
+                    }
+                    match decoder.as_ref().unwrap().playback.frames.try_send(data) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            // An interframe can't be decoded after dropping its reference.
+                            decoder = None;
+                            frames.recover();
+                            request_pli = true;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            let error = decoder.take().and_then(|decoder| decoder.playback.updates.borrow().as_ref().err().cloned());
+                            self.report(target, error.unwrap_or_else(|| CORRUPT_TRACK.into()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn report(&self, target: Target, error: String) {
+        let _ = self.failed.try_send((target, error));
+    }
+}
+
+struct FrameBudget {
+    tokens: f32,
+    updated: Instant,
+}
+
+impl FrameBudget {
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        // Allow packet jitter without letting an invalid sender flood the decoder.
+        self.tokens = (self.tokens + 20.0 * (now - self.updated).as_secs_f32()).min(3.0);
+        self.updated = now;
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
+#[derive(Default)]
+struct Frames {
+    sequence: Option<u16>,
+    partial: Option<PartialFrame>,
+    size: Option<Size>,
+}
+
+struct PartialFrame {
+    timestamp: u32,
+    data: Vec<u8>,
+}
+
+struct Frame {
+    size: Size,
+    data: Vec<u8>,
+}
+
+impl Frames {
+    fn recover(&mut self) {
+        self.partial = None;
+        self.size = None;
+    }
+
+    fn push(&mut self, packet: Packet) -> (Option<Frame>, bool) {
+        let sequence = packet.header.sequence_number;
+        let distance = self.sequence.map_or(1, |last| sequence.wrapping_sub(last));
+        if distance == 0 || distance >= 0x8000 {
+            return (None, false);
+        }
+        self.sequence = Some(sequence);
+        let mut lost = distance > 1;
+        if lost {
+            self.recover();
+        }
+        let mut descriptor = Vp8Packet::default();
+        let Ok(payload) = descriptor.depacketize(&packet.payload) else {
+            self.recover();
+            return (None, true);
+        };
+        if payload.is_empty() {
+            self.recover();
+            return (None, true);
+        }
+        if descriptor.s == 1 && descriptor.pid == 0 {
+            if self.partial.is_some() {
+                self.recover();
+                lost = true;
+            }
+            if payload[0] & 1 != 0 && self.size.is_none() {
+                return (None, lost);
+            }
+            self.partial = Some(PartialFrame {
+                timestamp: packet.header.timestamp,
+                data: Vec::new(),
+            });
+        }
+        let Some(partial) = self.partial.as_mut() else {
+            return (None, lost);
+        };
+        if partial.timestamp != packet.header.timestamp
+            || partial.data.len() + payload.len() > MAX_FRAME
+        {
+            self.recover();
+            return (None, true);
+        }
+        partial.data.extend_from_slice(&payload);
+        if !packet.header.marker {
+            return (None, lost);
+        }
+        let data = self.partial.take().unwrap().data;
+        if data.len() < 3 {
+            self.recover();
+            return (None, true);
+        }
+        if data[0] & 1 == 0 {
+            self.size = keyframe_size(&data);
+            if self.size.is_none() {
+                return (None, true);
+            }
+        }
+        (self.size.map(|size| Frame { size, data }), lost)
+    }
+}
+
+fn keyframe_size(data: &[u8]) -> Option<Size> {
+    if data.get(3..6)? != [0x9d, 0x01, 0x2a] {
+        return None;
+    }
+    let w = u16::from_le_bytes(data.get(6..8)?.try_into().ok()?) & 0x3fff;
+    let h = u16::from_le_bytes(data.get(8..10)?.try_into().ok()?) & 0x3fff;
+    (w != 0 && h != 0 && w.max(h) <= 1920 && u32::from(w) * u32::from(h) <= 1920 * 1080)
+        .then_some((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webrtc::rtp::header::Header;
+
+    const START: &[u8] = &[0x10, 0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a];
+    const END: &[u8] = &[0, 0x10, 0, 0x10, 0, 0, 0x47, 0x08];
+    const DELTA: &[u8] = &[0x10, 0x01, 0, 0];
+
+    fn packet(sequence_number: u16, timestamp: u32, marker: bool, bytes: &'static [u8]) -> Packet {
+        Packet {
+            header: Header {
+                sequence_number,
+                timestamp,
+                marker,
+                ..Default::default()
+            },
+            payload: bytes.into(),
+        }
+    }
+
+    #[test]
+    fn reassembles_a_split_keyframe_across_wrap_and_recovers_after_loss() {
+        let mut frames = Frames::default();
+        assert!(frames.push(packet(65534, 7, true, DELTA)).0.is_none());
+        assert!(frames.push(packet(65535, 8, false, START)).0.is_none());
+        let key = frames.push(packet(0, 8, true, END)).0.unwrap();
+        assert_eq!(key.size, (16, 16));
+        assert_eq!(key.data, [&START[1..], &END[1..]].concat());
+        assert!(frames.push(packet(1, 9, true, DELTA)).0.is_some());
+        let (missing, lost) = frames.push(packet(3, 10, true, DELTA));
+        assert!(missing.is_none() && lost);
+        assert!(frames.push(packet(2, 10, true, DELTA)).0.is_none());
+        assert!(frames.push(packet(4, 11, false, START)).0.is_none());
+        assert!(frames.push(packet(5, 11, true, END)).0.is_some());
+    }
+
+    #[test]
+    fn corrupt_resolution_or_incomplete_frames_cannot_enter_the_decoder() {
+        let mut frames = Frames::default();
+        let (invalid, lost) = frames.push(packet(
+            1,
+            1,
+            true,
+            &[0x10, 0x10, 2, 0, 0x9d, 1, 0x2a, 0xff, 0xff, 0xff, 0xff],
+        ));
+        assert!(invalid.is_none() && lost);
+        assert!(frames.push(packet(2, 2, false, START)).0.is_none());
+        let (invalid, lost) = frames.push(packet(3, 3, true, END));
+        assert!(invalid.is_none() && lost);
+        assert!(frames.push(packet(4, 4, true, DELTA)).0.is_none());
+    }
+}

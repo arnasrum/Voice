@@ -265,6 +265,54 @@ impl ShellState {
                             .child(output_button),
                     ),
             );
+            if let Some(share) = &call.screen.share {
+                let sharer = format!("{} is sharing their screen", share.display_name);
+                let id = call.id;
+                let share_id = share.id.clone();
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("voice-screen-sharer")
+                                .debug_selector(|| "voice-screen-sharer".into())
+                                .tooltip(ui::tooltip(sharer.clone(), call_palette))
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .child(sharer),
+                        )
+                        .when(call.connected && !call.screen.watching, |row| {
+                            row.child(
+                                ui::button(
+                                    call_palette,
+                                    "voice-watch-screen",
+                                    "Watch",
+                                    ui::ButtonKind::Primary,
+                                )
+                                .flex_none()
+                                .track_focus(&self.screen_watch_focus)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.watch_screen(id, &share_id, window, cx);
+                                    },
+                                )),
+                            )
+                        }),
+                );
+            }
+            if let Some(error) = &call.screen.error {
+                bar = bar.child(
+                    div()
+                        .id("voice-screen-error")
+                        .debug_selector(|| "voice-screen-error".into())
+                        .text_xs()
+                        .text_color(col(call_palette.warning()))
+                        .child(error.clone()),
+                );
+            }
             if let Some(warning) = &self.device_rejoin_warning {
                 bar = bar.child(
                     div()

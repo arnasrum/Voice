@@ -35,9 +35,10 @@ python scripts/package-windows.py --binary target\release\voice-client.exe --out
 
 The packaged zip contains `voice-client.exe` and `libmpv-2.dll`; the standalone `voice-client-x86_64-pc-windows-msvc.exe` is the update-feed asset. Windows CI builds and links the client; native Windows runtime, signing, and installer testing remain pending. Report platform failures with the build output.
 
-Inline MP4 playback needs libmpv 2.x (mpv 0.35 or later): install `mpv` with
-Homebrew on macOS, or `libmpv-dev` on Debian or Ubuntu. Keep the shared library
-installed at runtime.
+Inline MP4 playback and watching screen shares use libmpv 2.x (mpv 0.35 or
+later) and its bundled FFmpeg VP8 decoder: install `mpv` with Homebrew on macOS,
+or `libmpv-dev` on Debian or Ubuntu. Keep the shared library installed at
+runtime.
 
 From the repository root:
 

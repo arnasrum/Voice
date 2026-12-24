@@ -14,7 +14,12 @@ use tokio::sync::watch;
 
 use crate::media::TempVideoFile;
 
-// shortcut: CPU rendering is bounded to a chat-sized frame; use a GPU texture if larger playback is added.
+mod screen;
+pub(crate) use screen::{ScreenPlayback, decode_screen};
+
+const MP4: &str = "this MP4";
+
+// shortcut: inline clips render at chat size; use a GPU texture if larger inline playback is added.
 pub(crate) const WIDTH: u32 = 480;
 pub(crate) const HEIGHT: u32 = 272;
 
@@ -64,6 +69,7 @@ pub(crate) fn play(file: Arc<TempVideoFile>, volume: f32) -> Result<Playback, St
 struct Player {
     handle: NonNull<mpv::mpv_handle>,
     render: *mut mpv::mpv_render_context,
+    media: &'static str,
 }
 
 impl Drop for Player {
@@ -78,14 +84,14 @@ impl Drop for Player {
     }
 }
 
-fn check(code: c_int) -> Result<(), String> {
+fn check(code: c_int, media: &str) -> Result<(), String> {
     if code >= 0 {
         return Ok(());
     }
     // SAFETY: libmpv returns a static, nul-terminated string for every error code.
     let error = unsafe { CStr::from_ptr(mpv::mpv_error_string(code)) };
     Err(format!(
-        "Could not play this MP4: {}.",
+        "Could not play {media}: {}.",
         error.to_string_lossy()
     ))
 }
@@ -99,16 +105,12 @@ fn run(
 
     let path = CString::new(path).map_err(|_| "Invalid video file path.".to_owned())?;
     let mut state = updates.borrow().clone();
+    let mut player = Player::new(MP4)?;
+    let handle = player.handle.as_ptr();
+    let check = |code| check(code, MP4);
     // SAFETY: this worker alone owns the handles. Parameter arrays live through each call;
     // the asynchronous functions copy their arguments before returning.
     unsafe {
-        let handle = NonNull::new(mpv_create())
-            .ok_or_else(|| "Could not initialize the video player.".to_owned())?;
-        let mut player = Player {
-            handle,
-            render: ptr::null_mut(),
-        };
-        let handle = handle.as_ptr();
         for (key, value) in [
             (c"vo", c"libmpv"),
             // The file contains untrusted chat data, not commands or URLs for the player.
@@ -149,21 +151,7 @@ fn run(
             ))?;
         }
 
-        let mut params = [
-            param(
-                mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
-                c"sw".as_ptr(),
-            ),
-            param(
-                mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
-                ptr::null::<c_void>(),
-            ),
-        ];
-        check(mpv_render_context_create(
-            &mut player.render,
-            handle,
-            params.as_mut_ptr(),
-        ))?;
+        player.init_render()?;
         let mut args = [c"loadfile".as_ptr(), path.as_ptr(), ptr::null()];
         check(mpv_command_async(handle, 0, args.as_mut_ptr()))?;
 
@@ -264,7 +252,7 @@ fn run(
                 & u64::from(mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME)
                 != 0
             {
-                state.frame = Some(player.frame()?);
+                state.frame = Some(player.frame(WIDTH, HEIGHT)?);
                 dirty = true;
             }
             if dirty && updates.send(state.clone()).is_err() {
@@ -275,15 +263,51 @@ fn run(
 }
 
 impl Player {
-    fn frame(&self) -> Result<Arc<RenderImage>, String> {
+    fn new(media: &'static str) -> Result<Self, String> {
+        // SAFETY: this worker takes ownership of the returned handle.
+        let handle = NonNull::new(unsafe { mpv::mpv_create() })
+            .ok_or_else(|| "Could not initialize the video player.".to_owned())?;
+        Ok(Self {
+            handle,
+            render: ptr::null_mut(),
+            media,
+        })
+    }
+
+    fn init_render(&mut self) -> Result<(), String> {
         use mpv::*;
-        let stride = WIDTH as usize * 4;
-        let mut pixels = vec![0u8; stride * HEIGHT as usize];
+        let mut params = [
+            param(
+                mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+                c"sw".as_ptr(),
+            ),
+            param(
+                mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+                ptr::null::<c_void>(),
+            ),
+        ];
+        // SAFETY: the handle is initialized on this worker; params live through the call.
+        check(
+            unsafe {
+                mpv_render_context_create(
+                    &mut self.render,
+                    self.handle.as_ptr(),
+                    params.as_mut_ptr(),
+                )
+            },
+            self.media,
+        )
+    }
+
+    fn frame(&self, width: u32, height: u32) -> Result<Arc<RenderImage>, String> {
+        use mpv::*;
+        let stride = width as usize * 4;
+        let mut pixels = vec![0u8; stride * height as usize];
         let target: *mut u8 = pixels.as_mut_ptr();
         if target.align_offset(4) != 0 {
             return Err("Could not align the video frame buffer.".into());
         }
-        let size = [WIDTH as c_int, HEIGHT as c_int];
+        let size = [width as c_int, height as c_int];
         let mut params = [
             param(
                 mpv_render_param_type_MPV_RENDER_PARAM_SW_SIZE,
@@ -302,11 +326,14 @@ impl Player {
         ];
         // SAFETY: target is a writable, aligned stride × height buffer, and the context
         // is live and used only on this worker. All parameters remain valid for the call.
-        check(unsafe { mpv_render_context_render(self.render, params.as_mut_ptr()) })?;
+        check(
+            unsafe { mpv_render_context_render(self.render, params.as_mut_ptr()) },
+            self.media,
+        )?;
         for pixel in pixels.chunks_exact_mut(4) {
             pixel[3] = 255;
         }
-        let image = image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels).unwrap();
+        let image = image::RgbaImage::from_raw(width, height, pixels).unwrap();
         Ok(Arc::new(RenderImage::new([image::Frame::new(image)])))
     }
 }

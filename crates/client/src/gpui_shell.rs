@@ -64,6 +64,7 @@ mod message_updates;
 mod pending_send;
 mod profile;
 mod quick_switcher;
+mod screen_viewer;
 mod settings;
 mod text_input;
 mod ui;
@@ -1443,6 +1444,10 @@ struct ShellState {
     inline_autocomplete: Option<InlineAutocomplete>,
     focus_composer: bool,
     voice: VoiceBar,
+    screen_watch_focus: FocusHandle,
+    screen_stop_focus: FocusHandle,
+    screen_return_to: Option<(Uuid, String)>,
+    settings_button_focus: FocusHandle,
     call_devices: Option<(String, String)>,
     device_rejoin_warning: Option<String>,
     call_device_menu: Option<CallDeviceKind>,
@@ -1869,6 +1874,10 @@ impl ShellState {
             inline_autocomplete: None,
             focus_composer: false,
             voice: VoiceBar::new(audio_settings.push_to_talk),
+            screen_watch_focus: cx.focus_handle().tab_stop(true),
+            screen_stop_focus: cx.focus_handle().tab_stop(true),
+            screen_return_to: None,
+            settings_button_focus: cx.focus_handle().tab_stop(true),
             call_devices: None,
             device_rejoin_warning: None,
             call_device_menu: None,
@@ -1983,6 +1992,7 @@ impl ShellState {
             composer_non_empty: false,
         };
         state.sync_theme_form(cx);
+        cx.on_release(Self::clear_screen_session).detach();
         let entity = cx.entity();
         cx.on_system_notification_response(move |response, app| {
             if let Some(request) = focus_request_from_response(&response) {
@@ -6645,6 +6655,13 @@ impl ShellState {
     }
 
     fn open_join(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.voice.active().filter(|call| call.screen.watching) {
+            let _ = self.commands.send(Command::Voice(
+                call.origin.clone(),
+                call.generation,
+                voice::Command::StopWatchingScreen { id: call.id },
+            ));
+        }
         self.leave_dm_view(cx);
         self.show_join = true;
         self.dismiss_settings();
@@ -6797,7 +6814,7 @@ impl ShellState {
             self.leave_confirm = None;
         }
         self.leave_error = None;
-        self.voice.membership_ended(&origin);
+        self.voice_membership_ended(&origin, cx);
         self.compatibility_actions.remove(&origin);
         if self.admin_denied_origin.as_ref() == Some(&origin) {
             self.admin_denied_origin = None;
@@ -7516,7 +7533,7 @@ impl ShellState {
     }
 
     fn remove_unrecognized(&mut self, origin: &Origin, cx: &mut Context<Self>) {
-        self.voice.membership_ended(origin);
+        self.voice_membership_ended(origin, cx);
         let Some(index) = self.servers.iter().position(|s| &s.origin == origin) else {
             return;
         };
@@ -7592,12 +7609,14 @@ impl ShellState {
         self.device_lists = Some(audio::list_devices());
         self.call_devices = Some(self.resolve_call_devices());
         self.device_rejoin_warning = None;
+        self.clear_screen_session(cx);
         let command = self.voice.join(origin, generation, server_name, channel);
         let _ = self.commands.send(command);
         cx.notify();
     }
 
     fn leave_voice(&mut self, cx: &mut Context<Self>) {
+        self.clear_screen_session(cx);
         if let Some(command) = self.voice.leave() {
             let _ = self.commands.send(command);
         }
@@ -9545,11 +9564,21 @@ impl ShellState {
                 let _ = id;
             }
             Reply::Voice { id, update } => {
-                if let Some(command) = self.voice.update(id, update) {
-                    let _ = self.commands.send(command);
-                    cx.notify();
-                } else if self.voice.active().is_none() {
-                    self.call_device_menu = None;
+                if let voice::Update::Screen(receiver) = update {
+                    self.observe_screen(id, receiver, cx);
+                } else {
+                    if matches!(update, voice::Update::Ended(_))
+                        && self.voice.active().is_some_and(|call| call.id == id)
+                    {
+                        self.clear_screen_session(cx);
+                        cx.notify();
+                    }
+                    if let Some(command) = self.voice.update(id, update) {
+                        let _ = self.commands.send(command);
+                        cx.notify();
+                    } else if self.voice.active().is_none() {
+                        self.call_device_menu = None;
+                    }
                 }
             }
             Reply::Appearance {
@@ -9629,7 +9658,7 @@ impl ShellState {
                 self.leave_error = Some((origin, error.message().to_owned()));
             }
             Reply::MembershipLost { origin, cleared } => {
-                self.voice.membership_ended(&origin);
+                self.voice_membership_ended(&origin, cx);
                 if let Some(server) = self.servers.iter_mut().find(|s| s.origin == origin) {
                     server.removed = Some(cleared);
                     server.membership = None;
@@ -9648,7 +9677,7 @@ impl ShellState {
             }
             Reply::SignedOut { origin, cleared } => {
                 if cleared {
-                    self.voice.membership_ended(&origin);
+                    self.voice_membership_ended(&origin, cx);
                     if let Some(server) = self
                         .servers
                         .iter_mut()
@@ -11997,11 +12026,13 @@ impl Render for ShellState {
                     server.chat.direct.open.is_none() && server.selected_channel_archived()
                 })
                 .unwrap_or(true);
-            if !archived {
+            if !archived && !self.screen_viewing() {
                 window.focus(&self.composer_input().read(cx).focus_handle(cx), cx);
             }
         }
-        if let Some(field) = self.focus_join.take() {
+        if !self.screen_viewing()
+            && let Some(field) = self.focus_join.take()
+        {
             window.focus(&self.join_focus_handle(field, cx), cx);
             if let Some(index) = self
                 .join_mode
@@ -12032,6 +12063,7 @@ impl Render for ShellState {
                 );
             }
         }
+        self.sync_screen_focus(window, cx);
         self.ensure_thumbnails();
         self.ensure_attachment_images();
         let palette = self.palette();
@@ -12148,7 +12180,12 @@ impl Render for ShellState {
             )
         };
 
-        let pane = {
+        let normal = !self.worker_stopped && self.profile_error.is_none();
+        let pane = if let Some(viewer) = self.render_screen_viewer(palette, cx) {
+            viewer
+        } else if normal && self.show_join {
+            self.render_join_pane(cx).into_any_element()
+        } else {
             let mut column = div()
                 .flex()
                 .flex_col()
@@ -12582,14 +12619,7 @@ impl Render for ShellState {
                     this.attachment_drop_hovered = false;
                     this.ingest_attachment_paths(paths.paths().to_vec(), cx);
                 }));
-            column
-        };
-
-        let normal = !self.worker_stopped && self.profile_error.is_none();
-        let pane = if normal && self.show_join {
-            self.render_join_pane(cx)
-        } else {
-            pane
+            column.into_any_element()
         };
 
         let presence_rows: Vec<(String, Option<Vec<(String, String, bool, bool)>>)> =
@@ -12788,6 +12818,7 @@ impl Render for ShellState {
                     )
                     .child(
                         rail_button("settings-open-rail", "Settings", self.show_settings)
+                            .track_focus(&self.settings_button_focus)
                             .child(
                                 gpui::svg()
                                     .data(include_bytes!("../assets/settings.svg"))
@@ -13549,6 +13580,7 @@ impl Render for ShellState {
                     )
                     .child(
                         rail_button("settings-open-narrow", "Settings", self.show_settings)
+                            .track_focus(&self.settings_button_focus)
                             .child(
                                 gpui::svg()
                                     .data(include_bytes!("../assets/settings.svg"))
@@ -13989,7 +14021,7 @@ impl Render for ShellState {
                     || this.image_modal.is_some()
                 {
                     return;
-                } else if this.show_join && !this.joining {
+                } else if this.show_join && !this.joining && !this.screen_viewing() {
                     this.focus_join_form(event.keystroke.modifiers.shift, window, cx);
                 } else {
                     if event.keystroke.modifiers.shift {
@@ -14011,12 +14043,7 @@ impl Render for ShellState {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let capturing_shortcut = this.capture_voice_shortcut.is_some();
-                let modal_open = this.show_settings
-                    || this.quick_switcher.open
-                    || this.message_menu.is_some()
-                    || this.profile_popup.is_some()
-                    || this.conversation_menu.is_some()
-                    || this.image_modal.is_some();
+                let modal_open = this.screen_focus_blocked();
                 if (capturing_shortcut || (!this.text_input_focused(window, cx) && !modal_open))
                     && this.handle_voice_shortcut_key_down(event, cx)
                 {
@@ -14154,6 +14181,12 @@ impl Render for ShellState {
                     cx.stop_propagation();
                     return;
                 }
+                if key == "escape" && this.screen_viewing() {
+                    this.stop_watching_screen(window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
             }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
                 if this.handle_voice_shortcut_key_up(event, cx) {
@@ -14288,6 +14321,7 @@ pub fn run(profile: Profile) -> Result<(), String> {
                         }
                         let _ = this.update(cx, |view, cx| {
                             view.worker_stopped = true;
+                            view.clear_screen_session(cx);
                             cx.notify();
                         });
                     })
