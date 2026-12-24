@@ -1,8 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError},
+    fs::{File, TryLockError},
     io::{self, BufReader},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
 };
 
@@ -103,17 +102,9 @@ impl Profile {
     pub fn load(&mut self) -> Result<LoadedProfile, ProfileError> {
         self.loaded = false;
         if self.lock.is_none() {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&self.directory)
+            crate::private_fs::create_private_dir(&self.directory)
                 .map_err(|_| ProfileError::Read)?;
-            let lock = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(self.directory.join("profile.lock"))
+            let lock = crate::private_fs::open_private_file(&self.directory.join("profile.lock"))
                 .map_err(|_| ProfileError::Read)?;
             lock.try_lock().map_err(|error| match error {
                 TryLockError::WouldBlock => ProfileError::InUse,
@@ -173,8 +164,7 @@ impl Profile {
         }
 
         let mut file = NamedTempFile::new_in(&self.directory)?;
-        file.as_file()
-            .set_permissions(Permissions::from_mode(0o600))?;
+        crate::private_fs::set_file_permissions(file.as_file(), 0o600)?;
         serde_json::to_writer(
             file.as_file_mut(),
             &ProfileContents {
@@ -203,8 +193,7 @@ impl Profile {
             return Err(io::Error::other("Profile must be loaded before saving"));
         }
         let mut file = NamedTempFile::new_in(&self.directory)?;
-        file.as_file()
-            .set_permissions(Permissions::from_mode(0o600))?;
+        crate::private_fs::set_file_permissions(file.as_file(), 0o600)?;
         serde_json::to_writer(file.as_file_mut(), settings)?;
         file.as_file().sync_all()?;
         file.persist(self.directory.join("settings.json"))?;
@@ -256,8 +245,7 @@ impl Profile {
             .map(|(key, gain)| (key.as_str(), clamp_gain(*gain)))
             .collect();
         let mut file = NamedTempFile::new_in(&self.directory)?;
-        file.as_file()
-            .set_permissions(Permissions::from_mode(0o600))?;
+        crate::private_fs::set_file_permissions(file.as_file(), 0o600)?;
         serde_json::to_writer(file.as_file_mut(), &clamped)?;
         file.as_file().sync_all()?;
         file.persist(self.directory.join("member-gains.json"))?;
@@ -270,8 +258,7 @@ pub fn save_notification_preferences_in(
     preferences: &NotificationPreferences,
 ) -> io::Result<()> {
     let mut file = NamedTempFile::new_in(directory)?;
-    file.as_file()
-        .set_permissions(Permissions::from_mode(0o600))?;
+    crate::private_fs::set_file_permissions(file.as_file(), 0o600)?;
     serde_json::to_writer(file.as_file_mut(), preferences)?;
     file.as_file().sync_all()?;
     file.persist(directory.join("notifications.json"))?;

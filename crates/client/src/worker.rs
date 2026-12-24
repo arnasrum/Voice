@@ -2177,15 +2177,10 @@ fn validate_thumbnail(bytes: &[u8]) -> bool {
 }
 
 fn store_thumbnail(dir: &std::path::Path, path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    crate::private_fs::create_private_dir(dir)?;
     let temp = tempfile::NamedTempFile::new_in(dir)?;
     std::fs::write(temp.path(), bytes)?;
-    temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    crate::private_fs::set_file_permissions(temp.as_file(), 0o600)?;
     temp.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
@@ -2375,6 +2370,7 @@ mod tests {
         assert!(state.stored_credentials.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_sign_out_rolls_back_token_and_reports_credential_storage() {
         use std::os::unix::fs::PermissionsExt;

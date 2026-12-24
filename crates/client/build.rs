@@ -2,7 +2,9 @@ use std::{env, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=Info.plist");
-    let macos = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let macos = target_os == "macos";
+    let windows = target_os == "windows";
     if macos {
         let manifest =
             env::var("CARGO_MANIFEST_DIR").expect("Cargo provides the manifest directory");
@@ -17,6 +19,15 @@ fn main() {
         "PKG_CONFIG_SYSROOT_DIR",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
+    }
+    if windows {
+        println!("cargo:rerun-if-env-changed=MPV_LIB_DIR");
+        if let Ok(dir) = env::var("MPV_LIB_DIR")
+            && !dir.is_empty()
+        {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
+        return;
     }
     // The bindings link dynamically; private dependencies in mpv.pc are not needed.
     let output = Command::new(env::var_os("PKG_CONFIG").unwrap_or_else(|| "pkg-config".into()))

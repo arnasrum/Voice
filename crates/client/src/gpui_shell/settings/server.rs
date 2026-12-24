@@ -976,7 +976,11 @@ impl ShellState {
                         .text_sm()
                         .child("Reset token — share it privately (valid 1 hour):"),
                 )
-                .child(div().font_family("Menlo").child(token.clone()))
+                .child(
+                    div()
+                        .font_family(super::super::code_font_family())
+                        .child(token.clone()),
+                )
                 .child(
                     ui::focusable_button(
                         palette,

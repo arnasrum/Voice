@@ -307,14 +307,14 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod platform {
     use std::sync::{Arc, Mutex};
 
     use super::NotificationPermission;
 
-    // XDG desktop notifications have no app-level authorization prompt.
-    // GPUI posts through the session D-Bus notification service.
+    // Desktop notification services on Linux and Windows have no app-level
+    // authorization prompt; GPUI posts to the platform service.
     pub(super) fn initial_permission() -> NotificationPermission {
         NotificationPermission::Authorized
     }
@@ -334,7 +334,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
     use std::sync::{Arc, Mutex};
 
@@ -1056,9 +1056,9 @@ mod tests {
         assert_eq!(FocusRequest::from_tag("voice|x|channel|"), None);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
-    fn linux_notifications_are_available_without_permission_prompt() {
+    fn desktop_notifications_are_available_without_permission_prompt() {
         assert_eq!(
             NotificationManager::new(NotificationPreferences::default()).permission(),
             NotificationPermission::Authorized

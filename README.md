@@ -4,7 +4,7 @@ Voice is a self-hosted desktop app for text chat, direct messages, and voice cal
 
 ## Get the desktop client
 
-If a packaged build is available, install it. On Apple Silicon Macs, open the `.dmg` and drag `Voice.app` into Applications. Otherwise, build from this checkout on Apple Silicon macOS or Linux. Install a current stable Rust toolchain and the [native build dependencies](docs/local-development.md) first, including the Metal Toolchain on macOS.
+If a packaged build is available, install it. On Apple Silicon Macs, open the `.dmg` and drag `Voice.app` into Applications. Otherwise, build from this checkout on Apple Silicon macOS, Linux, or Windows. Install a current stable Rust toolchain and the [native build dependencies](docs/local-development.md) first, including the Metal Toolchain on macOS and libmpv on Windows.
 
 ```sh
 cargo build --locked --release -p voice-client

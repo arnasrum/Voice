@@ -10,7 +10,6 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -338,6 +337,8 @@ pub fn platform_key() -> &'static str {
         ("macos", "x86_64") => "x86_64-apple-darwin",
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
         _ => "unknown",
     }
 }
@@ -717,7 +718,7 @@ pub fn install_staged(
 
 fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     fs::write(path, bytes).map_err(|_| "Could not write the update file.".to_owned())?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    crate::private_fs::set_path_permissions(path, mode)
         .map_err(|_| "Could not set update file permissions.".to_owned())
 }
 
@@ -835,8 +836,9 @@ pub fn cleanup_stale_artifacts(executable: &Path) {
     }
 }
 
-/// Starts a detached shell that waits for this process to exit, then launches
+/// Starts a detached helper that waits for this process to exit, then launches
 /// the updated executable with the same arguments.
+#[cfg(not(target_os = "windows"))]
 pub fn schedule_relaunch(executable: &Path) -> Result<(), String> {
     let script = r#"pid=$1; shift; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i+1)); done; exec "$@""#;
     let mut command = Command::new("/bin/sh");
@@ -852,6 +854,67 @@ pub fn schedule_relaunch(executable: &Path) -> Result<(), String> {
         }
     }
     command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not restart the updated client.".to_owned())?;
+    Ok(())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn quote_windows_argument(argument: &str) -> String {
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0;
+    for character in argument.chars() {
+        match character {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                quoted.push_str(&"\\".repeat(backslashes));
+                backslashes = 0;
+                quoted.push(character);
+            }
+        }
+    }
+    quoted.push_str(&"\\".repeat(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(target_os = "windows")]
+pub fn schedule_relaunch(executable: &Path) -> Result<(), String> {
+    let ps_quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+    let executable_text = executable.to_string_lossy();
+    let executable = ps_quote(executable_text.as_ref());
+    let argument_line = std::env::args_os()
+        .skip(1)
+        .filter(|arg| !arg.to_string_lossy().starts_with("-psn_"))
+        .map(|arg| quote_windows_argument(&arg.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let argument_list = if argument_line.is_empty() {
+        String::new()
+    } else {
+        format!(" -ArgumentList {}", ps_quote(&argument_line))
+    };
+    let script = format!(
+        "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process -FilePath {executable}{argument_list}",
+        std::process::id()
+    );
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+        ])
+        .arg(&script)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1034,6 +1097,17 @@ mod tests {
             url: "http://example.com/releases.json".to_owned(),
         };
         assert!(fetch_release_manifest(&insecure, Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn windows_command_line_quotes_spaces_quotes_and_backslashes() {
+        assert_eq!(quote_windows_argument("--profile"), "\"--profile\"");
+        assert_eq!(
+            quote_windows_argument(r"C:\Users\A B\voice"),
+            "\"C:\\Users\\A B\\voice\""
+        );
+        assert_eq!(quote_windows_argument(r#"say "hi""#), "\"say \\\"hi\\\"\"");
+        assert_eq!(quote_windows_argument(r"C:\dir\"), "\"C:\\dir\\\\\"");
     }
 
     #[test]

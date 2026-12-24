@@ -111,11 +111,12 @@ The payload:
 
 - Asset keys are Rust target triples: `aarch64-apple-darwin`,
   `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`,
-  `aarch64-unknown-linux-gnu`.
+  `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and
+  `aarch64-pc-windows-msvc`.
 - `format` is `binary` for a standalone executable (replaces the running
-  executable) or `app-tar-gz` for a macOS `.app` archive (the archive must
-  contain exactly one `.app` directory with `Contents/MacOS/<executable>`; the
-  whole bundle is replaced on restart).
+  executable; Windows requires the `.exe` binary) or `app-tar-gz` for a macOS
+  `.app` archive (the archive must contain exactly one `.app` directory with
+  `Contents/MacOS/<executable>`; the whole bundle is replaced on restart).
 - `url` must be HTTPS without credentials; `sha256` is checked on download and
   again before install.
 - Versions are stable `MAJOR.MINOR.PATCH`; prereleases and versions not newer

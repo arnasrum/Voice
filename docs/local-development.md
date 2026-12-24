@@ -15,7 +15,17 @@ sudo apt-get install -y build-essential clang cmake pkg-config \
   libxcursor-dev libxinerama-dev libvulkan-dev
 ```
 
-The Linux client requires a current stable Rust toolchain (GPUI's macros use an API that landed after Rust 1.96) and a Wayland or X11 session. Its runtime also needs the usual desktop libraries (`libwayland-client`, `libxkbcommon`, an OpenGL/Vulkan driver, `xdg-open`, and `libmpv.so.2`) plus a working XDG notification service for desktop notifications. Windows has no credential-store dependency declared yet (the `keyring` backend is configured for macOS and Linux only), so it needs one in addition to the GPUI and CPAL libraries.
+The Linux client requires a current stable Rust toolchain (GPUI's macros use an API that landed after Rust 1.96) and a Wayland or X11 session. Its runtime also needs the usual desktop libraries (`libwayland-client`, `libxkbcommon`, an OpenGL/Vulkan driver, `xdg-open`, and `libmpv.so.2`) plus a working XDG notification service for desktop notifications.
+
+On Windows, install the Rust stable **MSVC** toolchain, Visual Studio Build Tools with Desktop development with C++, and CMake. Voice links dynamically to libmpv; provide a 64-bit import library named `mpv.lib` and put its directory in `MPV_LIB_DIR`. Copy `mpv-2.dll` beside `voice-client.exe` (or onto `PATH`) when running. GPUI uses Direct3D 11, and credentials use Windows Credential Manager.
+
+```powershell
+$env:MPV_LIB_DIR = 'C:\dev\mpv\lib'
+cargo build --locked --release -p voice-client
+.\target\release\voice-client.exe
+```
+
+The Windows build has not yet been exercised on a Windows host in this repository; treat it as an initial port and report platform failures with the build output.
 
 Inline MP4 playback needs libmpv 2.x (mpv 0.35 or later): install `mpv` with
 Homebrew on macOS, or `libmpv-dev` on Debian or Ubuntu. Keep the shared library

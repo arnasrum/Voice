@@ -639,7 +639,7 @@ fn render_block(
                 .py_2()
                 .child(
                     div()
-                        .font_family("Menlo")
+                        .font_family(super::code_font_family())
                         .text_xs()
                         .text_color(col(palette.secondary_text()))
                         .child(code),

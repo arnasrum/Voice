@@ -7,6 +7,7 @@ mod creds;
 mod gpui_shell;
 mod media;
 mod notifications;
+mod private_fs;
 mod profile;
 mod text;
 mod update;

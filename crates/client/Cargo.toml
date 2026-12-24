@@ -45,5 +45,9 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 keyring = { version = "3", features = ["linux-native-sync-persistent"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+open = { version = "5", features = ["shellexecute-on-windows"] }
+
 [dev-dependencies]
 gpui = { version = "=0.3.0", features = ["test-support"] }

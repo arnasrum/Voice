@@ -262,14 +262,18 @@ impl OpenVideo {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn open_video_file(path: &Path) -> Result<OpenVideo, String> {
-    let program = if cfg!(target_os = "macos") {
-        "open"
+    let mut command = if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("open");
+        command.arg(path);
+        command
     } else {
-        "xdg-open"
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path);
+        command
     };
-    let mut child = std::process::Command::new(program)
-        .arg(path)
+    let mut child = command
         .spawn()
         .map_err(|error| format!("Could not open the default video player: {error}"))?;
     let error = Arc::new(Mutex::new(None));
@@ -290,6 +294,13 @@ pub(crate) fn open_video_file(path: &Path) -> Result<OpenVideo, String> {
         })
         .map_err(|error| format!("Could not monitor the default video player: {error}"))?;
     Ok(OpenVideo { error })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn open_video_file(path: &Path) -> Result<OpenVideo, String> {
+    open::that_detached(path)
+        .map_err(|error| format!("Could not open the default video player: {error}"))?;
+    Ok(OpenVideo::default())
 }
 
 pub(crate) fn read_attachment_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {

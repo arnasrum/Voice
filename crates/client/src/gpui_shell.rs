@@ -225,6 +225,16 @@ fn ink_on(background: Rgb) -> Rgb {
     }
 }
 
+fn code_font_family() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(target_os = "windows") {
+        "Consolas"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
 /// Four-color server theme plus derived shades — same semantics and
 /// values as the egui client's `Palette` (ticket 0.5-02), ported to
 /// RGB tuples for GPUI's `Hsla`.

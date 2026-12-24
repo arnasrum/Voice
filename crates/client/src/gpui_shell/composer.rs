@@ -151,14 +151,11 @@ pub(super) fn save_drafts(
     directory: &Path,
     drafts: &HashMap<String, String>,
 ) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     if directory.as_os_str().is_empty() {
         return Err(std::io::Error::other("No profile directory"));
     }
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    crate::private_fs::set_file_permissions(file.as_file(), 0o600)?;
     serde_json::to_writer(file.as_file_mut(), drafts)?;
     file.as_file().sync_all()?;
     file.persist(directory.join("drafts.json"))?;
