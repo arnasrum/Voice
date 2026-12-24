@@ -11,7 +11,8 @@ Tickets: [01](issues/01-voice-bar-icon-controls.md),
 [02](issues/02-form-tab-traversal.md),
 [03](issues/03-text-editing-shortcuts.md),
 [04](issues/04-join-form-redesign.md),
-[05](issues/05-rail-logo-and-dm-entry.md).
+[05](issues/05-rail-logo-and-dm-entry.md),
+[06](issues/06-voice-shortcuts.md).
 
 ## Decisions
 
@@ -36,6 +37,10 @@ Tickets: [01](issues/01-voice-bar-icon-controls.md),
 - **One rail rhythm and logo-as-DM entry.** The brand mark matches server tile
   dimensions, and clicking the logo opens Direct Messages; the separate DM
   tile is removed so the rail has a cleaner, uniform column.
+- **Voice shortcuts are user-configurable.** Toggle mute, toggle deafen and
+  push-to-talk have editable keyboard bindings with a capture UI, conflict
+  handling, defaults and profile persistence, using the macOS/Linux modifier
+  conventions.
 - **No new backend or product scope.** These tickets are interaction and visual
   polish only; no protocol/API changes or new account features.
 
