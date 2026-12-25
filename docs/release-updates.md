@@ -136,6 +136,9 @@ The payload:
 - The feed URL may be a GitHub release asset such as
   `releases/latest/download/voice-update.json`; it is fetched once per check
   and the signature is verified before any version content is trusted.
+  The feed and every asset URLs must be reachable without authentication:
+  GitHub release downloads return 404 to unauthenticated clients for private
+  repositories, so use a public repository or a public release mirror.
 
 To publish a feed, build the client with the update variables, hash the binary
 or `.app` archive, write the payload, sign the exact payload bytes with the

@@ -99,6 +99,11 @@ The release feed and manifest are published at stable URLs:
 - `https://github.com/OWNER/REPO/releases/latest/download/appcast.xml`
 - `https://github.com/OWNER/REPO/releases/latest/download/releases.json`
 
+These URLs, and the per-asset release download URLs in the feed, must be
+reachable without authentication. GitHub returns 404 for release downloads
+from private repositories; keep the repository public or mirror the feed and
+release assets on a public HTTPS host.
+
 Immutable artifact URLs use
 `https://github.com/OWNER/REPO/releases/download/vX.Y.Z/<artifact>`.
 
