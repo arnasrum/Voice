@@ -16,11 +16,18 @@ pass() {
 }
 
 workspace_version=$(sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
+expected_version=$workspace_version
+latest_tag=$(git -C "$root" tag --merged HEAD --list 'v*' --sort=-version:refname |
+    awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { print; exit }')
+if [ -n "$latest_tag" ] &&
+    [ "$(printf '%s\n%s\n' "$workspace_version" "${latest_tag#v}" | sort -V | tail -n 1)" = "${latest_tag#v}" ]; then
+    expected_version=${latest_tag#v}
+fi
 version=$("$root/scripts/verify-release-tag" --print-version)
-if [ -n "$workspace_version" ] && [ "$version" = "$workspace_version" ]; then
-    pass 'prints the workspace version'
+if [ -n "$expected_version" ] && [ "$version" = "$expected_version" ]; then
+    pass 'prints the latest release version'
 else
-    fail "unexpected workspace version: $version (expected ${workspace_version:-a version in Cargo.toml})"
+    fail "unexpected release version: $version (expected ${expected_version:-a version})"
 fi
 if "$root/scripts/verify-release-tag" "v$version" >/dev/null; then
     pass 'accepts a matching vX.Y.Z tag'
@@ -29,7 +36,7 @@ else
 fi
 if output=$("$root/scripts/verify-release-tag" v9.9.9 2>&1); then
     fail 'mismatched tag was accepted'
-elif printf '%s' "$output" | grep -q 'does not match workspace version'; then
+elif printf '%s' "$output" | grep -q 'does not match release version'; then
     pass 'rejects a mismatched tag clearly'
 else
     fail "mismatch error was unclear: $output"
@@ -292,6 +299,13 @@ if [ "$version" = "1.3.1" ]; then
     pass 'next-version derives the base version from the latest release tag'
 else
     fail "stale workspace version produced $version instead of 1.3.1"
+fi
+if [ "$("$vrepo/scripts/verify-release-tag" --print-version)" = "1.3.0" ] &&
+    "$vrepo/scripts/verify-release-tag" v1.3.0 >/dev/null &&
+    ! "$vrepo/scripts/verify-release-tag" v1.2.4 >/dev/null 2>&1; then
+    pass 'verify-release-tag prefers the latest release tag over stale Cargo.toml'
+else
+    fail 'verify-release-tag used the stale workspace version'
 fi
 git -C "$vrepo" tag v1.3.1
 vrelease "fix: drop legacy field

@@ -1,13 +1,14 @@
 #!/bin/sh
-# Read the workspace release version and optionally verify a git tag matches it.
+# Read the local release version and optionally verify a git tag matches it.
 set -eu
 
 usage() {
     cat <<'EOF'
 Usage: scripts/verify-release-tag [--print-version | TAG]
 
-Prints the workspace release version, or verifies that TAG is vX.Y.Z and
-matches the version in the root Cargo.toml.
+Prints the release version (the newer of the workspace version in the root
+Cargo.toml and the latest reachable vX.Y.Z tag), or verifies that TAG is
+vX.Y.Z and matches that version.
 EOF
 }
 
@@ -48,12 +49,29 @@ if ! printf '%s\n' "$version" |
     printf 'Workspace version %s is not stable X.Y.Z format.\n' "$version" >&2
     exit 1
 fi
+latest=$(
+    git -C "$root" tag --merged HEAD --list 'v*' --sort=-version:refname 2>/dev/null |
+        awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { print; exit }'
+)
+if [ -n "$latest" ]; then
+    version=$(
+        awk -v workspace="$version" -v tag="${latest#v}" 'BEGIN {
+            split(workspace, w, ".")
+            split(tag, t, ".")
+            for (i = 1; i <= 3; i++) {
+                if ((w[i] + 0) > (t[i] + 0)) { print workspace; exit }
+                if ((w[i] + 0) < (t[i] + 0)) { print tag; exit }
+            }
+            print workspace
+        }'
+    )
+fi
 
 tag=${1-}
 if [ -n "$tag" ] && [ "$tag" != "--print-version" ]; then
     expected="v$version"
     if [ "$tag" != "$expected" ]; then
-        printf 'Release tag %s does not match workspace version %s (expected %s).\n' \
+        printf 'Release tag %s does not match release version %s (expected %s).\n' \
             "$tag" "$version" "$expected" >&2
         exit 1
     fi

@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,32 @@ def workspace_version(root: Path) -> str:
 
 
 def release_version(root: Path) -> str:
-    return os.environ.get("VOICE_APP_VERSION") or workspace_version(root)
+    override = os.environ.get("VOICE_APP_VERSION")
+    if override:
+        return override
+    workspace = workspace_version(root)
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "tag", "--merged", "HEAD", "--list", "v*",
+             "--sort=-version:refname"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return workspace
+    for line in result.stdout.splitlines():
+        tag = line.strip()
+        if re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+            latest = tag[1:]
+            break
+    else:
+        return workspace
+    # Automatic releases tag without rewriting Cargo.toml; prefer whichever is newer.
+    if re.fullmatch(r"\d+\.\d+\.\d+", workspace) and tuple(
+        map(int, latest.split("."))
+    ) > tuple(map(int, workspace.split("."))):
+        return latest
+    return workspace
 
 
 def parse_args() -> argparse.Namespace:

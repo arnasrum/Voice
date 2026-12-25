@@ -1,10 +1,11 @@
 # Releasing Voice
 
-Local builds use the version in the root `Cargo.toml` under `[workspace.package]`.
-Release builds override the compiled client and server version with
-`VOICE_APP_VERSION`; the release tag must be `vX.Y.Z` and supplies that version.
-`scripts/verify-release-tag` still prints the workspace version and validates a
-matching local tag:
+Local builds use the version in the root `Cargo.toml` under `[workspace.package]`,
+or the latest reachable `vX.Y.Z` release tag when it is newer (automatic
+releases tag without rewriting `Cargo.toml`). Release builds override the
+compiled client and server version with `VOICE_APP_VERSION`; the release tag
+must be `vX.Y.Z` and supplies that version. `scripts/verify-release-tag` prints
+the effective local release version and validates a matching local tag:
 
 ```sh
 version=$(./scripts/verify-release-tag --print-version)
@@ -32,7 +33,8 @@ No bot commit is pushed and `Cargo.toml` on `main` is not rewritten. Local sourc
 builds fall back to `Cargo.toml`; set `VOICE_APP_VERSION` to the latest release
 version (for example `VOICE_APP_VERSION=$(git describe --tags --abbrev=0 --match
 'v*' | sed 's/^v//') cargo build ...`) when testing a locally built client
-against a released server. `scripts/dev-client` does this automatically.
+against a released server. `scripts/dev-client` and the local packaging helpers
+do this automatically.
 
 Before the first automatic release, push a baseline tag for the current
 version:
