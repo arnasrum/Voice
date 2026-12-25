@@ -782,7 +782,7 @@ impl ShellState {
         let mut emotes_section = settings_section(
             palette,
             "Custom emotes",
-            "Up to 64 active emotes. PNG, JPEG, or WebP at most 256 KiB and 256×256; names match [a-z][a-z0-9_]{1,31}.",
+            "Admins manage this server's active emotes. PNG, JPEG, or WebP at most 256 KiB and 256×256; names match [a-z][a-z0-9_]{1,31}.",
         );
         let mut emote_list = div()
             .id("admin-emote-list")

@@ -11106,10 +11106,14 @@ fn participant_row(
             div()
                 .rounded(px(4.0))
                 .bg(col(palette.surface))
-                .px_1()
-                .text_xs()
+                .p(px(3.0))
                 .text_color(col(palette.muted()))
-                .child("Muted"),
+                .child(
+                    gpui::svg()
+                        .data(include_bytes!("../assets/mic-off.svg"))
+                        .size(px(14.0))
+                        .text_color(col(palette.muted())),
+                ),
         );
     }
     if !is_self {

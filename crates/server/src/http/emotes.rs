@@ -153,10 +153,6 @@ pub(crate) async fn add_emote(
             StatusCode::CONFLICT,
             "That emote name is already reserved.",
         )),
-        EmoteCreateOutcome::LimitReached => Err(ApiError(
-            StatusCode::CONFLICT,
-            "This server already has 64 active emotes.",
-        )),
     }
 }
 
@@ -356,7 +352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn emote_endpoints_home_catalog_reservation_and_cap() {
+    async fn emote_endpoints_home_catalog_reservation_and_unlimited_active() {
         let Some(url) = std::env::var("DATABASE_URL").ok() else {
             return;
         };
@@ -608,13 +604,13 @@ mod tests {
         )
         .unwrap();
 
-        // Fill the remaining active slots, verify the cap, then free a slot.
+        // More active emotes than the old 64 cap are allowed.
         let prefix = format!(
-            "cap{}",
+            "more{}",
             (Uuid::new_v4().simple().to_string())[..8].to_owned()
         );
         let mut active_ids = vec![created[0].id.clone(), beta.id.clone()];
-        for index in 0..62 {
+        for index in 0..70 {
             let name = format!("{prefix}{index}");
             let response = add_emote(
                 State(state.clone()),
@@ -634,19 +630,38 @@ mod tests {
             .unwrap();
             active_ids.push(emote.id);
         }
-        assert_eq!(
-            error_status(
-                add_emote(
-                    State(state.clone()),
-                    headers(Some(&alice_token)),
-                    Query(EmoteQuery {
-                        name: Some(format!("{prefix}extra"))
-                    }),
-                    Bytes::from(png(2, 2)),
-                )
+        let extra = add_emote(
+            State(state.clone()),
+            headers(Some(&alice_token)),
+            Query(EmoteQuery {
+                name: Some(format!("{prefix}extra")),
+            }),
+            Bytes::from(png(2, 2)),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        assert_eq!(extra.status(), StatusCode::CREATED);
+        let extra: Emote = serde_json::from_slice(
+            &axum::body::to_bytes(extra.into_body(), usize::MAX)
                 .await
-            ),
-            StatusCode::CONFLICT
+                .unwrap(),
+        )
+        .unwrap();
+        active_ids.push(extra.id);
+        let expected_active = active_ids.len();
+        let contents = match state
+            .store
+            .home(&provided_digest(&bob_token).unwrap())
+            .await
+            .unwrap()
+        {
+            MembershipAccess::Active(contents) => contents,
+            _ => panic!("active home"),
+        };
+        assert_eq!(
+            state.home(contents).await.unwrap().emotes.len(),
+            expected_active
         );
         let freed = active_ids.pop().unwrap();
         delete_emote(

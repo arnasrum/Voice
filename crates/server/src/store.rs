@@ -1084,7 +1084,6 @@ async fn appearance(
 pub(crate) enum EmoteCreateOutcome {
     Created(Emote),
     NameTaken,
-    LimitReached,
 }
 
 impl Store {
@@ -1106,13 +1105,6 @@ impl Store {
         .await?
         {
             return Ok(EmoteCreateOutcome::NameTaken);
-        }
-        let active: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM server_emotes WHERE deleted_at IS NULL")
-                .fetch_one(&mut *transaction)
-                .await?;
-        if active >= 64 {
-            return Ok(EmoteCreateOutcome::LimitReached);
         }
         let id = Uuid::new_v4();
         match sqlx::query(

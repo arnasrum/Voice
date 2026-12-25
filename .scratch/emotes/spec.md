@@ -15,8 +15,9 @@ Tickets: [01](issues/01-server-custom-emotes.md), [02](issues/02-client-emotes.m
   emoji inserts its Unicode characters as ordinary message text; there is no
   server storage or conversion of typed emoji shortcodes. Built-in emoji work
   on every server and in direct messages without a server catalog.
-- **Custom server emotes:** each server can have up to 64 active custom emotes,
-  managed only by that server's admins. An emote is a static PNG, JPEG or WebP
+- **Custom server emotes:** each server can have active custom emotes, managed
+  only by that server's admins, with no fixed count cap; admins moderate their
+  own catalog. An emote is a static PNG, JPEG or WebP
   image at most 256 KiB and 256×256. The server decodes it with a pixel/size
   bound, checks the dimensions and re-encodes it to PNG to strip metadata.
   The bytes live in PostgreSQL with a SHA-256 hash; no animated formats,
