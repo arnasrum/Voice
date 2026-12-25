@@ -10,7 +10,7 @@ Integrate Windows Graphics Capture and its native picker behind the existing cli
 - [ ] No display fallback without consent; stop releases capture promptly.
 - [ ] Verify Windows-to-macOS and macOS-to-Windows over voice, including the packaged codec dependencies.
 
-## Implementation notes — native Windows verification blocked
+## Implementation notes — native Windows capture verified; picker/e2e blocked
 
 Implemented the Windows sender behind the existing capture seam:
 
@@ -29,7 +29,15 @@ Verification completed on this macOS host (2026-12-24):
 - `sh scripts/tests/package-windows` — passed.
 - Independent review completed; findings on picker cancellation, frame-rate/latest-frame loss, vcpkg guidance, and teardown race were fixed.
 
+Additional native verification on GitHub `windows-latest` (2026-12-25):
+
+- Added `graphics_capture_delivers_a_scaled_frame_from_a_window` in `screen_capture/windows.rs`. It creates a visible 1280x720 red Win32 test window, builds a Graphics Capture item, uses the same `SelectedItem`/primary-monitor path as the native picker, runs the production `run_capture` D3D11 BGRA capture + mailbox + 15 fps scaler, waits for a 640x360 tightly packed BGRA frame with red pixels, and verifies bounded shutdown with `WM_QUIT`.
+- Added the test to the `windows-check` CI job with a bounded teardown and a 30-minute job timeout, and made `scripts/get-windows-mpv.ps1 -WriteEnvironment` add the libmpv directory to `GITHUB_PATH` so the test executable can load `libmpv-2.dll`.
+- Native Windows CI run [51760575614](https://github.com/arnasrum/Voice/actions/runs/51760575614) passed: `Check Windows test targets`, `Run Windows capture test` (`1 passed`), and `Build Windows client` (MSVC, vcpkg libvpx, libmpv).
+- An independent review found the test now uses the production monitor item type and exercises real downscaling and bounded teardown; its only remaining caveat is that it does not automate the OS picker UI or full cross-OS publishing.
+
 Blocked acceptance checks (ticket left unresolved):
 
-- The shipped Windows x64 MSVC package was not built or linked here (no Windows host/VM, no MSVC/Windows SDK/libmpv MSVC import environment), and `scripts/get-windows-libvpx.ps1` was not executed (no PowerShell).
-- No native Windows runtime is available, so Windows↔macOS voice share/watch, the Graphics Capture picker, window closure/OS stop, packaged codec dependencies, and Windows CPU behavior remain unverified. The checklist stays open.
+- Native picker dialog cancellation, permission/`ACCESS_DENIED` handling, window closure/OS stop, and packaged-client execution were not automated on Windows.
+- Full Windows↔macOS voice share/watch through the native picker, packaged codec behavior during sharing, and Windows CPU/audio measurements remain unverified.
+- The checklist stays open; this ticket is not yet closed.
