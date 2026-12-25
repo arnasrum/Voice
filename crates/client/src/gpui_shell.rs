@@ -15,12 +15,12 @@ use std::{
 use futures_util::StreamExt as _;
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Div, Entity, ExternalPaths, FileDropEvent, FocusHandle, Focusable, Hsla,
-    Image, ImageFormat, InteractiveText, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point, QuitMode, RenderImage,
-    ScrollAnchor, ScrollEvent, ScrollHandle, StyledImage, Task, TitlebarOptions, UnderlineStyle,
-    Window, WindowBounds, WindowOptions, anchored, canvas, deferred, div, img, point, px, quad,
-    rgb, size,
+    App, Bounds, ClipboardItem, Context, Div, Entity, ExternalPaths, FileDropEvent, FocusHandle,
+    Focusable, Hsla, Image, ImageFormat, InteractiveText, KeyDownEvent, KeyUpEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point, QuitMode,
+    RenderImage, ScrollAnchor, ScrollEvent, ScrollHandle, StyledImage, Task, TitlebarOptions,
+    UnderlineStyle, Window, WindowBounds, WindowOptions, anchored, canvas, deferred, div, img,
+    point, px, quad, rgb, size,
 };
 use gpui_platform::application;
 use time::{Date, OffsetDateTime, UtcOffset};
@@ -30,9 +30,9 @@ use uuid::Uuid;
 use voice_protocol::{
     Attachment, AttachmentDraft, AttachmentKind, AttachmentSettings, Channel, ChannelKind,
     ChannelSummary, CompatibilityAction, CreatedInvite, DirectConversation, DirectMessage, Emote,
-    Home, JoinRequest, LinkPreview, Membership, ReplyPreview, ResetPasswordRequest, ServerTheme,
-    ServerVersion, SignInRequest, TextEvent, TextMessage, TextRequest, UpgradeRequest,
-    VoiceParticipant,
+    Home, JoinRequest, LinkPreview, Membership, MessageSearchHit, ReplyPreview,
+    ResetPasswordRequest, ServerTheme, ServerVersion, SignInRequest, TextEvent, TextMessage,
+    TextRequest, UpgradeRequest, VoiceParticipant,
 };
 
 use crate::{
@@ -82,12 +82,12 @@ use emotes::{
     emote_picker_element, filter_builtin_emoji, filter_custom_emotes, valid_emote_asset_url,
     valid_emote_name,
 };
-use markdown::message_body_element;
+use markdown::{MessageTextContext, message_body_element};
 use media_viewer::{ImageModal, download_error_element};
 use message_actions::{MessageDelete, MessageEdit, MessageMenu, MessageThread};
 use pending_send::PendingSend;
 use profile::ProfilePopup;
-use quick_switcher::QuickSwitcher;
+use quick_switcher::{PendingSearchJump, QuickSearchState, QuickSwitcher, SearchJumpTarget};
 use text_input::{Dismiss, EditLast, Edited, PasteFiles, PasteImage, Submit, TextInput};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -437,6 +437,7 @@ enum Expected {
     MigrationHistory {
         conversation_id: String,
     },
+    Search(String),
 }
 
 const MAX_MESSAGE_ATTACHMENTS: usize = 4;
@@ -1430,6 +1431,7 @@ struct ShellState {
     image_modal_focus: FocusHandle,
     image_modal_focused: bool,
     message_focus: FocusHandle,
+    message_text_context: MessageTextContext,
     message_menu_focus: FocusHandle,
     message_menu_item_focuses: Vec<FocusHandle>,
     message_menu_item_count: usize,
@@ -1441,6 +1443,9 @@ struct ShellState {
     download_paths: HashMap<String, PathBuf>,
     download_errors: HashMap<String, String>,
     quick_switcher: QuickSwitcher,
+    quick_search: Option<QuickSearchState>,
+    pending_search_jump: Option<PendingSearchJump>,
+    next_search_request: u64,
     read_marker_rollbacks: HashMap<String, ReadMarkerRollback>,
     conversation_menu: Option<ConversationMenu>,
     focus_conversation_menu: bool,
@@ -1461,6 +1466,9 @@ struct ShellState {
     screen_share_focus: FocusHandle,
     screen_picker_focus: FocusHandle,
     focus_screen_picker: bool,
+    screen_zoom: screen_viewer::ScreenZoom,
+    screen_scroll: ScrollHandle,
+    screen_viewer_fullscreen: bool,
     settings_button_focus: FocusHandle,
     call_devices: Option<(String, String)>,
     device_rejoin_warning: Option<String>,
@@ -1892,6 +1900,7 @@ impl ShellState {
             image_modal_focus: cx.focus_handle(),
             image_modal_focused: false,
             message_focus: cx.focus_handle().tab_stop(true),
+            message_text_context: MessageTextContext::new(cx.focus_handle()),
             message_menu_focus: cx.focus_handle(),
             message_menu_item_focuses: (0..16).map(|_| cx.focus_handle().tab_stop(true)).collect(),
             message_menu_item_count: 0,
@@ -1903,6 +1912,9 @@ impl ShellState {
             download_paths: HashMap::new(),
             download_errors: HashMap::new(),
             quick_switcher,
+            quick_search: None,
+            pending_search_jump: None,
+            next_search_request: 0,
             read_marker_rollbacks: HashMap::new(),
             conversation_menu: None,
             focus_conversation_menu: false,
@@ -1923,6 +1935,9 @@ impl ShellState {
             screen_share_focus: cx.focus_handle().tab_stop(true),
             screen_picker_focus: cx.focus_handle().tab_stop(true),
             focus_screen_picker: false,
+            screen_zoom: screen_viewer::ScreenZoom::Fit,
+            screen_scroll: ScrollHandle::new(),
+            screen_viewer_fullscreen: false,
             settings_button_focus: cx.focus_handle().tab_stop(true),
             call_devices: None,
             device_rejoin_warning: None,
@@ -4655,6 +4670,7 @@ impl ShellState {
     }
 
     fn select_dm(&mut self, index: usize, conversation_id: String, cx: &mut Context<Self>) {
+        self.message_text_context.clear();
         self.servers[index].chat.direct.opening = None;
         if self.servers[index]
             .chat
@@ -5310,6 +5326,7 @@ impl ShellState {
         let Some(index) = self.selected else {
             return;
         };
+        self.message_text_context.clear();
         let origin = self.servers[index].origin.clone();
         let current = self.composer.read(cx).content.clone();
         self.servers[index].chat.direct.opening = None;
@@ -5970,6 +5987,16 @@ impl ShellState {
                 let reveal_older = before.is_some();
                 let latest_id = messages.iter().map(|message| message.id).max();
                 let self_id = self.servers[index].self_id.clone();
+                let jump_target = self
+                    .pending_search_jump
+                    .as_ref()
+                    .filter(|jump| {
+                        jump.requested
+                            && jump.server_index == index
+                            && jump.target == SearchJumpTarget::Channel(channel_id.clone())
+                            && before == Some(jump.message_id.saturating_add(1))
+                    })
+                    .map(|jump| jump.message_id);
                 let matched = {
                     let server = &mut self.servers[index];
                     if let Some(conversation) = server
@@ -5982,7 +6009,7 @@ impl ShellState {
                         conversation.loaded = true;
                         conversation.has_more = has_more;
                         conversation.oldest = messages.first().map(|m| m.id);
-                        if !reveal_older {
+                        if !reveal_older || jump_target.is_some() {
                             conversation.messages.clear();
                         }
                         conversation
@@ -6013,6 +6040,23 @@ impl ShellState {
                             .and_then(|summary| summary.latest_message_id)
                     });
                     self.advance_visit_read(index, VisitTarget::Channel(&channel_id), read_id);
+                }
+                if matched {
+                    if let Some(target_id) = jump_target {
+                        let found = self.servers[index].chat.conversation.as_ref().is_some_and(
+                            |conversation| conversation.messages.contains_key(&target_id),
+                        );
+                        if found {
+                            self.highlight_message = Some(target_id);
+                            self.servers[index].chat.scroll.scroll_to_bottom();
+                        } else {
+                            self.servers[index].chat.warning =
+                                Some("The searched message is no longer available.".into());
+                        }
+                        self.pending_search_jump = None;
+                    } else {
+                        self.try_start_search_jump(cx);
+                    }
                 }
             }
             TextEvent::Message { message } => {
@@ -6048,6 +6092,45 @@ impl ShellState {
             TextEvent::Reconciled { confirmed } => {
                 self.servers[index].chat.expected.pop_front();
                 self.reconcile_pending(index, &confirmed, cx);
+            }
+            TextEvent::SearchResults {
+                request_id,
+                query,
+                results,
+            } => {
+                if matches!(
+                    self.servers[index].chat.expected.front(),
+                    Some(Expected::Search(expected)) if *expected == request_id
+                ) {
+                    self.servers[index].chat.expected.pop_front();
+                }
+                if let Some(state) = self.quick_search.as_mut()
+                    && state.request_id == request_id
+                    && state.query == query
+                {
+                    state.results = results;
+                    state.pending = false;
+                    state.error = None;
+                    cx.notify();
+                }
+            }
+            TextEvent::SearchRejected {
+                request_id,
+                message,
+            } => {
+                if matches!(
+                    self.servers[index].chat.expected.front(),
+                    Some(Expected::Search(expected)) if *expected == request_id
+                ) {
+                    self.servers[index].chat.expected.pop_front();
+                }
+                if let Some(state) = self.quick_search.as_mut()
+                    && state.request_id == request_id
+                {
+                    state.pending = false;
+                    state.error = Some(message);
+                    cx.notify();
+                }
             }
             TextEvent::Rejected {
                 send_id: Some(id),
@@ -6103,6 +6186,15 @@ impl ShellState {
                         "dm",
                         &conversation_id,
                     ));
+                }
+                Some(Expected::Search(request_id)) => {
+                    if let Some(state) = self.quick_search.as_mut()
+                        && state.request_id == request_id
+                    {
+                        state.pending = false;
+                        state.error = Some(message);
+                        cx.notify();
+                    }
                 }
                 None => {}
             },
@@ -6343,6 +6435,16 @@ impl ShellState {
                     _ => return,
                 };
                 let self_id = self.servers[index].self_id.clone();
+                let jump_target = self
+                    .pending_search_jump
+                    .as_ref()
+                    .filter(|jump| {
+                        jump.requested
+                            && jump.server_index == index
+                            && jump.target == SearchJumpTarget::Direct(conversation_id.clone())
+                            && before == Some(jump.message_id.saturating_add(1))
+                    })
+                    .map(|jump| jump.message_id);
                 let mut latest_message_id = None;
                 let matched = {
                     let server = &mut self.servers[index];
@@ -6363,7 +6465,12 @@ impl ShellState {
                             message.sent_at_unix_ms,
                         )
                     });
-                    if latest {
+                    if jump_target.is_some() {
+                        open.messages.clear();
+                        open.loaded = true;
+                        open.has_more = has_more;
+                        open.oldest = messages.first().map(|message| message.id);
+                    } else if latest {
                         let first = messages.first().map(|message| message.id);
                         let overlaps = messages.is_empty()
                             || messages.iter().any(|message| {
@@ -6431,6 +6538,26 @@ impl ShellState {
                         self.migrate_dm_from_open_history(index, &conversation_id);
                     }
                     self.prune_media_state();
+                    if let Some(target_id) = jump_target {
+                        let found = self.servers[index]
+                            .chat
+                            .direct
+                            .open
+                            .as_ref()
+                            .is_some_and(|open| open.messages.contains_key(&target_id));
+                        if found {
+                            self.highlight_message = Some(target_id);
+                            if let Some(open) = self.servers[index].chat.direct.open.as_ref() {
+                                open.scroll.scroll_to_bottom();
+                            }
+                        } else {
+                            self.servers[index].chat.direct.warning =
+                                Some("The searched message is no longer available.".into());
+                        }
+                        self.pending_search_jump = None;
+                    } else {
+                        self.try_start_search_jump(cx);
+                    }
                 }
             }
             TextEvent::DirectAccepted { send_id, message } => {
@@ -12714,7 +12841,7 @@ impl Render for ShellState {
         };
 
         let normal = !self.worker_stopped && self.profile_error.is_none();
-        let pane = if let Some(viewer) = self.render_screen_viewer(palette, cx) {
+        let pane = if let Some(viewer) = self.render_screen_viewer(palette, window, cx) {
             viewer
         } else if normal && self.show_join {
             self.render_join_pane(cx).into_any_element()
@@ -14596,6 +14723,17 @@ impl Render for ShellState {
                     cx.stop_propagation();
                     return;
                 }
+                if primary
+                    && !modifiers.alt
+                    && !modifiers.shift
+                    && key == "c"
+                    && !this.text_input_focused(window, cx)
+                    && let Some(text) = this.message_text_context.selected_text()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    cx.stop_propagation();
+                    return;
+                }
                 if primary && !modifiers.alt && !modifiers.shift && (key == "," || key == "comma") {
                     this.toggle_settings(window, cx);
                     cx.stop_propagation();
@@ -14741,6 +14879,15 @@ impl Render for ShellState {
                     }
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
+                    if this.message_text_context.selected_text().is_some() {
+                        this.message_text_context.clear();
+                        cx.notify();
+                    }
+                }),
+            )
             .font_family("Helvetica")
             .size_full()
             .flex()
@@ -14773,6 +14920,52 @@ fn load_channel_reads(directory: &std::path::Path) -> HashMap<String, i64> {
         .unwrap_or_default()
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedWindowBounds {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+fn load_window_bounds(directory: &std::path::Path) -> Option<Bounds<Pixels>> {
+    if directory.as_os_str().is_empty() {
+        return None;
+    }
+    let saved: SavedWindowBounds = std::fs::read(directory.join("window.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+    if !saved.x.is_finite()
+        || !saved.y.is_finite()
+        || !saved.width.is_finite()
+        || !saved.height.is_finite()
+        || saved.width < 480.0
+        || saved.height < 320.0
+    {
+        return None;
+    }
+    Some(Bounds::new(
+        point(px(saved.x), px(saved.y)),
+        size(px(saved.width), px(saved.height)),
+    ))
+}
+
+fn save_window_bounds(directory: &std::path::Path, window: &Window) {
+    if directory.as_os_str().is_empty() {
+        return;
+    }
+    let bounds = window.window_bounds().get_bounds();
+    let saved = SavedWindowBounds {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&saved) {
+        let _ = std::fs::write(directory.join("window.json"), bytes);
+    }
+}
+
 pub fn run(profile: Profile) -> Result<(), String> {
     // Tungstenite traces the serialized upgrade request, including
     // sensitive headers; keep trace logging off if a logger is connected.
@@ -14782,6 +14975,7 @@ pub fn run(profile: Profile) -> Result<(), String> {
         update::cleanup_stale_artifacts(&executable);
     }
     let dm_reads = load_dm_reads(&profile_dir);
+    let saved_window_bounds = load_window_bounds(&profile_dir);
     let (audio_settings, audio_load_failed) = match profile.load_audio_settings() {
         Ok(settings) => (settings, false),
         Err(_) => (AudioSettings::default(), true),
@@ -14795,7 +14989,8 @@ pub fn run(profile: Profile) -> Result<(), String> {
     application().run(move |cx: &mut App| {
         cx.set_app_identity("local.voice.desktop", "Voice");
         cx.set_quit_mode(QuitMode::LastWindowClosed);
-        let bounds = Bounds::centered(None, size(px(1100.0), px(750.0)), cx);
+        let bounds = saved_window_bounds
+            .unwrap_or_else(|| Bounds::centered(None, size(px(1100.0), px(750.0)), cx));
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -14805,7 +15000,12 @@ pub fn run(profile: Profile) -> Result<(), String> {
                 }),
                 ..Default::default()
             },
-            move |_window, cx| {
+            move |window, cx| {
+                let window_profile_dir = profile_dir.clone();
+                window.on_window_should_close(cx, move |window, _cx| {
+                    save_window_bounds(&window_profile_dir, window);
+                    true
+                });
                 cx.new(|cx| {
                     let state = ShellState::new(
                         commands.clone(),

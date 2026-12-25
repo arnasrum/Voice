@@ -403,6 +403,7 @@ fn direct_previews_come_from_history_and_list_metadata_without_opening_urls(
             direct.body.clone(),
             &emotes,
             &images,
+            None,
         );
         let card = preview_card_data(&preview).unwrap();
         let _card = preview_card_element(palette, "direct-card".into(), card);
@@ -438,6 +439,7 @@ impl gpui::Render for LinkPreviewView {
                 "https://body.example/path".into(),
                 &[],
                 &HashMap::new(),
+                None,
             ))
             .child(preview_card_element(
                 palette,

@@ -1205,6 +1205,24 @@ async fn handle_request(
             }),
             Err(error) => mutation_error(error, request_id),
         },
+        TextRequest::Search { request_id, query } => {
+            match state
+                .store
+                .search_messages(member_id, &query, retention)
+                .await
+            {
+                Ok(results) => Ok(TextEvent::SearchResults {
+                    request_id,
+                    query,
+                    results,
+                }),
+                Err(TextError::Rejected(message)) => Ok(TextEvent::SearchRejected {
+                    request_id,
+                    message: message.to_owned(),
+                }),
+                Err(other) => text_error(other, None),
+            }
+        }
         TextRequest::Typing { channel_id, typing } => {
             let (channel_id, member_name) = match state
                 .store

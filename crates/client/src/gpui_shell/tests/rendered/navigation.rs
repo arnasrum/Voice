@@ -1,6 +1,186 @@
 use super::*;
 
 #[gpui::test]
+fn quick_switcher_copies_selected_message_text_with_primary_c(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        state
+            .message_text_context
+            .select_for_test("hello world", 0, 5);
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    let focus = state.read_with(cx, |state, _| state.message_text_context.focus.clone());
+    view.update(|window, cx| window.focus(&focus, cx));
+    view.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    view.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("hello")
+    );
+}
+
+#[gpui::test]
+fn quick_switcher_searches_messages_and_jumps_to_hit(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        show_channel(state, BTreeMap::new(), cx);
+        state.servers[0].chat.expected.clear();
+        if let Some(conversation) = state.servers[0].chat.conversation.as_mut() {
+            conversation.awaiting = None;
+        }
+        state.servers[0]
+            .channels
+            .push(text_channel("random", "Random", false));
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    flush_commands(&mut commands);
+    click(&mut view, "composer-input");
+    let open_switcher = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
+    view.simulate_keystrokes(open_switcher);
+    view.run_until_parked();
+    view.simulate_keystrokes("z z z");
+    view.run_until_parked();
+    let requests = {
+        let mut found = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let Command::Text(_, _, text::Command::Request { request, .. }) = command
+                && let TextRequest::Search { request_id, query } = request
+            {
+                found.push((request_id, query));
+            }
+        }
+        found
+    };
+    assert_eq!(
+        requests.last().map(|(_, query)| query.as_str()),
+        Some("zzz")
+    );
+    state.update(cx, |state, cx| {
+        for (request_id, query) in requests {
+            let results = if query == "zzz" {
+                vec![MessageSearchHit {
+                    channel_id: Some("random".into()),
+                    conversation_id: None,
+                    message_id: 42,
+                    author_id: "bob".into(),
+                    author_name: "Bob".into(),
+                    body: "found zzz here".into(),
+                    sent_at_unix_ms: Some(100),
+                }]
+            } else {
+                Vec::new()
+            };
+            state.apply_text_event(
+                0,
+                TextEvent::SearchResults {
+                    request_id,
+                    query,
+                    results,
+                },
+                cx,
+            );
+        }
+    });
+    view.run_until_parked();
+    expect_controls(&mut view, &["quick-switcher-message-0"], &[]);
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(!state.quick_switcher.open);
+        assert_eq!(
+            state.servers[0]
+                .chat
+                .conversation
+                .as_ref()
+                .map(|conversation| conversation.channel_id.as_str()),
+            Some("random")
+        );
+        assert!(
+            state
+                .pending_search_jump
+                .as_ref()
+                .is_some_and(|jump| jump.message_id == 42 && !jump.requested)
+        );
+    });
+    flush_commands(&mut commands);
+    state.update(cx, |state, cx| {
+        state.apply_text_event(
+            0,
+            TextEvent::History {
+                channel_id: "random".into(),
+                before: None,
+                messages: vec![
+                    channel_message(100, "random", "bob", "Bob", "latest", None).message,
+                ],
+                has_more: true,
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    let jump_read = {
+        let mut found = None;
+        while let Ok(command) = commands.try_recv() {
+            if let Command::Text(_, _, text::Command::Request { request, .. }) = command
+                && let TextRequest::Read { channel_id, before } = request
+            {
+                found = Some((channel_id, before));
+            }
+        }
+        found.expect("jump read request")
+    };
+    assert_eq!(jump_read.0, "random");
+    assert_eq!(jump_read.1, Some(43));
+    state.update(cx, |state, cx| {
+        state.apply_text_event(
+            0,
+            TextEvent::History {
+                channel_id: "random".into(),
+                before: Some(43),
+                messages: vec![
+                    channel_message(42, "random", "bob", "Bob", "found zzz here", None).message,
+                ],
+                has_more: true,
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.highlight_message, Some(42));
+        assert!(state.pending_search_jump.is_none());
+        assert!(
+            state.servers[0]
+                .chat
+                .conversation
+                .as_ref()
+                .is_some_and(|conversation| conversation.messages.contains_key(&42))
+        );
+    });
+}
+
+#[gpui::test]
 fn quick_switcher_filters_selects_and_esc_preserves_draft(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());

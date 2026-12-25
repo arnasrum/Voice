@@ -9,6 +9,50 @@ pub(super) struct ScreenPicker {
     pub(super) error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ScreenZoom {
+    #[default]
+    Fit,
+    Percent(u16),
+}
+
+impl ScreenZoom {
+    fn label(self) -> String {
+        match self {
+            Self::Fit => "Fit".to_owned(),
+            Self::Percent(percent) => format!("{percent}%"),
+        }
+    }
+
+    fn percent(self) -> Option<u16> {
+        match self {
+            Self::Fit => None,
+            Self::Percent(percent) => Some(percent),
+        }
+    }
+
+    fn zoom_in(self) -> Self {
+        match self {
+            Self::Fit | Self::Percent(0..=74) => Self::Percent(100),
+            Self::Percent(75..=99) => Self::Percent(100),
+            Self::Percent(100..=149) => Self::Percent(150),
+            Self::Percent(150..=199) => Self::Percent(200),
+            Self::Percent(200..) => Self::Percent(300),
+        }
+    }
+
+    fn zoom_out(self) -> Self {
+        match self {
+            Self::Fit => Self::Fit,
+            Self::Percent(301..) => Self::Percent(200),
+            Self::Percent(201..=300) => Self::Percent(150),
+            Self::Percent(151..=200) => Self::Percent(100),
+            Self::Percent(101..=150) => Self::Percent(75),
+            Self::Percent(_) => Self::Fit,
+        }
+    }
+}
+
 impl ShellState {
     pub(super) fn observe_screen(
         &mut self,
@@ -66,6 +110,9 @@ impl ShellState {
                 cx.drop_image(frame, None);
             }
         }
+        self.screen_zoom = ScreenZoom::Fit;
+        self.screen_scroll
+            .set_offset(point(Pixels::ZERO, Pixels::ZERO));
         self.screen_picker = None;
         self.focus_screen_picker = false;
         self.restore_screen_share_focus = false;
@@ -342,11 +389,20 @@ impl ShellState {
             .is_ok()
         {
             self.screen_return_to = Some((id, share_id.to_owned()));
+            self.screen_zoom = ScreenZoom::Fit;
+            self.screen_scroll
+                .set_offset(point(Pixels::ZERO, Pixels::ZERO));
             window.focus(&self.screen_watch_focus, cx);
         }
     }
 
-    pub(super) fn stop_watching_screen(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn stop_watching_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen_viewer_fullscreen {
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+            self.screen_viewer_fullscreen = false;
+        }
         if let Some(call) = self.voice.active().filter(|call| call.screen.watching) {
             let _ = self.commands.send(Command::Voice(
                 call.origin.clone(),
@@ -360,6 +416,7 @@ impl ShellState {
     pub(super) fn render_screen_viewer(
         &self,
         palette: Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let screen = &self.voice.active()?.screen;
@@ -384,12 +441,151 @@ impl ShellState {
                 cx.stop_propagation();
             }
         }));
-        let frame = match &screen.frame {
-            Some(frame) => img(frame.clone())
-                .size_full()
-                .object_fit(ObjectFit::ScaleDown)
+
+        let sharer = screen
+            .share
+            .as_ref()
+            .map(|share| share.display_name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Someone");
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(col(palette.hairline()))
+            .child(
+                div()
+                    .id("screen-viewer-sharer")
+                    .debug_selector(|| "screen-viewer-sharer".into())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(col(palette.text))
+                    .child(format!("Watching {sharer}'s screen")),
+            )
+            .child(stop);
+
+        let toolbar_button = |id: &'static str, label: String| {
+            ui::button(palette, id, label, ui::ButtonKind::Secondary)
+                .h(px(26.0))
+                .px_2()
+                .text_xs()
+        };
+        let fullscreen_label = if window.is_fullscreen() {
+            "Exit fullscreen".to_owned()
+        } else {
+            "Fullscreen".to_owned()
+        };
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .child(
+                toolbar_button("screen-viewer-zoom-out", "−".to_owned()).on_click(cx.listener(
+                    |this, _, _window, cx| {
+                        this.screen_zoom = this.screen_zoom.zoom_out();
+                        this.screen_scroll
+                            .set_offset(point(Pixels::ZERO, Pixels::ZERO));
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                div()
+                    .id("screen-viewer-zoom-label")
+                    .debug_selector(|| "screen-viewer-zoom-label".into())
+                    .min_w(px(42.0))
+                    .text_center()
+                    .text_xs()
+                    .text_color(col(palette.muted()))
+                    .child(self.screen_zoom.label()),
+            )
+            .child(
+                toolbar_button("screen-viewer-zoom-in", "+".to_owned()).on_click(cx.listener(
+                    |this, _, _window, cx| {
+                        this.screen_zoom = this.screen_zoom.zoom_in();
+                        this.screen_scroll
+                            .set_offset(point(Pixels::ZERO, Pixels::ZERO));
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                toolbar_button("screen-viewer-fit", "Fit".to_owned()).on_click(cx.listener(
+                    |this, _, _window, cx| {
+                        this.screen_zoom = ScreenZoom::Fit;
+                        this.screen_scroll
+                            .set_offset(point(Pixels::ZERO, Pixels::ZERO));
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                toolbar_button("screen-viewer-fullscreen", fullscreen_label).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        let entering = !window.is_fullscreen();
+                        window.toggle_fullscreen();
+                        this.screen_viewer_fullscreen = entering;
+                        cx.notify();
+                    },
+                )),
+            );
+
+        let viewer_video = match (&screen.frame, self.screen_zoom.percent()) {
+            (Some(frame), None) => div()
+                .id("screen-viewer-video")
+                .debug_selector(|| "screen-viewer-video".into())
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .items_center()
+                .justify_center()
+                .bg(col(palette.background))
+                .child(
+                    img(frame.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::ScaleDown),
+                )
                 .into_any_element(),
-            None => div()
+            (Some(frame), Some(percent)) => {
+                let natural = frame.size(0);
+                let factor = percent as f32 / 100.0;
+                let width = px(u32::from(natural.width) as f32 * factor);
+                let height = px(u32::from(natural.height) as f32 * factor);
+                let scroll = self.screen_scroll.clone();
+                div()
+                    .id("screen-viewer-video")
+                    .debug_selector(|| "screen-viewer-video".into())
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .bg(col(palette.background))
+                    .track_scroll(&scroll)
+                    .overflow_scroll()
+                    .child(
+                        div().p_2().child(
+                            img(frame.clone())
+                                .w(width)
+                                .h(height)
+                                .object_fit(ObjectFit::Fill),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            (None, _) => div()
                 .id("screen-viewer-waiting")
                 .debug_selector(|| "screen-viewer-waiting".into())
                 .p_2()
@@ -408,29 +604,9 @@ impl ShellState {
                 .min_h_0()
                 .min_w_0()
                 .bg(col(palette.canvas()))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .justify_end()
-                        .px_2()
-                        .py_1()
-                        .child(stop),
-                )
-                .child(
-                    div()
-                        .id("screen-viewer-video")
-                        .debug_selector(|| "screen-viewer-video".into())
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .items_center()
-                        .justify_center()
-                        .bg(col(palette.background))
-                        .child(frame),
-                )
+                .child(header)
+                .child(toolbar)
+                .child(viewer_video)
                 .into_any_element(),
         )
     }

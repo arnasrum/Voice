@@ -395,6 +395,23 @@ pub struct DirectMessage {
     pub preview: Option<LinkPreview>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MessageSearchHit {
+    /// Set for a text channel hit; mutually exclusive with conversation_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    /// Set for a direct message hit; mutually exclusive with channel_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub message_id: i64,
+    pub author_id: String,
+    pub author_name: String,
+    /// Bounded excerpt of the matching message body (max 240 chars).
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_unix_ms: Option<i64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DirectConversation {
     pub id: String,
@@ -499,6 +516,10 @@ pub enum TextRequest {
     DirectMarkUnread {
         conversation_id: String,
         message_id: i64,
+    },
+    Search {
+        request_id: String,
+        query: String,
     },
 }
 
@@ -642,6 +663,15 @@ pub enum TextEvent {
         unread_count: u32,
         #[serde(default)]
         mention_count: u32,
+    },
+    SearchResults {
+        request_id: String,
+        query: String,
+        results: Vec<MessageSearchHit>,
+    },
+    SearchRejected {
+        request_id: String,
+        message: String,
     },
     MembershipRemoved,
 }

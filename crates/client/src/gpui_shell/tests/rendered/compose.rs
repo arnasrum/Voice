@@ -160,6 +160,11 @@ fn rendered_multiline_composer_grows_wraps_caps_and_scrolls(cx: &mut gpui::TestA
     view.run_until_parked();
 
     click(&mut view, "composer-input");
+    view.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-end"
+    } else {
+        "ctrl-end"
+    });
     view.simulate_keystrokes("x");
     view.run_until_parked();
     state.read_with(cx, |state, app| {
@@ -319,6 +324,11 @@ fn rendered_multiline_composer_edits_across_lines_and_limits_chars(cx: &mut gpui
     });
     view.run_until_parked();
     click(&mut view, "composer-input");
+    view.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-end"
+    } else {
+        "ctrl-end"
+    });
     view.simulate_keystrokes("shift-enter a");
     view.run_until_parked();
     state.read_with(cx, |state, app| {
@@ -352,6 +362,11 @@ fn rendered_multiline_composer_scrolls_caret_into_view(cx: &mut gpui::TestAppCon
         assert_eq!(state.composer.read(app).vscroll.offset().y, px(-40.0));
     });
     click(&mut view, "composer-input");
+    view.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-end"
+    } else {
+        "ctrl-end"
+    });
     view.simulate_keystrokes("up up up up up up");
     view.run_until_parked();
     state.read_with(cx, |state, app| {

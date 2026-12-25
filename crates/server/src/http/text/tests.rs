@@ -13,6 +13,7 @@ mod live_delivery;
 mod message_mutations;
 mod online_presence;
 mod read_markers;
+mod search;
 mod typing;
 
 type TestSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;

@@ -1,7 +1,437 @@
 use super::emotes::{EmotePiece, split_emote_pieces};
 use super::*;
-use gpui::{HighlightStyle, StyledText};
+use gpui::{
+    DispatchPhase, Element, ElementId, HighlightStyle, HitboxBehavior, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, SharedString, StyledText, TextLayout,
+};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::{cell::RefCell, ops::Range, rc::Rc};
+
+#[derive(Clone, Default)]
+pub(super) struct MessageTextSelection {
+    owner: Option<String>,
+    anchor: usize,
+    cursor: usize,
+    dragging: bool,
+    text: String,
+    selected_text: Option<String>,
+}
+
+impl MessageTextSelection {
+    pub(super) fn selected_text(&self) -> Option<&str> {
+        self.selected_text.as_deref()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.owner = None;
+        self.anchor = 0;
+        self.cursor = 0;
+        self.dragging = false;
+        self.text.clear();
+        self.selected_text = None;
+    }
+
+    fn range_for(&self, owner: &str) -> Option<Range<usize>> {
+        if self.owner.as_deref() != Some(owner) || self.anchor == self.cursor {
+            return None;
+        }
+        let start = self.anchor.min(self.cursor).min(self.text.len());
+        let end = self.anchor.max(self.cursor).min(self.text.len());
+        (start < end).then_some(start..end)
+    }
+
+    fn refresh_selected(&mut self) {
+        let Some(range) = self.range_for(self.owner.as_deref().unwrap_or_default()) else {
+            self.selected_text = None;
+            return;
+        };
+        self.selected_text = self.text.get(range).map(str::to_owned);
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct MessageTextContext {
+    pub(super) focus: FocusHandle,
+    pub(super) state: Rc<RefCell<MessageTextSelection>>,
+}
+
+impl MessageTextContext {
+    pub(super) fn new(focus: FocusHandle) -> Self {
+        Self {
+            focus,
+            state: Rc::new(RefCell::new(MessageTextSelection::default())),
+        }
+    }
+
+    pub(super) fn selected_text(&self) -> Option<String> {
+        self.state.borrow().selected_text().map(str::to_owned)
+    }
+
+    pub(super) fn clear(&self) {
+        self.state.borrow_mut().clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn select_for_test(&self, text: &str, start: usize, end: usize) {
+        let mut state = self.state.borrow_mut();
+        state.owner = Some("test".to_owned());
+        state.text = text.to_owned();
+        state.anchor = start;
+        state.cursor = end;
+        state.refresh_selected();
+    }
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn word_range_in(text: &str, index: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut index = floor_char_boundary(text, index);
+    if index == text.len() {
+        let previous = text[..index].chars().next_back().unwrap();
+        index -= previous.len_utf8();
+    }
+    let next_char = text[index..].chars().next().unwrap_or('\0');
+    let previous_char = text[..index].chars().next_back();
+    let (mut index, character) = if let Some(previous) = previous_char
+        && (previous.is_alphanumeric() || previous == '_')
+        && !(next_char.is_alphanumeric() || next_char == '_')
+    {
+        (index - previous.len_utf8(), previous)
+    } else {
+        (index, next_char)
+    };
+    let is_word = |character: char| character.is_alphanumeric() || character == '_';
+    if !is_word(character) {
+        return (index, (index + character.len_utf8()).min(text.len()));
+    }
+    let mut start = index;
+    while let Some(previous) = text[..start].chars().next_back() {
+        if !is_word(previous) {
+            break;
+        }
+        start -= previous.len_utf8();
+    }
+    index += character.len_utf8();
+    while let Some(next) = text[index..].chars().next() {
+        if !is_word(next) {
+            break;
+        }
+        index += next.len_utf8();
+    }
+    (start, index)
+}
+
+fn line_range_in(text: &str, index: usize) -> (usize, usize) {
+    let index = floor_char_boundary(text, index);
+    let start = text[..index]
+        .rfind('\n')
+        .map(|position| position + 1)
+        .unwrap_or(0);
+    let end = text[index..]
+        .find('\n')
+        .map(|position| index + position)
+        .unwrap_or(text.len());
+    (start, end)
+}
+
+fn selection_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+    let mut rects = Vec::new();
+    if range.start >= range.end {
+        return rects;
+    }
+    let bounds = layout.bounds();
+    let line_height = layout.line_height();
+    let mut hard_start = 0usize;
+    let mut line_top = bounds.top();
+    for line in layout.line_layouts().iter() {
+        let mut starts = vec![0usize];
+        for boundary in line.wrap_boundaries() {
+            if let Some(glyph) = line
+                .runs()
+                .get(boundary.run_ix)
+                .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+            {
+                let within = glyph.index.min(line.len());
+                if within > *starts.last().unwrap_or(&0) {
+                    starts.push(within);
+                }
+            }
+        }
+        for (visual_index, start) in starts.iter().enumerate() {
+            let end = starts.get(visual_index + 1).copied().unwrap_or(line.len());
+            let global_start = hard_start + start;
+            let global_end = hard_start + end;
+            let clip_start = range.start.max(global_start);
+            let clip_end = range.end.min(global_end);
+            if clip_start < clip_end {
+                let local_start = clip_start - hard_start;
+                let local_end = clip_end - hard_start;
+                let start_x = line
+                    .position_for_index(local_start, line_height)
+                    .map_or(px(0.0), |position| position.x);
+                let end_x = line
+                    .position_for_index(local_end, line_height)
+                    .map_or(px(0.0), |position| position.x);
+                let (left, right) = if start_x <= end_x {
+                    (start_x, end_x)
+                } else {
+                    (end_x, start_x)
+                };
+                rects.push(Bounds {
+                    origin: point(
+                        bounds.left() + left,
+                        line_top + line_height * visual_index as f32 + px(1.0),
+                    ),
+                    size: size((right - left).max(px(1.0)), line_height - px(2.0)),
+                });
+            }
+        }
+        hard_start += line.len() + 1;
+        line_top += line_height * (line.wrap_boundaries().len() + 1);
+    }
+    rects
+}
+
+impl SelectableTextElement {
+    fn register_mouse_handlers(
+        &self,
+        layout: TextLayout,
+        hitbox: gpui::Hitbox,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let view = window.current_view();
+        let text = self.text.to_string();
+        let owner = self.owner.clone();
+        let state = self.context.state.clone();
+        let focus = self.context.focus.clone();
+        let links = self.links.clone();
+
+        let down_layout = layout.clone();
+        let down_hitbox = hitbox.clone();
+        let down_text = text.clone();
+        let down_owner = owner.clone();
+        let down_state = state.clone();
+        let down_focus = focus.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !down_hitbox.is_hovered(window)
+            {
+                return;
+            }
+            let index = floor_char_boundary(
+                &down_text,
+                down_layout
+                    .index_for_position(event.position)
+                    .unwrap_or_else(|index| index),
+            );
+            window.focus(&down_focus, cx);
+            let mut selection = down_state.borrow_mut();
+            if event.modifiers.shift && selection.owner.as_deref() == Some(down_owner.as_str()) {
+                selection.cursor = index;
+            } else if event.click_count >= 3 {
+                let (start, end) = line_range_in(&down_text, index);
+                selection.owner = Some(down_owner.clone());
+                selection.text = down_text.clone();
+                selection.anchor = start;
+                selection.cursor = end;
+                selection.dragging = true;
+            } else if event.click_count == 2 {
+                let (start, end) = word_range_in(&down_text, index);
+                selection.owner = Some(down_owner.clone());
+                selection.text = down_text.clone();
+                selection.anchor = start;
+                selection.cursor = end;
+                selection.dragging = true;
+            } else {
+                selection.owner = Some(down_owner.clone());
+                selection.text = down_text.clone();
+                selection.anchor = index;
+                selection.cursor = index;
+                selection.dragging = true;
+            }
+            selection.refresh_selected();
+            drop(selection);
+            cx.stop_propagation();
+            cx.notify(view);
+            window.refresh();
+        });
+
+        let move_layout = layout.clone();
+        let move_hitbox = hitbox.clone();
+        let move_owner = owner.clone();
+        let move_state = state.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.pressed_button != Some(MouseButton::Left)
+                || !move_hitbox.is_hovered(window)
+            {
+                return;
+            }
+            let mut selection = move_state.borrow_mut();
+            if !selection.dragging || selection.owner.as_deref() != Some(move_owner.as_str()) {
+                return;
+            }
+            let index = floor_char_boundary(
+                &selection.text,
+                move_layout
+                    .index_for_position(event.position)
+                    .unwrap_or_else(|index| index),
+            );
+            if selection.cursor != index {
+                selection.cursor = index;
+                selection.refresh_selected();
+                drop(selection);
+                window.refresh();
+                cx.notify(view);
+            }
+        });
+
+        let up_layout = layout;
+        let up_hitbox = hitbox;
+        let up_owner = owner;
+        let up_state = state;
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !up_hitbox.is_hovered(window)
+            {
+                return;
+            }
+            let clicked = {
+                let mut selection = up_state.borrow_mut();
+                let was_click = selection.owner.as_deref() == Some(up_owner.as_str())
+                    && selection.anchor == selection.cursor;
+                selection.dragging = false;
+                if was_click {
+                    up_layout.index_for_position(event.position).ok()
+                } else {
+                    None
+                }
+            };
+            if let Some(index) = clicked {
+                for (range, url) in &links {
+                    if range.contains(&index) {
+                        open_external_url(cx, url);
+                        break;
+                    }
+                }
+            }
+            cx.notify(view);
+            window.refresh();
+        });
+    }
+}
+
+struct SelectableTextElement {
+    id: ElementId,
+    owner: String,
+    text: SharedString,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    links: Vec<(Range<usize>, String)>,
+    context: MessageTextContext,
+    selection_color: Rgb,
+}
+
+impl Element for SelectableTextElement {
+    type RequestLayoutState = StyledText;
+    type PrepaintState = (TextLayout, gpui::Hitbox);
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn a11y_role(&self) -> Option<gpui::accesskit::Role> {
+        Some(gpui::accesskit::Role::Label)
+    }
+
+    fn write_a11y_info(&self, node: &mut gpui::accesskit::Node) {
+        node.set_value(self.text.to_string());
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let mut styled =
+            StyledText::new(self.text.clone()).with_highlights(self.highlights.clone());
+        let (layout_id, ()) =
+            <StyledText as Element>::request_layout(&mut styled, None, inspector_id, window, cx);
+        (layout_id, styled)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        styled: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        <StyledText as Element>::prepaint(styled, None, inspector_id, bounds, &mut (), window, cx);
+        let layout = styled.layout().clone();
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        (layout, hitbox)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        styled: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (layout, _hitbox) = prepaint;
+        self.register_mouse_handlers(layout.clone(), _hitbox.clone(), window, cx);
+        let range = {
+            let selection = self.context.state.borrow();
+            selection.range_for(&self.owner)
+        };
+        if let Some(range) = range {
+            for rect in selection_rects(layout, range) {
+                window.paint_quad(gpui::quad(
+                    rect,
+                    px(0.0),
+                    col(self.selection_color),
+                    px(0.0),
+                    gpui::transparent_black(),
+                    Default::default(),
+                ));
+            }
+        }
+        <StyledText as Element>::paint(
+            styled,
+            None,
+            inspector_id,
+            bounds,
+            &mut (),
+            &mut (),
+            window,
+            cx,
+        );
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockKind {
@@ -414,16 +844,18 @@ fn autolink_block(block: &mut Block) {
     block.spans = spans;
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct EmoteRender<'a> {
     pub(super) emotes: &'a [Emote],
     pub(super) images: &'a HashMap<String, Arc<Image>>,
+    pub(super) context: Option<MessageTextContext>,
 }
 
 fn styled_text_element(
     palette: Palette,
     element_id: String,
     spans: &[InlineSpan],
+    context: Option<MessageTextContext>,
 ) -> gpui::AnyElement {
     let mut text = String::new();
     let mut highlights = Vec::new();
@@ -468,8 +900,23 @@ fn styled_text_element(
         }
         highlights.push((start..end, highlight));
     }
-    let styled = StyledText::new(text).with_highlights(highlights);
     let base = div().text_color(col(palette.text));
+    if let Some(context) = context {
+        let links = clickable_ranges.into_iter().zip(clickable_urls).collect();
+        return base
+            .min_w_0()
+            .child(SelectableTextElement {
+                id: element_id.clone().into(),
+                owner: element_id,
+                text: text.into(),
+                highlights,
+                links,
+                context,
+                selection_color: palette.selection_fill(),
+            })
+            .into_any_element();
+    }
+    let styled = StyledText::new(text).with_highlights(highlights);
     if clickable_ranges.is_empty() {
         return base.min_w_0().child(styled).into_any_element();
     }
@@ -518,6 +965,7 @@ fn inline_element(
     emote_px: f32,
     emote: EmoteRender,
 ) -> gpui::AnyElement {
+    let context = emote.context.clone();
     let mut pieces: Vec<InlinePiece> = Vec::new();
     let mut current: Vec<InlineSpan> = Vec::new();
     let mut has_emote = false;
@@ -557,7 +1005,7 @@ fn inline_element(
         pieces.push(InlinePiece::Text(current));
     }
     if !has_emote {
-        return styled_text_element(palette, element_id, spans);
+        return styled_text_element(palette, element_id, spans, context);
     }
     let mut row = div().flex().flex_row().flex_wrap().items_center().min_w_0();
     let mut part = 0usize;
@@ -571,6 +1019,7 @@ fn inline_element(
                     palette,
                     format!("{element_id}-part-{part}"),
                     &spans,
+                    context.clone(),
                 )));
                 part += 1;
             }
@@ -629,6 +1078,33 @@ fn render_block(
                 .first()
                 .map(|span| span.text.clone())
                 .unwrap_or_default();
+            let code_text: gpui::AnyElement = if let Some(context) = emote.context.clone() {
+                let owner = format!("{block_id}-code");
+                let highlights = (!code.is_empty())
+                    .then(|| {
+                        (
+                            0..code.len(),
+                            HighlightStyle {
+                                color: Some(col(palette.secondary_text())),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .into_iter()
+                    .collect();
+                SelectableTextElement {
+                    id: owner.clone().into(),
+                    owner,
+                    text: code.clone().into(),
+                    highlights,
+                    links: Vec::new(),
+                    context,
+                    selection_color: palette.selection_fill(),
+                }
+                .into_any_element()
+            } else {
+                code.into_any_element()
+            };
             div()
                 .min_w_0()
                 .rounded(px(8.0))
@@ -642,7 +1118,7 @@ fn render_block(
                         .font_family(super::code_font_family())
                         .text_xs()
                         .text_color(col(palette.secondary_text()))
-                        .child(code),
+                        .child(code_text),
                 )
         }
         BlockKind::ListItem => div().min_w_0().text_sm().child(inline_element(
@@ -697,13 +1173,16 @@ pub(super) fn message_body_element(
     body: String,
     emotes: &[Emote],
     emote_images: &HashMap<String, Arc<Image>>,
+    context: Option<MessageTextContext>,
 ) -> gpui::AnyElement {
     let emote = EmoteRender {
         emotes,
         images: emote_images,
+        context,
     };
     let blocks = parse_markdown(&body);
-    if blocks.len() == 1
+    if emote.context.is_none()
+        && blocks.len() == 1
         && matches!(blocks[0].kind, BlockKind::Paragraph)
         && blocks[0].quote_depth == 0
         && blocks[0].spans.len() == 1
@@ -729,11 +1208,9 @@ pub(super) fn message_body_element(
         .flex_col()
         .gap_1()
         .min_w_0()
-        .children(
-            blocks.into_iter().enumerate().map(|(index, block)| {
-                render_block(palette, element_id.clone(), block, index, emote)
-            }),
-        )
+        .children(blocks.into_iter().enumerate().map(|(index, block)| {
+            render_block(palette, element_id.clone(), block, index, emote.clone())
+        }))
         .into_any_element()
 }
 
@@ -924,8 +1401,70 @@ mod tests {
                 "[site](https://example.com/full)".into(),
                 &[],
                 &HashMap::new(),
+                None,
             ))
         }
+    }
+
+    struct SelectableBodyView {
+        context: MessageTextContext,
+        body: String,
+    }
+
+    impl Render for SelectableBodyView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(message_body_element(
+                Palette::DEFAULT,
+                "selectable-body".into(),
+                self.body.clone(),
+                &[],
+                &HashMap::new(),
+                Some(self.context.clone()),
+            ))
+        }
+    }
+
+    #[gpui::test]
+    fn rendered_selectable_text_supports_drag_selection_and_link_clicks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let holder: Rc<RefCell<Option<MessageTextContext>>> = Rc::new(RefCell::new(None));
+        let holder_view = holder.clone();
+        let (_view, cx) = cx.add_window_view(move |_, cx| {
+            let context = MessageTextContext::new(cx.focus_handle());
+            *holder_view.borrow_mut() = Some(context.clone());
+            SelectableBodyView {
+                context,
+                body: "hello world".into(),
+            }
+        });
+        let context = holder.borrow().clone().expect("context");
+        cx.run_until_parked();
+        let start = gpui::point(px(1.0), px(10.0));
+        let end = gpui::point(px(300.0), px(10.0));
+        cx.simulate_mouse_move(start, None, gpui::Modifiers::none());
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), gpui::Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(context.selected_text().as_deref(), Some("hello world"));
+
+        let holder: Rc<RefCell<Option<MessageTextContext>>> = Rc::new(RefCell::new(None));
+        let holder_view = holder.clone();
+        let (_view, cx) = cx.add_window_view(move |_, cx| {
+            let context = MessageTextContext::new(cx.focus_handle());
+            *holder_view.borrow_mut() = Some(context.clone());
+            SelectableBodyView {
+                context,
+                body: "[site](https://example.com/full)".into(),
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
+        let link = gpui::point(px(12.0), px(10.0));
+        cx.simulate_mouse_move(link, None, gpui::Modifiers::none());
+        cx.simulate_click(link, gpui::Modifiers::none());
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/full"));
     }
 
     #[gpui::test]

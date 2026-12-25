@@ -251,3 +251,25 @@ fn attached_direct_message(
 fn flush_commands(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) {
     while receiver.try_recv().is_ok() {}
 }
+
+#[test]
+fn window_bounds_file_validation_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(load_window_bounds(dir.path()).is_none());
+    std::fs::write(dir.path().join("window.json"), b"not json").unwrap();
+    assert!(load_window_bounds(dir.path()).is_none());
+    std::fs::write(
+        dir.path().join("window.json"),
+        br#"{"x":10.0,"y":20.0,"width":200.0,"height":600.0}"#,
+    )
+    .unwrap();
+    assert!(load_window_bounds(dir.path()).is_none());
+    std::fs::write(
+        dir.path().join("window.json"),
+        br#"{"x":10.0,"y":20.0,"width":900.0,"height":600.0}"#,
+    )
+    .unwrap();
+    let bounds = load_window_bounds(dir.path()).unwrap();
+    assert_eq!(bounds.origin, point(px(10.0), px(20.0)));
+    assert_eq!(bounds.size, size(px(900.0), px(600.0)));
+}

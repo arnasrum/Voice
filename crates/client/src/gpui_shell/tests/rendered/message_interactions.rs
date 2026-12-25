@@ -1334,8 +1334,11 @@ fn right_click_menu_closes_on_outside_click(cx: &mut gpui::TestAppContext) {
     });
     let window = cx.add_window(|_, _| MessageActionsView(state.clone()));
     let mut view = VisualTestContext::from_window(*window, cx);
+    let pointer = view.debug_bounds("message-0-1").unwrap().center();
     right_click(&mut view, "message-0-1");
-    assert!(view.debug_bounds("message-menu").is_some());
+    let menu = view.debug_bounds("message-menu").unwrap();
+    assert!((menu.left() - pointer.x).abs() <= px(1.0));
+    assert!((menu.top() - pointer.y).abs() <= px(1.0));
     view.simulate_click(gpui::point(px(2.0), px(2.0)), gpui::Modifiers::none());
     view.run_until_parked();
     assert!(view.debug_bounds("message-menu").is_none());

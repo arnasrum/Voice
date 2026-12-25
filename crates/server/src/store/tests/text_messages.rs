@@ -779,3 +779,295 @@ async fn message_mutations_enforce_channel_permissions_and_release_storage() {
         .await
         .unwrap();
 }
+#[tokio::test]
+async fn message_search_scopes_retention_archives_and_literal_queries() {
+    use uuid::Uuid;
+    use voice_protocol::ChannelKind;
+
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let a = direct_member(&store, "srcha").await;
+    let b = direct_member(&store, "srchb").await;
+    let c = direct_member(&store, "srchc").await;
+    let channel = store
+        .create_channel(&unique_name("search"), ChannelKind::Text)
+        .await
+        .unwrap();
+    let token = Uuid::new_v4().simple().to_string();
+    let channel_body = format!("{token} channel hit");
+    let first = store
+        .send_text(
+            a,
+            &channel.id,
+            &Uuid::new_v4().to_string(),
+            channel_body.clone(),
+            None,
+            &[],
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let hits = store
+        .search_messages(a, &format!("  {}  ", token.to_uppercase()), Some(7))
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    assert_eq!(hit.channel_id.as_deref(), Some(channel.id.as_str()));
+    assert_eq!(hit.conversation_id, None);
+    assert_eq!(hit.message_id, first.id);
+    assert_eq!(hit.author_id, a.to_string());
+    assert!(!hit.author_name.is_empty());
+    assert_eq!(hit.body, channel_body);
+    assert!(hit.sent_at_unix_ms.is_some());
+
+    // Direct hits are scoped to conversation participants.
+    let ab = store
+        .open_direct_conversation(a, &b.to_string(), None)
+        .await
+        .unwrap();
+    let dm_token = Uuid::new_v4().simple().to_string();
+    let dm = store
+        .send_direct(
+            b,
+            &ab.id,
+            &Uuid::new_v4().to_string(),
+            format!("{dm_token} direct hit"),
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let dm_hits = store.search_messages(a, &dm_token, Some(7)).await.unwrap();
+    assert_eq!(dm_hits.len(), 1);
+    assert_eq!(dm_hits[0].channel_id, None);
+    assert_eq!(dm_hits[0].conversation_id.as_deref(), Some(ab.id.as_str()));
+    assert_eq!(dm_hits[0].message_id, dm.id);
+    assert_eq!(dm_hits[0].author_id, b.to_string());
+    assert!(
+        store
+            .search_messages(c, &dm_token, Some(7))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Expired messages are omitted under retention.
+    let expired_token = Uuid::new_v4().simple().to_string();
+    let expired = store
+        .send_text(
+            a,
+            &channel.id,
+            &Uuid::new_v4().to_string(),
+            format!("{expired_token} expired"),
+            None,
+            &[],
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "UPDATE text_messages SET created_at = statement_timestamp() - interval '10 days'
+             WHERE id = $1",
+    )
+    .bind(expired.id)
+    .execute(&store.0)
+    .await
+    .unwrap();
+    assert!(
+        store
+            .search_messages(a, &expired_token, Some(7))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .search_messages(a, &expired_token, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Archived channels remain searchable.
+    let archived = store
+        .create_channel(&unique_name("searcharch"), ChannelKind::Text)
+        .await
+        .unwrap();
+    let archived_token = Uuid::new_v4().simple().to_string();
+    store
+        .send_text(
+            a,
+            &archived.id,
+            &Uuid::new_v4().to_string(),
+            format!("{archived_token} archived hit"),
+            None,
+            &[],
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .set_channel_archived(Uuid::parse_str(&archived.id).unwrap(), true)
+        .await
+        .unwrap();
+    let archived_hits = store
+        .search_messages(a, &archived_token, Some(7))
+        .await
+        .unwrap();
+    assert_eq!(archived_hits.len(), 1);
+    assert_eq!(
+        archived_hits[0].channel_id.as_deref(),
+        Some(archived.id.as_str())
+    );
+
+    // Percent signs in queries are literal, not LIKE wildcards.
+    let pct_token = Uuid::new_v4().simple().to_string();
+    let pct_hit = store
+        .send_text(
+            a,
+            &channel.id,
+            &Uuid::new_v4().to_string(),
+            format!("{pct_token} 50% done"),
+            None,
+            &[],
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .send_text(
+            a,
+            &channel.id,
+            &Uuid::new_v4().to_string(),
+            format!("{pct_token} 50 done"),
+            None,
+            &[],
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let pct_hits = store
+        .search_messages(a, &format!("{pct_token} 50%"), Some(7))
+        .await
+        .unwrap();
+    assert_eq!(
+        pct_hits
+            .iter()
+            .map(|hit| hit.message_id)
+            .collect::<Vec<_>>(),
+        vec![pct_hit.id]
+    );
+
+    // Deleted messages are not returned, and bodies are capped at 240 chars.
+    let deleted_token = Uuid::new_v4().simple().to_string();
+    let deleted = store
+        .send_text(
+            a,
+            &channel.id,
+            &Uuid::new_v4().to_string(),
+            format!("{deleted_token} deleted"),
+            None,
+            &[],
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .delete_text(a, &channel.id, deleted.id, None)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .search_messages(a, &deleted_token, Some(7))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let long_token = Uuid::new_v4().simple().to_string();
+    store
+        .send_text(
+            a,
+            &channel.id,
+            &Uuid::new_v4().to_string(),
+            format!("{long_token} {}", "x".repeat(300)),
+            None,
+            &[],
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let long_hits = store
+        .search_messages(a, &long_token, Some(7))
+        .await
+        .unwrap();
+    assert_eq!(long_hits.len(), 1);
+    assert_eq!(long_hits[0].body.chars().count(), 240);
+
+    // Combined results are capped at 50, newest first.
+    let cap_token = Uuid::new_v4().simple().to_string();
+    let mut cap_ids = Vec::new();
+    for page in 0..52 {
+        cap_ids.push(
+            store
+                .send_text(
+                    a,
+                    &channel.id,
+                    &Uuid::new_v4().to_string(),
+                    format!("{cap_token} {page}"),
+                    None,
+                    &[],
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+        );
+    }
+    let cap_hits = store.search_messages(a, &cap_token, Some(7)).await.unwrap();
+    assert_eq!(cap_hits.len(), 50);
+    assert_eq!(
+        cap_hits
+            .iter()
+            .map(|hit| hit.message_id)
+            .collect::<Vec<_>>(),
+        cap_ids[2..].iter().rev().copied().collect::<Vec<_>>()
+    );
+
+    // Empty, oversized, and removed-member searches are rejected.
+    assert!(matches!(
+        store.search_messages(a, "   ", None).await,
+        Err(TextError::Rejected(_))
+    ));
+    let oversized = "q".repeat(201);
+    assert!(matches!(
+        store.search_messages(a, &oversized, None).await,
+        Err(TextError::Rejected(_))
+    ));
+    store.remove_member(b).await.unwrap();
+    assert!(matches!(
+        store.search_messages(b, &token, None).await,
+        Err(TextError::MembershipRemoved)
+    ));
+}

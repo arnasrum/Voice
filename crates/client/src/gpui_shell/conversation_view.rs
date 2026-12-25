@@ -293,7 +293,13 @@ impl ShellState {
                 open.messages.keys().copied(),
                 pending_rows.len(),
             );
-            let mut messages_column = div().flex().flex_col().gap_2().px_2().py_3();
+            let mut messages_column = div()
+                .track_focus(&self.message_text_context.focus)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_2()
+                .py_3();
             if open.awaiting.is_some() {
                 messages_column = messages_column.child(conversation_state(
                     palette,
@@ -415,6 +421,7 @@ impl ShellState {
                         body,
                         &server.emotes,
                         &self.thumbnails,
+                        Some(self.message_text_context.clone()),
                     ));
                 }
                 if !files.is_empty() {
@@ -878,7 +885,13 @@ impl ShellState {
                 conversation.messages.keys().copied(),
                 pending_rows.len(),
             );
-            let mut messages_column = div().flex().flex_col().gap_2().px_2().py_3();
+            let mut messages_column = div()
+                .track_focus(&self.message_text_context.focus)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_2()
+                .py_3();
             if conversation.awaiting.is_some() {
                 messages_column = messages_column.child(conversation_state(
                     palette,
@@ -1002,6 +1015,7 @@ impl ShellState {
                         body,
                         &server.emotes,
                         &self.thumbnails,
+                        Some(self.message_text_context.clone()),
                     ));
                 }
                 if !files.is_empty() {

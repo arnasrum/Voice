@@ -162,8 +162,13 @@ fn rendered_screen_watch_opt_in_view_and_stop(cx: &mut gpui::TestAppContext) {
             "voice-bar",
             "voice-screen-sharer",
             "screen-viewer",
+            "screen-viewer-sharer",
             "screen-viewer-waiting",
             "screen-viewer-stop",
+            "screen-viewer-zoom-out",
+            "screen-viewer-zoom-in",
+            "screen-viewer-fit",
+            "screen-viewer-fullscreen",
         ],
         &["voice-watch-screen", "composer-input"],
     );
@@ -176,6 +181,14 @@ fn rendered_screen_watch_opt_in_view_and_stop(cx: &mut gpui::TestAppContext) {
             assert_eq!(window.focused(cx), Some(stop_focus))
         })
         .unwrap();
+    click(&mut view, "screen-viewer-zoom-in");
+    state.read_with(cx, |state, _| {
+        assert_eq!(format!("{:?}", state.screen_zoom), "Percent(100)");
+    });
+    click(&mut view, "screen-viewer-fit");
+    state.read_with(cx, |state, _| {
+        assert_eq!(format!("{:?}", state.screen_zoom), "Fit");
+    });
 
     screen
         .send(voice::ScreenView {

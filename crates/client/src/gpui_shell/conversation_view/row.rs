@@ -52,13 +52,14 @@ fn timestamp_element(
 fn row_action_button(
     palette: Palette,
     id: String,
-    label: &'static str,
+    icon: &'static [u8],
     aria_label: String,
     keyboard_focusable: bool,
-    activate: impl Fn(&mut ShellState, Point<Pixels>, &mut Context<ShellState>) + 'static,
+    activate: impl Fn(&mut ShellState, Option<Point<Pixels>>, &mut Context<ShellState>) + 'static,
     cx: &mut Context<ShellState>,
 ) -> gpui::Stateful<Div> {
     let debug_id = id.clone();
+    let tooltip_label = aria_label.clone();
     let activate = Rc::new(activate);
     let click_activate = Rc::clone(&activate);
     let key_activate = Rc::clone(&activate);
@@ -68,17 +69,16 @@ fn row_action_button(
         .when(keyboard_focusable, |this| this.focusable().tab_stop(true))
         .role(gpui::Role::Button)
         .aria_label(aria_label)
+        .tooltip(ui::tooltip(tooltip_label, palette))
         .cursor_pointer()
-        .h(px(24.0))
-        .px_2()
+        .size(px(24.0))
         .flex()
         .items_center()
+        .justify_center()
         .rounded(px(5.0))
         .border_1()
         .border_color(col(palette.outline()))
         .bg(col(palette.surface))
-        .text_xs()
-        .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(col(palette.text))
         .hover(|style| {
             style
@@ -100,10 +100,10 @@ fn row_action_button(
         })
         .on_click(
             cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
-                click_activate(this, event.position(), cx);
+                click_activate(this, Some(event.position()), cx);
             }),
         )
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
             let modifiers = &event.keystroke.modifiers;
             if matches!(event.keystroke.key.as_str(), "enter" | "space")
                 && !modifiers.control
@@ -111,11 +111,16 @@ fn row_action_button(
                 && !modifiers.alt
                 && !modifiers.shift
             {
-                key_activate(this, window.mouse_position(), cx);
+                key_activate(this, None, cx);
                 cx.stop_propagation();
             }
         }))
-        .child(label)
+        .child(
+            gpui::svg()
+                .data(icon)
+                .size(px(14.0))
+                .text_color(col(palette.text)),
+        )
 }
 
 pub(super) fn message_row(
@@ -253,7 +258,7 @@ pub(super) fn message_row(
             bar = bar.child(row_action_button(
                 palette,
                 format!("reply-{index}-{id}"),
-                "Reply",
+                include_bytes!("../../../assets/reply.svg").as_slice(),
                 format!("Reply to {author_name}"),
                 keyboard_focused,
                 move |this, _position, cx| {
@@ -269,18 +274,19 @@ pub(super) fn message_row(
             bar = bar.child(row_action_button(
                 palette,
                 format!("more-{index}-{id}"),
-                "More",
+                include_bytes!("../../../assets/more-horizontal.svg").as_slice(),
                 format!("More actions for message from {author_name}"),
                 keyboard_focused,
                 move |this, position, cx| {
-                    let position = this
-                        .message_bounds
-                        .borrow()
-                        .get(&(index, id))
-                        .map(|bounds| {
-                            gpui::point(bounds.origin.x + px(16.0), bounds.origin.y + px(16.0))
-                        })
-                        .unwrap_or(position);
+                    let position = position.unwrap_or_else(|| {
+                        this.message_bounds
+                            .borrow()
+                            .get(&(index, id))
+                            .map(|bounds| {
+                                gpui::point(bounds.origin.x + px(16.0), bounds.origin.y + px(16.0))
+                            })
+                            .unwrap_or_else(|| gpui::point(px(16.0), px(16.0)))
+                    });
                     this.open_message_menu(index, id, position, cx);
                 },
                 cx,
@@ -335,6 +341,7 @@ pub(super) fn message_row(
             body,
             &state.servers[index].emotes,
             &state.thumbnails,
+            Some(state.message_text_context.clone()),
         ));
     }
     if let Some(preview) = preview

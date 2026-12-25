@@ -935,6 +935,27 @@ impl ShellState {
                 .into_any_element(),
             );
         }
+        if let Some(url) = link_spans(&body).into_iter().next().map(|span| span.url) {
+            let focus = &self.message_menu_item_focuses[item_focuses];
+            item_focuses += 1;
+            buttons.push(
+                menu_item(
+                    palette,
+                    focus,
+                    format!("copy-link-{index}-{id}"),
+                    "Copy Link",
+                    include_bytes!("../../assets/copy.svg"),
+                    move |this, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                        this.message_menu = None;
+                        this.focus_message_row = true;
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
         if can_edit
             && self.editing.is_none()
             && !self.attachment_picking

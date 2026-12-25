@@ -36,6 +36,7 @@ impl Render for EmoteBodyView {
             self.body.clone(),
             &self.emotes,
             &self.images,
+            None,
         ))
     }
 }

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use sqlx::{PgConnection, postgres::PgListener};
 use uuid::Uuid;
-use voice_protocol::{Channel, ChannelSummary, TextMessage};
+use voice_protocol::{Channel, ChannelSummary, MessageSearchHit, TextMessage};
 
 use super::attachments::{
     attach_text_attachments, parse_attachment_ids, validate_body_with_attachments,
@@ -205,6 +205,55 @@ impl Store {
             messages,
             has_more,
         })
+    }
+
+    pub(crate) async fn search_messages(
+        &self,
+        member_id: Uuid,
+        query: &str,
+        retention_days: Option<i32>,
+    ) -> Result<Vec<MessageSearchHit>, TextError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(TextError::Rejected("The search query is empty."));
+        }
+        if query.chars().count() > 200 {
+            return Err(TextError::Rejected(
+                "The search query must be at most 200 characters.",
+            ));
+        }
+        let mut connection = self.0.acquire().await?;
+        if !is_active(&mut connection, member_id).await? {
+            return Err(TextError::MembershipRemoved);
+        }
+        let rows = sqlx::query_as::<_, SearchHitRow>(concat!(
+            "SELECT msg.channel_id AS channel_id, NULL::uuid AS conversation_id, ",
+            "msg.id AS message_id, msg.author_id, msg.author_name, ",
+            "left(msg.body, 240) AS body, ",
+            "floor(extract(epoch FROM msg.created_at) * 1000)::bigint AS sent_at_unix_ms, ",
+            "msg.created_at AS created_at ",
+            "FROM text_messages msg ",
+            "WHERE position(lower($2) in lower(msg.body)) > 0 AND ",
+            retained_sql!(unexpired, "msg", "$3"),
+            " UNION ALL ",
+            "SELECT NULL::uuid AS channel_id, msg.conversation_id AS conversation_id, ",
+            "msg.id AS message_id, msg.author_id, msg.author_name, ",
+            "left(msg.body, 240) AS body, ",
+            "floor(extract(epoch FROM msg.created_at) * 1000)::bigint AS sent_at_unix_ms, ",
+            "msg.created_at AS created_at ",
+            "FROM direct_messages msg JOIN direct_conversations c ON c.id = msg.conversation_id ",
+            "WHERE (c.member_low = $1 OR c.member_high = $1) AND ",
+            "position(lower($2) in lower(msg.body)) > 0 AND ",
+            retained_sql!(unexpired, "msg", "$3"),
+            " ORDER BY created_at DESC, message_id DESC LIMIT $4",
+        ))
+        .bind(member_id)
+        .bind(query)
+        .bind(retention_days)
+        .bind(PAGE_SIZE as i64)
+        .fetch_all(&mut *connection)
+        .await?;
+        Ok(rows.into_iter().map(SearchHitRow::into_hit).collect())
     }
 
     pub(crate) async fn send_text(
@@ -1133,6 +1182,31 @@ async fn text_mentions(
             .push(membership_id.to_string());
     }
     Ok(mentions)
+}
+
+#[derive(sqlx::FromRow)]
+struct SearchHitRow {
+    channel_id: Option<Uuid>,
+    conversation_id: Option<Uuid>,
+    message_id: i64,
+    author_id: Uuid,
+    author_name: String,
+    body: String,
+    sent_at_unix_ms: Option<i64>,
+}
+
+impl SearchHitRow {
+    fn into_hit(self) -> MessageSearchHit {
+        MessageSearchHit {
+            channel_id: self.channel_id.map(|id| id.to_string()),
+            conversation_id: self.conversation_id.map(|id| id.to_string()),
+            message_id: self.message_id,
+            author_id: self.author_id.to_string(),
+            author_name: self.author_name,
+            body: self.body,
+            sent_at_unix_ms: self.sent_at_unix_ms,
+        }
+    }
 }
 
 #[derive(sqlx::FromRow)]
