@@ -38,6 +38,7 @@ Additional native verification on GitHub `windows-latest` (2026-12-25):
 - Native Windows CI run [51763829247](https://github.com/arnasrum/Voice/actions/runs/51763829247) passed: `Run Windows capture tests` (`2 passed` in 1.18 s: scaled frame and window closure) and `Build Windows client` (MSVC, vcpkg libvpx, libmpv).
 - An independent review found the tests use the production monitor item type and exercise real downscaling and bounded teardown; its only remaining caveat is that they do not automate the OS picker UI or full cross-OS publishing.
 - Attempting to automate the native `GraphicsCapturePicker` on the hosted runner failed before cancellation with `0x00000000`; the interactive OS picker dialog cannot be reliably driven there, so picker cancellation and permission denial remain manual checks.
+- Added `picker_errors_are_actionable` covering `ACCESS_DENIED` permission messaging, cancellation HRESULTs, and zero-HRESULT picker failures. Zero HRESULT now reports that the Windows screen picker is unavailable in the current desktop session instead of showing "The operation completed successfully." Native Windows CI run [51790615635](https://github.com/arnasrum/Voice/actions/runs/51790615635) passed with all screen-capture tests, the error-mapping test, and the Windows client build.
 
 Blocked acceptance checks (ticket left unresolved):
 
