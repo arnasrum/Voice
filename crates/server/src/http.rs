@@ -17,7 +17,7 @@ use std::{
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Extension, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -375,6 +375,7 @@ pub(super) fn protocol_error(headers: &HeaderMap) -> Option<Response> {
 
 async fn signup(
     State(state): State<Arc<AppState>>,
+    Extension(gate): Extension<Arc<auth_limit::AuthGate>>,
     headers: HeaderMap,
     request: Result<Json<JoinRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -465,6 +466,7 @@ async fn signup(
             ),
             SignupError::Database(error) => ApiError::database("create an account", error),
         })?;
+    gate.clear_account(&username_key);
     Ok((
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
@@ -504,9 +506,10 @@ fn hash_password(password: &str) -> Result<String, ApiError> {
 
 async fn signin(
     State(state): State<Arc<AppState>>,
+    Extension(gate): Extension<Arc<auth_limit::AuthGate>>,
     headers: HeaderMap,
     request: Result<Json<SignInRequest>, JsonRejection>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     const INVALID: ApiError = ApiError(StatusCode::UNAUTHORIZED, "Invalid username or password.");
     let Ok(Json(request)) = request else {
         return Err(INVALID);
@@ -518,6 +521,9 @@ async fn signin(
         .default_case_fold()
         .nfc()
         .collect();
+    if let Err(retry_after) = gate.begin_account_attempt(&username_key) {
+        return Ok(auth_limit::too_many_attempts(retry_after));
+    }
     let account = state
         .store
         .password_account(&username_key)
@@ -553,6 +559,7 @@ async fn signin(
     if !bound {
         return Err(INVALID);
     }
+    gate.clear_account(&username_key);
     let contents = state
         .store
         .home(&token_digest)
@@ -564,7 +571,8 @@ async fn signin(
             .home(contents)
             .await
             .map_err(|error| ApiError::database("load home", error))?,
-    ))
+    )
+    .into_response())
 }
 
 fn verify_password(password: &str, hash: &str) -> bool {
@@ -579,6 +587,7 @@ fn verify_password(password: &str, hash: &str) -> bool {
 
 async fn upgrade_account(
     State(state): State<Arc<AppState>>,
+    Extension(gate): Extension<Arc<auth_limit::AuthGate>>,
     headers: HeaderMap,
     request: Result<Json<UpgradeRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -662,6 +671,7 @@ async fn upgrade_account(
             ));
         }
     }
+    gate.clear_account(&username_key);
     let contents = ApiError::require_membership(
         state
             .store
@@ -776,6 +786,7 @@ async fn leave_membership(
 
 async fn reset_password(
     State(state): State<Arc<AppState>>,
+    Extension(gate): Extension<Arc<auth_limit::AuthGate>>,
     headers: HeaderMap,
     request: Result<Json<ResetPasswordRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -829,12 +840,15 @@ async fn reset_password(
         .await
         .map_err(|error| ApiError::database("reset a password", error))?
     {
-        ResetOutcome::Reset(contents) => Ok(Json(
-            state
-                .home(contents)
-                .await
-                .map_err(|error| ApiError::database("load home", error))?,
-        )),
+        ResetOutcome::Reset(contents) => {
+            gate.clear_account(&username_key);
+            Ok(Json(
+                state
+                    .home(contents)
+                    .await
+                    .map_err(|error| ApiError::database("load home", error))?,
+            ))
+        }
         ResetOutcome::Invalid => Err(INVALID),
     }
 }

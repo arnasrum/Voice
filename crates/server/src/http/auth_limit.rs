@@ -18,6 +18,11 @@ pub(crate) const DEFAULT_AUTH_LIMIT: u32 = 20;
 pub(crate) const DEFAULT_AUTH_WINDOW: Duration = Duration::from_secs(5 * 60);
 pub(crate) const DEFAULT_MAX_AUTH_BUCKETS: usize = 4096;
 
+pub(crate) const DEFAULT_ACCOUNT_FAILURE_LIMIT: u32 = 5;
+pub(crate) const DEFAULT_ACCOUNT_FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
+pub(crate) const DEFAULT_ACCOUNT_LOCKOUT: Duration = Duration::from_secs(15 * 60);
+pub(crate) const DEFAULT_MAX_ACCOUNT_BUCKETS: usize = 4096;
+
 const TOO_MANY_ATTEMPTS: &str = "Too many authentication attempts. Try again later.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -169,6 +174,117 @@ struct Bucket {
     count: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AccountBucket {
+    window_start: Instant,
+    failures: u32,
+    locked_until: Option<Instant>,
+    expires_at: Instant,
+}
+
+fn account_key(username_key: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(username_key.as_bytes()).into()
+}
+
+#[derive(Debug)]
+pub(crate) struct AccountLimiter {
+    buckets: Mutex<HashMap<[u8; 32], AccountBucket>>,
+    failure_limit: u32,
+    failure_window: Duration,
+    lockout: Duration,
+    max_buckets: usize,
+}
+
+impl AccountLimiter {
+    pub(crate) fn new(
+        failure_limit: u32,
+        failure_window: Duration,
+        lockout: Duration,
+        max_buckets: usize,
+    ) -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            failure_limit: failure_limit.max(1),
+            failure_window,
+            lockout,
+            max_buckets: max_buckets.max(1),
+        }
+    }
+
+    /// Atomically reserves one sign-in attempt for this username. The
+    /// reservation counts as a failure unless the sign-in later calls
+    /// [`Self::clear`], so concurrent requests cannot bypass the budget between
+    /// the lock check and password verification.
+    pub(crate) fn begin(&self, username_key: &str) -> Result<(), Duration> {
+        self.begin_at(username_key, Instant::now())
+    }
+
+    fn begin_at(&self, username_key: &str, now: Instant) -> Result<(), Duration> {
+        let key = account_key(username_key);
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        buckets.retain(|_, bucket| now < bucket.expires_at);
+        if let Some(bucket) = buckets.get_mut(&key) {
+            if let Some(until) = bucket.locked_until {
+                if now < until {
+                    return Err(until.saturating_duration_since(now));
+                }
+                *bucket = self.fresh_bucket(now);
+                return Ok(());
+            }
+            if now.saturating_duration_since(bucket.window_start) >= self.failure_window {
+                *bucket = self.fresh_bucket(now);
+                return Ok(());
+            }
+            bucket.failures = bucket.failures.saturating_add(1);
+            if bucket.failures >= self.failure_limit {
+                let until = now + self.lockout;
+                bucket.locked_until = Some(until);
+                bucket.expires_at = until.max(bucket.window_start + self.failure_window);
+            }
+            return Ok(());
+        }
+        if buckets.len() >= self.max_buckets
+            && let Some(oldest) = buckets
+                .iter()
+                .min_by_key(|(_, bucket)| {
+                    (
+                        bucket.locked_until.is_some_and(|until| now < until),
+                        bucket.expires_at,
+                    )
+                })
+                .map(|(key, _)| *key)
+        {
+            buckets.remove(&oldest);
+        }
+        buckets.insert(key, self.fresh_bucket(now));
+        Ok(())
+    }
+
+    fn fresh_bucket(&self, now: Instant) -> AccountBucket {
+        let until = (self.failure_limit <= 1).then_some(now + self.lockout);
+        AccountBucket {
+            window_start: now,
+            failures: 1,
+            locked_until: until,
+            expires_at: until
+                .map(|until| until.max(now + self.failure_window))
+                .unwrap_or(now + self.failure_window),
+        }
+    }
+
+    pub(crate) fn clear(&self, username_key: &str) {
+        let key = account_key(username_key);
+        self.buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct AuthRateLimiter {
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
@@ -226,6 +342,7 @@ impl AuthRateLimiter {
 
 pub(crate) struct AuthGate {
     limiter: AuthRateLimiter,
+    accounts: AccountLimiter,
     trusted_proxies: TrustedProxies,
 }
 
@@ -237,14 +354,28 @@ impl AuthGate {
                 DEFAULT_AUTH_WINDOW,
                 DEFAULT_MAX_AUTH_BUCKETS,
             ),
+            accounts: AccountLimiter::new(
+                DEFAULT_ACCOUNT_FAILURE_LIMIT,
+                DEFAULT_ACCOUNT_FAILURE_WINDOW,
+                DEFAULT_ACCOUNT_LOCKOUT,
+                DEFAULT_MAX_ACCOUNT_BUCKETS,
+            ),
             trusted_proxies,
         }
+    }
+
+    pub(crate) fn begin_account_attempt(&self, username_key: &str) -> Result<(), Duration> {
+        self.accounts.begin(username_key)
+    }
+
+    pub(crate) fn clear_account(&self, username_key: &str) {
+        self.accounts.clear(username_key);
     }
 }
 
 pub(crate) async fn rate_limit(
     State(gate): State<Arc<AuthGate>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let peer = request
@@ -254,12 +385,15 @@ pub(crate) async fn rate_limit(
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let ip = gate.trusted_proxies.client_ip(peer, request.headers());
     match gate.limiter.check(ip) {
-        Ok(()) => next.run(request).await,
+        Ok(()) => {
+            request.extensions_mut().insert(Arc::clone(&gate));
+            next.run(request).await
+        }
         Err(retry_after) => too_many_attempts(retry_after),
     }
 }
 
-fn too_many_attempts(retry_after: Duration) -> Response {
+pub(crate) fn too_many_attempts(retry_after: Duration) -> Response {
     let seconds = retry_after.as_millis().div_ceil(1000).max(1);
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
@@ -437,6 +571,308 @@ mod tests {
         (status, retry_after, response.text().await.expect("body"))
     }
 
+    async fn create_account(
+        client: &reqwest::Client,
+        addr: SocketAddr,
+        state: &Arc<crate::http::AppState>,
+        tag: &str,
+    ) -> String {
+        let invite = unique_code();
+        state
+            .store
+            .create_invite(&crate::secret::provided_digest(&invite).unwrap(), 24)
+            .await
+            .unwrap();
+        let username = unique_name(tag);
+        let token = unique_code();
+        let body = serde_json::json!({
+            "invite": invite,
+            "username": username,
+            "password": "password123",
+            "display_name": unique_name("Member"),
+        })
+        .to_string();
+        let created = post(
+            client,
+            addr,
+            "/v1/signup",
+            Some("203.0.113.200"),
+            Some(&token),
+            &body,
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::CREATED, "{}", created.2);
+        username
+    }
+
+    async fn signin_attempt(
+        client: &reqwest::Client,
+        addr: SocketAddr,
+        forwarded_for: &str,
+        username: &str,
+        password: &str,
+    ) -> (StatusCode, Option<String>, String) {
+        let token = unique_code();
+        let body = serde_json::json!({
+            "username": username,
+            "password": password,
+        })
+        .to_string();
+        post(
+            client,
+            addr,
+            "/v1/signin",
+            Some(forwarded_for),
+            Some(&token),
+            &body,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn failed_signins_lock_account_across_ips_and_recover() {
+        let Some(state) = test_state().await else {
+            return;
+        };
+        let lockout = Duration::from_millis(900);
+        let gate = Arc::new(AuthGate {
+            limiter: AuthRateLimiter::new(200, Duration::from_secs(60), 64),
+            accounts: AccountLimiter::new(2, Duration::from_secs(60), lockout, 64),
+            trusted_proxies: TrustedProxies::loopback(),
+        });
+        let inspect_gate = Arc::clone(&gate);
+        let app = crate::http::app_router_with_gate(Arc::clone(&state), gate);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Case-folding variants share one failure budget across distinct IPs.
+        let target = create_account(&client, addr, &state, "target").await;
+        assert_eq!(
+            signin_attempt(&client, addr, "203.0.113.1", &target, "wrong-password",)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            signin_attempt(
+                &client,
+                addr,
+                "203.0.113.2",
+                &target.to_uppercase(),
+                "wrong-password",
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut permits = Vec::new();
+        for _ in 0..4 {
+            permits.push(state.hash_slots.clone().acquire_owned().await.unwrap());
+        }
+        let locked = tokio::time::timeout(
+            Duration::from_millis(500),
+            signin_attempt(&client, addr, "203.0.113.3", &target, "password123"),
+        )
+        .await
+        .expect("account lock must reject before hash verification");
+        assert_eq!(locked.0, StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = locked
+            .1
+            .as_deref()
+            .expect("lock includes Retry-After")
+            .parse()
+            .unwrap();
+        assert!(retry_after >= 1);
+        assert!(locked.2.contains("Too many authentication attempts"));
+        drop(permits);
+        assert_eq!(
+            signin_attempt(&client, addr, "203.0.113.4", &target, "password123")
+                .await
+                .2,
+            locked.2
+        );
+
+        // Unknown and removed usernames behave like an existing locked
+        // account; neither response reveals account existence.
+        let unknown = unique_name("unknown");
+        let removed = create_account(&client, addr, &state, "removed").await;
+        let removed_id = state
+            .store
+            .password_account(&key(&removed))
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(state.store.remove_member(removed_id).await.unwrap());
+        for (index, username) in [&unknown, &removed].into_iter().enumerate() {
+            let ip = format!("203.0.113.{}", 20 + index);
+            assert_eq!(
+                signin_attempt(&client, addr, &ip, username, "wrong-password")
+                    .await
+                    .0,
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                signin_attempt(&client, addr, &ip, username, "wrong-password")
+                    .await
+                    .0,
+                StatusCode::UNAUTHORIZED
+            );
+            let denied = signin_attempt(&client, addr, &ip, username, "wrong-password").await;
+            assert_eq!(denied.0, StatusCode::TOO_MANY_REQUESTS);
+            assert!(denied.2.contains("Too many authentication attempts"));
+            assert!(denied.1.is_some());
+        }
+
+        // A successful sign-in clears accumulated failures.
+        let reset = create_account(&client, addr, &state, "reset").await;
+        assert_eq!(
+            signin_attempt(&client, addr, "203.0.113.5", &reset, "wrong-password")
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            signin_attempt(&client, addr, "203.0.113.6", &reset, "password123")
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            signin_attempt(&client, addr, "203.0.113.7", &reset, "wrong-password")
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            signin_attempt(&client, addr, "203.0.113.8", &reset, "password123")
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        // Lockout is temporary; attempts during the lock do not extend it.
+        let expiry = create_account(&client, addr, &state, "expiry").await;
+        for _ in 0..2 {
+            assert_eq!(
+                signin_attempt(&client, addr, "203.0.113.9", &expiry, "wrong-password")
+                    .await
+                    .0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let expiry_key = account_key(&key(&expiry));
+        let locked_before = inspect_gate
+            .accounts
+            .buckets
+            .lock()
+            .unwrap()
+            .get(&expiry_key)
+            .unwrap()
+            .locked_until;
+        assert_eq!(
+            signin_attempt(&client, addr, "203.0.113.10", &expiry, "password123")
+                .await
+                .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let locked_after = inspect_gate
+            .accounts
+            .buckets
+            .lock()
+            .unwrap()
+            .get(&expiry_key)
+            .unwrap()
+            .locked_until;
+        assert_eq!(
+            locked_before, locked_after,
+            "a rejected attempt must not extend the lockout"
+        );
+        tokio::time::sleep(lockout + Duration::from_millis(150)).await;
+        assert_eq!(
+            signin_attempt(&client, addr, "203.0.113.11", &expiry, "password123")
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        // An administrator can recover a locked account by issuing a
+        // password reset; completing it clears the lock.
+        let reset_user = create_account(&client, addr, &state, "resetlock").await;
+        for _ in 0..2 {
+            assert_eq!(
+                signin_attempt(&client, addr, "203.0.113.12", &reset_user, "wrong-password",)
+                    .await
+                    .0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            signin_attempt(&client, addr, "203.0.113.13", &reset_user, "password123",)
+                .await
+                .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let member_id = state
+            .store
+            .password_account(&key(&reset_user))
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        let reset_secret = crate::secret::Secret::generate().unwrap();
+        assert!(
+            state
+                .store
+                .issue_password_reset(member_id, &reset_secret.digest, 1)
+                .await
+                .unwrap()
+        );
+        let new_token = unique_code();
+        let reset_body = serde_json::json!({
+            "username": reset_user,
+            "reset_token": reset_secret.value,
+            "password": "new-password123",
+        })
+        .to_string();
+        assert_eq!(
+            post(
+                &client,
+                addr,
+                "/v1/password-reset",
+                Some("203.0.113.14"),
+                Some(&new_token),
+                &reset_body,
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            signin_attempt(
+                &client,
+                addr,
+                "203.0.113.15",
+                &reset_user,
+                "new-password123",
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        server.abort();
+    }
+
     #[tokio::test]
     async fn password_endpoints_limit_per_real_ip_without_side_effects() {
         let Some(state) = test_state().await else {
@@ -450,6 +886,7 @@ mod tests {
             .unwrap();
         let gate = Arc::new(AuthGate {
             limiter: AuthRateLimiter::new(2, Duration::from_secs(2), 16),
+            accounts: AccountLimiter::new(2, Duration::from_secs(60), Duration::from_secs(60), 16),
             trusted_proxies: TrustedProxies::loopback(),
         });
         let app = crate::http::app_router_with_gate(Arc::clone(&state), gate);
@@ -659,6 +1096,94 @@ mod tests {
         assert_eq!(home.status(), StatusCode::UNAUTHORIZED);
 
         server.abort();
+    }
+
+    #[test]
+    fn account_limiter_locks_temporarily_and_bounds_memory() {
+        let window = Duration::from_secs(20);
+        let lockout = Duration::from_secs(10);
+        let limiter = AccountLimiter::new(2, window, lockout, 2);
+        let now = Instant::now();
+        assert!(limiter.begin_at("alice", now).is_ok());
+        assert!(limiter.begin_at("alice", now).is_ok());
+        let retry = limiter
+            .begin_at("alice", now)
+            .expect_err("second attempt locks the account");
+        assert!(retry > Duration::ZERO && retry <= lockout);
+        assert!(limiter.begin_at("bob", now).is_ok());
+
+        // Attempts rejected during the lockout do not extend it.
+        let locked = account_key("alice");
+        let before = limiter
+            .buckets
+            .lock()
+            .unwrap()
+            .get(&locked)
+            .unwrap()
+            .locked_until;
+        assert!(
+            limiter
+                .begin_at("alice", now + Duration::from_secs(5))
+                .is_err()
+        );
+        let after = limiter
+            .buckets
+            .lock()
+            .unwrap()
+            .get(&locked)
+            .unwrap()
+            .locked_until;
+        assert_eq!(before, after);
+        assert!(limiter.begin_at("alice", now + lockout).is_ok());
+        assert!(
+            limiter
+                .begin_at("alice", now + lockout + Duration::from_millis(1))
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .begin_at("alice", now + lockout + Duration::from_millis(2))
+                .is_err(),
+            "the fresh window has the same failure budget"
+        );
+
+        limiter.clear("alice");
+        let base = now + Duration::from_secs(60);
+        assert!(limiter.begin_at("alice", base).is_ok());
+        assert!(limiter.begin_at("alice", base).is_ok());
+        assert!(limiter.begin_at("bob", base).is_ok());
+        assert!(limiter.begin_at("carol", base).is_ok());
+        assert!(limiter.buckets.lock().unwrap().len() <= 2);
+        assert!(
+            limiter.begin_at("alice", base).is_err(),
+            "locked entries are evicted only after unlocked entries"
+        );
+    }
+
+    #[test]
+    fn account_limiter_reservations_are_atomic_across_threads() {
+        let limiter = Arc::new(AccountLimiter::new(
+            5,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            16,
+        ));
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let limiter = Arc::clone(&limiter);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                limiter.begin("alice").is_ok()
+            }));
+        }
+        let allowed = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|allowed| *allowed)
+            .count();
+        assert_eq!(allowed, 5);
     }
 
     #[test]
