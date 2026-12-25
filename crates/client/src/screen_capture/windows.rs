@@ -1089,4 +1089,37 @@ mod tests {
         assert!(result.is_ok(), "capture ended with an error: {result:?}");
         let _ = capture.thread.join();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_picker_cancels_without_a_source() {
+        assert!(
+            supported(),
+            "Windows Graphics Capture is unavailable on this runner"
+        );
+        ensure_winrt().expect("initialize WinRT");
+        let picker = tokio::spawn(list_sources());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel_native_picker();
+        let result = tokio::time::timeout(Duration::from_secs(5), picker)
+            .await
+            .expect("picker cancellation timed out")
+            .expect("picker task panicked");
+        assert!(
+            matches!(result, Ok(ref sources) if sources.is_empty()),
+            "picker should cancel without returning a source: {result:?}"
+        );
+    }
+
+    #[test]
+    fn picker_errors_are_actionable() {
+        let denied = Error::from_hresult(HRESULT(ACCESS_DENIED_HRESULT as i32));
+        let message = picker_failure("Could not open the screen picker", denied);
+        assert!(
+            message.contains("denied screen sharing permission"),
+            "{message}"
+        );
+        assert!(is_cancelled(HRESULT(CANCELLED_HRESULT as i32)));
+        assert!(is_cancelled(HRESULT(0x8000_4004u32 as i32)));
+        assert!(!is_cancelled(HRESULT(0x8000_0001u32 as i32)));
+    }
 }
