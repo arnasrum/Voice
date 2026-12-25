@@ -373,6 +373,8 @@ fn rendered_audio_settings_exposes_ptt_controls(cx: &mut gpui::TestAppContext) {
             "mute-shortcut-capture",
             "deafen-shortcut-capture",
             "noise-toggle",
+            "noise-model-standard",
+            "noise-model-enhanced",
             "voice-shortcuts",
         ],
         &["settings-notifications"],
@@ -383,6 +385,24 @@ fn rendered_audio_settings_exposes_ptt_controls(cx: &mut gpui::TestAppContext) {
     while let Ok(command) = commands.try_recv() {
         if let Command::SetAudioDevices(settings) = command {
             assert!(settings.push_to_talk);
+            saved = true;
+        }
+    }
+    assert!(saved);
+    settings_click(&mut view, &state, "noise-model-enhanced");
+    state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.audio_settings.noise_suppression_model,
+            crate::audio::NoiseSuppressionModel::Enhanced
+        );
+    });
+    let mut saved = false;
+    while let Ok(command) = commands.try_recv() {
+        if let Command::SetAudioDevices(settings) = command {
+            assert_eq!(
+                settings.noise_suppression_model,
+                crate::audio::NoiseSuppressionModel::Enhanced
+            );
             saved = true;
         }
     }

@@ -5,7 +5,7 @@ mod pcm;
 mod playback;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc as ready_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -236,12 +236,60 @@ pub(crate) fn default_toggle_deafen_shortcut() -> Shortcut {
     primary_shortcut("d", true)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NoiseSuppressionModel {
+    #[default]
+    Standard,
+    Enhanced,
+}
+
+/// Runtime suppression setting shared with the audio thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum SuppressionMode {
+    #[default]
+    Off = 0,
+    Standard = 1,
+    Enhanced = 2,
+}
+
+impl SuppressionMode {
+    pub(crate) fn from_settings(enabled: bool, model: NoiseSuppressionModel) -> Self {
+        if !enabled {
+            return Self::Off;
+        }
+        match model {
+            NoiseSuppressionModel::Standard => Self::Standard,
+            NoiseSuppressionModel::Enhanced => Self::Enhanced,
+        }
+    }
+
+    pub(crate) fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Standard,
+            2 => Self::Enhanced,
+            _ => Self::Off,
+        }
+    }
+
+    pub(crate) fn model(self) -> Option<NoiseSuppressionModel> {
+        match self {
+            Self::Off => None,
+            Self::Standard => Some(NoiseSuppressionModel::Standard),
+            Self::Enhanced => Some(NoiseSuppressionModel::Enhanced),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AudioSettings {
     pub input: DeviceChoice,
     pub output: DeviceChoice,
     #[serde(default)]
     pub noise_suppression: bool,
+    #[serde(default)]
+    pub noise_suppression_model: NoiseSuppressionModel,
     #[serde(default)]
     pub push_to_talk: bool,
     #[serde(default = "default_push_to_talk_shortcut", alias = "push_to_talk_key")]
@@ -258,6 +306,7 @@ impl Default for AudioSettings {
             input: DeviceChoice::default(),
             output: DeviceChoice::default(),
             noise_suppression: false,
+            noise_suppression_model: NoiseSuppressionModel::default(),
             push_to_talk: false,
             push_to_talk_shortcut: default_push_to_talk_shortcut(),
             toggle_mute_shortcut: default_toggle_mute_shortcut(),
@@ -322,7 +371,7 @@ impl Session {
         errors: UnboundedSender<String>,
         speaking: watch::Sender<bool>,
         devices: AudioSettings,
-        noise_suppression: Arc<AtomicBool>,
+        noise_suppression: Arc<AtomicU8>,
         gains: GainTable,
         gain_origin: String,
     ) -> Result<Self, String> {
@@ -484,7 +533,7 @@ fn run(
     outgoing: &Sender<Packet>,
     speaking: &watch::Sender<bool>,
     input_choice: &DeviceChoice,
-    noise_suppression: &AtomicBool,
+    noise_suppression: &AtomicU8,
 ) -> Result<(), String> {
     let mut capture = None;
     let mut mixer = Mixer::default();
@@ -520,7 +569,7 @@ fn run(
                 shared,
                 setting,
                 outgoing,
-                noise_suppression.load(Ordering::Relaxed),
+                SuppressionMode::from_u8(noise_suppression.load(Ordering::Relaxed)),
             )?;
         }
         mixer.receive(&mut shared.inbox.lock().unwrap());
@@ -691,7 +740,7 @@ impl Capture {
         shared: &Shared,
         setting: CaptureSetting,
         outgoing: &Sender<Packet>,
-        suppress: bool,
+        suppress: SuppressionMode,
     ) -> Result<(), String> {
         if let Some(error) = self.input.error() {
             return Err(error);

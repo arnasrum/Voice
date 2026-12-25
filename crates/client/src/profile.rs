@@ -388,6 +388,10 @@ mod tests {
             .load_audio_settings()
             .unwrap_or_else(|error| panic!("{}", error.message()));
         assert!(!settings.noise_suppression);
+        assert_eq!(
+            settings.noise_suppression_model,
+            crate::audio::NoiseSuppressionModel::Standard
+        );
         assert!(!settings.push_to_talk);
         assert_eq!(
             settings.push_to_talk_shortcut,
@@ -396,6 +400,24 @@ mod tests {
         assert_eq!(
             settings.toggle_mute_shortcut,
             crate::audio::default_toggle_mute_shortcut()
+        );
+    }
+
+    #[test]
+    fn legacy_enabled_suppression_uses_the_existing_standard_model() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("settings.json"),
+            r#"{"input":"SystemDefault","output":"SystemDefault","noise_suppression":true}"#,
+        )
+        .unwrap();
+        let settings = Profile::new(directory.path().to_owned())
+            .load_audio_settings()
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        assert!(settings.noise_suppression);
+        assert_eq!(
+            settings.noise_suppression_model,
+            crate::audio::NoiseSuppressionModel::Standard
         );
     }
 
@@ -426,6 +448,7 @@ mod tests {
             input: crate::audio::DeviceChoice::Named("USB Mic".to_owned()),
             output: crate::audio::DeviceChoice::SystemDefault,
             noise_suppression: true,
+            noise_suppression_model: crate::audio::NoiseSuppressionModel::Enhanced,
             push_to_talk: true,
             push_to_talk_shortcut: crate::audio::Shortcut::from_parts(
                 "space", false, false, false, true,

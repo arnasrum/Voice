@@ -1117,7 +1117,7 @@ a=rtpmap:98 VP8/90000\r\n";
             Some(member),
             None,
             AudioSettings::default(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
             Default::default(),
         );
         (session, member)
@@ -1456,7 +1456,7 @@ a=rtpmap:98 VP8/90000\r\n";
             member_id,
             None,
             AudioSettings::default(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
             Default::default(),
         );
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);

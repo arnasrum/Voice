@@ -37,7 +37,10 @@ use voice_protocol::{
 
 use crate::{
     api::{ApiError, AttachmentError, ChannelError, ORIGIN_ERROR, Origin, UploadTarget},
-    audio::{self, AudioSettings, DeviceChoice, DeviceLists, LocalPlayback, MicTest, SampleState},
+    audio::{
+        self, AudioSettings, DeviceChoice, DeviceLists, LocalPlayback, MicTest,
+        NoiseSuppressionModel, SampleState,
+    },
     call::{Microphone, VoiceBar, VoiceChannel},
     media,
     notifications::{

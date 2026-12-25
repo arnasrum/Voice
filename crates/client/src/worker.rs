@@ -4,7 +4,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
@@ -440,7 +440,12 @@ impl Worker {
                         plaintext_credentials: Vec::new(),
                         stored_credentials: HashSet::new(),
                         minted_credentials: HashSet::new(),
-                        noise_suppression: Arc::new(AtomicBool::new(audio.noise_suppression)),
+                        noise_suppression: Arc::new(AtomicU8::new(
+                            audio::SuppressionMode::from_settings(
+                                audio.noise_suppression,
+                                audio.noise_suppression_model,
+                            ) as u8,
+                        )),
                         audio,
                         member_gains,
                         api: None,
@@ -757,7 +762,7 @@ struct State {
     /// membership; cleared if the attempt fails so no unverified token persists.
     minted_credentials: HashSet<Origin>,
     audio: AudioSettings,
-    noise_suppression: Arc<AtomicBool>,
+    noise_suppression: Arc<AtomicU8>,
     member_gains: audio::GainTable,
     api: Option<Arc<Api>>,
     memberships: Vec<SavedMembership>,
@@ -801,8 +806,13 @@ impl State {
             Command::Appearance(origin, action) => self.appearance(origin, action),
             Command::SetRememberMe(remember) => self.set_remember_me(remember),
             Command::SetAudioDevices(settings) => {
-                self.noise_suppression
-                    .store(settings.noise_suppression, Ordering::Relaxed);
+                self.noise_suppression.store(
+                    audio::SuppressionMode::from_settings(
+                        settings.noise_suppression,
+                        settings.noise_suppression_model,
+                    ) as u8,
+                    Ordering::Relaxed,
+                );
                 self.audio = settings;
                 if self.profile.save_audio_settings(&self.audio).is_err() {
                     self.reply(Reply::AudioSettingsSaveFailed);
@@ -2546,7 +2556,7 @@ mod tests {
             plaintext_credentials: Vec::new(),
             stored_credentials: HashSet::from([origin.clone()]),
             minted_credentials: HashSet::new(),
-            noise_suppression: Arc::new(AtomicBool::new(false)),
+            noise_suppression: Arc::new(AtomicU8::new(0)),
             audio: AudioSettings::default(),
             member_gains: Arc::new(Mutex::new(HashMap::new())),
             api: None,
@@ -2633,7 +2643,7 @@ mod tests {
             plaintext_credentials: vec![origin.clone()],
             stored_credentials: HashSet::new(),
             minted_credentials: HashSet::new(),
-            noise_suppression: Arc::new(AtomicBool::new(false)),
+            noise_suppression: Arc::new(AtomicU8::new(0)),
             audio: AudioSettings::default(),
             member_gains: Arc::new(Mutex::new(HashMap::new())),
             api: None,
@@ -2720,7 +2730,7 @@ mod tests {
             plaintext_credentials: Vec::new(),
             stored_credentials: HashSet::from([old.clone()]),
             minted_credentials: HashSet::new(),
-            noise_suppression: Arc::new(AtomicBool::new(false)),
+            noise_suppression: Arc::new(AtomicU8::new(0)),
             audio: AudioSettings::default(),
             member_gains: Arc::clone(&gains),
             api: None,
@@ -2831,7 +2841,7 @@ mod tests {
             plaintext_credentials: vec![old.clone()],
             stored_credentials: HashSet::new(),
             minted_credentials: HashSet::new(),
-            noise_suppression: Arc::new(AtomicBool::new(false)),
+            noise_suppression: Arc::new(AtomicU8::new(0)),
             audio: AudioSettings::default(),
             member_gains: Arc::new(Mutex::new(HashMap::new())),
             api: None,
@@ -2916,7 +2926,7 @@ mod tests {
             plaintext_credentials: Vec::new(),
             stored_credentials: HashSet::from([origin.clone(), other.clone()]),
             minted_credentials: HashSet::new(),
-            noise_suppression: Arc::new(AtomicBool::new(false)),
+            noise_suppression: Arc::new(AtomicU8::new(0)),
             audio: AudioSettings::default(),
             member_gains: Arc::new(Mutex::new(HashMap::new())),
             api: None,

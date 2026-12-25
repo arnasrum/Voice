@@ -633,7 +633,7 @@ impl ShellState {
                             palette,
                             "noise-toggle",
                             "Noise suppression",
-                            "Reduce steady background noise in outgoing microphone audio. Applies immediately.",
+                            "Reduce background noise in outgoing microphone audio. Applies immediately.",
                             self.audio_settings.noise_suppression,
                         )
                         .on_click(cx.listener(|this, _ev, _w, cx| {
@@ -641,6 +641,55 @@ impl ShellState {
                                 !this.audio_settings.noise_suppression;
                             this.apply_audio_settings(cx);
                         })),
+                    )
+                    .child(
+                        settings_row(palette)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_auto()
+                                    .child(settings_label("Suppression model"))
+                                    .child(settings_description(
+                                        palette,
+                                        "Standard is light on CPU. Enhanced removes clicks and background noise more thoroughly.",
+                                    )),
+                            )
+                            .child(
+                                settings_actions()
+                                    .gap_1()
+                                    .child(
+                                        settings_option(
+                                            palette,
+                                            "noise-model-standard",
+                                            "Standard",
+                                            self.audio_settings.noise_suppression_model
+                                                == NoiseSuppressionModel::Standard,
+                                        )
+                                        .aria_label("Standard noise suppression")
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.audio_settings.noise_suppression_model =
+                                                NoiseSuppressionModel::Standard;
+                                            this.apply_audio_settings(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        settings_option(
+                                            palette,
+                                            "noise-model-enhanced",
+                                            "Enhanced",
+                                            self.audio_settings.noise_suppression_model
+                                                == NoiseSuppressionModel::Enhanced,
+                                        )
+                                        .aria_label("Enhanced noise suppression")
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.audio_settings.noise_suppression_model =
+                                                NoiseSuppressionModel::Enhanced;
+                                            this.apply_audio_settings(cx);
+                                        })),
+                                    ),
+                            ),
                     )
                     .child(
                         settings_toggle(
@@ -859,7 +908,7 @@ impl ShellState {
                                         }
                                         this.playback_error = None;
                                         let result = this.mic_test.as_ref().map(|test| {
-                                            test.play_sample(&this.audio_settings.output, false)
+                                            test.play_sample(&this.audio_settings.output, None)
                                         });
                                         match result {
                                             Some(Ok(handle)) => this.test_playback = Some(handle),
@@ -884,8 +933,12 @@ impl ShellState {
                                             return;
                                         }
                                         this.playback_error = None;
+                                        let model = this.audio_settings.noise_suppression_model;
                                         let result = this.mic_test.as_ref().map(|test| {
-                                            test.play_sample(&this.audio_settings.output, true)
+                                            test.play_sample(
+                                                &this.audio_settings.output,
+                                                Some(model),
+                                            )
                                         });
                                         match result {
                                             Some(Ok(handle)) => this.test_playback = Some(handle),

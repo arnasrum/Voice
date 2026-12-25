@@ -2,7 +2,7 @@ mod screen;
 pub(crate) use screen::ScreenView;
 
 use std::{
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicU8},
     time::Duration,
 };
 
@@ -154,7 +154,7 @@ impl Session {
         member_id: Option<Uuid>,
         mut previous: Option<Self>,
         devices: AudioSettings,
-        noise_suppression: Arc<AtomicBool>,
+        noise_suppression: Arc<AtomicU8>,
         gains: audio::GainTable,
     ) -> Self {
         if let Some(previous) = &mut previous {
@@ -263,7 +263,7 @@ async fn run(
     speaking: watch::Sender<bool>,
     speaking_changes: watch::Receiver<bool>,
     devices: AudioSettings,
-    noise_suppression: Arc<AtomicBool>,
+    noise_suppression: Arc<AtomicU8>,
     gains: audio::GainTable,
     gain_origin: String,
     watch_requests: watch::Receiver<Option<Uuid>>,
@@ -704,7 +704,7 @@ struct Media {
     deafened: watch::Receiver<bool>,
     speaking: watch::Sender<bool>,
     devices: AudioSettings,
-    noise_suppression: Arc<AtomicBool>,
+    noise_suppression: Arc<AtomicU8>,
     gains: audio::GainTable,
     gain_origin: String,
 }

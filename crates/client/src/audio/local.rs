@@ -8,7 +8,7 @@ use tokio::sync::{oneshot, watch};
 use super::denoise::{PERIOD, Suppressor};
 use super::device::{Input, Output};
 use super::pcm::Resampler;
-use super::{DeviceChoice, OPUS_RATE, OWNER_INTERVAL, START_TIMEOUT};
+use super::{DeviceChoice, NoiseSuppressionModel, OPUS_RATE, OWNER_INTERVAL, START_TIMEOUT};
 
 const SAMPLE_DURATION: Duration = Duration::from_secs(3);
 const SAMPLE_SIZE: usize = OPUS_RATE as usize * SAMPLE_DURATION.as_secs() as usize;
@@ -201,7 +201,7 @@ impl MicTest {
     pub(crate) fn play_sample(
         &self,
         choice: &DeviceChoice,
-        suppressed: bool,
+        model: Option<NoiseSuppressionModel>,
     ) -> Result<LocalPlayback, String> {
         let mut active = self.playback.lock().unwrap();
         if self.sample_state() != SampleState::Ready {
@@ -210,7 +210,7 @@ impl MicTest {
         Self::cancel(&active);
         let sample = Arc::downgrade(&self.sample);
         let playback = LocalPlayback::start(choice, SAMPLE_DURATION, move || {
-            let mut comparison = Comparison::new(suppressed);
+            let mut comparison = Comparison::new(model);
             move |chunk: &mut [f32; PERIOD], stopped: &AtomicBool| {
                 let Some(sample) = sample.upgrade() else {
                     return 0;
@@ -253,14 +253,16 @@ impl Drop for MicTest {
 
 struct Comparison {
     next: usize,
+    fed: usize,
     suppressor: Option<Suppressor>,
 }
 
 impl Comparison {
-    fn new(suppressed: bool) -> Self {
+    fn new(model: Option<NoiseSuppressionModel>) -> Self {
         Self {
             next: 0,
-            suppressor: suppressed.then(Suppressor::new),
+            fed: 0,
+            suppressor: model.map(Suppressor::new),
         }
     }
 
@@ -269,21 +271,32 @@ impl Comparison {
             return 0;
         }
         if let Some(suppressor) = &mut self.suppressor {
-            // Prime with the first period and flush with silence to preserve the clip's length.
-            if self.next == 0 {
-                chunk.copy_from_slice(&samples[..PERIOD]);
-                suppressor.process(chunk);
-                if stopped.load(Ordering::Acquire) {
-                    return 0;
+            // Feed through the model's delay and flush with silence so each
+            // output frame lines up with the same input frame and the clip
+            // keeps its length.
+            let output_frame = self.next / PERIOD;
+            let last_feed = output_frame + suppressor.delay_frames();
+            let mut ok = true;
+            while self.fed <= last_feed {
+                let start = self.fed * PERIOD;
+                if start + PERIOD <= samples.len() {
+                    chunk.copy_from_slice(&samples[start..start + PERIOD]);
+                } else {
+                    chunk.fill(0.0);
+                }
+                ok &= suppressor.run(chunk);
+                self.fed += 1;
+            }
+            if !ok {
+                if self.next + PERIOD <= samples.len() {
+                    chunk.copy_from_slice(&samples[self.next..self.next + PERIOD]);
+                } else {
+                    chunk.fill(0.0);
                 }
             }
-            let ahead = self.next + PERIOD;
-            if ahead < samples.len() {
-                chunk.copy_from_slice(&samples[ahead..ahead + PERIOD]);
-            } else {
-                chunk.fill(0.0);
+            if stopped.load(Ordering::Acquire) {
+                return 0;
             }
-            suppressor.process(chunk);
         } else {
             chunk.copy_from_slice(&samples[self.next..self.next + PERIOD]);
         }
@@ -452,8 +465,8 @@ mod tests {
             samples[index] = 0.7;
         }
         let stopped = AtomicBool::new(false);
-        for suppressed in [false, true] {
-            let mut comparison = Comparison::new(suppressed);
+        for model in [None, Some(NoiseSuppressionModel::Standard)] {
+            let mut comparison = Comparison::new(model);
             let mut chunk = [0.0; PERIOD];
             for period in 0..4 {
                 assert_eq!(comparison.fill(&samples, &mut chunk, &stopped), PERIOD);
@@ -469,5 +482,42 @@ mod tests {
             }
             assert_eq!(comparison.fill(&samples, &mut chunk, &stopped), 0);
         }
+    }
+
+    #[test]
+    fn enhanced_comparison_stays_aligned_and_keeps_length() {
+        let frames = 40;
+        let mut samples = vec![0.0; frames * PERIOD];
+        let mut rng = 31_u32;
+        for (index, sample) in samples.iter_mut().enumerate() {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = 0.005 * (rng as i32 as f32 / i32::MAX as f32);
+            let t = index as f32 / 48_000.0;
+            let mut speech = 0.0;
+            for harmonic in 1..=8 {
+                let frequency = 150.0 * harmonic as f32;
+                speech += (frequency * t * std::f32::consts::TAU).sin() / harmonic as f32;
+            }
+            let envelope = 0.5 + 0.5 * (4.0 * t * std::f32::consts::TAU).sin();
+            *sample = 0.04 * envelope * speech / 3.0 + noise;
+        }
+        let stopped = AtomicBool::new(false);
+        let mut outputs = Vec::new();
+        for model in [None, Some(NoiseSuppressionModel::Enhanced)] {
+            let mut comparison = Comparison::new(model);
+            let mut chunk = [0.0; PERIOD];
+            let mut output = Vec::new();
+            while comparison.fill(&samples, &mut chunk, &stopped) > 0 {
+                output.extend_from_slice(&chunk);
+            }
+            assert_eq!(output.len(), samples.len());
+            outputs.push(output);
+        }
+        let reference = &outputs[0][25 * PERIOD..];
+        let enhanced = &outputs[1][25 * PERIOD..];
+        let energy = |signal: &[f32]| signal.iter().map(|x| x * x).sum::<f32>();
+        let dot: f32 = reference.iter().zip(enhanced).map(|(a, b)| a * b).sum();
+        let correlation = dot / (energy(reference) * energy(enhanced)).sqrt();
+        assert!(correlation > 0.5, "comparison correlation {correlation}");
     }
 }
