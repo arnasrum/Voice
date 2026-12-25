@@ -155,6 +155,12 @@ impl NotificationPreferences {
             self.servers.remove(origin.as_str());
         }
     }
+
+    pub fn migrate_origin(&mut self, old: &Origin, new: &Origin) {
+        if let Some(preferences) = self.servers.remove(old.as_str()) {
+            self.servers.insert(new.as_str().to_owned(), preferences);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

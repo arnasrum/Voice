@@ -164,9 +164,8 @@ fn rendered_long_names_stay_inside_compact_window(cx: &mut gpui::TestAppContext)
             "emote-btn",
             "send-btn",
             "message-0-1",
-            "voice-bar",
         ],
-        &[],
+        &["voice-bar"],
     );
     for id in [
         "settings-open-narrow",
@@ -177,7 +176,6 @@ fn rendered_long_names_stay_inside_compact_window(cx: &mut gpui::TestAppContext)
         "mention-btn",
         "emote-btn",
         "send-btn",
-        "voice-bar",
     ] {
         let bounds = view.debug_bounds(id).unwrap();
         assert!(
@@ -477,7 +475,9 @@ fn rendered_wide_voice_bar_stays_in_content_column(cx: &mut gpui::TestAppContext
     let voice_bar = view.debug_bounds("voice-bar").unwrap();
     assert_eq!(sidebar.bottom(), px(760.0));
     assert_eq!(members.bottom(), px(760.0));
-    assert!(voice_bar.left() >= sidebar.right());
-    assert!(voice_bar.right() <= members.left());
-    assert_eq!(voice_bar.bottom(), px(760.0));
+    assert_eq!(voice_bar.top(), px(0.0));
+    assert_eq!(voice_bar.left(), px(0.0));
+    assert_eq!(voice_bar.right(), px(1100.0));
+    assert!(voice_bar.bottom() <= sidebar.top() + px(1.0));
+    assert!(voice_bar.bottom() <= members.top() + px(1.0));
 }

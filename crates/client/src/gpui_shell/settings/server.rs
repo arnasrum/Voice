@@ -50,6 +50,7 @@ impl ShellState {
             .flex_col()
             .gap_4()
             .w_full();
+        panel = panel.child(self.server_address_section(palette, origin.clone(), cx));
 
         let latest_release = self
             .release_manifest

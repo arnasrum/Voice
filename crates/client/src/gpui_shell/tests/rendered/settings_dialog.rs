@@ -170,6 +170,153 @@ fn rendered_settings_dialog_groups_sections_preserves_state_and_admin_visibility
 }
 
 #[gpui::test]
+fn rendered_server_address_is_visible_editable_and_migrates_local_state(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let old_address = origin.as_str().trim_end_matches('/').to_owned();
+    let new_origin = Origin::parse("https://new-address.example").unwrap();
+    let old_draft = format!("{}|general", origin.as_str());
+    let new_draft = format!("{}|general", new_origin.as_str());
+    let old_read = format!("{}|channel|general", origin.as_str());
+    let new_read = format!("{}|channel|general", new_origin.as_str());
+    let old_gain = crate::audio::gain_key(origin.as_str(), "member-1");
+    let new_gain = crate::audio::gain_key(new_origin.as_str(), "member-1");
+    state.update(cx, |state, cx| {
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Account;
+        state.drafts.insert(old_draft.clone(), "keep me".into());
+        state.legacy_channel_reads.insert(old_read.clone(), 42);
+        state.member_gains.insert(old_gain.clone(), 0.5);
+        let mut preferences = state.notifications.preferences().clone();
+        preferences.set_server_level(&origin, NotificationLevel::Muted);
+        state.notifications.set_preferences(preferences);
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["server-address-input", "server-address-save"],
+        &["server-address-error", "server-address-busy"],
+    );
+    while commands.try_recv().is_ok() {}
+    state.read_with(cx, |state, cx| {
+        assert_eq!(state.server_address_input.read(cx).value(), old_address);
+    });
+
+    state.update(cx, |state, cx| {
+        state.server_address_input.update(cx, |input, cx| {
+            input.set_content("not a url".into(), "https://voice.example.com".into(), cx)
+        });
+        cx.notify();
+    });
+    click(&mut view, "server-address-save");
+    expect_controls(&mut view, &["server-address-error"], &[]);
+    assert!(commands.try_recv().is_err());
+
+    state.update(cx, |state, cx| {
+        state.server_address_input.update(cx, |input, cx| {
+            input.set_content(
+                "https://new-address.example".into(),
+                "https://voice.example.com".into(),
+                cx,
+            )
+        });
+        cx.notify();
+    });
+    click(&mut view, "server-address-save");
+    match commands.try_recv() {
+        Ok(Command::ChangeServerAddress {
+            origin: requested,
+            new_origin: requested_new,
+        }) => {
+            assert!(requested == origin);
+            assert!(requested_new == new_origin);
+        }
+        _ => panic!("expected ChangeServerAddress command"),
+    }
+    expect_controls(
+        &mut view,
+        &["server-address-busy"],
+        &["server-address-error"],
+    );
+
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ServerAddressChangeFailed {
+                origin: origin.clone(),
+                error: "The new address is unreachable.".into(),
+            },
+            cx,
+        );
+    });
+    expect_controls(
+        &mut view,
+        &["server-address-error"],
+        &["server-address-busy"],
+    );
+    assert!(state.read_with(cx, |state, _| state.servers[0].origin.clone()) == origin);
+
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ServerAddressChanged {
+                origin: origin.clone(),
+                new_origin: new_origin.clone(),
+            },
+            cx,
+        );
+    });
+    view.run_until_parked();
+    state.read_with(cx, |state, cx| {
+        let server = &state.servers[0];
+        assert!(server.origin == new_origin);
+        assert!(server.signed_out);
+        assert!(server.membership.is_none());
+        assert!(server.channels.is_empty());
+        assert!(server.chat.conversation.is_none());
+        assert_eq!(
+            state.server_address_input.read(cx).value(),
+            "https://new-address.example"
+        );
+        assert_eq!(
+            state.drafts.get(&new_draft).map(String::as_str),
+            Some("keep me")
+        );
+        assert!(!state.drafts.contains_key(&old_draft));
+        assert_eq!(state.legacy_channel_reads.get(&new_read), Some(&42));
+        assert!(!state.legacy_channel_reads.contains_key(&old_read));
+        assert_eq!(state.member_gains.get(&new_gain), Some(&0.5));
+        assert!(!state.member_gains.contains_key(&old_gain));
+        assert_eq!(
+            state.notifications.preferences().server_level(&new_origin),
+            NotificationLevel::Muted
+        );
+        assert!(state.server_address_error.is_none());
+    });
+    let saved_reads: HashMap<String, i64> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("channel-reads.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved_reads.get(&new_read), Some(&42));
+    let saved_drafts: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved_drafts.get(&new_draft).map(String::as_str),
+        Some("keep me")
+    );
+    expect_controls(
+        &mut view,
+        &["server-address-input"],
+        &["server-address-error"],
+    );
+}
+
+#[gpui::test]
 fn rendered_settings_dialog_compact_navigation_stays_inside_window(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
@@ -345,7 +492,7 @@ fn rendered_settings_sign_out_confirms_and_reports_errors(cx: &mut gpui::TestApp
         assert!(state.servers[0].signed_out);
         assert!(state.servers[0].membership.is_none());
     });
-    click(&mut view, "settings-sign-in");
+    settings_click(&mut view, &state, "settings-sign-in");
     state.read_with(cx, |state, _| {
         assert!(!state.show_settings);
         assert!(state.show_join);
@@ -1226,6 +1373,7 @@ fn rendered_server_release_status_fits_compact_window(cx: &mut gpui::TestAppCont
         ],
         &[],
     );
+    settings_scroll_to(&mut view, &state, "settings-server-release");
     let dialog = view.debug_bounds("settings-dialog").unwrap();
     let release = view.debug_bounds("settings-server-release").unwrap();
     assert!(release.left() >= dialog.left() && release.right() <= dialog.right());

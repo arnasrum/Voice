@@ -240,6 +240,8 @@ pub(super) fn icon_button_sized(
     let tooltip_text = label.clone();
     let icon_color = if disabled {
         palette.muted()
+    } else if matches!(kind, ButtonKind::Primary) {
+        palette.accent_ink()
     } else if matches!(kind, ButtonKind::Danger) {
         ink_on(palette.danger())
     } else if active {

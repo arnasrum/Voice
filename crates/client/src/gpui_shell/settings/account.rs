@@ -9,6 +9,10 @@ impl ShellState {
         self.account_ensure(cx);
         let appearance_locked = self.appearance_busy.is_some() || self.appearance_picking.is_some();
         let selected_index = self.selected;
+        let selected_origin = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .map(|server| server.origin.clone());
         let selected_signed_out = self
             .selected
             .and_then(|index| self.servers.get(index))
@@ -53,6 +57,9 @@ impl ShellState {
             }
         }
         panel = panel.child(preferences);
+        if let Some(origin) = selected_origin {
+            panel = panel.child(self.server_address_section(palette, origin, cx));
+        }
 
         let mut servers_section = settings_section(palette, "Servers", "");
         if self.servers.is_empty() {

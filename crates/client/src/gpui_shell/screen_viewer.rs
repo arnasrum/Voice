@@ -366,11 +366,15 @@ impl ShellState {
         if !screen.watching {
             return None;
         }
-        let stop = ui::button(
+        let stop = ui::icon_button_sized(
             palette,
             "screen-viewer-stop",
+            include_bytes!("../../assets/eye-off.svg").as_slice(),
             "Stop watching",
             ui::ButtonKind::Secondary,
+            false,
+            false,
+            28.0,
         )
         .track_focus(&self.screen_stop_focus)
         .on_click(cx.listener(|this, _, window, cx| this.stop_watching_screen(window, cx)))

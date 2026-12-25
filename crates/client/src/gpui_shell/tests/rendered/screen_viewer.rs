@@ -193,7 +193,8 @@ fn rendered_screen_watch_opt_in_view_and_stop(cx: &mut gpui::TestAppContext) {
     );
     let video = view.debug_bounds("screen-viewer-video").unwrap();
     let bar = view.debug_bounds("voice-bar").unwrap();
-    assert!(video.bottom() <= bar.top() + px(1.0));
+    assert_eq!(bar.top(), px(0.0));
+    assert!(video.top() >= bar.bottom() - px(1.0));
 
     click(&mut view, "screen-viewer-stop");
     match commands.try_recv() {
@@ -575,6 +576,102 @@ fn rendered_screen_share_picker_start_and_stop(cx: &mut gpui::TestAppContext) {
         commands.try_recv(),
         Ok(Command::Voice(_, _, voice::Command::StopScreenShare { id })) if id == call_id
     ));
+}
+
+#[gpui::test]
+fn rendered_screen_picker_groups_sources_and_arrow_closes_it(cx: &mut gpui::TestAppContext) {
+    let ScreenSetup {
+        state,
+        mut view,
+        mut commands,
+        screen,
+        call_id,
+        ..
+    } = setup_screen_viewer(cx, 1100.0, 760.0, true);
+    screen
+        .send(voice::ScreenView {
+            can_publish: true,
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(
+        &mut view,
+        &["voice-share-screen-btn", "voice-share-screen-menu-btn"],
+        &[],
+    );
+    click(&mut view, "voice-share-screen-menu-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ListScreenSources { id }) if id == call_id
+    ));
+    let window_source = capture_source(
+        crate::screen_capture::ScreenSourceId::Window(42),
+        "Editor",
+        "Editor",
+    );
+    let display = capture_source(
+        crate::screen_capture::ScreenSourceId::Display(1),
+        "Main display",
+        "Display",
+    );
+    let terminal = capture_source(
+        crate::screen_capture::ScreenSourceId::Window(7),
+        "Terminal",
+        "Terminal",
+    );
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ScreenSources {
+                id: call_id,
+                result: Ok(vec![window_source, display, terminal]),
+            },
+            cx,
+        );
+        cx.notify();
+    });
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker",
+            "screen-group-screens",
+            "screen-group-windows",
+            "screen-source-0",
+            "screen-source-1",
+            "screen-source-2",
+            "screen-picker-cancel",
+        ],
+        &["screen-picker-loading"],
+    );
+    let screens = view.debug_bounds("screen-group-screens").unwrap();
+    let windows = view.debug_bounds("screen-group-windows").unwrap();
+    assert!(screens.bottom() <= windows.top());
+    let display_row = view.debug_bounds("screen-source-1").unwrap();
+    let editor_row = view.debug_bounds("screen-source-0").unwrap();
+    let terminal_row = view.debug_bounds("screen-source-2").unwrap();
+    assert!(display_row.bottom() <= editor_row.top());
+    assert!(editor_row.bottom() <= terminal_row.top());
+
+    click(&mut view, "voice-share-screen-menu-btn");
+    expect_controls(&mut view, &["voice-share-screen-btn"], &["screen-picker"]);
+    assert!(commands.try_recv().is_err());
+
+    click(&mut view, "voice-share-screen-menu-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ListScreenSources { id }) if id == call_id
+    ));
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker",
+            "screen-picker-loading",
+            "screen-picker-cancel",
+        ],
+        &[],
+    );
+    let cancel = view.debug_bounds("screen-picker-cancel").unwrap();
+    assert_eq!(cancel.size.width, px(28.0));
+    assert_eq!(cancel.size.height, px(28.0));
 }
 
 #[gpui::test]

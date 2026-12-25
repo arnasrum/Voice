@@ -162,6 +162,77 @@ fn settings_option(
 }
 
 impl ShellState {
+    pub(super) fn server_address_section(
+        &self,
+        palette: Palette,
+        origin: Origin,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let busy = self.server_address_busy.as_ref() == Some(&origin);
+        let any_busy = self.server_address_busy.is_some();
+        let error = self
+            .server_address_error
+            .as_ref()
+            .filter(|(error_origin, _)| error_origin == &origin)
+            .map(|(_, error)| error.clone());
+        let submit_origin = origin.clone();
+        let mut section = settings_section(
+            palette,
+            "Server address",
+            "This device connects to this URL. Changing it signs this server out so you can sign in again at the new address.",
+        )
+        .child(settings_field(
+            "Server URL",
+            self.server_address_input.clone(),
+        ))
+        .child(
+            settings_actions().child(
+                ui::focusable_button(
+                    palette,
+                    "server-address-save",
+                    if busy {
+                        "Saving address…"
+                    } else {
+                        "Save address"
+                    },
+                    ui::ButtonKind::Primary,
+                )
+                .when(any_busy, |this| ui::disabled(this, palette))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.submit_server_address(submit_origin.clone(), cx);
+                })),
+            ),
+        );
+        if busy {
+            section = section.child(
+                div()
+                    .id("server-address-busy")
+                    .debug_selector(|| "server-address-busy".into())
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Changing server address…"),
+            );
+        } else if any_busy {
+            section = section.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Another server address change is in progress."),
+            );
+        }
+        if let Some(error) = error {
+            section = section.child(
+                div()
+                    .id("server-address-error")
+                    .debug_selector(|| "server-address-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error),
+            );
+        }
+        section
+    }
+
     pub(super) fn render_settings_dialog(
         &mut self,
         palette: Palette,
@@ -187,6 +258,13 @@ impl ShellState {
             .and_then(|index| self.servers.get(index))
             .map(server_display_label)
             .unwrap_or_else(|| "Server".to_owned());
+        let server_address = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .map(|server| (server.origin.clone(), server.address().to_owned()));
+        if let Some((origin, _)) = &server_address {
+            self.sync_server_address_form(origin, cx);
+        }
         let nav_button =
             |label: &'static str, target: SettingsSection, cx: &mut Context<ShellState>| {
                 let active = section == target;
@@ -365,7 +443,10 @@ impl ShellState {
                             }),
                     )
                     .when(server_mode, |header| {
-                        header.child(settings_description(palette, server_name))
+                        let subtitle = server_address
+                            .map(|(_, address)| format!("{server_name} · {address}"))
+                            .unwrap_or(server_name);
+                        header.child(settings_description(palette, subtitle))
                     }),
             )
             .child(

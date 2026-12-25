@@ -32,7 +32,7 @@ impl ShellState {
             .px(px(if wide { 16.0 } else { 12.0 }))
             .py_2()
             .bg(col(bar_fill))
-            .border_t_1()
+            .border_b_1()
             .border_color(col(call_palette.hairline()))
             .text_color(col(call_palette.text));
         if let Some(call) = self.voice.active() {
@@ -290,7 +290,9 @@ impl ShellState {
                 }
                 share_button = Some(button);
 
-                let options_label = if share_stops {
+                let options_label = if share_picker_open {
+                    "Close screen picker"
+                } else if share_stops {
                     "Change shared screen or window"
                 } else {
                     "Choose screen or window to share"
@@ -303,17 +305,23 @@ impl ShellState {
                 );
                 if share_options_enabled {
                     options = options
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_screen_picker(call_id, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if share_picker_open {
+                                this.close_screen_picker(window, cx);
+                            } else {
+                                this.open_screen_picker(call_id, cx);
+                            }
                         }))
-                        .on_key_down(cx.listener(
-                            move |this, event: &KeyDownEvent, _window, cx| {
-                                if ui::activation_key(event) {
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            if ui::activation_key(event) {
+                                if share_picker_open {
+                                    this.close_screen_picker(window, cx);
+                                } else {
                                     this.open_screen_picker(call_id, cx);
-                                    cx.stop_propagation();
                                 }
-                            },
-                        ));
+                                cx.stop_propagation();
+                            }
+                        }));
                 }
                 share_options_button = Some(options);
             }
@@ -412,13 +420,16 @@ impl ShellState {
                         )
                         .when(call.connected && !call.screen.watching, |row| {
                             row.child(
-                                ui::button(
+                                ui::icon_button_sized(
                                     call_palette,
                                     "voice-watch-screen",
-                                    "Watch",
+                                    include_bytes!("../../assets/eye.svg").as_slice(),
+                                    "Watch screen",
                                     ui::ButtonKind::Primary,
+                                    false,
+                                    false,
+                                    28.0,
                                 )
-                                .flex_none()
                                 .track_focus(&self.screen_watch_focus)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.watch_screen(id, &click_share_id, window, cx);
@@ -493,70 +504,112 @@ impl ShellState {
                         .debug_selector(|| "screen-source-list".into())
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_2()
                         .max_h(px(220.0))
                         .overflow_y_scroll()
                         .w_full();
-                    for (index, source) in picker.sources.iter().enumerate() {
-                        let click_source = source.clone();
-                        let key_source = source.clone();
-                        let label = format!("{} — {}", source.title, source.subtitle);
-                        let mut row = div()
-                            .id(format!("screen-source-{index}"))
-                            .debug_selector(move || format!("screen-source-{index}"))
-                            .role(gpui::Role::Button)
-                            .aria_label(label)
-                            .focusable()
-                            .tab_stop(true)
-                            .focus_ring(call_palette)
-                            .cursor_pointer()
-                            .rounded(px(6.0))
-                            .px_2()
-                            .py_1p5()
+                    let first_index = picker
+                        .sources
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(index, source)| (source.is_window(), *index))
+                        .map(|(index, _)| index);
+                    for (group_title, group_id, windows_group) in [
+                        ("Screens", "screen-group-screens", false),
+                        ("Windows", "screen-group-windows", true),
+                    ] {
+                        let mut group = div()
+                            .id(group_id)
+                            .debug_selector(move || group_id.into())
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .hover(|style| style.bg(col(call_palette.hover())))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_screen_source(call_id, click_source.clone(), cx);
-                            }))
-                            .on_key_down(cx.listener(
-                                move |this, event: &KeyDownEvent, _window, cx| {
-                                    if ui::activation_key(event) {
-                                        this.select_screen_source(call_id, key_source.clone(), cx);
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .child(source.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(col(call_palette.muted()))
-                                    .child(source.subtitle.clone()),
-                            );
-                        if index == 0 && source_list_visible {
-                            row = row.track_focus(&self.screen_picker_focus);
+                            .flex_col()
+                            .gap_1()
+                            .w_full();
+                        let mut group_has_sources = false;
+                        for (index, source) in picker.sources.iter().enumerate() {
+                            if source.is_window() != windows_group {
+                                continue;
+                            }
+                            group_has_sources = true;
+                            let click_source = source.clone();
+                            let key_source = source.clone();
+                            let label = format!("{} — {}", source.title, source.subtitle);
+                            let mut row = div()
+                                .id(format!("screen-source-{index}"))
+                                .debug_selector(move || format!("screen-source-{index}"))
+                                .role(gpui::Role::Button)
+                                .aria_label(label)
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_ring(call_palette)
+                                .cursor_pointer()
+                                .rounded(px(6.0))
+                                .px_2()
+                                .py_1p5()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .hover(|style| style.bg(col(call_palette.hover())))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_screen_source(call_id, click_source.clone(), cx);
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _window, cx| {
+                                        if ui::activation_key(event) {
+                                            this.select_screen_source(
+                                                call_id,
+                                                key_source.clone(),
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .child(source.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(col(call_palette.muted()))
+                                        .child(source.subtitle.clone()),
+                                );
+                            if Some(index) == first_index && source_list_visible {
+                                row = row.track_focus(&self.screen_picker_focus);
+                            }
+                            group = group.child(row);
                         }
-                        list = list.child(row);
+                        if group_has_sources {
+                            list = list
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(col(call_palette.muted()))
+                                        .child(group_title),
+                                )
+                                .child(group);
+                        }
                     }
                     panel = panel.child(list);
                 }
                 panel = panel.child(
                     div().flex().justify_end().child(
-                        ui::button(
+                        ui::icon_button_sized(
                             call_palette,
                             "screen-picker-cancel",
-                            "Cancel",
+                            include_bytes!("../../assets/x.svg").as_slice(),
+                            "Cancel screen picker",
                             ui::ButtonKind::Secondary,
+                            false,
+                            false,
+                            28.0,
                         )
                         .when(!source_list_visible, |button| {
                             button.track_focus(&self.screen_picker_focus)

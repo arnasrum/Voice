@@ -1381,6 +1381,10 @@ struct ShellState {
     display_name_origin: Option<Origin>,
     display_name_error: Option<String>,
     focus_display_name: bool,
+    server_address_input: Entity<TextInput>,
+    server_address_origin: Option<Origin>,
+    server_address_busy: Option<Origin>,
+    server_address_error: Option<(Origin, String)>,
     admin_origin: Option<Origin>,
     admin_members: Vec<Membership>,
     admin_token: Option<String>,
@@ -1664,6 +1668,13 @@ impl ShellState {
             false,
             "Display name",
         );
+        let server_address_input = input(
+            cx,
+            "server-address-input",
+            "Server URL",
+            false,
+            "https://voice.example.com",
+        );
         let theme_accent = input(cx, "theme-accent-input", "Accent color", false, "#rrggbb");
         let theme_background = input(
             cx,
@@ -1748,6 +1759,17 @@ impl ShellState {
             cx.notify();
         })
         .detach();
+        cx.subscribe(
+            &server_address_input,
+            |this, _input, _event: &Submit, cx| {
+                this.submit_selected_server_address(cx);
+            },
+        )
+        .detach();
+        cx.observe(&server_address_input, |_this, _input, cx| {
+            cx.notify();
+        })
+        .detach();
         cx.observe(&admin_emote_name, |_this, _input, cx| {
             cx.notify();
         })
@@ -1821,6 +1843,10 @@ impl ShellState {
             display_name_origin: None,
             display_name_error: None,
             focus_display_name: false,
+            server_address_input,
+            server_address_origin: None,
+            server_address_busy: None,
+            server_address_error: None,
             admin_origin: None,
             admin_members: Vec::new(),
             admin_token: None,
@@ -6756,6 +6782,350 @@ impl ShellState {
         }
     }
 
+    fn sync_server_address_form(&mut self, origin: &Origin, cx: &mut Context<Self>) {
+        if self.server_address_origin.as_ref() == Some(origin) {
+            return;
+        }
+        let address = self
+            .servers
+            .iter()
+            .find(|server| &server.origin == origin)
+            .map(|server| server.address().to_owned())
+            .unwrap_or_default();
+        self.server_address_origin = Some(origin.clone());
+        self.server_address_input.update(cx, |input, cx| {
+            input.set_content(address, "https://voice.example.com".into(), cx)
+        });
+    }
+
+    fn submit_selected_server_address(&mut self, cx: &mut Context<Self>) {
+        if let Some(origin) = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .map(|server| server.origin.clone())
+        {
+            self.submit_server_address(origin, cx);
+        }
+    }
+
+    fn submit_server_address(&mut self, origin: Origin, cx: &mut Context<Self>) {
+        if self.server_address_busy.is_some() {
+            return;
+        }
+        let raw = self.server_address_input.read(cx).value().trim().to_owned();
+        let Some(new_origin) = Origin::parse(&raw) else {
+            self.server_address_error = Some((origin, ORIGIN_ERROR.to_owned()));
+            cx.notify();
+            return;
+        };
+        let Some(current_address) = self
+            .servers
+            .iter()
+            .find(|server| server.origin == origin)
+            .map(|server| server.address().to_owned())
+        else {
+            self.server_address_error = Some((
+                origin,
+                "That server is no longer in this profile.".to_owned(),
+            ));
+            cx.notify();
+            return;
+        };
+        if new_origin == origin {
+            if self
+                .server_address_error
+                .as_ref()
+                .is_some_and(|(error_origin, _)| error_origin == &origin)
+            {
+                self.server_address_error = None;
+            }
+            self.server_address_input.update(cx, |input, cx| {
+                input.set_content(current_address, "https://voice.example.com".into(), cx)
+            });
+            cx.notify();
+            return;
+        }
+        if self
+            .servers
+            .iter()
+            .any(|server| server.origin == new_origin && server.origin != origin)
+        {
+            self.server_address_error = Some((
+                origin,
+                "Another server is already added at that address.".to_owned(),
+            ));
+            cx.notify();
+            return;
+        }
+        self.server_address_error = None;
+        self.server_address_busy = Some(origin.clone());
+        if self
+            .commands
+            .send(Command::ChangeServerAddress {
+                origin: origin.clone(),
+                new_origin,
+            })
+            .is_err()
+        {
+            self.server_address_busy = None;
+            self.server_address_error = Some((
+                origin,
+                "Could not reach the profile worker. Try again.".to_owned(),
+            ));
+        }
+        cx.notify();
+    }
+
+    fn apply_server_address_changed(
+        &mut self,
+        old: Origin,
+        new_origin: Origin,
+        cx: &mut Context<Self>,
+    ) {
+        if old == new_origin {
+            if self.server_address_busy.as_ref() == Some(&old) {
+                self.server_address_busy = None;
+            }
+            cx.notify();
+            return;
+        }
+        let Some(index) = self.servers.iter().position(|server| server.origin == old) else {
+            if self.server_address_busy.as_ref() == Some(&old) {
+                self.server_address_busy = None;
+            }
+            cx.notify();
+            return;
+        };
+        self.voice_membership_ended(&old, cx);
+        self.clear_composer_context();
+        self.call_device_menu = None;
+        self.call_devices = None;
+        self.device_rejoin_warning = None;
+        let changed_drafts = rekey_prefix(&mut self.drafts, old.as_str(), new_origin.as_str())
+            | rekey_prefix(&mut self.pending_drafts, old.as_str(), new_origin.as_str());
+        rekey_prefix(&mut self.member_gains, old.as_str(), new_origin.as_str());
+        self.read_marker_rollbacks
+            .retain(|key, _| !key.starts_with(old.as_str()));
+        let channel_reads_changed = rekey_prefix(
+            &mut self.legacy_channel_reads,
+            &format!("{}|channel|", old.as_str()),
+            &format!("{}|channel|", new_origin.as_str()),
+        );
+        let dm_reads_changed = rekey_prefix(
+            &mut self.legacy_dm_reads,
+            &format!("{}|dm|", old.as_str()),
+            &format!("{}|dm|", new_origin.as_str()),
+        );
+        if channel_reads_changed {
+            save_read_map(
+                &self.profile_dir,
+                "channel-reads.json",
+                &self.legacy_channel_reads,
+            );
+        }
+        if dm_reads_changed {
+            save_read_map(&self.profile_dir, "dm-reads.json", &self.legacy_dm_reads);
+        }
+        if self.dm_filter.as_ref() == Some(&old) {
+            self.dm_filter = None;
+        }
+        self.server_versions.remove(&old);
+        let dm_notification_keys: Vec<(Origin, String)> = self
+            .dm_notification_last
+            .keys()
+            .filter(|(origin, _)| origin == &old)
+            .cloned()
+            .collect();
+        for key in dm_notification_keys {
+            if let Some(value) = self.dm_notification_last.remove(&key) {
+                self.dm_notification_last
+                    .insert((new_origin.clone(), key.1), value);
+            }
+        }
+        if self
+            .admin_origin
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.admin_origin = None;
+            self.admin_members.clear();
+            self.admin_token = None;
+            self.reset_admin_invite_state();
+            self.admin_error = None;
+            self.admin_attachment_error = None;
+            self.admin_attachment_notice = None;
+            self.admin_attachment_limits_for = None;
+            self.admin_attachment_saved_request = false;
+            self.attachment_upload_limit
+                .update(cx, |input, cx| input.clear(cx));
+            self.attachment_storage_limit
+                .update(cx, |input, cx| input.clear(cx));
+            self.admin_emote_name
+                .update(cx, |input, cx| input.clear(cx));
+            self.admin_emote_file = None;
+            self.admin_emote_picking = false;
+            self.admin_emote_busy = None;
+            self.admin_emote_error = None;
+            self.admin_emote_notice = None;
+            self.admin_emote_delete_confirm = None;
+            self.admin_remove_confirm = None;
+            self.admin_channels.clear();
+            self.admin_channels_loaded = false;
+            self.admin_channel_renaming = None;
+            self.admin_channel_archive_confirm = None;
+            self.admin_channel_busy = None;
+            self.admin_channel_pending = None;
+            self.admin_channel_error = None;
+            self.admin_channel_notice = None;
+            self.admin_channel_create_name
+                .update(cx, |input, cx| input.clear(cx));
+            self.admin_channel_rename_input
+                .update(cx, |input, cx| input.clear(cx));
+        }
+        if self
+            .display_name_origin
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.display_name_origin = None;
+            self.display_name_error = None;
+        }
+        if self
+            .account_checked_origin
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.account_checked_origin = None;
+        }
+        if self
+            .upgrade_origin
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.reset_upgrade_form(None, cx);
+        }
+        if self
+            .sign_out_confirm
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.sign_out_confirm = None;
+        }
+        if self
+            .sign_out_pending
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.sign_out_pending = None;
+        }
+        self.sign_out_error = self
+            .sign_out_error
+            .take()
+            .filter(|(origin, _)| origin != &old && origin != &new_origin);
+        if self
+            .leave_confirm
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.leave_confirm = None;
+        }
+        if self
+            .leave_pending
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.leave_pending = None;
+        }
+        self.leave_error = self
+            .leave_error
+            .take()
+            .filter(|(origin, _)| origin != &old && origin != &new_origin);
+        if self
+            .appearance_busy
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.appearance_busy = None;
+        }
+        if self
+            .appearance_picking
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.appearance_picking = None;
+        }
+        self.appearance_success = None;
+        self.appearance_error = self
+            .appearance_error
+            .take()
+            .filter(|(origin, _, _)| origin != &old && origin != &new_origin);
+        self.appearance_notice = self
+            .appearance_notice
+            .take()
+            .filter(|(origin, _, _)| origin != &old && origin != &new_origin);
+        if self
+            .admin_denied_origin
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.admin_denied_origin = None;
+        }
+        self.compatibility_actions.remove(&old);
+        self.compatibility_actions.remove(&new_origin);
+        let mut preferences = self.notifications.preferences().clone();
+        preferences.migrate_origin(&old, &new_origin);
+        self.notifications.set_preferences(preferences);
+        self.save_notification_preferences();
+        let server = &mut self.servers[index];
+        server.origin = new_origin.clone();
+        server.signed_out = true;
+        server.removed = None;
+        server.unavailable = None;
+        server.membership = None;
+        server.members.clear();
+        server.name = None;
+        server.theme = None;
+        server.server_icon = None;
+        server.emotes.clear();
+        server.channels.clear();
+        server.self_id.clear();
+        server.generation = 0;
+        server.upload_max_bytes = 0;
+        server.chat = ChatData::default();
+        self.prune_thumbnails();
+        self.prune_media_state();
+        if changed_drafts {
+            self.draft_observed = None;
+            self.flush_drafts(cx);
+        }
+        if self.server_address_busy.as_ref() == Some(&old) {
+            self.server_address_busy = None;
+        }
+        if self
+            .server_address_error
+            .as_ref()
+            .is_some_and(|(origin, _)| origin == &old || origin == &new_origin)
+        {
+            self.server_address_error = None;
+        }
+        if self
+            .server_address_origin
+            .as_ref()
+            .is_some_and(|origin| origin == &old || origin == &new_origin)
+        {
+            self.server_address_origin = Some(new_origin.clone());
+            self.server_address_input.update(cx, |input, cx| {
+                input.set_content(
+                    new_origin.as_str().trim_end_matches('/').to_owned(),
+                    "https://voice.example.com".into(),
+                    cx,
+                )
+            });
+        }
+        self.sync_theme_form(cx);
+        cx.notify();
+    }
+
     fn submit_upgrade(&mut self, cx: &mut Context<Self>) {
         let Some(origin) = self.upgrade_origin.clone() else {
             return;
@@ -7589,6 +7959,7 @@ impl ShellState {
             &self.upgrade_username,
             &self.upgrade_password,
             &self.display_name_input,
+            &self.server_address_input,
             &self.theme_accent,
             &self.theme_background,
             &self.theme_surface,
@@ -9763,6 +10134,16 @@ impl ShellState {
             Reply::AudioSettingsSaveFailed => {
                 self.audio_save_failed = true;
             }
+            Reply::ServerAddressChanged { origin, new_origin } => {
+                self.apply_server_address_changed(origin, new_origin, cx);
+            }
+            Reply::ServerAddressChangeFailed { origin, error } => {
+                if self.server_address_busy.as_ref() == Some(&origin) {
+                    self.server_address_busy = None;
+                }
+                self.server_address_error = Some((origin, error));
+                cx.notify();
+            }
             Reply::Left { origin, cleared } => {
                 self.handle_server_left(origin, cleared, cx);
             }
@@ -9870,6 +10251,38 @@ impl ShellState {
             self.call_device_menu = None;
         }
     }
+}
+
+fn save_read_map(directory: &std::path::Path, file: &str, map: &HashMap<String, i64>) {
+    if directory.as_os_str().is_empty() {
+        return;
+    }
+    let path = directory.join(file);
+    if map.is_empty() {
+        let _ = std::fs::remove_file(path);
+    } else if let Ok(bytes) = serde_json::to_vec(map) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+fn rekey_prefix<T>(map: &mut HashMap<String, T>, old_prefix: &str, new_prefix: &str) -> bool {
+    if old_prefix == new_prefix {
+        return false;
+    }
+    let keys: Vec<String> = map
+        .keys()
+        .filter(|key| key.starts_with(old_prefix))
+        .cloned()
+        .collect();
+    let mut changed = false;
+    for key in keys {
+        if let Some(value) = map.remove(&key) {
+            let replaced = format!("{new_prefix}{}", &key[old_prefix.len()..]);
+            map.insert(replaced, value);
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn build_join_command(
@@ -13623,8 +14036,7 @@ impl Render for ShellState {
                             .h_full()
                             .min_h_0()
                             .min_w_0()
-                            .child(pane)
-                            .child(self.render_voice_bar(palette, true, cx)),
+                            .child(pane),
                     )
                     .when(!self.show_join && !self.dm_view, |this| {
                         this.child(members_sidebar)
@@ -14032,9 +14444,10 @@ impl Render for ShellState {
                         this.child(voice_section)
                     })
                     .child(div().flex().flex_col().flex_1().min_h_0().child(pane))
-                    .child(self.render_voice_bar(palette, false, cx))
             }
         };
+        let voice_bar = (self.voice.active().is_some() || self.voice.notice().is_some())
+            .then(|| self.render_voice_bar(palette, wide, cx));
 
         let mut overlays: Vec<gpui::AnyElement> = Vec::new();
         if let Some(menu) = self.message_menu.clone()
@@ -14330,6 +14743,7 @@ impl Render for ShellState {
             .flex_col()
             .bg(col(palette.background))
             .text_color(col(palette.text))
+            .when_some(voice_bar, |root, bar| root.child(bar))
             .child(body)
             .children(overlays)
     }

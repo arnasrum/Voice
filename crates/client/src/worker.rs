@@ -108,6 +108,10 @@ pub enum Command {
     SetMemberGain(Origin, String, f32),
     FetchHome(Origin),
     SignOut(Origin),
+    ChangeServerAddress {
+        origin: Origin,
+        new_origin: Origin,
+    },
     Leave(Origin),
     Appearance(Origin, AppearanceAction),
     SetRememberMe(bool),
@@ -235,6 +239,14 @@ pub enum Reply {
     SignedOut {
         origin: Origin,
         cleared: bool,
+    },
+    ServerAddressChanged {
+        origin: Origin,
+        new_origin: Origin,
+    },
+    ServerAddressChangeFailed {
+        origin: Origin,
+        error: String,
     },
     Left {
         origin: Origin,
@@ -782,6 +794,9 @@ impl State {
             }
             Command::FetchHome(origin) => self.fetch_home(origin),
             Command::SignOut(origin) => self.sign_out(origin),
+            Command::ChangeServerAddress { origin, new_origin } => {
+                self.change_server_address(origin, new_origin)
+            }
             Command::Leave(origin) => self.leave(origin),
             Command::Appearance(origin, action) => self.appearance(origin, action),
             Command::SetRememberMe(remember) => self.set_remember_me(remember),
@@ -1088,6 +1103,130 @@ impl State {
             origin,
             cleared: true,
         });
+    }
+
+    fn change_server_address(&mut self, origin: Origin, new_origin: Origin) {
+        if origin == new_origin {
+            self.reply(Reply::ServerAddressChangeFailed {
+                origin,
+                error: "That is already this server's address.".into(),
+            });
+            return;
+        }
+        if self
+            .memberships
+            .iter()
+            .any(|saved| saved.origin == new_origin)
+        {
+            self.reply(Reply::ServerAddressChangeFailed {
+                origin,
+                error: "Another server is already added at that address.".into(),
+            });
+            return;
+        }
+        if self
+            .voice
+            .as_ref()
+            .is_some_and(|voice| voice.origin == origin)
+        {
+            self.reply(Reply::ServerAddressChangeFailed {
+                origin,
+                error: "Leave the voice call before changing this server's address.".into(),
+            });
+            return;
+        }
+        if self.join.as_ref().is_some_and(|join| {
+            matches!(
+                join,
+                JoinAttempt::Posting(posting) if posting == &origin
+            ) || matches!(
+                join,
+                JoinAttempt::Checking { origin: checking, .. } if checking == &origin
+            )
+        }) {
+            self.reply(Reply::ServerAddressChangeFailed {
+                origin,
+                error:
+                    "Wait for the current server request to finish before changing this address."
+                        .into(),
+            });
+            return;
+        }
+        match self.migrate_server_address(&origin, &new_origin) {
+            Ok(()) => self.reply(Reply::ServerAddressChanged { origin, new_origin }),
+            Err(error) => self.reply(Reply::ServerAddressChangeFailed { origin, error }),
+        }
+    }
+
+    fn migrate_server_address(&mut self, old: &Origin, new: &Origin) -> Result<(), String> {
+        let index = self
+            .memberships
+            .iter()
+            .position(|saved| &saved.origin == old)
+            .ok_or_else(|| "That server is no longer in this profile.".to_owned())?;
+        if self.memberships.iter().any(|saved| &saved.origin == new) {
+            return Err("Another server is already added at that address.".into());
+        }
+        if self
+            .voice
+            .as_ref()
+            .is_some_and(|voice| voice.origin == *old)
+        {
+            return Err("Leave the voice call before changing this server's address.".into());
+        }
+        let previous_token = self.memberships[index].token.take();
+        let previous_stored = self.stored_credentials.clone();
+        let previous_plaintext = self.plaintext_credentials.clone();
+        let previous_minted = self.minted_credentials.clone();
+        self.memberships[index].origin = new.clone();
+        self.stored_credentials.remove(old);
+        self.minted_credentials.remove(old);
+        self.plaintext_credentials.retain(|origin| origin != old);
+        if self.persist().is_err() {
+            self.memberships[index].origin = old.clone();
+            self.memberships[index].token = previous_token;
+            self.stored_credentials = previous_stored;
+            self.plaintext_credentials = previous_plaintext;
+            self.minted_credentials = previous_minted;
+            let _ = self.persist();
+            return Err(
+                "Could not save this profile. Check its directory and permissions before retrying."
+                    .into(),
+            );
+        }
+        if let Some(task) = self.homes.remove(old) {
+            task.abort.abort();
+        }
+        self.text.remove(old);
+        let old_account = crate::creds::account(self.profile.directory(), old);
+        self.store.delete(&old_account);
+        self.migrate_member_gains(old, new);
+        Ok(())
+    }
+
+    fn migrate_member_gains(&mut self, old: &Origin, new: &Origin) {
+        let old_prefix = format!("{}|", old.as_str());
+        let new_prefix = format!("{}|", new.as_str());
+        let Ok(mut gains) = self.member_gains.lock() else {
+            return;
+        };
+        let moved: Vec<(String, f32)> = gains
+            .iter()
+            .filter_map(|(key, value)| {
+                key.strip_prefix(&old_prefix)
+                    .map(|rest| (format!("{new_prefix}{rest}"), *value))
+            })
+            .collect();
+        if moved.is_empty() {
+            return;
+        }
+        gains.retain(|key, _| !key.starts_with(&old_prefix));
+        for (key, value) in moved {
+            gains.insert(key, value);
+        }
+        let snapshot = gains.clone();
+        drop(gains);
+        let _ = self.profile.save_member_gains(&snapshot);
     }
 
     fn leave(&mut self, origin: Origin) {
@@ -2536,6 +2675,197 @@ mod tests {
             Ok(loaded) => loaded,
             Err(_) => panic!("profile should load after failed sign out"),
         };
+        assert_eq!(loaded.memberships[0].token.as_deref(), Some("plain-token"));
+    }
+
+    #[test]
+    fn changing_server_address_signs_out_and_moves_local_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(dir.path().to_path_buf());
+        if profile.load().is_err() {
+            panic!("profile should load");
+        }
+        let old = Origin::parse("https://old-address.example").unwrap();
+        let new = Origin::parse("https://new-address.example").unwrap();
+        profile
+            .save(
+                &[SavedMembership {
+                    origin: old.clone(),
+                    token: None,
+                    joined: true,
+                }],
+                true,
+            )
+            .unwrap();
+        let old_account = crate::creds::account(dir.path(), &old);
+        let new_account = crate::creds::account(dir.path(), &new);
+        let values = Arc::new(Mutex::new(HashMap::from([(
+            old_account.clone(),
+            "stored-token".to_owned(),
+        )])));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let gains = Arc::new(Mutex::new(HashMap::from([(
+            audio::gain_key(old.as_str(), "member-1"),
+            0.5,
+        )])));
+        let (text_events, _text_updates) = tokio::sync::mpsc::unbounded_channel();
+        let (responses, replies) = mpsc::channel();
+        let mut state = State {
+            profile,
+            store: Box::new(TestStore {
+                values: Arc::clone(&values),
+                deleted: Arc::clone(&deleted),
+            }),
+            remember_me: true,
+            plaintext_credentials: Vec::new(),
+            stored_credentials: HashSet::from([old.clone()]),
+            minted_credentials: HashSet::new(),
+            noise_suppression: Arc::new(AtomicBool::new(false)),
+            audio: AudioSettings::default(),
+            member_gains: Arc::clone(&gains),
+            api: None,
+            memberships: vec![SavedMembership {
+                origin: old.clone(),
+                token: Some("stored-token".to_owned()),
+                joined: true,
+            }],
+            network: JoinSet::new(),
+            homes: HashMap::new(),
+            join: None,
+            text: HashMap::new(),
+            text_events,
+            text_generation: 0,
+            voice: None,
+            responses,
+        };
+        state.handle(Command::ChangeServerAddress {
+            origin: old.clone(),
+            new_origin: new.clone(),
+        });
+        assert!(matches!(
+            replies.try_recv().unwrap(),
+            Reply::CredentialStorage { plaintext, .. } if plaintext.is_empty()
+        ));
+        match replies.try_recv().unwrap() {
+            Reply::ServerAddressChanged { origin, new_origin } => {
+                assert!(origin == old);
+                assert!(new_origin == new);
+            }
+            _ => panic!("expected server address changed reply"),
+        }
+        assert_eq!(state.memberships.len(), 1);
+        assert!(state.memberships[0].origin == new);
+        assert!(state.memberships[0].token.is_none());
+        assert!(!state.stored_credentials.contains(&new));
+        assert!(!state.stored_credentials.contains(&old));
+        assert!(!values.lock().unwrap().contains_key(&new_account));
+        assert!(!values.lock().unwrap().contains_key(&old_account));
+        assert_eq!(deleted.lock().unwrap().as_slice(), [old_account]);
+        assert_eq!(
+            gains
+                .lock()
+                .unwrap()
+                .get(&audio::gain_key(new.as_str(), "member-1")),
+            Some(&0.5)
+        );
+        assert!(
+            !gains
+                .lock()
+                .unwrap()
+                .contains_key(&audio::gain_key(old.as_str(), "member-1"))
+        );
+        let loaded = match state.profile.load() {
+            Ok(loaded) => loaded,
+            Err(_) => panic!("profile should reload"),
+        };
+        assert_eq!(loaded.memberships.len(), 1);
+        assert!(loaded.memberships[0].origin == new);
+        assert!(loaded.memberships[0].token.is_none());
+        state.memberships.push(SavedMembership {
+            origin: old.clone(),
+            token: None,
+            joined: true,
+        });
+        state.change_server_address(new.clone(), old.clone());
+        assert!(matches!(
+            replies.try_recv().unwrap(),
+            Reply::ServerAddressChangeFailed { error, .. }
+                if error.contains("already added")
+        ));
+        assert_eq!(state.memberships.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_server_address_change_restores_origin_and_token() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(dir.path().to_path_buf());
+        if profile.load().is_err() {
+            panic!("profile should load");
+        }
+        let old = Origin::parse("https://old-fail.example").unwrap();
+        let new = Origin::parse("https://new-fail.example").unwrap();
+        profile
+            .save(
+                &[SavedMembership {
+                    origin: old.clone(),
+                    token: Some("plain-token".to_owned()),
+                    joined: true,
+                }],
+                true,
+            )
+            .unwrap();
+        let values = Arc::new(Mutex::new(HashMap::new()));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let (text_events, _text_updates) = tokio::sync::mpsc::unbounded_channel();
+        let (responses, replies) = mpsc::channel();
+        let mut state = State {
+            profile,
+            store: Box::new(TestStore {
+                values: Arc::clone(&values),
+                deleted: Arc::clone(&deleted),
+            }),
+            remember_me: true,
+            plaintext_credentials: vec![old.clone()],
+            stored_credentials: HashSet::new(),
+            minted_credentials: HashSet::new(),
+            noise_suppression: Arc::new(AtomicBool::new(false)),
+            audio: AudioSettings::default(),
+            member_gains: Arc::new(Mutex::new(HashMap::new())),
+            api: None,
+            memberships: vec![SavedMembership {
+                origin: old.clone(),
+                token: Some("plain-token".to_owned()),
+                joined: true,
+            }],
+            network: JoinSet::new(),
+            homes: HashMap::new(),
+            join: None,
+            text: HashMap::new(),
+            text_events,
+            text_generation: 0,
+            voice: None,
+            responses,
+        };
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        state.change_server_address(old.clone(), new);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut failed = None;
+        while let Ok(reply) = replies.try_recv() {
+            if let Reply::ServerAddressChangeFailed { error, .. } = reply {
+                failed = Some(error);
+            }
+        }
+        assert!(failed.is_some_and(|error| error.contains("Could not save this profile")));
+        assert!(state.memberships[0].origin == old);
+        assert_eq!(state.memberships[0].token.as_deref(), Some("plain-token"));
+        let loaded = match state.profile.load() {
+            Ok(loaded) => loaded,
+            Err(_) => panic!("profile should load after failed address change"),
+        };
+        assert!(loaded.memberships[0].origin == old);
         assert_eq!(loaded.memberships[0].token.as_deref(), Some("plain-token"));
     }
 
