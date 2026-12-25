@@ -2,10 +2,34 @@ use super::*;
 
 use crate::screen_capture::{ScreenQuality, ScreenSource};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ScreenPickerTab {
+    #[default]
+    Screens,
+    Windows,
+}
+
+impl ScreenPickerTab {
+    pub(super) fn shows(self, source: &ScreenSource) -> bool {
+        match self {
+            Self::Screens => !source.is_window(),
+            Self::Windows => source.is_window(),
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Screens => Self::Windows,
+            Self::Windows => Self::Screens,
+        }
+    }
+}
+
 pub(super) struct ScreenPicker {
     pub(super) call_id: Uuid,
     pub(super) loading: bool,
     pub(super) sources: Vec<ScreenSource>,
+    pub(super) tab: ScreenPickerTab,
     pub(super) error: Option<String>,
     pub(super) quality: ScreenQuality,
 }
@@ -140,6 +164,7 @@ impl ShellState {
             call_id: id,
             loading: !native,
             sources: Vec::new(),
+            tab: ScreenPickerTab::Screens,
             error: None,
             quality: ScreenQuality::default(),
         });
@@ -148,6 +173,22 @@ impl ShellState {
             let _ = self.commands.send(Command::ListScreenSources { id });
         }
         cx.notify();
+    }
+
+    pub(super) fn set_screen_picker_tab(
+        &mut self,
+        call_id: Uuid,
+        tab: ScreenPickerTab,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(picker) = self
+            .screen_picker
+            .as_mut()
+            .filter(|picker| picker.call_id == call_id)
+        {
+            picker.tab = tab;
+            cx.notify();
+        }
     }
 
     pub(super) fn set_screen_quality(
@@ -253,6 +294,14 @@ impl ShellState {
                 Ok(sources) => {
                     picker.sources = sources;
                     picker.error = None;
+                    let active_has_sources =
+                        picker.sources.iter().any(|source| picker.tab.shows(source));
+                    if !active_has_sources {
+                        let other = picker.tab.other();
+                        if picker.sources.iter().any(|source| other.shows(source)) {
+                            picker.tab = other;
+                        }
+                    }
                 }
                 Err(error) => {
                     picker.sources.clear();

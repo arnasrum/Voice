@@ -1,4 +1,4 @@
-use super::*;
+use super::{screen_viewer::ScreenPickerTab, *};
 
 use crate::screen_capture::{ScreenFps, ScreenResolution};
 
@@ -456,8 +456,9 @@ impl ShellState {
             {
                 let native = self.native_screen_picker;
                 let choose_visible = native && !picker.loading;
-                let source_list_visible =
-                    !picker.loading && picker.error.is_none() && !picker.sources.is_empty();
+                let source_list_visible = !picker.loading
+                    && picker.error.is_none()
+                    && picker.sources.iter().any(|source| picker.tab.shows(source));
                 let mut panel = div()
                     .id("screen-picker")
                     .debug_selector(|| "screen-picker".into())
@@ -569,12 +570,46 @@ impl ShellState {
                             .child("No shareable displays or windows found."),
                     );
                 } else if !picker.sources.is_empty() {
+                    let screen_count = picker
+                        .sources
+                        .iter()
+                        .filter(|source| ScreenPickerTab::Screens.shows(source))
+                        .count();
+                    let window_count = picker
+                        .sources
+                        .iter()
+                        .filter(|source| ScreenPickerTab::Windows.shows(source))
+                        .count();
+                    let mut tabs = div().flex().flex_row().gap_1().w_full().child(
+                        super::settings::settings_option(
+                            call_palette,
+                            "screen-picker-tab-screens",
+                            format!("Screens ({screen_count})"),
+                            picker.tab == ScreenPickerTab::Screens,
+                        )
+                        .aria_label("Show screens")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_screen_picker_tab(call_id, ScreenPickerTab::Screens, cx);
+                        })),
+                    );
+                    tabs = tabs.child(
+                        super::settings::settings_option(
+                            call_palette,
+                            "screen-picker-tab-windows",
+                            format!("Windows ({window_count})"),
+                            picker.tab == ScreenPickerTab::Windows,
+                        )
+                        .aria_label("Show windows")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_screen_picker_tab(call_id, ScreenPickerTab::Windows, cx);
+                        })),
+                    );
                     let mut list = div()
                         .id("screen-source-list")
                         .debug_selector(|| "screen-source-list".into())
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap_1()
                         .max_h(px(220.0))
                         .overflow_y_scroll()
                         .w_full();
@@ -582,99 +617,87 @@ impl ShellState {
                         .sources
                         .iter()
                         .enumerate()
-                        .min_by_key(|(index, source)| (source.is_window(), *index))
+                        .find(|(_, source)| picker.tab.shows(source))
                         .map(|(index, _)| index);
-                    for (group_title, group_id, windows_group) in [
-                        ("Screens", "screen-group-screens", false),
-                        ("Windows", "screen-group-windows", true),
-                    ] {
-                        let mut group = div()
-                            .id(group_id)
-                            .debug_selector(move || group_id.into())
+                    for (index, source) in picker.sources.iter().enumerate() {
+                        if !picker.tab.shows(source) {
+                            continue;
+                        }
+                        let quality = picker.quality;
+                        let click_source = source.clone();
+                        let key_source = source.clone();
+                        let label = format!("{} — {}", source.title, source.subtitle);
+                        let mut row = div()
+                            .id(format!("screen-source-{index}"))
+                            .debug_selector(move || format!("screen-source-{index}"))
+                            .role(gpui::Role::Button)
+                            .aria_label(label)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_ring(call_palette)
+                            .cursor_pointer()
+                            .rounded(px(6.0))
+                            .px_2()
+                            .py_1p5()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .w_full();
-                        let mut group_has_sources = false;
-                        for (index, source) in picker.sources.iter().enumerate() {
-                            if source.is_window() != windows_group {
-                                continue;
-                            }
-                            group_has_sources = true;
-                            let quality = picker.quality;
-                            let click_source = source.clone();
-                            let key_source = source.clone();
-                            let label = format!("{} — {}", source.title, source.subtitle);
-                            let mut row = div()
-                                .id(format!("screen-source-{index}"))
-                                .debug_selector(move || format!("screen-source-{index}"))
-                                .role(gpui::Role::Button)
-                                .aria_label(label)
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_ring(call_palette)
-                                .cursor_pointer()
-                                .rounded(px(6.0))
-                                .px_2()
-                                .py_1p5()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .hover(|style| style.bg(col(call_palette.hover())))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_screen_source(
-                                        call_id,
-                                        click_source.clone(),
-                                        quality,
-                                        cx,
-                                    );
-                                }))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &KeyDownEvent, _window, cx| {
-                                        if ui::activation_key(event) {
-                                            this.select_screen_source(
-                                                call_id,
-                                                key_source.clone(),
-                                                quality,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .child(source.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(col(call_palette.muted()))
-                                        .child(source.subtitle.clone()),
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .hover(|style| style.bg(col(call_palette.hover())))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_screen_source(
+                                    call_id,
+                                    click_source.clone(),
+                                    quality,
+                                    cx,
                                 );
-                            if Some(index) == first_index && source_list_visible {
-                                row = row.track_focus(&self.screen_picker_focus);
-                            }
-                            group = group.child(row);
+                            }))
+                            .on_key_down(cx.listener(
+                                move |this, event: &KeyDownEvent, _window, cx| {
+                                    if ui::activation_key(event) {
+                                        this.select_screen_source(
+                                            call_id,
+                                            key_source.clone(),
+                                            quality,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(source.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(col(call_palette.muted()))
+                                    .child(source.subtitle.clone()),
+                            );
+                        if Some(index) == first_index && source_list_visible {
+                            row = row.track_focus(&self.screen_picker_focus);
                         }
-                        if group_has_sources {
-                            list = list
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(col(call_palette.muted()))
-                                        .child(group_title),
-                                )
-                                .child(group);
-                        }
+                        list = list.child(row);
                     }
-                    panel = panel.child(list);
+                    if first_index.is_none() {
+                        list = list.child(
+                            div()
+                                .id("screen-picker-tab-empty")
+                                .debug_selector(|| "screen-picker-tab-empty".into())
+                                .text_sm()
+                                .text_color(col(call_palette.muted()))
+                                .child(match picker.tab {
+                                    ScreenPickerTab::Screens => "No shareable screens found.",
+                                    ScreenPickerTab::Windows => "No shareable windows found.",
+                                }),
+                        );
+                    }
+                    panel = panel.child(tabs).child(list);
                 }
                 if choose_visible {
                     panel = panel.child(

@@ -493,11 +493,12 @@ fn rendered_screen_share_picker_start_and_stop(cx: &mut gpui::TestAppContext) {
         &mut view,
         &[
             "screen-picker",
+            "screen-picker-tab-screens",
+            "screen-picker-tab-windows",
             "screen-source-0",
-            "screen-source-1",
             "screen-picker-cancel",
         ],
-        &["screen-picker-loading"],
+        &["screen-picker-loading", "screen-source-1"],
     );
     let picker_focus = state.read_with(cx, |state, _| state.screen_picker_focus.clone());
     window
@@ -513,6 +514,16 @@ fn rendered_screen_share_picker_start_and_stop(cx: &mut gpui::TestAppContext) {
         assert_eq!(picker.quality.resolution, ScreenResolution::P720);
         assert_eq!(picker.quality.fps, ScreenFps::Fps30);
     });
+    click(&mut view, "screen-picker-tab-windows");
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker-tab-screens",
+            "screen-picker-tab-windows",
+            "screen-source-1",
+        ],
+        &["screen-source-0"],
+    );
     click(&mut view, "screen-source-1");
     match commands.try_recv() {
         Ok(Command::Voice(
@@ -628,7 +639,7 @@ fn rendered_screen_share_picker_start_and_stop(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-fn rendered_screen_picker_groups_sources_and_arrow_closes_it(cx: &mut gpui::TestAppContext) {
+fn rendered_screen_picker_tabs_sources_and_arrow_closes_it(cx: &mut gpui::TestAppContext) {
     let ScreenSetup {
         state,
         mut view,
@@ -682,22 +693,35 @@ fn rendered_screen_picker_groups_sources_and_arrow_closes_it(cx: &mut gpui::Test
         &mut view,
         &[
             "screen-picker",
+            "screen-picker-tab-screens",
+            "screen-picker-tab-windows",
+            "screen-source-1",
+            "screen-picker-cancel",
+        ],
+        &[
+            "screen-picker-loading",
             "screen-group-screens",
             "screen-group-windows",
             "screen-source-0",
-            "screen-source-1",
             "screen-source-2",
-            "screen-picker-cancel",
         ],
-        &["screen-picker-loading"],
     );
-    let screens = view.debug_bounds("screen-group-screens").unwrap();
-    let windows = view.debug_bounds("screen-group-windows").unwrap();
-    assert!(screens.bottom() <= windows.top());
-    let display_row = view.debug_bounds("screen-source-1").unwrap();
+    let screens_tab = view.debug_bounds("screen-picker-tab-screens").unwrap();
+    let windows_tab = view.debug_bounds("screen-picker-tab-windows").unwrap();
+    assert!(screens_tab.left() < windows_tab.left());
+    click(&mut view, "screen-picker-tab-windows");
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker-tab-screens",
+            "screen-picker-tab-windows",
+            "screen-source-0",
+            "screen-source-2",
+        ],
+        &["screen-source-1"],
+    );
     let editor_row = view.debug_bounds("screen-source-0").unwrap();
     let terminal_row = view.debug_bounds("screen-source-2").unwrap();
-    assert!(display_row.bottom() <= editor_row.top());
     assert!(editor_row.bottom() <= terminal_row.top());
 
     click(&mut view, "voice-share-screen-menu-btn");
@@ -721,6 +745,30 @@ fn rendered_screen_picker_groups_sources_and_arrow_closes_it(cx: &mut gpui::Test
     let cancel = view.debug_bounds("screen-picker-cancel").unwrap();
     assert_eq!(cancel.size.width, px(28.0));
     assert_eq!(cancel.size.height, px(28.0));
+
+    let only_window = capture_source(
+        crate::screen_capture::ScreenSourceId::Window(99),
+        "Only window",
+        "Only window",
+    );
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ScreenSources {
+                id: call_id,
+                result: Ok(vec![only_window]),
+            },
+            cx,
+        );
+    });
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker-tab-screens",
+            "screen-picker-tab-windows",
+            "screen-source-0",
+        ],
+        &["screen-picker-loading", "screen-picker-tab-empty"],
+    );
 }
 
 #[gpui::test]
@@ -986,9 +1034,16 @@ fn rendered_screen_picker_selects_source_by_keyboard(cx: &mut gpui::TestAppConte
     });
     expect_controls(
         &mut view,
-        &["screen-source-0", "screen-source-1", "screen-picker-cancel"],
-        &[],
+        &[
+            "screen-picker-tab-screens",
+            "screen-picker-tab-windows",
+            "screen-source-0",
+            "screen-picker-cancel",
+        ],
+        &["screen-source-1"],
     );
+    click(&mut view, "screen-picker-tab-windows");
+    expect_controls(&mut view, &["screen-source-1"], &["screen-source-0"]);
     view.simulate_keystrokes("tab");
     view.run_until_parked();
     view.simulate_keystrokes("enter");

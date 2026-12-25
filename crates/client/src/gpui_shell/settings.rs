@@ -136,7 +136,7 @@ fn settings_toggle(
         )
 }
 
-fn settings_option(
+pub(super) fn settings_option(
     palette: Palette,
     id: impl Into<String>,
     title: impl Into<String>,
