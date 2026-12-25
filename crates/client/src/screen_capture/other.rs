@@ -1,4 +1,4 @@
-use super::{CaptureEvent, ScreenSource, ScreenSourceId};
+use super::{CaptureEvent, ScreenQuality, ScreenSource, ScreenSourceId};
 
 pub(crate) const USES_NATIVE_PICKER: bool = false;
 
@@ -18,6 +18,7 @@ pub(crate) async fn list_sources() -> Result<Vec<ScreenSource>, String> {
 
 pub(crate) async fn start(
     _source: ScreenSource,
+    _quality: ScreenQuality,
 ) -> Result<
     (
         u32,

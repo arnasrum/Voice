@@ -54,12 +54,12 @@ pub(crate) struct Vp8Encoder {
 }
 
 impl Vp8Encoder {
-    pub(crate) fn new(width: u32, height: u32) -> Result<Self, String> {
+    pub(crate) fn new(width: u32, height: u32, fps: u32) -> Result<Self, String> {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
-            use crate::screen_capture::{TARGET_BITRATE_KBPS, TARGET_FPS};
+            use crate::screen_capture::TARGET_BITRATE_KBPS;
             use std::ffi::c_char;
-            if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+            if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || fps == 0 {
                 return Err("Unsupported screen share size.".into());
             }
             let mut err = [0 as c_char; 256];
@@ -68,7 +68,7 @@ impl Vp8Encoder {
                     width as i32,
                     height as i32,
                     TARGET_BITRATE_KBPS as i32,
-                    TARGET_FPS as i32,
+                    fps as i32,
                     err.as_mut_ptr(),
                     err.len(),
                 )
@@ -87,7 +87,7 @@ impl Vp8Encoder {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
-            let _ = (width, height);
+            let _ = (width, height, fps);
             Err("Screen sharing is not available on this platform yet.".into())
         }
     }
@@ -241,7 +241,7 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
     fn encodes_and_decodes_a_solid_frame() {
-        let mut encoder = Vp8Encoder::new(32, 48).expect("libvpx VP8 encoder");
+        let mut encoder = Vp8Encoder::new(32, 48, 15).expect("libvpx VP8 encoder");
         let mut packet = Vec::new();
         let keyframe = encoder
             .encode(&frame(32, 48, [220, 30, 30]), true, &mut packet)

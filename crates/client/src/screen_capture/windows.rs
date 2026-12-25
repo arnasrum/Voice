@@ -50,8 +50,8 @@ use windows_capture::{
 use windows_future::AsyncStatus;
 
 use super::{
-    BgraFrame, CaptureEvent, FRAME_QUEUE, ScreenSource, ScreenSourceId, TARGET_FPS, fit_dimensions,
-    scale_bgra_to_fit,
+    BgraFrame, CaptureEvent, FRAME_QUEUE, ScreenQuality, ScreenSource, ScreenSourceId,
+    fit_dimensions, frame_interval, scale_bgra_to_fit,
 };
 
 pub(crate) const USES_NATIVE_PICKER: bool = true;
@@ -156,6 +156,7 @@ pub(crate) async fn list_sources() -> Result<Vec<ScreenSource>, String> {
 
 pub(crate) async fn start(
     source: ScreenSource,
+    quality: ScreenQuality,
 ) -> Result<
     (
         u32,
@@ -183,13 +184,14 @@ pub(crate) async fn start(
         height: native_height,
         ..
     } = pending;
-    let (width, height) = fit_dimensions(native_width, native_height);
+    let (width, height) = fit_dimensions(native_width, native_height, quality.resolution);
     let (events, receiver) = tokio::sync::mpsc::channel(FRAME_QUEUE);
     let stop = Arc::new(AtomicBool::new(false));
     if commands
         .send(HostCommand::Start {
             target_width: width,
             target_height: height,
+            fps: quality.fps(),
             events,
             stop: Arc::clone(&stop),
         })
@@ -250,6 +252,7 @@ enum HostCommand {
     Start {
         target_width: u32,
         target_height: u32,
+        fps: u32,
         events: tokio::sync::mpsc::Sender<CaptureEvent>,
         stop: Arc<AtomicBool>,
     },
@@ -376,6 +379,7 @@ fn picker_host(
     let Ok(HostCommand::Start {
         target_width,
         target_height,
+        fps,
         events,
         stop,
     }) = commands.recv_timeout(PENDING_TIMEOUT)
@@ -396,6 +400,7 @@ fn picker_host(
         &title,
         target_width,
         target_height,
+        fps,
         events.clone(),
         Arc::clone(&stop),
     ) {
@@ -607,6 +612,7 @@ struct CaptureFlags {
     events: tokio::sync::mpsc::Sender<CaptureEvent>,
     target_width: u32,
     target_height: u32,
+    fps: u32,
     stop: Arc<AtomicBool>,
 }
 
@@ -646,9 +652,10 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         let pump_events = ctx.flags.events.clone();
         let target_width = ctx.flags.target_width;
         let target_height = ctx.flags.target_height;
+        let fps = ctx.flags.fps;
         thread::Builder::new()
             .name("voice-screen-scale".into())
-            .spawn(move || pump_frames(pump_mailbox, pump_events, target_width, target_height))
+            .spawn(move || pump_frames(pump_mailbox, pump_events, target_width, target_height, fps))
             .map_err(|_| "Could not start the screen frame processor.".to_owned())?;
         Ok(Self {
             events: ctx.flags.events,
@@ -716,8 +723,9 @@ fn pump_frames(
     events: tokio::sync::mpsc::Sender<CaptureEvent>,
     target_width: u32,
     target_height: u32,
+    fps: u32,
 ) {
-    let interval = Duration::from_micros(1_000_000 / u64::from(TARGET_FPS));
+    let interval = frame_interval(fps);
     let mut last_sent: Option<Instant> = None;
     loop {
         let raw = {
@@ -775,14 +783,13 @@ fn run_capture(
     title: &str,
     target_width: u32,
     target_height: u32,
+    fps: u32,
     events: tokio::sync::mpsc::Sender<CaptureEvent>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let update_interval =
         if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
-            MinimumUpdateIntervalSettings::Custom(Duration::from_micros(
-                1_000_000 / u64::from(TARGET_FPS),
-            ))
+            MinimumUpdateIntervalSettings::Custom(frame_interval(fps))
         } else {
             MinimumUpdateIntervalSettings::Default
         };
@@ -798,6 +805,7 @@ fn run_capture(
             events,
             target_width,
             target_height,
+            fps,
             stop,
         },
     );
@@ -934,7 +942,8 @@ mod tests {
 
     impl CaptureRun {
         fn start(hwnd: usize) -> Self {
-            let (width, height) = fit_dimensions(640, 360);
+            let quality = ScreenQuality::default();
+            let (width, height) = fit_dimensions(640, 360, quality.resolution);
             let (events, receiver) = tokio::sync::mpsc::channel(FRAME_QUEUE);
             let stop = Arc::new(AtomicBool::new(false));
             let capture_stop = Arc::clone(&stop);
@@ -961,6 +970,7 @@ mod tests {
                             "Voice Capture Test",
                             width,
                             height,
+                            quality.fps(),
                             events,
                             capture_stop,
                         )

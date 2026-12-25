@@ -61,7 +61,7 @@ use webrtc::{
 use crate::{
     audio::{self, AudioSettings},
     profile::SavedMembership,
-    screen_capture::ScreenSource,
+    screen_capture::{ScreenQuality, ScreenSource},
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -106,6 +106,7 @@ pub enum Command {
     StartScreenShare {
         id: Uuid,
         source: ScreenSource,
+        quality: ScreenQuality,
     },
     StopScreenShare {
         id: Uuid,
@@ -230,10 +231,13 @@ impl Session {
         self.watching.send_replace(share);
     }
 
-    pub fn start_screen_share(&self, source: ScreenSource) {
+    pub fn start_screen_share(&self, source: ScreenSource, quality: ScreenQuality) {
         let _ = self
             .share_commands
-            .send(screen::ShareCommand::Start(source));
+            .send(screen::ShareCommand::Start(screen::ShareTarget {
+                source,
+                quality,
+            }));
     }
 
     pub fn stop_screen_share(&self) {

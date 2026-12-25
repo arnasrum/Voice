@@ -1,4 +1,5 @@
 use super::*;
+use crate::screen_capture::{ScreenFps, ScreenQuality, ScreenResolution};
 
 fn screen_share(id: &str, name: &str) -> voice_protocol::ScreenShare {
     voice_protocol::ScreenShare {
@@ -459,12 +460,16 @@ fn rendered_screen_share_picker_start_and_stop(cx: &mut gpui::TestAppContext) {
         &[
             "screen-picker",
             "screen-picker-loading",
+            "screen-resolution-1080",
+            "screen-resolution-720",
+            "screen-resolution-480",
+            "screen-fps-15",
+            "screen-fps-30",
             "screen-picker-cancel",
             "voice-share-screen-btn",
         ],
         &[],
     );
-
     let display = capture_source(
         crate::screen_capture::ScreenSourceId::Display(1),
         "Main display",
@@ -501,11 +506,33 @@ fn rendered_screen_share_picker_start_and_stop(cx: &mut gpui::TestAppContext) {
         })
         .unwrap();
 
+    click(&mut view, "screen-resolution-720");
+    click(&mut view, "screen-fps-30");
+    state.read_with(cx, |state, _| {
+        let picker = state.screen_picker.as_ref().unwrap();
+        assert_eq!(picker.quality.resolution, ScreenResolution::P720);
+        assert_eq!(picker.quality.fps, ScreenFps::Fps30);
+    });
     click(&mut view, "screen-source-1");
     match commands.try_recv() {
-        Ok(Command::Voice(_, _, voice::Command::StartScreenShare { id, source })) => {
+        Ok(Command::Voice(
+            _,
+            _,
+            voice::Command::StartScreenShare {
+                id,
+                source,
+                quality,
+            },
+        )) => {
             assert_eq!(id, call_id);
             assert_eq!(source.id, crate::screen_capture::ScreenSourceId::Window(42));
+            assert_eq!(
+                quality,
+                ScreenQuality {
+                    resolution: ScreenResolution::P720,
+                    fps: ScreenFps::Fps30,
+                }
+            );
         }
         _ => panic!("expected StartScreenShare command"),
     }
@@ -568,9 +595,18 @@ fn rendered_screen_share_picker_start_and_stop(cx: &mut gpui::TestAppContext) {
     });
     click(&mut view, "screen-source-0");
     match commands.try_recv() {
-        Ok(Command::Voice(_, _, voice::Command::StartScreenShare { id, source })) => {
+        Ok(Command::Voice(
+            _,
+            _,
+            voice::Command::StartScreenShare {
+                id,
+                source,
+                quality,
+            },
+        )) => {
             assert_eq!(id, call_id);
             assert_eq!(source.id, crate::screen_capture::ScreenSourceId::Display(2));
+            assert_eq!(quality, ScreenQuality::default());
         }
         _ => panic!("expected StartScreenShare for the replacement source"),
     }
@@ -762,6 +798,19 @@ fn rendered_native_screen_picker_starts_cancels_and_reports_errors(cx: &mut gpui
     expect_controls(&mut view, &["voice-share-screen-btn"], &[]);
 
     click(&mut view, "voice-share-screen-btn");
+    assert!(commands.try_recv().is_err());
+    expect_controls(
+        &mut view,
+        &[
+            "screen-picker",
+            "screen-picker-choose",
+            "screen-resolution-1080",
+            "screen-fps-15",
+            "screen-picker-cancel",
+        ],
+        &["screen-picker-loading"],
+    );
+    click(&mut view, "screen-picker-choose");
     assert!(matches!(
         commands.try_recv(),
         Ok(Command::ListScreenSources { id }) if id == call_id
@@ -773,7 +822,7 @@ fn rendered_native_screen_picker_starts_cancels_and_reports_errors(cx: &mut gpui
             "screen-picker-loading",
             "screen-picker-cancel",
         ],
-        &[],
+        &["screen-picker-choose"],
     );
 
     // Canceling the system picker returns no source: close silently and restore focus.
@@ -801,6 +850,8 @@ fn rendered_native_screen_picker_starts_cancels_and_reports_errors(cx: &mut gpui
 
     // A picker failure stays visible with a Cancel action.
     click(&mut view, "voice-share-screen-btn");
+    assert!(commands.try_recv().is_err());
+    click(&mut view, "screen-picker-choose");
     assert!(matches!(
         commands.try_recv(),
         Ok(Command::ListScreenSources { id }) if id == call_id
@@ -820,6 +871,7 @@ fn rendered_native_screen_picker_starts_cancels_and_reports_errors(cx: &mut gpui
         &[
             "screen-picker",
             "screen-picker-error",
+            "screen-picker-choose",
             "screen-picker-cancel",
         ],
         &[],
@@ -829,6 +881,10 @@ fn rendered_native_screen_picker_starts_cancels_and_reports_errors(cx: &mut gpui
 
     // Choosing a source in the system picker starts sharing without a second click.
     click(&mut view, "voice-share-screen-btn");
+    assert!(commands.try_recv().is_err());
+    click(&mut view, "screen-resolution-480");
+    click(&mut view, "screen-fps-30");
+    click(&mut view, "screen-picker-choose");
     assert!(matches!(
         commands.try_recv(),
         Ok(Command::ListScreenSources { id }) if id == call_id
@@ -848,9 +904,24 @@ fn rendered_native_screen_picker_starts_cancels_and_reports_errors(cx: &mut gpui
         );
     });
     match commands.try_recv() {
-        Ok(Command::Voice(_, _, voice::Command::StartScreenShare { id, source })) => {
+        Ok(Command::Voice(
+            _,
+            _,
+            voice::Command::StartScreenShare {
+                id,
+                source,
+                quality,
+            },
+        )) => {
             assert_eq!(id, call_id);
             assert_eq!(source.id, crate::screen_capture::ScreenSourceId::Native(11));
+            assert_eq!(
+                quality,
+                ScreenQuality {
+                    resolution: ScreenResolution::P480,
+                    fps: ScreenFps::Fps30,
+                }
+            );
         }
         _ => panic!("native picker selection should start sharing immediately"),
     }
@@ -923,9 +994,18 @@ fn rendered_screen_picker_selects_source_by_keyboard(cx: &mut gpui::TestAppConte
     view.simulate_keystrokes("enter");
     view.run_until_parked();
     match commands.try_recv() {
-        Ok(Command::Voice(_, _, voice::Command::StartScreenShare { id, source })) => {
+        Ok(Command::Voice(
+            _,
+            _,
+            voice::Command::StartScreenShare {
+                id,
+                source,
+                quality,
+            },
+        )) => {
             assert_eq!(id, call_id);
             assert_eq!(source.id, crate::screen_capture::ScreenSourceId::Window(42));
+            assert_eq!(quality, ScreenQuality::default());
         }
         _ => panic!("Enter on the focused source row should start sharing"),
     }

@@ -24,8 +24,8 @@ use objc2_screen_capture_kit::{
 };
 
 use super::{
-    BgraFrame, CaptureEvent, FRAME_QUEUE, MAX_HEIGHT, MAX_WIDTH, ScreenSource, ScreenSourceId,
-    TARGET_FPS, fit_dimensions,
+    BgraFrame, CaptureEvent, FRAME_QUEUE, ScreenQuality, ScreenSource, ScreenSourceId,
+    fit_dimensions,
 };
 
 pub(crate) const USES_NATIVE_PICKER: bool = false;
@@ -233,6 +233,7 @@ pub(crate) async fn source_exists(id: &ScreenSourceId) -> bool {
 
 pub(crate) async fn start(
     source: ScreenSource,
+    quality: ScreenQuality,
 ) -> Result<
     (
         u32,
@@ -251,7 +252,7 @@ pub(crate) async fn start(
         let result = if let Some(error) = unsafe { error.as_ref() } {
             Err(describe_error(error))
         } else if let Some(content) = unsafe { content.as_ref() } {
-            build_capture(content, &source)
+            build_capture(content, &source, quality)
         } else {
             Err("Screen sharing returned no screens or windows.".into())
         };
@@ -295,6 +296,7 @@ pub(crate) async fn start(
 fn build_capture(
     content: &SCShareableContent,
     source: &ScreenSource,
+    quality: ScreenQuality,
 ) -> Result<
     (
         u32,
@@ -338,8 +340,13 @@ fn build_capture(
     if native_width < 2.0 || native_height < 2.0 {
         return Err("That screen or window is too small to share.".into());
     }
-    let (width, height) = fit_dimensions(native_width.round() as u32, native_height.round() as u32);
-    debug_assert!(width <= MAX_WIDTH && height <= MAX_HEIGHT);
+    let (width, height) = fit_dimensions(
+        native_width.round() as u32,
+        native_height.round() as u32,
+        quality.resolution,
+    );
+    let (max_width, max_height) = quality.resolution.dimensions();
+    debug_assert!(width <= max_width && height <= max_height);
 
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
@@ -348,7 +355,7 @@ fn build_capture(
         config.setPixelFormat(BGRA);
         config.setMinimumFrameInterval(CMTime {
             value: 1,
-            timescale: TARGET_FPS as i32,
+            timescale: quality.fps() as i32,
             flags: CMTimeFlags::Valid,
             epoch: 0,
         });
@@ -539,7 +546,9 @@ mod tests {
     async fn screen_capture_kit_enumerates_and_streams_a_frame() {
         let sources = list_sources().await.expect("screen capture sources");
         let source = sources.into_iter().next().expect("at least one source");
-        let (width, height, mut events, _handle) = start(source).await.expect("start capture");
+        let (width, height, mut events, _handle) = start(source, ScreenQuality::default())
+            .await
+            .expect("start capture");
         let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
             .expect("first frame in time")

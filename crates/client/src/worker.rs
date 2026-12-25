@@ -2320,11 +2320,15 @@ impl State {
                     voice.session.watch_screen(None);
                 }
             }
-            voice::Command::StartScreenShare { id, source } => {
+            voice::Command::StartScreenShare {
+                id,
+                source,
+                quality,
+            } => {
                 if let Some(voice) = self.voice.as_ref().filter(|voice| {
                     voice.origin == origin && voice.session.id == id && !voice.session.is_stopping()
                 }) {
-                    voice.session.start_screen_share(source);
+                    voice.session.start_screen_share(source, quality);
                 }
             }
             voice::Command::StopScreenShare { id } => {

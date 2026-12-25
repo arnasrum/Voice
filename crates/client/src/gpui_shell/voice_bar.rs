@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::screen_capture::{ScreenFps, ScreenResolution};
+
 impl ShellState {
     pub(super) fn render_voice_bar(
         &self,
@@ -451,6 +453,8 @@ impl ShellState {
                 .as_ref()
                 .filter(|picker| picker.call_id == call.id)
             {
+                let native = self.native_screen_picker;
+                let choose_visible = native && !picker.loading;
                 let source_list_visible =
                     !picker.loading && picker.error.is_none() && !picker.sources.is_empty();
                 let mut panel = div()
@@ -471,6 +475,71 @@ impl ShellState {
                             .text_color(col(call_palette.muted()))
                             .child("Share a screen or window"),
                     );
+                let mut resolution_options = div().flex().flex_row().flex_wrap().gap_1();
+                for resolution in ScreenResolution::ALL {
+                    let next_quality = picker.quality.with_resolution(resolution);
+                    resolution_options = resolution_options.child(screen_quality_button(
+                        call_palette,
+                        format!(
+                            "screen-resolution-{}",
+                            resolution.label().trim_end_matches('p')
+                        ),
+                        resolution.label(),
+                        format!("Resolution {}", resolution.label()),
+                        picker.quality.resolution == resolution,
+                        move |this, cx| this.set_screen_quality(call_id, next_quality, cx),
+                        cx,
+                    ));
+                }
+                let mut fps_options = div().flex().flex_row().flex_wrap().gap_1();
+                for fps in ScreenFps::ALL {
+                    let next_quality = picker.quality.with_fps(fps);
+                    fps_options = fps_options.child(screen_quality_button(
+                        call_palette,
+                        format!("screen-fps-{}", fps.fps()),
+                        fps.label(),
+                        format!("Frame rate {}", fps.label()),
+                        picker.quality.fps == fps,
+                        move |this, cx| this.set_screen_quality(call_id, next_quality, cx),
+                        cx,
+                    ));
+                }
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(72.0))
+                                        .text_xs()
+                                        .text_color(col(call_palette.muted()))
+                                        .child("Resolution"),
+                                )
+                                .child(resolution_options),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(72.0))
+                                        .text_xs()
+                                        .text_color(col(call_palette.muted()))
+                                        .child("Frame rate"),
+                                )
+                                .child(fps_options),
+                        ),
+                );
                 if picker.loading {
                     panel = panel.child(
                         div()
@@ -489,7 +558,7 @@ impl ShellState {
                             .text_color(col(call_palette.warning()))
                             .child(error.clone()),
                     );
-                } else if picker.sources.is_empty() {
+                } else if !native && picker.sources.is_empty() {
                     panel = panel.child(
                         div()
                             .id("screen-picker-empty")
@@ -498,7 +567,7 @@ impl ShellState {
                             .text_color(col(call_palette.muted()))
                             .child("No shareable displays or windows found."),
                     );
-                } else {
+                } else if !picker.sources.is_empty() {
                     let mut list = div()
                         .id("screen-source-list")
                         .debug_selector(|| "screen-source-list".into())
@@ -531,6 +600,7 @@ impl ShellState {
                                 continue;
                             }
                             group_has_sources = true;
+                            let quality = picker.quality;
                             let click_source = source.clone();
                             let key_source = source.clone();
                             let label = format!("{} — {}", source.title, source.subtitle);
@@ -552,7 +622,12 @@ impl ShellState {
                                 .gap_2()
                                 .hover(|style| style.bg(col(call_palette.hover())))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_screen_source(call_id, click_source.clone(), cx);
+                                    this.select_screen_source(
+                                        call_id,
+                                        click_source.clone(),
+                                        quality,
+                                        cx,
+                                    );
                                 }))
                                 .on_key_down(cx.listener(
                                     move |this, event: &KeyDownEvent, _window, cx| {
@@ -560,6 +635,7 @@ impl ShellState {
                                             this.select_screen_source(
                                                 call_id,
                                                 key_source.clone(),
+                                                quality,
                                                 cx,
                                             );
                                             cx.stop_propagation();
@@ -599,6 +675,30 @@ impl ShellState {
                     }
                     panel = panel.child(list);
                 }
+                if choose_visible {
+                    panel = panel.child(
+                        ui::button(
+                            call_palette,
+                            "screen-picker-choose",
+                            "Choose screen or window…",
+                            ui::ButtonKind::Primary,
+                        )
+                        .h(px(28.0))
+                        .text_xs()
+                        .track_focus(&self.screen_picker_focus)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_native_screen_source(call_id, cx);
+                        }))
+                        .on_key_down(cx.listener(
+                            move |this, event: &KeyDownEvent, _window, cx| {
+                                if ui::activation_key(event) {
+                                    this.choose_native_screen_source(call_id, cx);
+                                    cx.stop_propagation();
+                                }
+                            },
+                        )),
+                    );
+                }
                 panel = panel.child(
                     div().flex().justify_end().child(
                         ui::icon_button_sized(
@@ -611,7 +711,7 @@ impl ShellState {
                             false,
                             28.0,
                         )
-                        .when(!source_list_visible, |button| {
+                        .when(!source_list_visible && !choose_visible, |button| {
                             button.track_focus(&self.screen_picker_focus)
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -832,4 +932,67 @@ impl ShellState {
         }
         bar
     }
+}
+
+fn screen_quality_button(
+    palette: Palette,
+    id: String,
+    label: &'static str,
+    aria_label: String,
+    selected: bool,
+    activate: impl Fn(&mut ShellState, &mut Context<ShellState>) + Clone + 'static,
+    cx: &mut Context<ShellState>,
+) -> gpui::Stateful<Div> {
+    let debug_id = id.clone();
+    let click_activate = activate.clone();
+    let key_activate = activate;
+    div()
+        .id(id)
+        .debug_selector(move || debug_id.clone().into())
+        .role(gpui::Role::Button)
+        .aria_label(aria_label)
+        .aria_selected(selected)
+        .focusable()
+        .tab_stop(true)
+        .focus_ring(palette)
+        .cursor_pointer()
+        .h(px(24.0))
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(col(if selected {
+            palette.accent
+        } else {
+            palette.hairline()
+        }))
+        .bg(col(if selected {
+            palette.accent
+        } else {
+            palette.surface
+        }))
+        .text_color(col(if selected {
+            palette.accent_ink()
+        } else {
+            palette.text
+        }))
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .hover(move |style| {
+            if selected {
+                style.opacity(0.9)
+            } else {
+                style.bg(col(palette.hover()))
+            }
+        })
+        .child(label)
+        .on_click(cx.listener(move |this, _, _, cx| click_activate(this, cx)))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+            if ui::activation_key(event) {
+                key_activate(this, cx);
+                cx.stop_propagation();
+            }
+        }))
 }

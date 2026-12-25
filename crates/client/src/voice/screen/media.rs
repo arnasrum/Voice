@@ -187,9 +187,12 @@ struct FrameBudget {
 
 impl FrameBudget {
     fn take(&mut self) -> bool {
-        let now = Instant::now();
-        // Allow packet jitter without letting an invalid sender flood the decoder.
-        self.tokens = (self.tokens + 20.0 * (now - self.updated).as_secs_f32()).min(3.0);
+        self.take_at(Instant::now())
+    }
+
+    fn take_at(&mut self, now: Instant) -> bool {
+        // Allow 30 fps plus jitter without letting an invalid sender flood the decoder.
+        self.tokens = (self.tokens + 40.0 * (now - self.updated).as_secs_f32()).min(3.0);
         self.updated = now;
         if self.tokens < 1.0 {
             return false;
@@ -328,6 +331,22 @@ mod tests {
         assert!(frames.push(packet(2, 10, true, DELTA)).0.is_none());
         assert!(frames.push(packet(4, 11, false, START)).0.is_none());
         assert!(frames.push(packet(5, 11, true, END)).0.is_some());
+    }
+
+    #[test]
+    fn frame_budget_sustains_30_fps() {
+        let start = Instant::now();
+        let mut budget = FrameBudget {
+            tokens: 3.0,
+            updated: start,
+        };
+        for _ in 0..3 {
+            assert!(budget.take_at(start));
+        }
+        for frame in 1..=90u32 {
+            let at = start + Duration::from_micros(u64::from(frame) * 1_000_000 / 30);
+            assert!(budget.take_at(at), "frame {frame} was dropped");
+        }
     }
 
     #[test]

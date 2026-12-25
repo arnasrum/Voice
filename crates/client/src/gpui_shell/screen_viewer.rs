@@ -1,12 +1,13 @@
 use super::*;
 
-use crate::screen_capture::ScreenSource;
+use crate::screen_capture::{ScreenQuality, ScreenSource};
 
 pub(super) struct ScreenPicker {
     pub(super) call_id: Uuid,
     pub(super) loading: bool,
     pub(super) sources: Vec<ScreenSource>,
     pub(super) error: Option<String>,
+    pub(super) quality: ScreenQuality,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -134,14 +135,51 @@ impl ShellState {
             return;
         }
         self.call_device_menu = None;
+        let native = self.native_screen_picker;
         self.screen_picker = Some(ScreenPicker {
             call_id: id,
-            loading: true,
+            loading: !native,
             sources: Vec::new(),
             error: None,
+            quality: ScreenQuality::default(),
         });
         self.focus_screen_picker = true;
-        let _ = self.commands.send(Command::ListScreenSources { id });
+        if !native {
+            let _ = self.commands.send(Command::ListScreenSources { id });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_screen_quality(
+        &mut self,
+        call_id: Uuid,
+        quality: ScreenQuality,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(picker) = self
+            .screen_picker
+            .as_mut()
+            .filter(|picker| picker.call_id == call_id)
+        {
+            picker.quality = quality;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn choose_native_screen_source(&mut self, call_id: Uuid, cx: &mut Context<Self>) {
+        let Some(picker) = self
+            .screen_picker
+            .as_mut()
+            .filter(|picker| picker.call_id == call_id && !picker.loading)
+        else {
+            return;
+        };
+        picker.loading = true;
+        picker.error = None;
+        picker.sources.clear();
+        let _ = self
+            .commands
+            .send(Command::ListScreenSources { id: call_id });
         cx.notify();
     }
 
@@ -183,8 +221,14 @@ impl ShellState {
         if self.native_screen_picker {
             match result {
                 Ok(sources) => {
+                    let quality = self
+                        .screen_picker
+                        .as_ref()
+                        .filter(|picker| picker.call_id == id)
+                        .map(|picker| picker.quality)
+                        .unwrap_or_default();
                     if let Some(source) = sources.into_iter().next() {
-                        self.select_screen_source(id, source, cx);
+                        self.select_screen_source(id, source, quality, cx);
                     } else {
                         self.screen_picker = None;
                         self.focus_screen_picker = false;
@@ -223,6 +267,7 @@ impl ShellState {
         &mut self,
         call_id: Uuid,
         source: ScreenSource,
+        quality: ScreenQuality,
         cx: &mut Context<Self>,
     ) {
         let Some(call) = self
@@ -238,6 +283,7 @@ impl ShellState {
             voice::Command::StartScreenShare {
                 id: call_id,
                 source,
+                quality,
             },
         ));
         self.screen_picker = None;

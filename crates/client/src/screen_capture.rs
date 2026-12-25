@@ -26,10 +26,7 @@ use other as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
-/// Upper bound for either captured dimension and the encoder target.
-pub(crate) const MAX_WIDTH: u32 = 1920;
-pub(crate) const MAX_HEIGHT: u32 = 1080;
-pub(crate) const TARGET_FPS: u32 = 15;
+/// Upper bound for the encoder target.
 pub(crate) const TARGET_BITRATE_KBPS: u32 = 3000;
 /// Re-encode the last frame at least this often so a static share stays alive.
 pub(crate) const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -37,6 +34,83 @@ pub(crate) const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs
 pub(crate) const SOURCE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
 /// Bounded frames between the capture callback and the encoder.
 pub(crate) const FRAME_QUEUE: usize = 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ScreenResolution {
+    #[default]
+    P1080,
+    P720,
+    P480,
+}
+
+impl ScreenResolution {
+    pub(crate) const ALL: [Self; 3] = [Self::P1080, Self::P720, Self::P480];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+            Self::P480 => "480p",
+        }
+    }
+
+    pub(crate) fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::P1080 => (1920, 1080),
+            Self::P720 => (1280, 720),
+            Self::P480 => (854, 480),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ScreenFps {
+    #[default]
+    Fps15,
+    Fps30,
+}
+
+impl ScreenFps {
+    pub(crate) const ALL: [Self; 2] = [Self::Fps15, Self::Fps30];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Fps15 => "15 fps",
+            Self::Fps30 => "30 fps",
+        }
+    }
+
+    pub(crate) fn fps(self) -> u32 {
+        match self {
+            Self::Fps15 => 15,
+            Self::Fps30 => 30,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScreenQuality {
+    pub(crate) resolution: ScreenResolution,
+    pub(crate) fps: ScreenFps,
+}
+
+impl ScreenQuality {
+    pub(crate) fn fps(self) -> u32 {
+        self.fps.fps()
+    }
+
+    pub(crate) fn with_resolution(self, resolution: ScreenResolution) -> Self {
+        Self { resolution, ..self }
+    }
+
+    pub(crate) fn with_fps(self, fps: ScreenFps) -> Self {
+        Self { fps, ..self }
+    }
+}
+
+pub(crate) fn frame_interval(fps: u32) -> std::time::Duration {
+    std::time::Duration::from_micros(1_000_000 / u64::from(fps.max(1)))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenSourceId {
@@ -57,7 +131,7 @@ pub(crate) enum RgbLayout {
     Rgba,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScreenSource {
     pub(crate) id: ScreenSourceId,
     pub(crate) title: String,
@@ -109,16 +183,17 @@ pub(crate) fn discard_native_sources() {
     platform::discard_native_sources();
 }
 
-/// Fit a source into the encoder budget without upscaling, with even dimensions.
-pub(crate) fn fit_dimensions(width: u32, height: u32) -> (u32, u32) {
+/// Fit a source into the selected resolution cap without upscaling, with even dimensions.
+pub(crate) fn fit_dimensions(width: u32, height: u32, resolution: ScreenResolution) -> (u32, u32) {
+    let (max_width, max_height) = resolution.dimensions();
     let (mut width, mut height) = (u64::from(width.max(1)), u64::from(height.max(1)));
-    if width > u64::from(MAX_WIDTH) || height > u64::from(MAX_HEIGHT) {
-        if width * u64::from(MAX_HEIGHT) > height * u64::from(MAX_WIDTH) {
-            height = (height * u64::from(MAX_WIDTH) / width).max(1);
-            width = u64::from(MAX_WIDTH);
+    if width > u64::from(max_width) || height > u64::from(max_height) {
+        if width * u64::from(max_height) > height * u64::from(max_width) {
+            height = (height * u64::from(max_width) / width).max(1);
+            width = u64::from(max_width);
         } else {
-            width = (width * u64::from(MAX_HEIGHT) / height).max(1);
-            height = u64::from(MAX_HEIGHT);
+            width = (width * u64::from(max_height) / height).max(1);
+            height = u64::from(max_height);
         }
     }
     let even = |value: u64| (value as u32).max(2) & !1;
@@ -129,8 +204,8 @@ pub(crate) async fn list_sources() -> Result<Vec<ScreenSource>, String> {
     platform::list_sources().await
 }
 
-pub(crate) async fn start(source: ScreenSource) -> Result<Capture, String> {
-    let (width, height, events, handle) = platform::start(source).await?;
+pub(crate) async fn start(source: ScreenSource, quality: ScreenQuality) -> Result<Capture, String> {
+    let (width, height, events, handle) = platform::start(source, quality).await?;
     Ok(Capture {
         width,
         height,
@@ -331,15 +406,38 @@ mod tests {
 
     #[test]
     fn fit_dimensions_caps_and_keeps_even_sizes() {
-        assert_eq!(fit_dimensions(3024, 1964), (1662, 1080));
-        assert_eq!(fit_dimensions(2560, 1440), (1920, 1080));
-        assert_eq!(fit_dimensions(800, 601), (800, 600));
-        assert_eq!(fit_dimensions(64, 64), (64, 64));
-        let (w, h) = fit_dimensions(1920, 1080);
+        let full = ScreenResolution::P1080;
+        assert_eq!(fit_dimensions(3024, 1964, full), (1662, 1080));
+        assert_eq!(fit_dimensions(2560, 1440, full), (1920, 1080));
+        assert_eq!(fit_dimensions(800, 601, full), (800, 600));
+        assert_eq!(fit_dimensions(64, 64, full), (64, 64));
+        let (w, h) = fit_dimensions(1920, 1080, full);
         assert_eq!((w, h), (1920, 1080));
-        assert!(w <= MAX_WIDTH && h <= MAX_HEIGHT);
-        let (w, h) = fit_dimensions(4000, 100);
-        assert!(w <= MAX_WIDTH && h <= MAX_HEIGHT && w % 2 == 0 && h % 2 == 0);
+        assert!(w <= 1920 && h <= 1080);
+        let (w, h) = fit_dimensions(4000, 100, full);
+        assert!(w <= 1920 && h <= 1080 && w % 2 == 0 && h % 2 == 0);
         assert!((f64::from(w) / f64::from(h) - 40.0).abs() < 0.2);
+        assert_eq!(
+            fit_dimensions(2560, 1440, ScreenResolution::P720),
+            (1280, 720)
+        );
+        assert_eq!(
+            fit_dimensions(3840, 2160, ScreenResolution::P480),
+            (852, 480)
+        );
+        assert_eq!(fit_dimensions(320, 180, ScreenResolution::P480), (320, 180));
+    }
+
+    #[test]
+    fn quality_defaults_and_updates_selected_presets() {
+        let quality = ScreenQuality::default();
+        assert_eq!(quality.resolution, ScreenResolution::P1080);
+        assert_eq!(quality.fps(), 15);
+        let custom = quality
+            .with_resolution(ScreenResolution::P720)
+            .with_fps(ScreenFps::Fps30);
+        assert_eq!(custom.resolution, ScreenResolution::P720);
+        assert_eq!(custom.fps(), 30);
+        assert_eq!(frame_interval(30), std::time::Duration::from_micros(33_333));
     }
 }

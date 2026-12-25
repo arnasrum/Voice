@@ -26,15 +26,14 @@ use webrtc::{
     track::track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
 };
 
-use super::{PublisherControl, encode::Vp8Encoder};
+use super::{PublisherControl, ShareTarget, encode::Vp8Encoder};
 use crate::screen_capture::{
-    self, BgraFrame, CaptureEvent, KEEPALIVE, SOURCE_CHECK, ScreenSource, TARGET_FPS,
+    self, BgraFrame, CaptureEvent, KEEPALIVE, SOURCE_CHECK, ScreenSource,
+    frame_interval as frame_duration,
 };
 
 const MTU: usize = 1200;
 const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
-// 90 kHz RTP clock at the encoder frame rate.
-const RTP_TICKS_PER_FRAME: u32 = 90_000 / TARGET_FPS;
 
 pub(crate) struct PublishMedia {
     pub(super) track: Arc<TrackLocalStaticRTP>,
@@ -62,14 +61,14 @@ impl super::PublisherBackend for Backend {
         &self,
         format: PublishFormat,
         share: Uuid,
-        source: ScreenSource,
+        target: ShareTarget,
         finished: mpsc::UnboundedSender<(Uuid, Option<String>)>,
     ) -> Box<dyn super::PublisherControl> {
         Box::new(start(
             Arc::clone(&self.media),
             format,
             share,
-            source,
+            target,
             finished,
         ))
     }
@@ -101,12 +100,12 @@ pub(super) fn start(
     media: Arc<PublishMedia>,
     format: PublishFormat,
     share: Uuid,
-    source: ScreenSource,
+    target: ShareTarget,
     finished: mpsc::UnboundedSender<(Uuid, Option<String>)>,
 ) -> Publisher {
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(async move {
-        let reason = run(media, format, share, source, stop_rx).await;
+        let reason = run(media, format, share, target, stop_rx).await;
         let _ = finished.send((share, reason));
     });
     Publisher { stop: stop_tx }
@@ -127,9 +126,11 @@ async fn run(
     media: Arc<PublishMedia>,
     format: PublishFormat,
     share: Uuid,
-    source: ScreenSource,
+    target: ShareTarget,
     mut stop: watch::Receiver<bool>,
 ) -> Option<String> {
+    let fps = target.quality.fps();
+    let source = target.source;
     tokio::select! {
         biased;
         _ = wait_stop(&mut stop) => return None,
@@ -138,13 +139,13 @@ async fn run(
     let mut capture = tokio::select! {
         biased;
         _ = wait_stop(&mut stop) => return None,
-        capture = screen_capture::start(source.clone()) => match capture {
+        capture = screen_capture::start(source.clone(), target.quality) => match capture {
             Ok(capture) => capture,
             Err(error) => return Some(error),
         },
     };
     let (width, height) = (capture.width, capture.height);
-    let encoder = match Vp8Encoder::new(width, height) {
+    let encoder = match Vp8Encoder::new(width, height, fps) {
         Ok(encoder) => Arc::new(Mutex::new(encoder)),
         Err(error) => return Some(error),
     };
@@ -171,6 +172,7 @@ async fn run(
         &mut capture.events,
         encoder,
         pli,
+        fps,
         &mut stop,
     )
     .await;
@@ -187,11 +189,12 @@ async fn publish_loop(
     events: &mut mpsc::Receiver<CaptureEvent>,
     encoder: Arc<Mutex<Vp8Encoder>>,
     pli: Arc<Notify>,
+    fps: u32,
     stop: &mut watch::Receiver<bool>,
 ) -> Option<String> {
-    let frame_interval = Duration::from_micros(1_000_000 / u64::from(TARGET_FPS));
+    let frame_interval = frame_duration(fps);
     let mut payloader = Vp8Payloader::default();
-    let mut rtp = RtpState::new(share, format);
+    let mut rtp = RtpState::new(share, format, fps);
     let mut last_frame: Option<Arc<BgraFrame>> = None;
     let mut dirty = false;
     let mut force_keyframe = true;
@@ -323,16 +326,19 @@ struct RtpState {
     format: PublishFormat,
     sequence: u16,
     timestamp: u32,
+    ticks_per_frame: u32,
 }
 
 impl RtpState {
-    fn new(share: Uuid, format: PublishFormat) -> Self {
+    fn new(share: Uuid, format: PublishFormat, fps: u32) -> Self {
         let bytes = share.as_bytes();
         Self {
             share,
             format,
             sequence: u16::from_le_bytes([bytes[0], bytes[1]]),
             timestamp: u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) & 0x7fff_ffff,
+            // 90 kHz RTP clock at the encoder frame rate.
+            ticks_per_frame: 90_000 / fps.max(1),
         }
     }
 
@@ -341,7 +347,7 @@ impl RtpState {
             return Vec::new();
         };
         let timestamp = self.timestamp;
-        self.timestamp = self.timestamp.wrapping_add(RTP_TICKS_PER_FRAME);
+        self.timestamp = self.timestamp.wrapping_add(self.ticks_per_frame);
         let last = payloads.len();
         let mut packets = Vec::with_capacity(last);
         for (index, payload) in payloads.into_iter().enumerate() {
@@ -381,13 +387,11 @@ mod tests {
     #[test]
     fn packetizes_frames_with_share_extension_and_rtp_clock() {
         let share = Uuid::new_v4();
-        let mut rtp = RtpState::new(
-            share,
-            PublishFormat {
-                payload_type: 96,
-                extension: 3,
-            },
-        );
+        let format = PublishFormat {
+            payload_type: 96,
+            extension: 3,
+        };
+        let mut rtp = RtpState::new(share, format, 15);
         let start_seq = rtp.sequence;
         let start_ts = rtp.timestamp;
         let mut payloader = Vp8Payloader::default();
@@ -420,12 +424,22 @@ mod tests {
         assert_eq!(next[0].header.timestamp, start_ts.wrapping_add(6000));
         assert_eq!(next[0].header.sequence_number, start_seq.wrapping_add(3));
 
+        let mut thirty = RtpState::new(share, format, 30);
+        let first = thirty.packets(&mut payloader, &[0x10, 1, 2])[0]
+            .header
+            .timestamp;
+        let second = thirty.packets(&mut payloader, &[0x10, 1, 2])[0]
+            .header
+            .timestamp;
+        assert_eq!(second, first.wrapping_add(3000));
+
         let mut two_byte = RtpState::new(
             share,
             PublishFormat {
                 payload_type: 96,
                 extension: 20,
             },
+            15,
         );
         let packet = &two_byte.packets(&mut payloader, &[0x10, 1, 2])[0];
         assert!(packet.header.extension);

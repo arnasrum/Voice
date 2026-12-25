@@ -38,8 +38,8 @@ use zbus::{
 };
 
 use super::{
-    BgraFrame, CaptureEvent, FRAME_QUEUE, RgbLayout, ScreenSource, ScreenSourceId, TARGET_FPS,
-    fit_dimensions, rgb_rows_to_bgra, scale_bgra_to_fit,
+    BgraFrame, CaptureEvent, FRAME_QUEUE, RgbLayout, ScreenQuality, ScreenSource, ScreenSourceId,
+    fit_dimensions, frame_interval, rgb_rows_to_bgra, scale_bgra_to_fit,
 };
 
 pub(crate) const USES_NATIVE_PICKER: bool = true;
@@ -342,6 +342,7 @@ async fn portal_open(
 
 pub(crate) async fn start(
     source: ScreenSource,
+    quality: ScreenQuality,
 ) -> Result<(u32, u32, mpsc::Receiver<CaptureEvent>, CaptureHandle), String> {
     let ScreenSourceId::Native(id) = source.id else {
         return Err("Use the desktop screen picker to choose a screen or window.".into());
@@ -375,6 +376,7 @@ pub(crate) async fn start(
                 Arc::clone(&thread_gate),
                 thread_events,
                 format_tx,
+                quality,
             );
         })
         .map_err(|_| "Could not start the PipeWire screen capture thread.".to_owned())?;
@@ -730,6 +732,7 @@ struct ThreadState {
     events: mpsc::Sender<CaptureEvent>,
     format_tx: Option<oneshot::Sender<Result<(u32, u32), String>>>,
     gate: Arc<LoopGate>,
+    quality: ScreenQuality,
     ended: bool,
     format: VideoInfoRaw,
     layout: Option<RgbLayout>,
@@ -743,11 +746,13 @@ impl ThreadState {
         events: mpsc::Sender<CaptureEvent>,
         format_tx: oneshot::Sender<Result<(u32, u32), String>>,
         gate: Arc<LoopGate>,
+        quality: ScreenQuality,
     ) -> Self {
         Self {
             events,
             format_tx: Some(format_tx),
             gate,
+            quality,
             ended: false,
             format: VideoInfoRaw::default(),
             layout: None,
@@ -777,11 +782,13 @@ fn run_pipewire(
     gate: Arc<LoopGate>,
     events: mpsc::Sender<CaptureEvent>,
     format_tx: oneshot::Sender<Result<(u32, u32), String>>,
+    quality: ScreenQuality,
 ) {
     let state = Rc::new(RefCell::new(ThreadState::new(
         events,
         format_tx,
         Arc::clone(&gate),
+        quality,
     )));
     if let Err(error) = run_pipewire_inner(node_id, fd, Arc::clone(&gate), Rc::clone(&state)) {
         if let Some(tx) = state.borrow_mut().format_tx.take() {
@@ -890,7 +897,7 @@ fn run_pipewire_inner(
                 state.layout = Some(layout);
                 state.dimensions = Some((width, height));
                 if state.target.is_none() {
-                    let target = fit_dimensions(width, height);
+                    let target = fit_dimensions(width, height, state.quality.resolution);
                     state.target = Some(target);
                     if let Some(tx) = state.format_tx.take() {
                         let _ = tx.send(Ok(target));
@@ -988,7 +995,7 @@ fn run_pipewire_inner(
                 }
                 let now = Instant::now();
                 if let Some(last_sent) = state.last_sent {
-                    let interval = Duration::from_secs(1) / TARGET_FPS;
+                    let interval = frame_interval(state.quality.fps());
                     if now.duration_since(last_sent) < interval {
                         return;
                     }
@@ -1050,6 +1057,7 @@ fn run_pipewire_inner(
         })
         .register();
 
+    let fps = state.borrow().quality.fps();
     let format_bytes: Vec<Vec<u8>> = [
         VideoFormat::BGRx,
         VideoFormat::BGRA,
@@ -1057,7 +1065,7 @@ fn run_pipewire_inner(
         VideoFormat::RGBA,
     ]
     .into_iter()
-    .map(format_offer)
+    .map(|format| format_offer(format, fps))
     .collect();
     let mut params = format_bytes
         .iter()
@@ -1081,9 +1089,9 @@ fn run_pipewire_inner(
     Ok(())
 }
 
-fn format_offer(format: VideoFormat) -> Vec<u8> {
+fn format_offer(format: VideoFormat, target_fps: u32) -> Vec<u8> {
     let fps = spa::utils::Fraction {
-        num: TARGET_FPS,
+        num: target_fps,
         denom: 1,
     };
     let variable = spa::utils::Fraction { num: 0, denom: 1 };
@@ -1150,8 +1158,9 @@ mod tests {
             .into_iter()
             .next()
             .expect("a selected portal screen or window");
-        let (width, height, mut events, handle) =
-            start(source).await.expect("PipeWire capture start");
+        let (width, height, mut events, handle) = start(source, ScreenQuality::default())
+            .await
+            .expect("PipeWire capture start");
         assert!(width >= 2 && width <= 1920 && width % 2 == 0);
         assert!(height >= 2 && height <= 1080 && height % 2 == 0);
 

@@ -19,7 +19,7 @@ use webrtc::{
     },
 };
 
-use crate::screen_capture::ScreenSource;
+use crate::screen_capture::{ScreenQuality, ScreenSource};
 
 use super::Update;
 use media::Incoming;
@@ -37,9 +37,15 @@ pub(crate) struct ScreenView {
     pub(crate) can_publish: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ShareTarget {
+    pub(super) source: ScreenSource,
+    pub(super) quality: ScreenQuality,
+}
+
 #[derive(Clone)]
 pub(super) enum ShareCommand {
-    Start(ScreenSource),
+    Start(ShareTarget),
     Stop,
 }
 
@@ -55,7 +61,7 @@ pub(super) trait PublisherBackend: Send + Sync {
         &self,
         format: PublishFormat,
         share: Uuid,
-        source: ScreenSource,
+        target: ShareTarget,
         finished: mpsc::UnboundedSender<(Uuid, Option<String>)>,
     ) -> Box<dyn PublisherControl>;
 }
@@ -91,7 +97,7 @@ pub(super) struct Signaling {
     own_share: Option<Uuid>,
     desired: Option<Uuid>,
     remote: Option<Uuid>,
-    desired_source: Option<ScreenSource>,
+    desired_source: Option<ShareTarget>,
     stop_share: bool,
     restart_share: bool,
     sticky_error: bool,
@@ -253,7 +259,7 @@ impl Signaling {
             return;
         }
         match command {
-            ShareCommand::Start(source) => {
+            ShareCommand::Start(target) => {
                 if !self.can_publish() {
                     self.view.send_modify(|view| {
                         view.error =
@@ -263,14 +269,14 @@ impl Signaling {
                 }
                 if self.own_share.is_some() {
                     if !self.stop_share
-                        && self
-                            .desired_source
-                            .as_ref()
-                            .is_some_and(|desired| desired.id == source.id)
+                        && self.desired_source.as_ref().is_some_and(|desired| {
+                            desired.source.id == target.source.id
+                                && desired.quality == target.quality
+                        })
                     {
                         return;
                     }
-                    self.desired_source = Some(source);
+                    self.desired_source = Some(target);
                     self.restart_share = true;
                     self.stop_share = true;
                     self.sticky_error = false;
@@ -285,7 +291,7 @@ impl Signaling {
                     });
                     return;
                 }
-                self.desired_source = Some(source);
+                self.desired_source = Some(target);
                 self.restart_share = false;
                 self.stop_share = false;
                 self.sticky_error = false;
@@ -337,8 +343,8 @@ impl Signaling {
                     self.pending = None;
                 }
                 self.stop_publisher();
-                if let Some(source) = self.desired_source.clone() {
-                    self.start_publisher(id, source);
+                if let Some(target) = self.desired_source.clone() {
+                    self.start_publisher(id, target);
                 } else {
                     self.stop_share = true;
                 }
@@ -457,7 +463,7 @@ impl Signaling {
         self.sync_view();
     }
 
-    fn start_publisher(&mut self, share: Uuid, source: ScreenSource) {
+    fn start_publisher(&mut self, share: Uuid, target: ShareTarget) {
         let (Some(backend), Some(format)) = (self.backend.clone(), self.format) else {
             self.stop_share = true;
             self.sticky_error = true;
@@ -466,7 +472,7 @@ impl Signaling {
             });
             return;
         };
-        self.publisher = Some(backend.start(format, share, source, self.finished.clone()));
+        self.publisher = Some(backend.start(format, share, target, self.finished.clone()));
     }
 
     fn stop_publisher(&mut self) {
@@ -651,8 +657,15 @@ mod tests {
         }
     }
 
+    fn target() -> ShareTarget {
+        ShareTarget {
+            source: source(),
+            quality: ScreenQuality::default(),
+        }
+    }
+
     struct FakeBackend {
-        starts: Arc<Mutex<Vec<(Uuid, ScreenSource)>>>,
+        starts: Arc<Mutex<Vec<(Uuid, ShareTarget)>>>,
         stops: Arc<AtomicUsize>,
     }
 
@@ -671,10 +684,10 @@ mod tests {
             &self,
             _format: PublishFormat,
             share: Uuid,
-            source: ScreenSource,
+            target: ShareTarget,
             _finished: mpsc::UnboundedSender<(Uuid, Option<String>)>,
         ) -> Box<dyn PublisherControl> {
-            self.starts.lock().unwrap().push((share, source));
+            self.starts.lock().unwrap().push((share, target));
             Box::new(FakePublisher {
                 stops: Arc::clone(&self.stops),
             })
@@ -684,7 +697,7 @@ mod tests {
     struct Harness {
         signaling: Signaling,
         watch_tx: watch::Sender<Option<Uuid>>,
-        starts: Arc<Mutex<Vec<(Uuid, ScreenSource)>>>,
+        starts: Arc<Mutex<Vec<(Uuid, ShareTarget)>>>,
         stops: Arc<AtomicUsize>,
         updates: mpsc::UnboundedReceiver<Update>,
         member: Uuid,
@@ -771,7 +784,7 @@ mod tests {
         let mut h = harness(false);
         enable(&mut h);
         assert!(h.signaling.view.borrow().can_publish);
-        h.signaling.command(ShareCommand::Start(source()));
+        h.signaling.command(ShareCommand::Start(target()));
         assert!(h.signaling.view.borrow().starting);
         assert!(matches!(
             h.signaling.next_request(),
@@ -812,7 +825,7 @@ mod tests {
     fn changing_source_stops_the_current_share_then_starts_the_new_source() {
         let mut h = harness(false);
         enable(&mut h);
-        h.signaling.command(ShareCommand::Start(source()));
+        h.signaling.command(ShareCommand::Start(target()));
         assert!(matches!(
             h.signaling.next_request(),
             Some(VoiceRequest::StartScreenShare)
@@ -823,11 +836,14 @@ mod tests {
         assert_eq!(h.starts.lock().unwrap().len(), 1);
         assert!(h.signaling.view.borrow().sharing);
 
-        let replacement = ScreenSource {
-            id: crate::screen_capture::ScreenSourceId::Window(7),
-            title: "Voice".into(),
-            subtitle: "Window".into(),
-            is_main: false,
+        let replacement = ShareTarget {
+            source: ScreenSource {
+                id: crate::screen_capture::ScreenSourceId::Window(7),
+                title: "Voice".into(),
+                subtitle: "Window".into(),
+                is_main: false,
+            },
+            quality: ScreenQuality::default(),
         };
         h.signaling
             .command(ShareCommand::Start(replacement.clone()));
@@ -850,17 +866,70 @@ mod tests {
         assert_eq!(starts.len(), 2);
         assert_eq!(starts[0].0, first_id);
         assert_eq!(starts[1].0, second_id);
-        assert_eq!(starts[1].1.id, replacement.id);
+        assert_eq!(starts[1].1.source.id, replacement.source.id);
         drop(starts);
         assert!(h.signaling.view.borrow().sharing);
         assert_eq!(h.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
+    fn changing_quality_restarts_the_share_but_same_preset_deduplicates() {
+        let mut h = harness(false);
+        enable(&mut h);
+        let original = target();
+        h.signaling.command(ShareCommand::Start(original.clone()));
+        let first = own_share(h.member);
+        let first_id = Uuid::parse_str(&first.id).unwrap();
+        h.signaling.state(Some(first), None);
+        assert_eq!(h.starts.lock().unwrap().len(), 1);
+
+        h.signaling.command(ShareCommand::Start(original.clone()));
+        assert_eq!(h.starts.lock().unwrap().len(), 1);
+        assert_eq!(h.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let renamed = ShareTarget {
+            source: ScreenSource {
+                title: "Main display (renamed)".into(),
+                ..original.source.clone()
+            },
+            quality: original.quality,
+        };
+        h.signaling.command(ShareCommand::Start(renamed));
+        assert_eq!(h.starts.lock().unwrap().len(), 1);
+        assert_eq!(h.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let faster = ShareTarget {
+            quality: original
+                .quality
+                .with_fps(crate::screen_capture::ScreenFps::Fps30),
+            ..original
+        };
+        h.signaling.command(ShareCommand::Start(faster.clone()));
+        assert!(!h.signaling.view.borrow().sharing);
+        assert_eq!(h.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(matches!(
+            h.signaling.next_request(),
+            Some(VoiceRequest::StopScreenShare { share_id }) if share_id == first_id.to_string()
+        ));
+        h.signaling.state(None, None);
+        assert!(matches!(
+            h.signaling.next_request(),
+            Some(VoiceRequest::StartScreenShare)
+        ));
+        let second = own_share(h.member);
+        let second_id = Uuid::parse_str(&second.id).unwrap();
+        h.signaling.state(Some(second), None);
+        let starts = h.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[1].0, second_id);
+        assert_eq!(starts[1].1, faster);
+    }
+
+    #[test]
     fn rejected_start_and_capture_failure_report_and_stop_the_share() {
         let mut h = harness(false);
         enable(&mut h);
-        h.signaling.command(ShareCommand::Start(source()));
+        h.signaling.command(ShareCommand::Start(target()));
         assert!(matches!(
             h.signaling.next_request(),
             Some(VoiceRequest::StartScreenShare)
@@ -873,7 +942,7 @@ mod tests {
         }
         assert!(h.signaling.next_request().is_none());
 
-        h.signaling.command(ShareCommand::Start(source()));
+        h.signaling.command(ShareCommand::Start(target()));
         assert!(matches!(
             h.signaling.next_request(),
             Some(VoiceRequest::StartScreenShare)
@@ -910,14 +979,14 @@ mod tests {
         enable(&mut h);
         let (other_id, other) = share();
         h.signaling.state(Some(other), None);
-        h.signaling.command(ShareCommand::Start(source()));
+        h.signaling.command(ShareCommand::Start(target()));
         assert!(!h.signaling.view.borrow().starting);
         assert!(h.signaling.view.borrow().error.is_some());
         assert!(h.signaling.next_request().is_none());
         let _ = other_id;
 
         h.signaling.state(None, None);
-        h.signaling.command(ShareCommand::Start(source()));
+        h.signaling.command(ShareCommand::Start(target()));
         assert!(matches!(
             h.signaling.next_request(),
             Some(VoiceRequest::StartScreenShare)
@@ -1250,7 +1319,9 @@ a=rtpmap:98 VP8/90000\r\n";
                 .clone(),
         };
         let source_title = source.title.clone();
-        publisher.session.start_screen_share(source);
+        publisher
+            .session
+            .start_screen_share(source, ScreenQuality::default());
 
         let pv = wait_view(
             &mut publisher.screen,
