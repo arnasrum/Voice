@@ -205,13 +205,12 @@ Passed:
 
 Still blocked / limits:
 
-- The published GHCR package `ghcr.io/arnasrum/voice-server` is **private**:
-  anonymous `docker manifest inspect` returns `unauthorized`. Self-hosted
-  deployments cannot pull it without a registry login until the package
-  visibility is changed to public in GitHub package settings; documented in
-  `docs/releasing.md`. The server update above therefore used real images built
-  locally from the tagged/current sources and served by a local registry, not a
-  pull of the GHCR image.
+- The published GHCR package `ghcr.io/arnasrum/voice-server` was initially
+  private; after switching package visibility to public, anonymous
+  `docker manifest inspect ghcr.io/arnasrum/voice-server:0.11.0` succeeded.
+  The server update above used real images built locally from the
+  tagged/current sources and served by a local registry rather than pulling the
+  GHCR image during the test.
 - No Apple Developer ID or notarization credentials; macOS package is ad-hoc
   signed and Gatekeeper still warns.
 - The packaged macOS live run did not exercise an active voice call (mid-call
