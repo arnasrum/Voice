@@ -22,6 +22,8 @@ fn show_channel(
         loaded: true,
         ..Conversation::default()
     });
+    // Matches the live first-page history path, which follows the latest message.
+    state.servers[0].chat.scroll.scroll_to_bottom();
 }
 
 fn click(view: &mut VisualTestContext, control: &'static str) {
