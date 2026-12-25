@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-/// Workspace release version baked into both binaries.
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Release version baked into both binaries, overridable for build-then-tag releases.
+pub const APP_VERSION: &str = match option_env!("VOICE_APP_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 /// Current wire/API protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Oldest client protocol this server accepts.

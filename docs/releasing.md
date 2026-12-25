@@ -1,18 +1,19 @@
 # Releasing Voice
 
-The release version is defined once in the root `Cargo.toml` under
-`[workspace.package]`. The client and server inherit it, and the tag must
-exactly match `v<version>`. `scripts/verify-release-tag` prints the version and
-validates a tag locally:
+Local builds use the version in the root `Cargo.toml` under `[workspace.package]`.
+Release builds override the compiled client and server version with
+`VOICE_APP_VERSION`; the release tag must be `vX.Y.Z` and supplies that version.
+`scripts/verify-release-tag` still prints the workspace version and validates a
+matching local tag:
 
 ```sh
 version=$(./scripts/verify-release-tag --print-version)
 ./scripts/verify-release-tag "v$version"
 ```
 
-## Automatic versions on `main`
+## Releases from `main`
 
-Pushing to `main` runs `.github/workflows/auto-release.yml`. `scripts/next-version`
+Pushing to `main` runs `.github/workflows/release.yml`. `scripts/next-version`
 derives the next version from the conventional commits since the most recent
 `vX.Y.Z` tag:
 
@@ -23,13 +24,15 @@ derives the next version from the conventional commits since the most recent
 | `fix: ...`, `fix(scope): ...`, `perf: ...` | patch |
 | anything else (`docs`, `chore`, `ci`, ...) | no release |
 
-When no commit calls for a release, the workflow exits without touching
-`main`. Otherwise it bumps `[workspace.package] version` in `Cargo.toml`,
-updates `Cargo.lock`, commits `chore(release): vX.Y.Z`, pushes the commit and
-the `vX.Y.Z` tag, and starts `release.yml` for that tag with `workflow_dispatch`.
-`workflow_dispatch` runs are allowed with the workflow `GITHUB_TOKEN`, so no
-personal access token is needed; `release.yml` still verifies the tag and runs
-the full build and publish path.
+When no commit calls for a release, the workflow exits before building. Otherwise
+it checks the workspace, builds the server image and all client packages with
+`VOICE_APP_VERSION` set to the next version, and only after every build succeeds
+creates the `vX.Y.Z` tag on the pushed commit and publishes the GitHub Release.
+No bot commit is pushed and `Cargo.toml` on `main` is not rewritten. Local source
+builds fall back to `Cargo.toml`; set `VOICE_APP_VERSION` to the latest release
+version (for example `VOICE_APP_VERSION=$(git describe --tags --abbrev=0 --match
+'v*' | sed 's/^v//') cargo build ...`) when testing a locally built client
+against a released server. `scripts/dev-client` does this automatically.
 
 Before the first automatic release, push a baseline tag for the current
 version:
@@ -39,11 +42,11 @@ git tag v0.7.0
 git push origin v0.7.0
 ```
 
-Until such a tag exists, the Auto release workflow skips instead of failing.
-That push also starts a normal `0.7.0` tagged release. The workflow pushes to
-`main` with `GITHUB_TOKEN`, so `main` must not require pull requests or checks
-for the bot commit. To retry, dispatch the **Auto release** workflow manually;
-it is a no-op when no releasable commits are pending.
+Until such a tag exists, the Release workflow skips instead of failing. That
+push also starts a normal `0.7.0` tagged release. If a run fails before the tag
+is created, re-run the **Release** workflow manually on `main`. If it fails
+after the tag is created, use **Re-run failed jobs** on that workflow run;
+dispatching on `main` is then a no-op because no commits are pending.
 
 ## CI checks
 
@@ -73,25 +76,30 @@ Ubuntu 22.04 is not supported because it lacks libmpv 2.x.
 
 ## Tagged releases
 
-Pushing a `vX.Y.Z` tag starts `.github/workflows/release.yml`:
+Pushing a `vX.Y.Z` tag also starts `.github/workflows/release.yml` for manual
+tagged releases:
 
-1. **verify** checks the tag against the workspace version and fails with a
-   clear mismatch error.
-2. **server-image** builds the `linux/amd64` server image, refuses to overwrite
-   an existing immutable `X.Y.Z` tag, and publishes both `X.Y.Z` and moving
-   `stable` tags to GHCR with OCI version, revision, source, and title labels.
-3. **macos-client** builds the Apple Silicon client, packages `Voice.app`,
+1. **version** validates the `vX.Y.Z` tag name and uses it as the release version.
+2. **verify** runs formatting, checks, and the workspace tests with
+   `VOICE_APP_VERSION` set to the release version.
+3. **server-image** builds the `linux/amd64` server image and pushes it by
+   digest without moving release tags. **publish** later refuses to overwrite
+   an existing immutable `X.Y.Z` tag and promotes the image to both `X.Y.Z` and
+   moving `stable` tags in GHCR with OCI version, revision, source, and title
+   labels.
+4. **macos-client** builds the Apple Silicon client, packages `Voice.app`,
    ad-hoc signs locally or Developer ID signs/notarizes when Apple credentials
    are configured, and uploads the app archive, zip, and DMG.
-4. **windows-client** builds and links the Windows x64 client with the pinned
+5. **windows-client** builds and links the Windows x64 client with the pinned
    libmpv package, creates the NSIS setup executable, and uploads the
    standalone update executable, user zip, and installer.
-5. **linux-client** builds the x86_64 Linux client in the Debian 12 container,
+6. **linux-client** builds the x86_64 Linux client in the Debian 12 container,
    packages the tarball, `.deb`, and AppImage, and uploads all three plus the
    standalone update executable.
-6. **publish** generates release notes, `checksums.txt`, Ed25519-signed
+7. **publish** generates release notes, `checksums.txt`, Ed25519-signed
    `voice-update.json`, EdDSA-signed Sparkle `appcast.xml`, and `releases.json`,
-   then creates the GitHub Release with all artifacts.
+   creates the `vX.Y.Z` tag on the commit if it is missing, promotes the server
+   image tags, then creates the GitHub Release with all artifacts.
 
 The release feed and manifest are published at stable URLs:
 

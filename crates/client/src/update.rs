@@ -328,7 +328,7 @@ pub fn client_update_docs_url(
 }
 
 pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    voice_protocol::APP_VERSION
 }
 
 pub fn platform_key() -> &'static str {

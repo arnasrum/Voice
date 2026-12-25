@@ -9,7 +9,9 @@ local packaging helpers, and required repository secrets are documented in
 ## Version and compatibility
 
 The workspace release version is the `[workspace.package]` version in
-`Cargo.toml`. A server built from this workspace
+`Cargo.toml`; release builds override the compiled version with
+`VOICE_APP_VERSION`, and `scripts/dev-client` defaults it to the latest release
+tag for local client builds. A server built from this workspace
 serves unauthenticated `GET /v1/version` with its server version, protocol
 version, minimum client protocol/version, and optional build identifier;
 `GET /healthz` remains a minimal liveness probe. Authenticated API requests and

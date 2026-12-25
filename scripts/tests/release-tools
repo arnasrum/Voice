@@ -284,6 +284,16 @@ fi
 git -C "$vrepo" add -A
 git -C "$vrepo" commit -qm "chore(release): v1.3.0"
 git -C "$vrepo" tag v1.3.0
+sed -i.bak 's/version = "1.3.0"/version = "1.2.4"/' "$vrepo/Cargo.toml"
+rm -f "$vrepo/Cargo.toml.bak"
+vrelease "fix(ui): keep stale workspace version"
+version=$("$vrepo/scripts/next-version")
+if [ "$version" = "1.3.1" ]; then
+    pass 'next-version derives the base version from the latest release tag'
+else
+    fail "stale workspace version produced $version instead of 1.3.1"
+fi
+git -C "$vrepo" tag v1.3.1
 vrelease "fix: drop legacy field
 BREAKING CHANGE: legacy clients are no longer accepted"
 version=$("$vrepo/scripts/next-version" --write)
@@ -311,8 +321,7 @@ fi
 
 if command -v ruby >/dev/null 2>&1; then
     if ruby -e 'require "yaml"; ARGV.each { |path| YAML.load_file(path) }' \
-        "$root/.github/workflows/ci.yml" "$root/.github/workflows/release.yml" \
-        "$root/.github/workflows/auto-release.yml"; then
+        "$root/.github/workflows/ci.yml" "$root/.github/workflows/release.yml"; then
         pass 'workflow YAML parses'
     else
         fail 'workflow YAML did not parse'

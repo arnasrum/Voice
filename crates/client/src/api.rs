@@ -4,10 +4,10 @@ use reqwest::{Client, Response, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use url::{Host, Url};
 use voice_protocol::{
-    AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, AttachmentDraft,
-    AttachmentSettings, CLIENT_VERSION_HEADER, ChangeDisplayNameRequest, Channel, Compatibility,
-    CompatibilityAction, CreateChannelRequest, CreateInviteRequest, CreatedInvite, Emote,
-    ErrorResponse, Home, JoinRequest, Membership, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    APP_VERSION, AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse,
+    AttachmentDraft, AttachmentSettings, CLIENT_VERSION_HEADER, ChangeDisplayNameRequest, Channel,
+    Compatibility, CompatibilityAction, CreateChannelRequest, CreateInviteRequest, CreatedInvite,
+    Emote, ErrorResponse, Home, JoinRequest, Membership, PROTOCOL_HEADER, PROTOCOL_VERSION,
     ProtocolErrorResponse, RenameChannelRequest, ResetPasswordRequest, ServerTheme, ServerVersion,
     SignInRequest, UpgradeRequest,
 };
@@ -312,7 +312,7 @@ fn protocol_headers() -> reqwest::header::HeaderMap {
     );
     headers.insert(
         reqwest::header::HeaderName::from_static(CLIENT_VERSION_HEADER),
-        reqwest::header::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+        reqwest::header::HeaderValue::from_static(APP_VERSION),
     );
     headers
 }
@@ -352,7 +352,7 @@ impl Api {
                 .json::<ServerVersion>()
                 .await
                 .map_err(|_| ApiError::UnexpectedResponse)?;
-            match version.compatibility(PROTOCOL_VERSION, Some(env!("CARGO_PKG_VERSION"))) {
+            match version.compatibility(PROTOCOL_VERSION, Some(APP_VERSION)) {
                 Compatibility::Compatible => {
                     if let Ok(mut versions) = self.1.lock() {
                         versions.insert(origin.clone(), version.clone());
@@ -372,7 +372,7 @@ impl Api {
             Err(ApiError::Compatibility {
                 message: format!(
                     "This server is older than Voice {} and does not advertise a compatible version. Ask the host to update the server.",
-                    env!("CARGO_PKG_VERSION")
+                    APP_VERSION
                 ),
                 action: CompatibilityAction::UpdateServer,
             })
@@ -1279,7 +1279,7 @@ mod protocol_tests {
             headers
                 .get(CLIENT_VERSION_HEADER)
                 .and_then(|value| value.to_str().ok()),
-            Some(env!("CARGO_PKG_VERSION"))
+            Some(APP_VERSION)
         );
     }
 

@@ -92,6 +92,21 @@ else
     fail 'zip did not preserve the signed app bundle'
 fi
 
+if VOICE_APP_VERSION=9.9.9 "$root/scripts/package-macos" \
+    --binary "$fake_binary" \
+    --output "$work/override" \
+    --version 9.9.9 \
+    --build-number 43 \
+    --update-url 'https://github.com/owner/voice/releases/latest/download/voice-update.json' \
+    --update-public-key "$public_key" \
+    --appcast-url 'https://github.com/owner/voice/releases/latest/download/appcast.xml' >/dev/null 2>&1 &&
+    [ -s "$work/override/Voice-9.9.9.zip" ] &&
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$work/override/Voice.app/Contents/Info.plist")" = "9.9.9" ]; then
+    pass 'VOICE_APP_VERSION override packages the computed release version'
+else
+    fail 'VOICE_APP_VERSION override was rejected or ignored'
+fi
+
 if [ "$failures" -ne 0 ]; then
     printf '%s package-macos test(s) failed\n' "$failures" >&2
     exit 1

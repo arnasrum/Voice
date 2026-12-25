@@ -1,5 +1,6 @@
 #!/bin/sh
-# Compute the next stable version from conventional commits since the last vX.Y.Z tag.
+# Compute the next stable version from conventional commits since the last vX.Y.Z tag,
+# independent of the workspace version in Cargo.toml.
 set -eu
 
 usage() {
@@ -49,7 +50,7 @@ elif ! printf '%s\n' "$subjects" | grep -Eq '^(fix|perf)(\([^)]*\))?: '; then
     exit 0
 fi
 
-current=$("$root/scripts/verify-release-tag" --print-version)
+current=${last#v}
 next=$(printf '%s\n' "$current" | awk -F. -v level="$level" '
     NF != 3 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ { exit 1 }
     {

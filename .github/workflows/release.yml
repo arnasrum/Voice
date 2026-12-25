@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -9,8 +11,55 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version=${GITHUB_REF_NAME#v}
+            if [ "$GITHUB_REF_NAME" = "$version" ] ||
+              ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              printf 'Release tag %s must be vX.Y.Z.\n' "$GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+          else
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              printf 'Automatic releases are only built from refs/heads/main.\n' >&2
+              exit 1
+            fi
+            if ! git describe --tags --abbrev=0 --match 'v*' >/dev/null 2>&1; then
+              printf 'No baseline vX.Y.Z tag exists yet; skipping automatic release. Push a baseline tag (e.g. v0.7.0) to enable it.\n'
+              exit 0
+            fi
+            version=$(./scripts/next-version)
+            if [ -z "$version" ]; then
+              printf 'No releasable conventional commits since the last tag; skipping release.\n'
+              exit 0
+            fi
+            if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+              printf 'Release tag v%s already exists; refusing to reuse it.\n' "$version" >&2
+              exit 1
+            fi
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'Release version %s\n' "$version"
+
   verify:
+    needs: version
+    if: needs.version.outputs.version != ''
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -30,8 +79,7 @@ jobs:
       DATABASE_URL: postgresql://voice:voice@127.0.0.1:5432/voice?sslmode=disable
       CARGO_TERM_COLOR: always
       RUST_TEST_THREADS: "1"
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+      VOICE_APP_VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -55,13 +103,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Verify release tag matches workspace version
-        id: version
-        run: |
-          version=$(./scripts/verify-release-tag "$GITHUB_REF_NAME")
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-          printf 'Release version %s\n' "$version"
-
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -72,7 +113,7 @@ jobs:
         run: cargo test --workspace --locked
 
   server-image:
-    needs: verify
+    needs: [version, verify]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -82,7 +123,7 @@ jobs:
 
       - name: Resolve image reference
         env:
-          VERSION: ${{ needs.verify.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           printf 'image=ghcr.io/%s/voice-server\n' "$owner" >> "$GITHUB_ENV"
@@ -95,32 +136,22 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Refuse to overwrite an immutable image tag
-        run: |
-          if docker manifest inspect "$image:$version" >/dev/null 2>&1; then
-            printf '::error::Refusing to overwrite existing immutable image tag %s:%s\n' \
-              "$image" "$version" >&2
-            exit 1
-          fi
-
       - uses: docker/setup-buildx-action@v4
 
-      - name: Build and push server image
+      - name: Build server image
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.image }}:${{ env.version }}
-            ${{ env.image }}:stable
+          outputs: type=image,name=${{ env.image }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.title=voice-server
             org.opencontainers.image.version=${{ env.version }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           build-args: |
+            VOICE_APP_VERSION=${{ needs.version.outputs.version }}
             VOICE_BUILD_SHA=${{ github.sha }}
 
       - name: Record image digest
@@ -135,7 +166,7 @@ jobs:
           path: server-image.txt
 
   macos-client:
-    needs: verify
+    needs: [version, verify]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -188,7 +219,8 @@ jobs:
 
       - name: Build and package macOS app
         env:
-          VERSION: ${{ needs.verify.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
+          VOICE_APP_VERSION: ${{ needs.version.outputs.version }}
           VOICE_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/voice-update.json
           VOICE_UPDATE_PUBLIC_KEY: ${{ vars.VOICE_UPDATE_PUBLIC_KEY }}
           VOICE_UPDATE_APPCAST_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast.xml
@@ -224,7 +256,7 @@ jobs:
             dist/Voice-*.zip
 
   linux-client:
-    needs: verify
+    needs: [version, verify]
     # Build on Debian 12 (bookworm) so the binary targets glibc 2.36 and
     # libmpv.so.2, covering Debian 12+, Ubuntu 24.04+, and Arch Linux.
     runs-on: ubuntu-24.04
@@ -274,7 +306,8 @@ jobs:
 
       - name: Build and package Linux client
         env:
-          VERSION: ${{ needs.verify.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
+          VOICE_APP_VERSION: ${{ needs.version.outputs.version }}
           VOICE_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/voice-update.json
           VOICE_UPDATE_PUBLIC_KEY: ${{ vars.VOICE_UPDATE_PUBLIC_KEY }}
           VOICE_BUILD_SHA: ${{ github.sha }}
@@ -294,7 +327,7 @@ jobs:
 
       - name: Check Linux release baseline
         env:
-          VERSION: ${{ needs.verify.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           binary=dist/voice-client-x86_64-unknown-linux-gnu
           glibc=$(readelf --version-info "$binary" |
@@ -322,7 +355,7 @@ jobs:
             dist/Voice-*-linux-x86_64.AppImage
 
   windows-client:
-    needs: verify
+    needs: [version, verify]
     runs-on: windows-latest
     env:
       # audiopus_sys's bundled Opus still declares CMake < 3.5 minimums.
@@ -348,7 +381,8 @@ jobs:
 
       - name: Build and package Windows client
         env:
-          VERSION: ${{ needs.verify.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
+          VOICE_APP_VERSION: ${{ needs.version.outputs.version }}
           VOICE_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/voice-update.json
           VOICE_UPDATE_PUBLIC_KEY: ${{ vars.VOICE_UPDATE_PUBLIC_KEY }}
           VOICE_BUILD_SHA: ${{ github.sha }}
@@ -374,10 +408,11 @@ jobs:
             dist/Voice-*-windows-x64-setup.exe
 
   publish:
-    needs: [verify, server-image, macos-client, windows-client, linux-client]
+    needs: [version, verify, server-image, macos-client, windows-client, linux-client]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -405,7 +440,8 @@ jobs:
 
       - name: Generate signed release metadata
         env:
-          VERSION: ${{ needs.verify.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
+          VOICE_APP_VERSION: ${{ needs.version.outputs.version }}
           VOICE_UPDATE_SIGNING_KEY: ${{ secrets.VOICE_UPDATE_SIGNING_KEY }}
         run: |
           if [ -z "$VOICE_UPDATE_SIGNING_KEY" ]; then
@@ -413,7 +449,7 @@ jobs:
             exit 1
           fi
           notes="$RUNNER_TEMP/release-notes.md"
-          previous=$(git tag --sort=-version:refname | grep -vxF "$GITHUB_REF_NAME" | head -n 1 || true)
+          previous=$(git tag --sort=-version:refname | grep -vxF "v$VERSION" | head -n 1 || true)
           if [ -n "$previous" ]; then
             git log --pretty=format:'- %s' "$previous..HEAD" > "$notes"
           else
@@ -442,12 +478,54 @@ jobs:
             --signing-key "$key" \
             --output dist
 
+      - name: Create release tag
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "refs/tags/$tag"
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Publish server image tags
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/voice-server"
+          digest=$(sed -n 's/^digest=//p' server-artifact/server-image.txt)
+          test -n "$digest"
+          if existing=$(docker buildx imagetools inspect "$image:$VERSION" \
+            --format '{{.Manifest.Digest}}' 2>/dev/null); then
+            if [ "$existing" != "$digest" ]; then
+              printf '::error::Refusing to overwrite existing immutable image tag %s:%s\n' \
+                "$image" "$VERSION" >&2
+              exit 1
+            fi
+            printf 'Server image %s:%s already points to %s\n' \
+              "$image" "$VERSION" "$digest"
+          else
+            docker buildx imagetools create \
+              --tag "$image:$VERSION" \
+              --tag "$image:stable" \
+              "$image@$digest"
+          fi
+
       - name: Publish GitHub Release
         env:
-          VERSION: ${{ needs.verify.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          gh release create "v$VERSION" \
             "dist/Voice-$VERSION.dmg" \
             "dist/Voice-$VERSION.zip" \
             "dist/Voice-$VERSION-windows-x64.zip" \

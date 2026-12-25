@@ -42,6 +42,17 @@ if python3 "$root/scripts/package-windows.py" \
     printf 'package-windows accepted a mismatched version\n' >&2
     exit 1
 fi
+if VOICE_APP_VERSION=9.9.9 python3 "$root/scripts/package-windows.py" \
+    --binary "$work/voice-client.exe" \
+    --mpv-dll "$work/libmpv-2.dll" \
+    --version 9.9.9 \
+    --output "$work/override" >/dev/null &&
+    [ -s "$work/override/Voice-9.9.9-windows-x64.zip" ]; then
+    :
+else
+    printf 'package-windows rejected the VOICE_APP_VERSION override\n' >&2
+    exit 1
+fi
 if command -v makensis >/dev/null 2>&1; then
     python3 "$root/scripts/package-windows.py" \
         --binary "$work/voice-client.exe" \

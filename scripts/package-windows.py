@@ -14,7 +14,7 @@ import subprocess
 import zipfile
 from pathlib import Path
 
-from release_metadata import workspace_version
+from release_metadata import release_version
 
 WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 
@@ -33,11 +33,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--makensis", default=os.environ.get("MAKENSIS", ""))
     args = parser.parse_args()
-    args.version = args.version or workspace_version(root)
-    if args.version != workspace_version(root):
+    expected_version = release_version(root)
+    args.version = args.version or expected_version
+    if args.version != expected_version:
         raise SystemExit(
-            f"Version {args.version} does not match workspace version {workspace_version(root)}."
+            f"Version {args.version} does not match release version {expected_version}."
         )
+    os.environ["VOICE_APP_VERSION"] = args.version
     parts = args.version.split(".")
     if len(parts) != 3 or any(not part.isdigit() for part in parts):
         raise SystemExit(f"Version {args.version} is not stable X.Y.Z format.")

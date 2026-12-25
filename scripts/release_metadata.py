@@ -34,6 +34,10 @@ def workspace_version(root: Path) -> str:
     raise SystemExit("Could not find [workspace.package] version in Cargo.toml.")
 
 
+def release_version(root: Path) -> str:
+    return os.environ.get("VOICE_APP_VERSION") or workspace_version(root)
+
+
 def parse_args() -> argparse.Namespace:
     root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
@@ -62,11 +66,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--appcast-minimum-system-version", default="13.0")
     args = parser.parse_args()
 
-    args.version = args.version or workspace_version(root)
-    if args.version != workspace_version(root):
+    expected_version = release_version(root)
+    args.version = args.version or expected_version
+    if args.version != expected_version:
         raise SystemExit(
-            f"Version {args.version} does not match workspace version "
-            f"{workspace_version(root)}."
+            f"Version {args.version} does not match release version "
+            f"{expected_version}."
         )
     parts = args.version.split(".")
     if len(parts) != 3 or any(not part.isdigit() for part in parts):

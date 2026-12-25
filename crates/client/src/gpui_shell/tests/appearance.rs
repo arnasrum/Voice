@@ -398,7 +398,7 @@ fn rendered_settings_about_shows_client_and_selected_server_versions(
     ] {
         assert!(view.debug_bounds(id).is_some(), "missing {id}");
     }
-    assert_eq!(update::current_version(), env!("CARGO_PKG_VERSION"));
+    assert_eq!(update::current_version(), voice_protocol::APP_VERSION);
 }
 
 #[gpui::test]

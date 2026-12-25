@@ -25,8 +25,8 @@ use tokio_tungstenite::{
 use url::Url;
 use uuid::Uuid;
 use voice_protocol::{
-    CLIENT_VERSION_HEADER, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, ScreenCapabilities,
-    VoiceEvent, VoiceRequest,
+    APP_VERSION, CLIENT_VERSION_HEADER, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    ScreenCapabilities, VoiceEvent, VoiceRequest,
 };
 use webrtc::{
     api::{
@@ -448,7 +448,7 @@ async fn open(endpoint: Url, authorization: Option<HeaderValue>) -> Result<Socke
     );
     request.headers_mut().insert(
         HeaderName::from_static(CLIENT_VERSION_HEADER),
-        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+        HeaderValue::from_static(APP_VERSION),
     );
     let config = WebSocketConfig::default()
         .max_message_size(Some(1024 * 1024))

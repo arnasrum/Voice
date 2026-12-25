@@ -18,8 +18,8 @@ use tokio_tungstenite::{
 };
 use url::Url;
 use voice_protocol::{
-    CLIENT_VERSION_HEADER, Channel, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION, TextEvent,
-    TextRequest,
+    APP_VERSION, CLIENT_VERSION_HEADER, Channel, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    TextEvent, TextRequest,
 };
 
 use crate::api::Origin;
@@ -206,7 +206,7 @@ async fn open(
     );
     request.headers_mut().insert(
         HeaderName::from_static(CLIENT_VERSION_HEADER),
-        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+        HeaderValue::from_static(APP_VERSION),
     );
     let config = WebSocketConfig::default()
         .max_message_size(Some(4 * 1024 * 1024))

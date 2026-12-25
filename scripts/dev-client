@@ -19,6 +19,13 @@ if ! compose -f compose.dev.yaml cp caddy:/data/caddy/pki/authorities/local/root
     exit 1
 fi
 
+if [ -z "${VOICE_APP_VERSION-}" ]; then
+    latest_tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+    if [ -n "$latest_tag" ]; then
+        export VOICE_APP_VERSION=${latest_tag#v}
+    fi
+fi
+
 if [ "$#" -eq 0 ]; then
     set -- --profile .dev/client
 fi
