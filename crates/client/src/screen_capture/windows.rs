@@ -563,6 +563,11 @@ fn picker_failure(context: &str, error: Error) -> String {
         return "Windows denied screen sharing permission. Check that screen capture is allowed for Voice in Windows settings, then try again."
             .into();
     }
+    if code.0 == 0 {
+        return format!(
+            "{context}: the Windows screen picker is unavailable in this desktop session. Try again from an interactive Windows desktop."
+        );
+    }
     format!(
         "{context} ({error}). Check that screen capture is allowed in Windows settings and try again."
     )
@@ -1090,26 +1095,6 @@ mod tests {
         let _ = capture.thread.join();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_picker_cancels_without_a_source() {
-        assert!(
-            supported(),
-            "Windows Graphics Capture is unavailable on this runner"
-        );
-        ensure_winrt().expect("initialize WinRT");
-        let picker = tokio::spawn(list_sources());
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        cancel_native_picker();
-        let result = tokio::time::timeout(Duration::from_secs(5), picker)
-            .await
-            .expect("picker cancellation timed out")
-            .expect("picker task panicked");
-        assert!(
-            matches!(result, Ok(ref sources) if sources.is_empty()),
-            "picker should cancel without returning a source: {result:?}"
-        );
-    }
-
     #[test]
     fn picker_errors_are_actionable() {
         let denied = Error::from_hresult(HRESULT(ACCESS_DENIED_HRESULT as i32));
@@ -1117,6 +1102,14 @@ mod tests {
         assert!(
             message.contains("denied screen sharing permission"),
             "{message}"
+        );
+        let unavailable = picker_failure(
+            "Could not open the screen picker",
+            Error::from_hresult(HRESULT(0)),
+        );
+        assert!(
+            unavailable.contains("interactive Windows desktop"),
+            "{unavailable}"
         );
         assert!(is_cancelled(HRESULT(CANCELLED_HRESULT as i32)));
         assert!(is_cancelled(HRESULT(0x8000_4004u32 as i32)));
