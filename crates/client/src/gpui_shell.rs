@@ -8,7 +8,7 @@ use std::{
     ops::Range,
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -11107,6 +11107,19 @@ fn dm_list_panel(
     panel
 }
 
+static BRAND_MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        crate::app_icon::MARK_PNG.to_vec(),
+    ))
+});
+
+fn brand_mark(size: f32) -> gpui::Img {
+    img(BRAND_MARK.clone())
+        .size(px(size))
+        .object_fit(ObjectFit::Contain)
+}
+
 fn member_avatar_image(
     server: Option<&ShellServer>,
     images: &HashMap<String, Arc<Image>>,
@@ -13442,8 +13455,7 @@ impl Render for ShellState {
                     .border_color(col(default.hairline()))
                     .child(
                         rail_button("dm-view-rail", "Direct messages", self.dm_view)
-                            .text_lg()
-                            .child("V")
+                            .child(brand_mark(tile_size * 0.68))
                             .on_click(cx.listener(|this, _, _, cx| this.open_dm_view(cx))),
                     )
                     .child(
@@ -14197,7 +14209,7 @@ impl Render for ShellState {
                     .border_color(col(default.hairline()))
                     .child(
                         rail_button("dm-view-narrow", "Direct messages", self.dm_view)
-                            .child("V")
+                            .child(brand_mark(tile_size * 0.68))
                             .on_click(cx.listener(|this, _, _, cx| this.open_dm_view(cx))),
                     )
                     .child(
@@ -14991,6 +15003,7 @@ pub fn run(profile: Profile) -> Result<(), String> {
 
     application().run(move |cx: &mut App| {
         cx.set_app_identity("local.voice.desktop", "Voice");
+        crate::app_icon::apply_dock_icon();
         cx.set_quit_mode(QuitMode::LastWindowClosed);
         let bounds = saved_window_bounds
             .unwrap_or_else(|| Bounds::centered(None, size(px(1100.0), px(750.0)), cx));
@@ -15001,6 +15014,17 @@ pub fn run(profile: Profile) -> Result<(), String> {
                     title: Some("Voice".into()),
                     ..Default::default()
                 }),
+                app_id: Some("voice".into()),
+                icon: {
+                    #[cfg(target_os = "linux")]
+                    {
+                        crate::app_icon::window_icon()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        None
+                    }
+                },
                 ..Default::default()
             },
             move |window, cx| {

@@ -94,10 +94,14 @@ def build_installer(
     shutil.copyfile(mpv_dll, source_dir / mpv_dll.name)
     binary_arg = (source_dir / "voice-client.exe").resolve()
     mpv_arg = (source_dir / mpv_dll.name).resolve()
+    icon = Path(__file__).resolve().parent.parent / "crates/client/assets/app-icon.ico"
+    if not icon.is_file():
+        raise SystemExit(f"App icon not found: {icon}")
 
     def nsis_path(path: Path) -> str:
         return str(path).replace('"', "")
 
+    icon_arg = nsis_path(icon)
     script.write_text(
         f"""Unicode True
 Name "Voice"
@@ -105,6 +109,10 @@ OutFile "{nsis_path(installer.resolve())}"
 InstallDir "$LOCALAPPDATA\\Programs\\Voice"
 InstallDirRegKey HKCU "Software\\Voice" "InstallDir"
 RequestExecutionLevel user
+!define MUI_ICON "{icon_arg}"
+!define MUI_UNICON "{icon_arg}"
+IconFile "{icon_arg}"
+UninstallIconFile "{icon_arg}"
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_DIRECTORY

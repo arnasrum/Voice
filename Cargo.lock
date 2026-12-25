@@ -8756,6 +8756,7 @@ dependencies = [
  "cpal",
  "deep-filter-rt",
  "dirs",
+ "embed-resource",
  "futures-channel",
  "futures-util",
  "getrandom 0.3.4",

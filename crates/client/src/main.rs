@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod api;
+mod app_icon;
 mod audio;
 mod call;
 mod creds;

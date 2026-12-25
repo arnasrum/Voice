@@ -22,6 +22,11 @@ fn main() {
         println!("cargo:rerun-if-env-changed={key}");
     }
     if windows {
+        println!("cargo:rerun-if-changed=voice.rc");
+        println!("cargo:rerun-if-changed=assets/app-icon.ico");
+        embed_resource::compile("voice.rc", embed_resource::NONE)
+            .manifest_optional()
+            .expect("compile Windows icon resource");
         println!("cargo:rerun-if-env-changed=MPV_LIB_DIR");
         if let Ok(dir) = env::var("MPV_LIB_DIR")
             && !dir.is_empty()
