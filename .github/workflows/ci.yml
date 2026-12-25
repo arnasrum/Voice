@@ -89,5 +89,23 @@ jobs:
       - name: Run Windows screen codec tests
         run: cargo test -p voice-client --locked voice::screen::encode::tests -- --nocapture --test-threads=1
 
-      - name: Build Windows client
-        run: cargo build --locked -p voice-client
+      - name: Build release Windows client
+        run: cargo build --locked --release -p voice-client
+
+      - name: Package and smoke-test Windows client
+        shell: pwsh
+        run: |
+          python scripts/package-windows.py `
+            --binary target/release/voice-client.exe `
+            --mpv-dll $env:MPV_DLL `
+            --output dist-smoke
+          $zip = Get-ChildItem dist-smoke/Voice-*-windows-x64.zip | Select-Object -First 1
+          if (-not $zip) { throw "Packaged Windows zip was not created." }
+          $dir = Join-Path $env:RUNNER_TEMP "voice-windows-smoke"
+          Expand-Archive $zip.FullName $dir -Force
+          $mpvDir = $env:MPV_LIB_DIR.TrimEnd('\')
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_.TrimEnd('\') -ne $mpvDir }) -join ';'
+          $proc = Start-Process -FilePath (Join-Path $dir "voice-client.exe") -ArgumentList "--invalid-flag" -Wait -PassThru
+          if ($proc.ExitCode -ne 1) {
+            throw "Packaged Windows client failed to start with bundled codec DLL (exit $($proc.ExitCode))."
+          }
