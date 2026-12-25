@@ -182,6 +182,39 @@ jobs:
             exit 1
           fi
 
+      - name: Free disk space
+        run: |
+          selected=$(xcode-select -p)
+          selected_real=$(cd "$selected" && pwd -P)
+          selected_app=""
+          case "$selected_real" in
+            /Applications/Xcode*.app/Contents/Developer)
+              selected_app=${selected_real%/Contents/Developer}
+              ;;
+          esac
+          if [ -n "$selected_app" ]; then
+            for app in /Applications/Xcode*.app; do
+              [ -d "$app" ] || continue
+              app_real=$(cd "$app" && pwd -P)
+              if [ "$app_real" != "$selected_app" ]; then
+                printf 'Removing unused Xcode: %s\n' "$app"
+                sudo rm -rf "$app"
+              fi
+            done
+            sudo rm -rf \
+              "$selected_app"/Contents/Developer/Platforms/iPhoneOS.platform \
+              "$selected_app"/Contents/Developer/Platforms/iPhoneSimulator.platform \
+              "$selected_app"/Contents/Developer/Platforms/WatchOS.platform \
+              "$selected_app"/Contents/Developer/Platforms/AppleTVOS.platform \
+              "$selected_app"/Contents/Developer/Platforms/XRSimulator.platform \
+              "$selected_app"/Contents/Developer/Platforms/AppleVisionProSimulator.platform
+          fi
+          sudo rm -rf /Library/Developer/CoreSimulator \
+            "$HOME/Library/Developer/CoreSimulator" \
+            "$HOME/Library/Developer/Xcode/DerivedData" \
+            "$HOME/Library/Caches/Homebrew"
+          df -h /
+
       - name: Install macOS build dependencies
         run: |
           brew list opus >/dev/null 2>&1 || brew install opus

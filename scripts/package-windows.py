@@ -113,8 +113,8 @@ InstallDirRegKey HKCU "Software\\Voice" "InstallDir"
 RequestExecutionLevel user
 !define MUI_ICON "{icon_arg}"
 !define MUI_UNICON "{icon_arg}"
-IconFile "{icon_arg}"
-UninstallIconFile "{icon_arg}"
+Icon "{icon_arg}"
+UninstallIcon "{icon_arg}"
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_DIRECTORY
