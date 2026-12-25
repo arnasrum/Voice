@@ -32,12 +32,15 @@ Verification completed on this macOS host (2026-12-24):
 Additional native verification on GitHub `windows-latest` (2026-12-25):
 
 - Added `graphics_capture_delivers_a_scaled_frame_from_a_window` in `screen_capture/windows.rs`. It creates a visible 1280x720 red Win32 test window, builds a Graphics Capture item, uses the same `SelectedItem`/primary-monitor path as the native picker, runs the production `run_capture` D3D11 BGRA capture + mailbox + 15 fps scaler, waits for a 640x360 tightly packed BGRA frame with red pixels, and verifies bounded shutdown with `WM_QUIT`.
-- Added the test to the `windows-check` CI job with a bounded teardown and a 30-minute job timeout, and made `scripts/get-windows-mpv.ps1 -WriteEnvironment` add the libmpv directory to `GITHUB_PATH` so the test executable can load `libmpv-2.dll`.
+- Added `closing_the_shared_window_stops_capture`: after a native captured frame arrives, it destroys the shared test window and asserts a `Stopped` event with a closed/stopped reason and clean capture-thread exit.
+- Added the tests to the `windows-check` CI job with a bounded teardown and a 30-minute job timeout, and made `scripts/get-windows-mpv.ps1 -WriteEnvironment` add the libmpv directory to `GITHUB_PATH` so the test executable can load `libmpv-2.dll`.
 - Native Windows CI run [51760575614](https://github.com/arnasrum/Voice/actions/runs/51760575614) passed: `Check Windows test targets`, `Run Windows capture test` (`1 passed`), and `Build Windows client` (MSVC, vcpkg libvpx, libmpv).
-- An independent review found the test now uses the production monitor item type and exercises real downscaling and bounded teardown; its only remaining caveat is that it does not automate the OS picker UI or full cross-OS publishing.
+- Native Windows CI run [51763829247](https://github.com/arnasrum/Voice/actions/runs/51763829247) passed: `Run Windows capture tests` (`2 passed` in 1.18 s: scaled frame and window closure) and `Build Windows client` (MSVC, vcpkg libvpx, libmpv).
+- An independent review found the tests use the production monitor item type and exercise real downscaling and bounded teardown; its only remaining caveat is that they do not automate the OS picker UI or full cross-OS publishing.
+- Attempting to automate the native `GraphicsCapturePicker` on the hosted runner failed before cancellation with `0x00000000`; the interactive OS picker dialog cannot be reliably driven there, so picker cancellation and permission denial remain manual checks.
 
 Blocked acceptance checks (ticket left unresolved):
 
-- Native picker dialog cancellation, permission/`ACCESS_DENIED` handling, window closure/OS stop, and packaged-client execution were not automated on Windows.
+- Window closure is now covered by the native CI test; native picker dialog cancellation, permission/`ACCESS_DENIED`, OS-initiated stop, and packaged-client execution remain unverified.
 - Full Windows↔macOS voice share/watch through the native picker, packaged codec behavior during sharing, and Windows CPU/audio measurements remain unverified.
 - The checklist stays open; this ticket is not yet closed.

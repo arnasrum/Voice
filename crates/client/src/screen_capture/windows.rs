@@ -917,6 +917,113 @@ mod tests {
         }
     }
 
+    struct CaptureRun {
+        receiver: tokio::sync::mpsc::Receiver<CaptureEvent>,
+        stop: Arc<AtomicBool>,
+        thread_id: u32,
+        done: std_mpsc::Receiver<Result<(), String>>,
+        thread: JoinHandle<()>,
+        width: u32,
+        height: u32,
+    }
+
+    impl CaptureRun {
+        fn start(hwnd: usize) -> Self {
+            let (width, height) = fit_dimensions(640, 360);
+            let (events, receiver) = tokio::sync::mpsc::channel(FRAME_QUEUE);
+            let stop = Arc::new(AtomicBool::new(false));
+            let capture_stop = Arc::clone(&stop);
+            let (thread_id_tx, thread_id_rx) = std_mpsc::channel();
+            let (done_tx, done_rx) = std_mpsc::channel();
+            let thread = thread::Builder::new()
+                .name("voice-screen-capture-test".into())
+                .spawn(move || {
+                    let thread_id = unsafe { GetCurrentThreadId() };
+                    let _ = thread_id_tx.send(thread_id);
+                    let result = (|| -> Result<(), String> {
+                        ensure_winrt()?;
+                        let capture_window = windows_capture::window::Window::from_raw_hwnd(
+                            hwnd as *mut std::ffi::c_void,
+                        );
+                        let (item, _) = capture_window
+                            .try_into_capture_item()
+                            .map_err(|error| format!("Could not create a capture item: {error}"))?;
+                        let monitor = Monitor::primary().map_err(|error| {
+                            format!("Could not find the primary monitor: {error}")
+                        })?;
+                        run_capture(
+                            SelectedItem::new(item, CaptureItemTypes::Monitor(monitor)),
+                            "Voice Capture Test",
+                            width,
+                            height,
+                            events,
+                            capture_stop,
+                        )
+                    })();
+                    let _ = done_tx.send(result);
+                })
+                .expect("spawn capture thread");
+            let thread_id = thread_id_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("capture thread id");
+            Self {
+                receiver,
+                stop,
+                thread_id,
+                done: done_rx,
+                thread,
+                width,
+                height,
+            }
+        }
+
+        async fn wait_for_red_frame(&mut self) -> BgraFrame {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for a red captured frame"
+                );
+                let event = tokio::time::timeout(remaining, self.receiver.recv())
+                    .await
+                    .expect("timed out waiting for a captured frame")
+                    .expect("capture stopped before delivering a frame");
+                match event {
+                    CaptureEvent::Frame(frame) => {
+                        let lit = frame
+                            .pixels
+                            .chunks_exact(4)
+                            .filter(|pixel| pixel[2] > 100 && pixel[0] < 80)
+                            .count();
+                        if lit > 1000 {
+                            return frame;
+                        }
+                    }
+                    CaptureEvent::Stopped(error) => panic!("capture stopped early: {error:?}"),
+                }
+            }
+        }
+
+        fn stop(self) -> Result<(), String> {
+            self.stop.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = PostThreadMessageW(
+                    self.thread_id,
+                    WM_QUIT,
+                    WPARAM::default(),
+                    LPARAM::default(),
+                );
+            }
+            let result = self
+                .done
+                .recv_timeout(Duration::from_secs(10))
+                .expect("capture thread did not stop promptly");
+            let _ = self.thread.join();
+            result
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn graphics_capture_delivers_a_scaled_frame_from_a_window() {
         assert!(
@@ -926,84 +1033,60 @@ mod tests {
         ensure_winrt().expect("initialize WinRT");
         let window = TestWindow::new();
         thread::sleep(Duration::from_millis(250));
+        let mut capture = CaptureRun::start(window.hwnd().0 as usize);
 
-        let hwnd = window.hwnd().0 as usize;
-        let (width, height) = fit_dimensions(640, 360);
-        let (events, mut receiver) = tokio::sync::mpsc::channel(FRAME_QUEUE);
-        let stop = Arc::new(AtomicBool::new(false));
-        let capture_stop = Arc::clone(&stop);
-        let (thread_id_tx, thread_id_rx) = std_mpsc::channel();
-        let (done_tx, done_rx) = std_mpsc::channel();
-        let capture_thread = thread::Builder::new()
-            .name("voice-screen-capture-test".into())
-            .spawn(move || {
-                let thread_id = unsafe { GetCurrentThreadId() };
-                let _ = thread_id_tx.send(thread_id);
-                let result = (|| -> Result<(), String> {
-                    ensure_winrt()?;
-                    let capture_window = windows_capture::window::Window::from_raw_hwnd(
-                        hwnd as *mut std::ffi::c_void,
-                    );
-                    let (item, _) = capture_window
-                        .try_into_capture_item()
-                        .map_err(|error| format!("Could not create a capture item: {error}"))?;
-                    let monitor = Monitor::primary()
-                        .map_err(|error| format!("Could not find the primary monitor: {error}"))?;
-                    run_capture(
-                        SelectedItem::new(item, CaptureItemTypes::Monitor(monitor)),
-                        "Voice Capture Test",
-                        width,
-                        height,
-                        events,
-                        capture_stop,
-                    )
-                })();
-                let _ = done_tx.send(result);
-            })
-            .expect("spawn capture thread");
-        let thread_id = thread_id_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("capture thread id");
-
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let frame = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "timed out waiting for a red captured frame"
-            );
-            let event = tokio::time::timeout(remaining, receiver.recv())
-                .await
-                .expect("timed out waiting for a captured frame")
-                .expect("capture stopped before delivering a frame");
-            let frame = match event {
-                CaptureEvent::Frame(frame) => frame,
-                CaptureEvent::Stopped(error) => panic!("capture stopped early: {error:?}"),
-            };
-            let lit = frame
-                .pixels
-                .chunks_exact(4)
-                .filter(|pixel| pixel[2] > 100 && pixel[0] < 80)
-                .count();
-            if lit > 1000 {
-                break frame;
-            }
-        };
-        assert_eq!((frame.width, frame.height), (width, height));
+        let frame = capture.wait_for_red_frame().await;
+        assert_eq!((frame.width, frame.height), (capture.width, capture.height));
         assert_eq!(
             frame.pixels.len(),
-            (width * height * 4) as usize,
+            (capture.width * capture.height * 4) as usize,
             "frame should be tightly packed BGRA"
         );
 
-        stop.store(true, Ordering::SeqCst);
-        unsafe {
-            let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default());
-        }
-        let result = done_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("capture thread did not stop promptly");
+        let result = capture.stop();
         assert!(result.is_ok(), "capture ended with an error: {result:?}");
-        let _ = capture_thread.join();
+        drop(window);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_the_shared_window_stops_capture() {
+        assert!(
+            supported(),
+            "Windows Graphics Capture is unavailable on this runner"
+        );
+        ensure_winrt().expect("initialize WinRT");
+        let window = TestWindow::new();
+        thread::sleep(Duration::from_millis(250));
+        let mut capture = CaptureRun::start(window.hwnd().0 as usize);
+        let _ = capture.wait_for_red_frame().await;
+
+        drop(window);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let stopped = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "capture did not stop after window close"
+            );
+            let event = tokio::time::timeout(remaining, capture.receiver.recv())
+                .await
+                .expect("timed out waiting for capture stop")
+                .expect("capture channel closed without a stop event");
+            if let CaptureEvent::Stopped(error) = event {
+                break error;
+            }
+        };
+        assert!(
+            stopped
+                .as_deref()
+                .is_some_and(|message| message.contains("closed") || message.contains("stopped")),
+            "unexpected stop reason: {stopped:?}"
+        );
+        let result = capture
+            .done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("capture thread did not stop after window close");
+        assert!(result.is_ok(), "capture ended with an error: {result:?}");
+        let _ = capture.thread.join();
     }
 }

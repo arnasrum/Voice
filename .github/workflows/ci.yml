@@ -83,8 +83,8 @@ jobs:
       - name: Check Windows test targets
         run: cargo check -p voice-client --all-targets --locked
 
-      - name: Run Windows capture test
-        run: cargo test -p voice-client --locked screen_capture::windows::tests::graphics_capture_delivers_a_scaled_frame_from_a_window -- --nocapture
+      - name: Run Windows capture tests
+        run: cargo test -p voice-client --locked screen_capture::windows::tests -- --nocapture --test-threads=1
 
       - name: Build Windows client
         run: cargo build --locked -p voice-client
