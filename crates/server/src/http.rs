@@ -1583,7 +1583,8 @@ mod protocol_tests {
         assert!(error.message.contains("Update Voice"));
         assert!(error.client_protocol.is_none());
         assert!(error.client_version.is_none());
-        let rejected = protocol_error(&headers(Some("2"), Some("0.8.0"))).unwrap();
+        let rejected =
+            protocol_error(&headers(Some("2"), Some(voice_protocol::APP_VERSION))).unwrap();
         let body = to_bytes(rejected.into_body(), usize::MAX).await.unwrap();
         let error: ProtocolErrorResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(error.action, Some(CompatibilityAction::UpdateServer));
