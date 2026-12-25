@@ -67,7 +67,7 @@ If your CMake is 4.x, also set `$env:CMAKE_POLICY_VERSION_MINIMUM = "3.5"` in th
 
 The script downloads the package, verifies its SHA-256, and copies `libmpv.dll.a` to `mpv.lib` for the MSVC linker. Keep `libmpv-2.dll` beside `voice-client.exe` (or on `PATH`) when running. GPUI uses Direct3D 11, and credentials use Windows Credential Manager.
 
-Windows screen sharing captures with Windows Graphics Capture and encodes VP8 with libvpx. `get-windows-libvpx.ps1` installs `libvpx:x64-windows-static-md` with a standalone classic-mode vcpkg (add it to `PATH` or set `VCPKG_ROOT`) and sets `VPX_INCLUDE_DIR` and `VPX_LIB_DIR` for the current terminal; the client statically links libvpx, so the packaged zip still only adds `libmpv-2.dll`. Windows capture and the native Graphics Capture picker are implemented but not yet natively verified; see the screen-sharing release-verification ticket.
+Windows screen sharing captures with Windows Graphics Capture and encodes VP8 with libvpx. `get-windows-libvpx.ps1` installs `libvpx:x64-windows-static-md` with a standalone classic-mode vcpkg (add it to `PATH` or set `VCPKG_ROOT`) and sets `VPX_INCLUDE_DIR` and `VPX_LIB_DIR` for the current terminal; the client statically links libvpx, so the packaged zip still only adds `libmpv-2.dll`. Windows CI verifies native window capture, WGC stop/closure handling, VP8 encode + libmpv decode, and a packaged release client startup with the bundled DLL; interactive Graphics Capture picker cancellation and cross-OS share/watch remain manual checks.
 
 ```powershell
 cargo build --locked --release -p voice-client

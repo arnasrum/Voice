@@ -40,8 +40,12 @@ Additional native verification on GitHub `windows-latest` (2026-12-25):
 - Attempting to automate the native `GraphicsCapturePicker` on the hosted runner failed before cancellation with `0x00000000`; the interactive OS picker dialog cannot be reliably driven there, so picker cancellation and permission denial remain manual checks.
 - Added `picker_errors_are_actionable` covering `ACCESS_DENIED` permission messaging, cancellation HRESULTs, and zero-HRESULT picker failures. Zero HRESULT now reports that the Windows screen picker is unavailable in the current desktop session instead of showing "The operation completed successfully." Native Windows CI run [51790615635](https://github.com/arnasrum/Voice/actions/runs/51790615635) passed with all screen-capture tests, the error-mapping test, and the Windows client build.
 
+- Fixed the Windows VP8 encoder gate: `voice/screen/encode.rs` had excluded Windows, so sharing would fail at publish time despite the vcpkg libvpx wiring. Windows now uses the same libvpx wrapper as macOS/Linux.
+- Added Windows CI codec tests (`voice::screen::encode::tests`: BGRA→I420 conversion and VP8 encode + libmpv decode) and a release packaging smoke test that builds the release exe, packages the Windows zip, removes the development libmpv directory from PATH, extracts the zip, and launches the bundled exe to confirm `libmpv-2.dll` resolves.
+- Native Windows CI run [51803628790](https://github.com/arnasrum/Voice/actions/runs/51803628790) passed on branch `ticket-05-windows-verify` (17m51s Windows job): 3 capture tests passed, 2 screen codec tests passed, release Windows client built, and packaged zip smoke test passed; Linux workspace job passed.
+
 Blocked acceptance checks (ticket left unresolved):
 
-- Window closure is now covered by the native CI test; native picker dialog cancellation, permission/`ACCESS_DENIED`, OS-initiated stop, and packaged-client execution remain unverified.
-- Full Windows↔macOS voice share/watch through the native picker, packaged codec behavior during sharing, and Windows CPU/audio measurements remain unverified.
+- Window closure and packaged client startup/codec loading are now covered by native CI; native picker dialog cancellation, permission/`ACCESS_DENIED`, OS-initiated stop, and interactive packaged sharing remain unverified.
+- Full Windows↔macOS voice share/watch through the native picker and Windows CPU/audio measurements remain unverified.
 - The checklist stays open; this ticket is not yet closed.
