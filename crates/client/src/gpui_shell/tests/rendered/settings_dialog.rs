@@ -481,6 +481,170 @@ fn rendered_settings_admin_member_remove_requires_confirmation(cx: &mut gpui::Te
 }
 
 #[gpui::test]
+fn rendered_settings_admin_creates_invite_and_copies_code(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut commands) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    state.update(cx, |state, cx| {
+        state.servers[0].membership.as_mut().unwrap().is_admin = true;
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Server;
+        state.admin_origin = Some(origin.clone());
+        state.admin_members = state.servers[0].members.clone();
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    while commands.try_recv().is_ok() {}
+
+    expect_controls(
+        &mut view,
+        &[
+            "admin-invite-create",
+            "admin-invite-hours-1",
+            "admin-invite-hours-24",
+            "admin-invite-hours-168",
+            "admin-invite-hours-720",
+        ],
+        &["admin-invite-created", "admin-invite-error"],
+    );
+    settings_click(&mut view, &state, "admin-invite-hours-168");
+    settings_click(&mut view, &state, "admin-invite-create");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Admin(replied, AdminAction::CreateInvite { expires_in_hours: 168 }))
+            if replied == origin
+    ));
+    state.read_with(cx, |state, _| {
+        assert!(state.admin_invite_busy.is_some());
+    });
+    settings_click(&mut view, &state, "admin-invite-create");
+    assert!(commands.try_recv().is_err());
+
+    let invite = CreatedInvite {
+        id: "invite-1".to_owned(),
+        code: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ".to_owned(),
+        expires_in_hours: 168,
+    };
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AdminUpdated {
+                origin: origin.clone(),
+                data: AdminData::Invite(invite.clone()),
+            },
+            cx,
+        );
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "admin-invite-created",
+            "admin-invite-code",
+            "admin-invite-copy",
+            "admin-invite-dismiss",
+        ],
+        &["admin-invite-error"],
+    );
+    state.read_with(cx, |state, _| {
+        assert!(state.admin_invite_busy.is_none());
+        assert_eq!(
+            state
+                .admin_invite
+                .as_ref()
+                .map(|issued| issued.code.as_str()),
+            Some(invite.code.as_str())
+        );
+    });
+    settings_click(&mut view, &state, "admin-invite-copy");
+    view.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(invite.code.clone())
+    );
+    settings_click(&mut view, &state, "admin-invite-dismiss");
+    expect_controls(
+        &mut view,
+        &[],
+        &["admin-invite-created", "admin-invite-code"],
+    );
+
+    settings_click(&mut view, &state, "admin-invite-create");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::Admin(
+            _,
+            AdminAction::CreateInvite {
+                expires_in_hours: 168
+            }
+        ))
+    ));
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AdminInviteFailed {
+                origin: origin.clone(),
+                error: ApiError::TimedOut,
+            },
+            cx,
+        );
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["admin-invite-error"],
+        &["admin-invite-created"],
+    );
+    state.read_with(cx, |state, _| {
+        assert!(state.admin_invite_busy.is_none());
+        assert_eq!(
+            state.admin_invite_error.as_deref(),
+            Some(ApiError::TimedOut.message())
+        );
+    });
+
+    // A revoked admin is returned to Account and all invite state is cleared.
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AdminInviteFailed {
+                origin: origin.clone(),
+                error: ApiError::AdminRequired,
+            },
+            cx,
+        );
+        state.servers[0].membership.as_mut().unwrap().is_admin = false;
+        cx.notify();
+    });
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &["settings-account"],
+        &[
+            "settings-server",
+            "admin-invite-create",
+            "admin-invite-created",
+            "admin-invite-error",
+        ],
+    );
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::FetchHome(replied)) if replied == origin
+    ));
+    state.read_with(cx, |state, _| {
+        assert!(state.admin_origin.is_none());
+        assert!(state.admin_invite_busy.is_none());
+        assert!(state.admin_invite.is_none());
+        assert!(state.admin_invite_error.is_none());
+        assert_eq!(state.admin_invite_hours, 24);
+        assert!(state.admin_denied_origin.as_ref() == Some(&origin));
+    });
+}
+
+#[gpui::test]
 fn rendered_settings_escape_and_close_restore_focus_to_opener(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());

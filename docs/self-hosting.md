@@ -82,7 +82,7 @@ This runs a pinned Watchtower container (with Docker socket access) that checks 
 
 ## Manage access
 
-Run these commands from the deployment directory:
+Administrators can also create a single-use invite code in the desktop app under **Server settings → Invites**. Run these commands from the deployment directory for CLI or recovery access:
 
 ```sh
 docker compose run --rm --no-deps server invite create

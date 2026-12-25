@@ -67,13 +67,13 @@ On a fresh Linux VPS, point a public hostname at the server and allow TCP **80 a
 sudo ./scripts/setup-server --hostname voice.example.com
 ```
 
-Replace `voice.example.com` with your hostname. The setup starts the stack and prints the first invite code for a new server. To create more invites, run this from the deployment directory:
+Replace `voice.example.com` with your hostname. The setup starts the stack and prints the first invite code for a new server. Administrators can open **Server settings → Invites** to create a single-use code with a chosen expiry and copy it. To create an invite from the host CLI instead, run this from the deployment directory:
 
 ```sh
 docker compose run --rm --no-deps server invite create
 ```
 
-Share the HTTPS address and each invite's `code` privately. Administrators open **Server settings** from the server header to manage members, channels, appearance, attachment limits, and emotes. The separate **Settings** gear is for preferences on this client.
+Share the HTTPS address and each invite's `code` privately. Administrators open **Server settings** from the server header to create invite codes and manage members, channels, appearance, attachment limits, and emotes. The separate **Settings** gear is for preferences on this client.
 
 For backups, updates, external PostgreSQL, and firewall troubleshooting, see [Self-hosting](docs/self-hosting.md). If text works but voice doesn't, check that the server's advertised UDP media port is reachable. If nobody can hear you, check that you're unmuted, that Voice has microphone permission, and that the correct input was selected before joining.
 

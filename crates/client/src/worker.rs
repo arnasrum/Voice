@@ -23,9 +23,9 @@ use tokio::{
 use uuid::Uuid;
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AttachmentDraft, AttachmentKind, AttachmentSettings,
-    ChangeDisplayNameRequest, Channel, ChannelKind, CreateChannelRequest, Emote, Home, JoinRequest,
-    Membership, RenameChannelRequest, ResetPasswordRequest, ServerTheme, ServerVersion,
-    SignInRequest, UpgradeRequest,
+    ChangeDisplayNameRequest, Channel, ChannelKind, CreateChannelRequest, CreatedInvite, Emote,
+    Home, JoinRequest, Membership, RenameChannelRequest, ResetPasswordRequest, ServerTheme,
+    ServerVersion, SignInRequest, UpgradeRequest,
 };
 
 use crate::{
@@ -44,6 +44,7 @@ pub enum AdminAction {
     ResetToken(String),
     SetAdmin(String, bool),
     Remove(String),
+    CreateInvite { expires_in_hours: i32 },
     AttachmentLimits,
     SetAttachmentLimits(AttachmentSettings),
     Channels,
@@ -90,6 +91,7 @@ pub enum AdminData {
     ResetToken(String),
     Changed(String, bool),
     Removed(String),
+    Invite(CreatedInvite),
     AttachmentLimits(AttachmentSettings),
     Channels(Vec<Channel>),
     Channel(Channel),
@@ -178,6 +180,10 @@ pub enum Reply {
         data: AdminData,
     },
     AdminFailed {
+        origin: Origin,
+        error: ApiError,
+    },
+    AdminInviteFailed {
         origin: Origin,
         error: ApiError,
     },
@@ -474,12 +480,14 @@ impl Worker {
                                         origin,
                                         members_request,
                                         settings_request,
+                                        invite_request,
                                         result,
                                     } => {
                                         state.admin_result(
                                             origin,
                                             members_request,
                                             settings_request,
+                                            invite_request,
                                             result,
                                         );
                                     }
@@ -668,6 +676,7 @@ enum NetworkReply {
         origin: Origin,
         members_request: bool,
         settings_request: bool,
+        invite_request: bool,
         result: Result<AdminData, ApiError>,
     },
     AdminChannel {
@@ -1672,6 +1681,7 @@ impl State {
             action,
             AdminAction::AttachmentLimits | AdminAction::SetAttachmentLimits(_)
         );
+        let invite_request = matches!(action, AdminAction::CreateInvite { .. });
         let channel_request = matches!(
             action,
             AdminAction::Channels
@@ -1682,6 +1692,7 @@ impl State {
         );
         let Some(saved) = self.membership(&origin).cloned() else {
             return self.admin_failure(
+                invite_request,
                 settings_request,
                 channel_request,
                 origin,
@@ -1691,11 +1702,18 @@ impl State {
         let api = match self.api() {
             Ok(api) => api,
             Err(error) => {
-                return self.admin_failure(settings_request, channel_request, origin, error);
+                return self.admin_failure(
+                    invite_request,
+                    settings_request,
+                    channel_request,
+                    origin,
+                    error,
+                );
             }
         };
         let Some(token) = saved.token.clone() else {
             return self.admin_failure(
+                invite_request,
                 settings_request,
                 channel_request,
                 origin,
@@ -1777,6 +1795,10 @@ impl State {
                     .admin_remove(&saved.origin, &token, membership_id)
                     .await
                     .map(|_| AdminData::Removed(membership_id.clone())),
+                AdminAction::CreateInvite { expires_in_hours } => api
+                    .admin_create_invite(&saved.origin, &token, *expires_in_hours)
+                    .await
+                    .map(AdminData::Invite),
                 AdminAction::AttachmentLimits => api
                     .attachment_limits(&saved.origin, &token)
                     .await
@@ -1791,6 +1813,7 @@ impl State {
                 origin: saved.origin,
                 members_request,
                 settings_request,
+                invite_request,
                 result,
             }
         });
@@ -1798,12 +1821,15 @@ impl State {
 
     fn admin_failure(
         &self,
+        invite_request: bool,
         settings_request: bool,
         channel_request: bool,
         origin: Origin,
         error: ApiError,
     ) {
-        if channel_request {
+        if invite_request {
+            self.reply(Reply::AdminInviteFailed { origin, error });
+        } else if channel_request {
             self.reply(Reply::AdminChannelFailed {
                 origin,
                 error: ChannelError::Api(error),
@@ -1820,13 +1846,20 @@ impl State {
         origin: Origin,
         members_request: bool,
         settings_request: bool,
+        invite_request: bool,
         result: Result<AdminData, ApiError>,
     ) {
         match result {
             Ok(data) => self.reply(Reply::AdminUpdated { origin, data }),
             Err(error) => {
-                self.admin_failure(settings_request, false, origin.clone(), error);
-                if !members_request {
+                self.admin_failure(
+                    invite_request,
+                    settings_request,
+                    false,
+                    origin.clone(),
+                    error,
+                );
+                if !members_request && !invite_request {
                     self.admin(origin, AdminAction::Members);
                 }
             }
@@ -2657,6 +2690,36 @@ mod tests {
                 assert_eq!(error, ApiError::MembershipUnknown);
             }
             _ => panic!("expected admin attachment limit failure"),
+        }
+    }
+
+    #[test]
+    fn invite_admin_command_plumbs_without_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Worker::start(
+            Profile::new(dir.path().to_path_buf()),
+            AudioSettings::default(),
+        )
+        .unwrap();
+        let origin = Origin::parse("https://invites.example").unwrap();
+        worker
+            .commands
+            .send(Command::Admin(
+                origin.clone(),
+                AdminAction::CreateInvite {
+                    expires_in_hours: 24,
+                },
+            ))
+            .unwrap();
+        match worker.replies.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Reply::AdminInviteFailed {
+                origin: replied_origin,
+                error,
+            } => {
+                assert!(replied_origin == origin);
+                assert_eq!(error, ApiError::MembershipUnknown);
+            }
+            _ => panic!("expected admin invite failure"),
         }
     }
 

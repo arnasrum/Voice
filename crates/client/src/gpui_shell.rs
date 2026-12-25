@@ -29,8 +29,8 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 use voice_protocol::{
     Attachment, AttachmentDraft, AttachmentKind, AttachmentSettings, Channel, ChannelKind,
-    ChannelSummary, CompatibilityAction, DirectConversation, DirectMessage, Emote, Home,
-    JoinRequest, LinkPreview, Membership, ReplyPreview, ResetPasswordRequest, ServerTheme,
+    ChannelSummary, CompatibilityAction, CreatedInvite, DirectConversation, DirectMessage, Emote,
+    Home, JoinRequest, LinkPreview, Membership, ReplyPreview, ResetPasswordRequest, ServerTheme,
     ServerVersion, SignInRequest, TextEvent, TextMessage, TextRequest, UpgradeRequest,
     VoiceParticipant,
 };
@@ -1384,6 +1384,10 @@ struct ShellState {
     admin_origin: Option<Origin>,
     admin_members: Vec<Membership>,
     admin_token: Option<String>,
+    admin_invite_hours: i32,
+    admin_invite_busy: Option<Origin>,
+    admin_invite_error: Option<String>,
+    admin_invite: Option<CreatedInvite>,
     admin_error: Option<String>,
     admin_attachment_error: Option<String>,
     admin_attachment_notice: Option<String>,
@@ -1820,6 +1824,10 @@ impl ShellState {
             admin_origin: None,
             admin_members: Vec::new(),
             admin_token: None,
+            admin_invite_hours: 24,
+            admin_invite_busy: None,
+            admin_invite_error: None,
+            admin_invite: None,
             admin_error: None,
             admin_attachment_error: None,
             admin_attachment_notice: None,
@@ -6835,6 +6843,7 @@ impl ShellState {
             self.admin_origin = None;
             self.admin_members.clear();
             self.admin_token = None;
+            self.reset_admin_invite_state();
             self.admin_error = None;
             self.admin_attachment_error = None;
             self.admin_attachment_notice = None;
@@ -7148,6 +7157,46 @@ impl ShellState {
         cx.notify();
     }
 
+    fn set_admin_invite_hours(&mut self, hours: i32, cx: &mut Context<Self>) {
+        if self.admin_invite_busy.is_some() || !matches!(hours, 1 | 24 | 168 | 720) {
+            return;
+        }
+        self.admin_invite_hours = hours;
+        self.admin_invite_error = None;
+        cx.notify();
+    }
+
+    fn submit_admin_invite(&mut self, origin: Origin, cx: &mut Context<Self>) {
+        if self.admin_invite_busy.is_some() || self.admin_origin.as_ref() != Some(&origin) {
+            return;
+        }
+        let is_admin = self
+            .servers
+            .iter()
+            .find(|server| server.origin == origin)
+            .and_then(|server| server.membership.as_ref())
+            .is_some_and(|membership| membership.is_admin);
+        if !is_admin {
+            return;
+        }
+        self.admin_invite_error = None;
+        self.admin_invite = None;
+        self.admin_invite_busy = Some(origin.clone());
+        let expires_in_hours = self.admin_invite_hours;
+        if self
+            .commands
+            .send(Command::Admin(
+                origin,
+                AdminAction::CreateInvite { expires_in_hours },
+            ))
+            .is_err()
+        {
+            self.admin_invite_busy = None;
+            self.admin_invite_error = Some("The background worker stopped.".to_owned());
+        }
+        cx.notify();
+    }
+
     fn admin_channels_allowed(&self, origin: &Origin) -> bool {
         self.admin_origin.as_ref() == Some(origin)
             && self
@@ -7367,6 +7416,13 @@ impl ShellState {
         cx.notify();
     }
 
+    fn reset_admin_invite_state(&mut self) {
+        self.admin_invite_hours = 24;
+        self.admin_invite_busy = None;
+        self.admin_invite_error = None;
+        self.admin_invite = None;
+    }
+
     fn account_ensure(&mut self, cx: &mut Context<Self>) {
         let selected = self
             .selected
@@ -7385,12 +7441,16 @@ impl ShellState {
             if self.admin_origin.is_some()
                 || !self.admin_members.is_empty()
                 || self.admin_token.is_some()
+                || self.admin_invite.is_some()
+                || self.admin_invite_busy.is_some()
+                || self.admin_invite_error.is_some()
                 || self.admin_error.is_some()
                 || self.admin_attachment_error.is_some()
             {
                 self.admin_origin = None;
                 self.admin_members.clear();
                 self.admin_token = None;
+                self.reset_admin_invite_state();
                 self.admin_error = None;
                 self.admin_attachment_error = None;
                 self.admin_attachment_notice = None;
@@ -7456,6 +7516,7 @@ impl ShellState {
             self.admin_origin = admin_should.clone();
             self.admin_members.clear();
             self.admin_token = None;
+            self.reset_admin_invite_state();
             self.admin_error = None;
             self.admin_attachment_error = None;
             self.admin_attachment_notice = None;
@@ -9289,6 +9350,11 @@ impl ShellState {
                                 server.upload_max_bytes = settings.upload_max_bytes;
                             }
                         }
+                        AdminData::Invite(invite) => {
+                            self.admin_invite = Some(invite);
+                            self.admin_invite_busy = None;
+                            self.admin_invite_error = None;
+                        }
                     }
                     self.admin_error = None;
                 }
@@ -9300,10 +9366,36 @@ impl ShellState {
                         self.admin_origin = None;
                         self.admin_token = None;
                         self.admin_members.clear();
+                        self.reset_admin_invite_state();
                         self.admin_attachment_limits_for = None;
                         self.admin_attachment_notice = None;
                         self.admin_denied_origin = Some(origin.clone());
                         let _ = self.commands.send(Command::FetchHome(origin));
+                    }
+                }
+            }
+            Reply::AdminInviteFailed { origin, error } => {
+                if self.admin_origin.as_ref() == Some(&origin) {
+                    self.admin_invite_busy = None;
+                    if matches!(
+                        error,
+                        ApiError::AdminRequired
+                            | ApiError::MembershipUnknown
+                            | ApiError::MembershipLost
+                    ) {
+                        let admin_required = error == ApiError::AdminRequired;
+                        self.admin_origin = None;
+                        self.admin_token = None;
+                        self.admin_members.clear();
+                        self.reset_admin_invite_state();
+                        self.admin_attachment_limits_for = None;
+                        self.admin_attachment_notice = None;
+                        if admin_required {
+                            self.admin_denied_origin = Some(origin.clone());
+                        }
+                        let _ = self.commands.send(Command::FetchHome(origin));
+                    } else {
+                        self.admin_invite_error = Some(error.message().to_owned());
                     }
                 }
             }
@@ -9319,6 +9411,7 @@ impl ShellState {
                         self.admin_origin = None;
                         self.admin_token = None;
                         self.admin_members.clear();
+                        self.reset_admin_invite_state();
                         self.admin_attachment_limits_for = None;
                         self.admin_attachment_notice = None;
                         self.admin_channels.clear();
@@ -9343,6 +9436,7 @@ impl ShellState {
                         self.admin_origin = None;
                         self.admin_token = None;
                         self.admin_members.clear();
+                        self.reset_admin_invite_state();
                         self.admin_attachment_limits_for = None;
                         self.admin_denied_origin = Some(origin.clone());
                         let _ = self.commands.send(Command::FetchHome(origin));
@@ -9723,6 +9817,7 @@ impl ShellState {
                         self.admin_origin = None;
                         self.admin_members.clear();
                         self.admin_token = None;
+                        self.reset_admin_invite_state();
                     }
                     self.prune_origin_drafts(&origin);
                     if self.display_name_origin.as_ref() == Some(&origin) {

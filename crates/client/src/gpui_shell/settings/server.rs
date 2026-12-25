@@ -1,5 +1,15 @@
 use super::*;
 
+fn invite_duration_label(hours: i32) -> String {
+    match hours {
+        1 => "1 hour".to_owned(),
+        24 => "24 hours".to_owned(),
+        168 => "7 days".to_owned(),
+        720 => "30 days".to_owned(),
+        other => format!("{other} hours"),
+    }
+}
+
 impl ShellState {
     pub(super) fn server_panel(
         &mut self,
@@ -948,6 +958,139 @@ impl ShellState {
             );
         }
         panel = panel.child(emotes_section);
+
+        let invite_busy = self.admin_invite_busy.is_some();
+        let mut invites_section = settings_section(
+            palette,
+            "Invites",
+            "Create a single-use invite code for a new member. The code is shown once.",
+        );
+        let mut invite_durations = settings_actions().gap_1();
+        for (hours, title) in [
+            (1, "1 hour"),
+            (24, "24 hours"),
+            (168, "7 days"),
+            (720, "30 days"),
+        ] {
+            let selected = self.admin_invite_hours == hours;
+            invite_durations = invite_durations.child(
+                settings_option(
+                    palette,
+                    format!("admin-invite-hours-{hours}"),
+                    title,
+                    selected,
+                )
+                .aria_label(format!("Invite expiry: {title}"))
+                .when(invite_busy, |this| ui::disabled(this, palette))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.set_admin_invite_hours(hours, cx);
+                })),
+            );
+        }
+        invites_section = invites_section.child(settings_field("Expires after", invite_durations));
+        let invite_origin = origin.clone();
+        invites_section = invites_section.child(
+            ui::focusable_button(
+                palette,
+                "admin-invite-create",
+                "Create invite",
+                ui::ButtonKind::Primary,
+            )
+            .self_start()
+            .when(invite_busy, |this| ui::disabled(this, palette))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.submit_admin_invite(invite_origin.clone(), cx);
+            })),
+        );
+        if invite_busy {
+            invites_section = invites_section.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.muted()))
+                    .child("Creating invite…"),
+            );
+        }
+        if let Some(error) = &self.admin_invite_error {
+            invites_section = invites_section.child(
+                div()
+                    .id("admin-invite-error")
+                    .debug_selector(|| "admin-invite-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        if let Some(invite) = &self.admin_invite {
+            let code = invite.code.clone();
+            let copy_code = code.clone();
+            let expires = invite_duration_label(invite.expires_in_hours);
+            invites_section = invites_section.child(
+                div()
+                    .id("admin-invite-created")
+                    .debug_selector(|| "admin-invite-created".into())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.input_bg()))
+                    .p_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child("Invite code — share it privately. It won't be shown again:"),
+                    )
+                    .child(
+                        div()
+                            .id("admin-invite-code")
+                            .debug_selector(|| "admin-invite-code".into())
+                            .font_family(super::super::code_font_family())
+                            .text_sm()
+                            .child(code),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(col(palette.muted()))
+                            .child(format!("Expires in {expires}.")),
+                    )
+                    .child(
+                        settings_actions()
+                            .child(
+                                ui::focusable_button(
+                                    palette,
+                                    "admin-invite-copy",
+                                    "Copy code",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    move |_this, _ev, _w, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            copy_code.clone(),
+                                        ));
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui::focusable_button(
+                                    palette,
+                                    "admin-invite-dismiss",
+                                    "Dismiss",
+                                    ui::ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _ev, _w, cx| {
+                                        this.admin_invite = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+        panel = panel.child(invites_section);
 
         let own_id = self
             .selected

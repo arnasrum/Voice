@@ -228,6 +228,18 @@ pub struct AdminResetTokenResponse {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct CreateInviteRequest {
+    pub expires_in_hours: i32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CreatedInvite {
+    pub id: String,
+    pub code: String,
+    pub expires_in_hours: i32,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct UpgradeRequest {
     pub username: String,
     pub password: String,

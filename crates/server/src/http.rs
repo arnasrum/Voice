@@ -2,6 +2,7 @@ mod appearance;
 mod attachments;
 mod channels;
 mod emotes;
+mod invites;
 mod text;
 mod voice;
 
@@ -183,6 +184,10 @@ pub(crate) async fn serve(
             post(admin_set).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route("/v1/admin/members/{id}", delete(admin_remove))
+        .route(
+            "/v1/admin/invites",
+            post(invites::create).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
         .route(
             "/v1/admin/channels",
             get(channels::list)

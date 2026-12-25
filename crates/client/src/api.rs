@@ -6,9 +6,10 @@ use url::{Host, Url};
 use voice_protocol::{
     AdminGrantRequest, AdminResetTokenRequest, AdminResetTokenResponse, AttachmentDraft,
     AttachmentSettings, CLIENT_VERSION_HEADER, ChangeDisplayNameRequest, Channel, Compatibility,
-    CompatibilityAction, CreateChannelRequest, Emote, ErrorResponse, Home, JoinRequest, Membership,
-    PROTOCOL_HEADER, PROTOCOL_VERSION, ProtocolErrorResponse, RenameChannelRequest,
-    ResetPasswordRequest, ServerTheme, ServerVersion, SignInRequest, UpgradeRequest,
+    CompatibilityAction, CreateChannelRequest, CreateInviteRequest, CreatedInvite, Emote,
+    ErrorResponse, Home, JoinRequest, Membership, PROTOCOL_HEADER, PROTOCOL_VERSION,
+    ProtocolErrorResponse, RenameChannelRequest, ResetPasswordRequest, ServerTheme, ServerVersion,
+    SignInRequest, UpgradeRequest,
 };
 
 #[derive(Clone, Hash, PartialEq, Eq, Serialize)]
@@ -486,6 +487,22 @@ impl Api {
             .send()
             .await;
         Self::read(response, StatusCode::OK).await
+    }
+
+    pub async fn admin_create_invite(
+        &self,
+        origin: &Origin,
+        token: &str,
+        expires_in_hours: i32,
+    ) -> Result<CreatedInvite, ApiError> {
+        let response = self
+            .0
+            .post(origin.endpoint("/v1/admin/invites"))
+            .bearer_auth(token)
+            .json(&CreateInviteRequest { expires_in_hours })
+            .send()
+            .await;
+        Self::read(response, StatusCode::CREATED).await
     }
 
     pub async fn admin_reset_token(
@@ -1079,7 +1096,12 @@ impl Api {
             .map(|error| error.message)
             .unwrap_or_default();
         Err(match (expected, status) {
+            (StatusCode::CREATED, StatusCode::FORBIDDEN) if message.contains("Administrator") => {
+                ApiError::AdminRequired
+            }
             (StatusCode::CREATED, StatusCode::FORBIDDEN) => ApiError::InviteUnusable,
+            (StatusCode::CREATED, StatusCode::UNAUTHORIZED) => ApiError::MembershipUnknown,
+            (StatusCode::CREATED, StatusCode::GONE) => ApiError::MembershipLost,
             (StatusCode::CREATED, StatusCode::CONFLICT) if message.contains("username") => {
                 ApiError::UsernameTaken
             }
