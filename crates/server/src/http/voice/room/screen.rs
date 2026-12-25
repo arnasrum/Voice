@@ -11,12 +11,17 @@ pub(in crate::http::voice) struct Share {
     pub(in crate::http::voice) packets: broadcast::Sender<Packet>,
     pub(in crate::http::voice) keyframe: Notify,
     changes: watch::Sender<()>,
+    presence: broadcast::Sender<()>,
 }
 
 impl Share {
     pub(in crate::http::voice) fn stop(&self) {
+        let was_active = !self.stopped.is_cancelled();
         self.stopped.cancel();
         self.changes.send_replace(());
+        if was_active {
+            publish(&self.presence);
+        }
     }
 }
 
@@ -48,10 +53,12 @@ impl Participation<'_> {
             packets: broadcast::channel(128).0,
             keyframe: Notify::new(),
             changes: room.screen_changes.clone(),
+            presence: self.rooms.presence.clone(),
         });
         self.source.screen.send_replace(Some(Arc::clone(&share)));
         room.share = Some(share);
         room.screen_changes.send_replace(());
+        publish(&self.rooms.presence);
         Ok(())
     }
 

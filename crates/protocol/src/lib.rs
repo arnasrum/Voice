@@ -685,6 +685,8 @@ pub struct VoiceParticipant {
     pub display_name: String,
     pub muted: bool,
     pub speaking: bool,
+    #[serde(default)]
+    pub sharing_screen: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

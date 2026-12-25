@@ -782,12 +782,14 @@ fn rendered_voice_participants_show_state_and_volume_entry(cx: &mut gpui::TestAp
                     display_name: "Bob".into(),
                     muted: false,
                     speaking: true,
+                    sharing_screen: true,
                 },
                 VoiceParticipant {
                     member_id: "carol".into(),
                     display_name: "Carol".into(),
                     muted: true,
                     speaking: false,
+                    sharing_screen: false,
                 },
             ],
         )]));
@@ -803,10 +805,11 @@ fn rendered_voice_participants_show_state_and_volume_entry(cx: &mut gpui::TestAp
         &[
             "participant-bob",
             "participant-carol",
+            "participant-sharing-bob",
             "gain-toggle-bob",
             "gain-toggle-carol",
         ],
-        &["gain-track-bob"],
+        &["participant-sharing-carol", "gain-track-bob"],
     );
     click(&mut view, "gain-toggle-bob");
     view.run_until_parked();

@@ -11281,6 +11281,7 @@ fn participant_row(
     display_name: &str,
     speaking: bool,
     muted: bool,
+    sharing_screen: bool,
     avatar: Option<&Arc<Image>>,
     is_self: bool,
     gain: f32,
@@ -11289,6 +11290,13 @@ fn participant_row(
 ) -> gpui::AnyElement {
     let mut root = div().flex().flex_col().w_full();
     let participant_debug = member_id.to_owned();
+    let voice_state = if muted {
+        "muted"
+    } else if speaking {
+        "speaking"
+    } else {
+        "not speaking"
+    };
     let mut row = div()
         .id(format!("participant-{member_id}"))
         .debug_selector(move || format!("participant-{participant_debug}"))
@@ -11302,17 +11310,11 @@ fn participant_row(
         .py_1()
         .w_full()
         .rounded(px(6.0))
-        .aria_label(format!(
-            "{}: {}",
-            display_name,
-            if muted {
-                "muted"
-            } else if speaking {
-                "speaking"
-            } else {
-                "not speaking"
-            }
-        ))
+        .aria_label(if sharing_screen {
+            format!("{display_name}: {voice_state}, sharing screen")
+        } else {
+            format!("{display_name}: {voice_state}")
+        })
         .hover(|style| style.bg(col(palette.hover())))
         .child(
             div()
@@ -11345,6 +11347,26 @@ fn participant_row(
                 }))
                 .child(display_name.to_owned()),
         );
+    if sharing_screen {
+        let sharing_debug = member_id.to_owned();
+        row = row.child(
+            div()
+                .id(format!("participant-sharing-{member_id}"))
+                .debug_selector(move || format!("participant-sharing-{sharing_debug}"))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(col(palette.success()))
+                .tooltip(ui::tooltip("Sharing screen", palette))
+                .child(
+                    gpui::svg()
+                        .data(include_bytes!("../assets/screen-share.svg"))
+                        .size(px(14.0))
+                        .text_color(col(palette.success())),
+                ),
+        );
+    }
     if muted {
         row = row.child(
             div()
@@ -13422,7 +13444,7 @@ impl Render for ShellState {
             column.into_any_element()
         };
 
-        let presence_rows: Vec<(String, Option<Vec<(String, String, bool, bool)>>)> =
+        let presence_rows: Vec<(String, Option<Vec<(String, String, bool, bool, bool)>>)> =
             match self.selected.and_then(|index| self.servers.get(index)) {
                 Some(server) => server
                     .voice_channels()
@@ -13438,6 +13460,7 @@ impl Render for ShellState {
                                                 p.display_name.clone(),
                                                 p.speaking,
                                                 p.muted,
+                                                p.sharing_screen,
                                             )
                                         })
                                         .collect()
@@ -14075,7 +14098,7 @@ impl Render for ShellState {
                     if let Some((_, Some(parts))) = presence_rows.iter().find(|(pid, _)| pid == id)
                     {
                         let roster_server = self.selected.and_then(|index| self.servers.get(index));
-                        for (member_id, display_name, speaking, muted) in parts {
+                        for (member_id, display_name, speaking, muted, sharing_screen) in parts {
                             let avatar =
                                 member_avatar_image(roster_server, &self.thumbnails, member_id);
                             let Some(roster) = roster_server else {
@@ -14093,6 +14116,7 @@ impl Render for ShellState {
                                 display_name,
                                 *speaking,
                                 *muted,
+                                *sharing_screen,
                                 avatar.as_ref(),
                                 is_self,
                                 gain,
@@ -14659,7 +14683,7 @@ impl Render for ShellState {
                 for (_pid, entry) in &presence_rows {
                     if let Some(parts) = entry {
                         let roster_server = self.selected.and_then(|index| self.servers.get(index));
-                        for (member_id, display_name, speaking, muted) in parts {
+                        for (member_id, display_name, speaking, muted, sharing_screen) in parts {
                             let avatar =
                                 member_avatar_image(roster_server, &self.thumbnails, member_id);
                             let Some(roster) = roster_server else {
@@ -14677,6 +14701,7 @@ impl Render for ShellState {
                                 display_name,
                                 *speaking,
                                 *muted,
+                                *sharing_screen,
                                 avatar.as_ref(),
                                 is_self,
                                 gain,

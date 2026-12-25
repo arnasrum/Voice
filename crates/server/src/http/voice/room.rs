@@ -194,6 +194,11 @@ fn snapshot(registry: &Registry) -> Vec<VoiceRoomPresence> {
         .rooms
         .iter()
         .filter_map(|((channel_id, _), room)| {
+            let share_owner = room
+                .share
+                .as_ref()
+                .filter(|share| !share.stopped.is_cancelled())
+                .map(|share| share.owner);
             let mut participants: Vec<VoiceParticipant> = room
                 .sources
                 .iter()
@@ -212,6 +217,7 @@ fn snapshot(registry: &Registry) -> Vec<VoiceRoomPresence> {
                         display_name: registry.names.get(id)?.clone(),
                         muted,
                         speaking: !muted && source.speaking.load(Ordering::Relaxed),
+                        sharing_screen: share_owner == Some(*member_id),
                     })
                 })
                 .collect();
@@ -443,6 +449,52 @@ mod tests {
         // A repeated archive call is a no-op.
         rooms.archive_channel(archived_room.0);
         assert!(presence_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn presence_marks_the_screen_sharing_member_and_clears_on_stop() {
+        let (presence_tx, mut presence_rx) = broadcast::channel(8);
+        let rooms = Rooms::new(presence_tx);
+        let room = (Uuid::new_v4(), 1);
+        let ann = rooms.join(Uuid::new_v4(), "Ann".to_owned(), room);
+        let bob = rooms.join(Uuid::new_v4(), "Bob".to_owned(), room);
+        ann.activate();
+        bob.activate();
+        while presence_rx.try_recv().is_ok() {}
+
+        bob.start_share().unwrap();
+        assert_eq!(presence_rx.try_recv(), Ok(()));
+        let sharing_state = |rooms: &Rooms| {
+            rooms.presence_snapshot()[0]
+                .participants
+                .iter()
+                .map(|p| (p.display_name.clone(), p.sharing_screen))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sharing_state(&rooms),
+            vec![("Ann".to_owned(), false), ("Bob".to_owned(), true)]
+        );
+
+        let share = bob.source.screen.borrow().clone().unwrap();
+        bob.stop_share(share.id).unwrap();
+        assert_eq!(presence_rx.try_recv(), Ok(()));
+        assert!(
+            sharing_state(&rooms)
+                .iter()
+                .all(|(_, sharing_screen)| !sharing_screen)
+        );
+
+        bob.start_share().unwrap();
+        while presence_rx.try_recv().is_ok() {}
+        let share = bob.source.screen.borrow().clone().unwrap();
+        share.stop();
+        assert_eq!(presence_rx.try_recv(), Ok(()));
+        assert!(
+            sharing_state(&rooms)
+                .iter()
+                .all(|(_, sharing_screen)| !sharing_screen)
+        );
     }
 
     #[test]
