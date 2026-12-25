@@ -130,7 +130,11 @@ Apple secrets for production builds.
 The macOS job expects an arm64 runner (`macos-15`) and fails clearly otherwise.
 Windows packages are currently unsigned; code signing is still pending.
 The GitHub package registry must allow the workflow token to publish
-`ghcr.io/<owner>/voice-server`.
+`ghcr.io/<owner>/voice-server`. Set the published GHCR package's visibility to
+**public** once (Package settings → Change visibility) so self-hosted
+deployments can pull `:stable` or immutable version tags without a registry
+login; GitHub does not make the package public automatically just because the
+repository is public.
 
 ## Local packaging and dry run
 

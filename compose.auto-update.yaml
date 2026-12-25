@@ -14,6 +14,9 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
+      # Watchtower 1.7.1 defaults to Docker API 1.25; current Docker
+      # daemons (29+) reject API versions below 1.40.
+      DOCKER_API_VERSION: "1.40"
       WATCHTOWER_LABEL_ENABLE: "true"
       WATCHTOWER_CLEANUP: "true"
       WATCHTOWER_POLL_INTERVAL: ${VOICE_AUTO_UPDATE_INTERVAL:-86400}

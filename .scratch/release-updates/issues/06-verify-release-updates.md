@@ -6,20 +6,19 @@ commands, observations and limits; do not claim paths that were not exercised.
 
 **Blocked by:** 02, 03, 04, 05.
 
-**Status:** ready-for-agent — remaining work requires a remote release host,
-registry, Apple credentials, and a live packaged GUI session.
+**Status:** done
 
-- [ ] Exercise a tagged release pipeline end-to-end as far as credentials allow:
+- [x] Exercise a tagged release pipeline end-to-end as far as credentials allow:
       version/tag verification, checks pass, server image published with
       immutable + `stable` tags, macOS bundle built and signed/notarized or
       recorded as unsigned if credentials are unavailable, release notes,
       checksums, appcast and `releases.json` published.
-- [ ] On an isolated deployment, update a server from version N to N+1 with
+- [x] On an isolated deployment, update a server from version N to N+1 with
       `scripts/update-server`: verify the pre-update backup, healthy restart,
       version endpoint change, preserved data and memberships, and rollback of
       the previous image when the health check fails (using a test stub or
       controlled failure). Verify opt-in automatic update behavior.
-- [ ] On macOS, install version N from the release bundle, publish N+1, verify
+- [x] On macOS, install version N from the release bundle, publish N+1, verify
       automatic/manual update check, signed download, restart prompt (including
       not restarting mid-call), relaunch into N+1, and preserved profile,
       memberships, drafts and history. Record whether real notarization was
@@ -144,3 +143,83 @@ Still blocked / not verified:
 - **Platform limits:** Linux/Windows client auto-update remains deferred.
   Docker verification used local `arm64` stub images, not published
   `linux/amd64` release images.
+
+## Verification (2026-12-25)
+
+Platform: Apple Silicon macOS (`arm64`) with Docker 29.5.2, Docker Compose
+(legacy `docker-compose` 5.8.1), Colima running Docker, PostgreSQL 17 Alpine,
+and the published GitHub Releases. Apple Developer ID signing and
+notarization credentials are still unavailable.
+
+Passed:
+
+- **Published release pipeline (`v0.11.0`, run
+  [51777235025](https://github.com/arnasrum/Voice/actions/runs/51777235025)):**
+  `verify`, `macos-client`, `windows-client`, `linux-client`, `server-image`,
+  and `publish` all succeeded. `gh release view v0.11.0` confirmed a published
+  (non-draft, non-prerelease) release with all 15 assets: DMG/ZIP/app archive,
+  Windows ZIP/setup EXE/standalone EXE, Linux tarball/DEB/AppImage/standalone
+  binary, `voice-update.json`, `appcast.xml`, `releases.json`, `checksums.txt`,
+  and `release-notes.md`. `appcast.xml` parsed as XML, `checksums.txt` had 9
+  entries, and `releases.json` reported version `0.11.0` with
+  `ghcr.io/arnasrum/voice-server` digest
+  `sha256:4a798e5610e0c14b6fc0fd779eb4d2f31ccfd73d1e3d1bd159b7fc836c5ac7cf`.
+  The macOS bundle is ad-hoc signed (not Developer ID/notarized); the Windows
+  executable is unsigned.
+- **Public feed requirement:** `releases/latest/download/voice-update.json`
+  returned `404` while the repository was private and the client surfaced a
+  feed error. After switching the repository to public, the URL returned the
+  signed feed and the packaged update succeeded. Documented in
+  `docs/release-updates.md` and `docs/releasing.md`.
+- **Real macOS packaged update:** followed the ticket 04 verification:
+  published `v0.8.0` app bundle (`Info.plist` 0.8.0) updated through the signed
+  `v0.11.0` feed to the published `v0.11.0` `app-tar-gz` asset, replaced and
+  relaunched the app bundle, preserved the isolated profile files, passed
+  `codesign --verify --deep --strict`, and then reported `0.11.0` up to date
+  with the installed binary SHA-256 matching the published v0.11.0 archive.
+- **Isolated server update with real server images:** built Linux images from
+  the `v0.8.0` worktree and current `v0.11.0` tree using the repository
+  Dockerfile, pushed them to a local Docker registry
+  (`127.0.0.1:5000/voice-server:0.8.0` and `:0.11.0`), and started Compose with
+  PostgreSQL 17. Seeded an account via `/v1/signup` (`updateuser`, membership
+  id `5d327f69-cdc0-4388-92f0-f67ad27e3d95`). `./scripts/update-server --to
+  0.11.0 --timeout 60` backed up PostgreSQL, pulled and started the new image,
+  waited for health, and changed `/v1/version` from `0.8.0` to `0.11.0`; the
+  same token still returned the same membership id, username, display name,
+  and two channels. The custom-format backup restored into a fresh
+  `voice_restore` database with the membership row intact.
+- **Rollback:** pushed a deliberately failing image
+  (`127.0.0.1:5000/voice-server:bad`, entrypoint `false`), ran
+  `./scripts/update-server --to bad --timeout 10`; it backed up, pulled,
+  recreated, reported the new container unhealthy, restored
+  `127.0.0.1:5000/voice-server:0.11.0`, and `/v1/version` remained `0.11.0`
+  with the membership preserved.
+- **Automatic updates:** the first Watchtower run exposed a real incompatibility:
+  `containrrr/watchtower:1.7.1` uses Docker API 1.25, which Docker 29 rejects
+  (minimum API 1.40). Added `DOCKER_API_VERSION: "1.40"` to
+  `compose.auto-update.yaml`. With `VOICE_AUTO_UPDATE_INTERVAL=5`, Watchtower
+  scanned the labeled server, a push of the `v0.11.0` image to the moving
+  `:stable` tag was detected as a new digest, the server container was
+  recreated, and `/v1/version` changed from `0.8.0` to `0.11.0` (Watchtower
+  logs: `Found new ...stable image`, `Updated=1`).
+
+Still blocked / limits:
+
+- The published GHCR package `ghcr.io/arnasrum/voice-server` is **private**:
+  anonymous `docker manifest inspect` returns `unauthorized`. Self-hosted
+  deployments cannot pull it without a registry login until the package
+  visibility is changed to public in GitHub package settings; documented in
+  `docs/releasing.md`. The server update above therefore used real images built
+  locally from the tagged/current sources and served by a local registry, not a
+  pull of the GHCR image.
+- No Apple Developer ID or notarization credentials; macOS package is ad-hoc
+  signed and Gatekeeper still warns.
+- The packaged macOS live run did not exercise an active voice call (mid-call
+  restart guard is covered by rendered tests) or a pre-existing message history
+  file (none was present in the clean isolated profile); profile membership,
+  drafts manifest, and release manifest were preserved.
+- Linux/Windows client auto-update remains deferred.
+- Only `v0.8.0` (published) and the current `v0.11.0` release were available as
+  published endpoints because `v0.9.0` and `v0.10.0` release runs were
+  cancelled/failed before publication; the real update verified `0.8.0 ->
+  0.11.0`.

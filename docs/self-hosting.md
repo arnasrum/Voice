@@ -82,7 +82,7 @@ To let Docker pull the server's moving tag automatically, start the deployment w
 docker compose -f compose.yaml -f compose.auto-update.yaml up -d
 ```
 
-This runs a pinned Watchtower container (with Docker socket access) that checks every `VOICE_AUTO_UPDATE_INTERVAL` seconds (default 86400) and restarts only the labeled `server` service. It requires `VOICE_SERVER_IMAGE` to point at a published image; keep external PostgreSQL backups because this path does not run `scripts/update-server`'s backup or health rollback. Pin an exact version in `VOICE_SERVER_IMAGE` to freeze updates, or prefer scheduling `scripts/update-server` from cron/systemd if you want backups and rollback on every update.
+This runs a pinned Watchtower container (with Docker socket access) that checks every `VOICE_AUTO_UPDATE_INTERVAL` seconds (default 86400) and restarts only the labeled `server` service. It requires `VOICE_SERVER_IMAGE` to point at a published public image; keep external PostgreSQL backups because this path does not run `scripts/update-server`'s backup or health rollback. Pin an exact version in `VOICE_SERVER_IMAGE` to freeze updates, or prefer scheduling `scripts/update-server` from cron/systemd if you want backups and rollback on every update.
 
 ## Manage access
 
