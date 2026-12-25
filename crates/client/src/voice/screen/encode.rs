@@ -1,19 +1,20 @@
 //! VP8 encoding for the local screen share.
 //!
-//! macOS and Linux link libvpx (compiled alongside the client by `build.rs`).
-//! Other platforms don't offer publishing until their capture/adapter ticket lands.
+//! macOS, Linux, and Windows link libvpx (compiled alongside the client by `build.rs`).
 
-// The seam is exercised end to end by macOS and Linux capture today; other
-// platforms compile against it while their capture/publish tickets are still open.
-#![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+// Capture and encoding are implemented for macOS, Linux, and Windows.
+#![cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    allow(dead_code)
+)]
 
 use crate::screen_capture::BgraFrame;
 
 // libvpx codec contexts have no thread affinity; access is serialized by the caller.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 unsafe impl Send for Vp8Encoder {}
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod ffi {
     use std::ffi::{c_char, c_int, c_void};
     unsafe extern "C" {
@@ -42,19 +43,19 @@ mod ffi {
 }
 
 pub(crate) struct Vp8Encoder {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     raw: std::ptr::NonNull<std::ffi::c_void>,
     width: u32,
     height: u32,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     i420: Vec<u8>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pts: i64,
 }
 
 impl Vp8Encoder {
     pub(crate) fn new(width: u32, height: u32) -> Result<Self, String> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             use crate::screen_capture::{TARGET_BITRATE_KBPS, TARGET_FPS};
             use std::ffi::c_char;
@@ -84,7 +85,7 @@ impl Vp8Encoder {
                 pts: 0,
             })
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = (width, height);
             Err("Screen sharing is not available on this platform yet.".into())
@@ -98,7 +99,7 @@ impl Vp8Encoder {
         force_keyframe: bool,
         out: &mut Vec<u8>,
     ) -> Result<Option<bool>, String> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             use std::ffi::c_char;
             convert_bgra_to_i420(frame, self.width, self.height, &mut self.i420)?;
@@ -130,7 +131,7 @@ impl Vp8Encoder {
             out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
             Ok(Some(out.first().is_some_and(|byte| byte & 1 == 0)))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = (frame, force_keyframe, out);
             Err("Screen sharing is not available on this platform yet.".into())
@@ -138,14 +139,14 @@ impl Vp8Encoder {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 impl Drop for Vp8Encoder {
     fn drop(&mut self) {
         unsafe { ffi::voice_vpx_destroy(self.raw.as_ptr()) };
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn encoder_error(err: &[std::ffi::c_char], fallback: &str) -> String {
     let message = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }
         .to_string_lossy()
@@ -237,7 +238,7 @@ mod tests {
         assert!(out[8] < 100 && out[10] < 120);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
     fn encodes_and_decodes_a_solid_frame() {
         let mut encoder = Vp8Encoder::new(32, 48).expect("libvpx VP8 encoder");

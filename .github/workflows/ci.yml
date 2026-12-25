@@ -86,5 +86,8 @@ jobs:
       - name: Run Windows capture tests
         run: cargo test -p voice-client --locked screen_capture::windows::tests -- --nocapture --test-threads=1
 
+      - name: Run Windows screen codec tests
+        run: cargo test -p voice-client --locked voice::screen::encode::tests -- --nocapture --test-threads=1
+
       - name: Build Windows client
         run: cargo build --locked -p voice-client
