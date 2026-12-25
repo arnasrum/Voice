@@ -60,6 +60,7 @@ jobs:
 
   windows-check:
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
       # audiopus_sys's bundled Opus still declares CMake < 3.5 minimums.
@@ -81,6 +82,9 @@ jobs:
 
       - name: Check Windows test targets
         run: cargo check -p voice-client --all-targets --locked
+
+      - name: Run Windows capture test
+        run: cargo test -p voice-client --locked screen_capture::windows::tests::graphics_capture_delivers_a_scaled_frame_from_a_window -- --nocapture
 
       - name: Build Windows client
         run: cargo build --locked -p voice-client

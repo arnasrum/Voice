@@ -382,8 +382,17 @@ fn picker_host(
     else {
         return;
     };
+    let selected = match Monitor::primary() {
+        Ok(monitor) => SelectedItem::new(item, CaptureItemTypes::Monitor(monitor)),
+        Err(error) => {
+            let _ = events.blocking_send(CaptureEvent::Stopped(Some(format!(
+                "Windows could not prepare the selected screen or window ({error}). Try again."
+            ))));
+            return;
+        }
+    };
     if let Err(error) = run_capture(
-        item,
+        selected,
         &title,
         target_width,
         target_height,
@@ -559,19 +568,33 @@ fn picker_failure(context: &str, error: Error) -> String {
     )
 }
 
-struct SelectedItem(Option<GraphicsCaptureItem>);
+struct SelectedItem {
+    item: Option<GraphicsCaptureItem>,
+    kind: Option<CaptureItemTypes>,
+}
+
+impl SelectedItem {
+    fn new(item: GraphicsCaptureItem, kind: CaptureItemTypes) -> Self {
+        Self {
+            item: Some(item),
+            kind: Some(kind),
+        }
+    }
+}
 
 impl TryIntoCaptureItemWithType for SelectedItem {
     fn try_into_capture_item(
         mut self,
     ) -> Result<(GraphicsCaptureItem, CaptureItemTypes), windows::core::Error> {
         let item = self
-            .0
+            .item
             .take()
             .ok_or_else(|| Error::from(windows::Win32::Foundation::E_FAIL))?;
-        let monitor =
-            Monitor::primary().map_err(|_| Error::from(windows::Win32::Foundation::E_FAIL))?;
-        Ok((item, CaptureItemTypes::Monitor(monitor)))
+        let kind = self
+            .kind
+            .take()
+            .ok_or_else(|| Error::from(windows::Win32::Foundation::E_FAIL))?;
+        Ok((item, kind))
     }
 }
 
@@ -743,7 +766,7 @@ fn pump_frames(
 }
 
 fn run_capture(
-    item: GraphicsCaptureItem,
+    selected: SelectedItem,
     title: &str,
     target_width: u32,
     target_height: u32,
@@ -759,7 +782,7 @@ fn run_capture(
             MinimumUpdateIntervalSettings::Default
         };
     let settings = Settings::new(
-        SelectedItem(Some(item)),
+        selected,
         CursorCaptureSettings::Default,
         DrawBorderSettings::Default,
         SecondaryWindowSettings::Default,
@@ -792,5 +815,195 @@ fn capture_failure(error: GraphicsCaptureApiError<String>, title: &str) -> Strin
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc as std_mpsc;
+    use windows::{
+        Win32::{
+            Foundation::COLORREF,
+            Graphics::Gdi::CreateSolidBrush,
+            UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW},
+        },
+        core::w,
+    };
+
+    struct TestWindow {
+        hwnd: usize,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl TestWindow {
+        fn new() -> Self {
+            let (ready_tx, ready_rx) = std_mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread = thread::Builder::new()
+                .name("voice-capture-test-window".into())
+                .spawn(move || unsafe {
+                    let hinstance = GetModuleHandleW(None).expect("module handle");
+                    let brush = CreateSolidBrush(COLORREF(0x0000_00ff));
+                    let class = WNDCLASSEXW {
+                        cbSize: size_of::<WNDCLASSEXW>() as u32,
+                        style: CS_HREDRAW | CS_VREDRAW,
+                        lpfnWndProc: Some(picker_window_proc),
+                        hInstance: HINSTANCE(hinstance.0),
+                        hbrBackground: brush,
+                        lpszClassName: w!("VoiceCaptureTestWindow"),
+                        ..Default::default()
+                    };
+                    if RegisterClassExW(&class) == 0 {
+                        let error = GetLastError();
+                        assert_eq!(
+                            error, ERROR_CLASS_ALREADY_EXISTS,
+                            "register test window class"
+                        );
+                    }
+                    let hwnd = CreateWindowExW(
+                        WS_EX_APPWINDOW,
+                        w!("VoiceCaptureTestWindow"),
+                        w!("Voice Capture Test"),
+                        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                        80,
+                        80,
+                        1280,
+                        720,
+                        None,
+                        None,
+                        Some(HINSTANCE(hinstance.0)),
+                        None,
+                    )
+                    .expect("create test window");
+                    ready_tx.send(hwnd.0 as usize).expect("send window handle");
+                    loop {
+                        let mut message = MSG::default();
+                        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                            let _ = TranslateMessage(&message);
+                            DispatchMessageW(&message);
+                        }
+                        if thread_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = DestroyWindow(hwnd);
+                })
+                .expect("spawn test window thread");
+            let hwnd = ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test window thread ready");
+            Self {
+                hwnd,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn hwnd(&self) -> HWND {
+            HWND(self.hwnd as *mut std::ffi::c_void)
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn graphics_capture_delivers_a_scaled_frame_from_a_window() {
+        assert!(
+            supported(),
+            "Windows Graphics Capture is unavailable on this runner"
+        );
+        ensure_winrt().expect("initialize WinRT");
+        let window = TestWindow::new();
+        thread::sleep(Duration::from_millis(250));
+
+        let hwnd = window.hwnd().0 as usize;
+        let (width, height) = fit_dimensions(640, 360);
+        let (events, mut receiver) = tokio::sync::mpsc::channel(FRAME_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let capture_stop = Arc::clone(&stop);
+        let (thread_id_tx, thread_id_rx) = std_mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let capture_thread = thread::Builder::new()
+            .name("voice-screen-capture-test".into())
+            .spawn(move || {
+                let thread_id = unsafe { GetCurrentThreadId() };
+                let _ = thread_id_tx.send(thread_id);
+                let result = (|| -> Result<(), String> {
+                    ensure_winrt()?;
+                    let capture_window = windows_capture::window::Window::from_raw_hwnd(
+                        hwnd as *mut std::ffi::c_void,
+                    );
+                    let (item, _) = capture_window
+                        .try_into_capture_item()
+                        .map_err(|error| format!("Could not create a capture item: {error}"))?;
+                    let monitor = Monitor::primary()
+                        .map_err(|error| format!("Could not find the primary monitor: {error}"))?;
+                    run_capture(
+                        SelectedItem::new(item, CaptureItemTypes::Monitor(monitor)),
+                        "Voice Capture Test",
+                        width,
+                        height,
+                        events,
+                        capture_stop,
+                    )
+                })();
+                let _ = done_tx.send(result);
+            })
+            .expect("spawn capture thread");
+        let thread_id = thread_id_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("capture thread id");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let frame = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for a red captured frame"
+            );
+            let event = tokio::time::timeout(remaining, receiver.recv())
+                .await
+                .expect("timed out waiting for a captured frame")
+                .expect("capture stopped before delivering a frame");
+            let frame = match event {
+                CaptureEvent::Frame(frame) => frame,
+                CaptureEvent::Stopped(error) => panic!("capture stopped early: {error:?}"),
+            };
+            let lit = frame
+                .pixels
+                .chunks_exact(4)
+                .filter(|pixel| pixel[2] > 100 && pixel[0] < 80)
+                .count();
+            if lit > 1000 {
+                break frame;
+            }
+        };
+        assert_eq!((frame.width, frame.height), (width, height));
+        assert_eq!(
+            frame.pixels.len(),
+            (width * height * 4) as usize,
+            "frame should be tightly packed BGRA"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default());
+        }
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("capture thread did not stop promptly");
+        assert!(result.is_ok(), "capture ended with an error: {result:?}");
+        let _ = capture_thread.join();
     }
 }

@@ -40,5 +40,6 @@ Copy-Item $importLibrary (Join-Path $Destination "mpv.lib") -Force
 if ($WriteEnvironment) {
     Add-Content -Path $env:GITHUB_ENV -Value "MPV_LIB_DIR=$Destination"
     Add-Content -Path $env:GITHUB_ENV -Value "MPV_DLL=$runtime"
+    Add-Content -Path $env:GITHUB_PATH -Value $Destination
 }
 Write-Output "libmpv ready in $Destination"
