@@ -21,6 +21,7 @@ services:
       DATABASE_URL: postgresql://voice:voice-dev@postgres/voice?sslmode=disable
       VOICE_SERVER_NAME: Voice Local
       VOICE_MEDIA_IP: 127.0.0.1
+      VOICE_TRUSTED_PROXIES: ${VOICE_TRUSTED_PROXIES:-172.16.0.0/12}
     ports:
       - "127.0.0.1:8444:8444/udp"
     depends_on:

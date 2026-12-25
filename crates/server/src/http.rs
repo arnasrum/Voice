@@ -1,10 +1,13 @@
 mod appearance;
 mod attachments;
+mod auth_limit;
 mod channels;
 mod emotes;
 mod invites;
 mod text;
 mod voice;
+
+pub(crate) use auth_limit::TrustedProxies;
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -100,59 +103,12 @@ impl AppState {
     }
 }
 
-pub(crate) async fn serve(
-    store: Store,
-    listen: &str,
-    server_name: String,
-    retention_days: Option<i32>,
-    attachment_limits: AttachmentLimits,
-    link_previews: bool,
-    media: anyhow::Result<MediaSettings>,
-) -> anyhow::Result<()> {
-    if let Some(days) = retention_days {
-        store
-            .prune_text(days)
-            .await
-            .context("Could not prune expired text at startup")?;
-    }
-    store
-        .prune_expired_attachment_drafts()
-        .await
-        .context("Could not prune expired attachment drafts at startup")?;
-    let persisted_limits = store
-        .attachment_settings()
-        .await
-        .context("Could not load stored attachment limits")?;
-    let attachment_limits = persisted_limits
-        .map(|settings| AttachmentLimits {
-            upload_max_bytes: settings.upload_max_bytes,
-            storage_max_bytes: settings.storage_max_bytes,
-        })
-        .unwrap_or(attachment_limits);
-    let updates = store
-        .listen_text()
-        .await
-        .context("Could not listen for committed text")?;
-    let (presence, _) = broadcast::channel(64);
-    let voice = match async { voice::VoiceState::start(media?, presence.clone()).await }.await {
-        Ok(state) => Some(state),
-        Err(error) => {
-            eprintln!("Voice media is unavailable: {error:#}");
-            None
-        }
-    };
-    let state = Arc::new(AppState {
-        store,
-        server_name,
-        text: text::TextState::new(retention_days, presence),
-        voice,
-        attachments: RwLock::new(attachment_limits),
-        previews: PreviewConfig::network(link_previews),
-        hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-        dummy_hash: hash_password("voice-dummy-password-for-timing")
-            .map_err(|_| anyhow::anyhow!("Could not initialize password verifier"))?,
-    });
-    let app = Router::new()
+fn app_router(state: Arc<AppState>, trusted_proxies: TrustedProxies) -> Router {
+    app_router_with_gate(state, Arc::new(auth_limit::AuthGate::new(trusted_proxies)))
+}
+
+fn app_router_with_gate(state: Arc<AppState>, auth_gate: Arc<auth_limit::AuthGate>) -> Router {
+    let password_routes = Router::new()
         .route(
             "/v1/signup",
             post(signup).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
@@ -166,14 +122,20 @@ pub(crate) async fn serve(
             post(upgrade_account).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route(
+            "/v1/password-reset",
+            post(reset_password).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
+        )
+        .layer(middleware::from_fn_with_state(
+            auth_gate,
+            auth_limit::rate_limit,
+        ));
+    Router::new()
+        .merge(password_routes)
+        .route(
             "/v1/account/display-name",
             patch(change_display_name).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
         )
         .route("/v1/membership", delete(leave_membership))
-        .route(
-            "/v1/password-reset",
-            post(reset_password).layer(DefaultBodyLimit::max(MAX_JOIN_BODY)),
-        )
         .route("/v1/admin/members", get(admin_members))
         .route(
             "/v1/admin/reset-token",
@@ -253,8 +215,64 @@ pub(crate) async fn serve(
                 "This method is not supported here.",
             )
         })
-        .with_state(Arc::clone(&state))
-        .layer(middleware::from_fn(protocol_gate));
+        .with_state(state)
+        .layer(middleware::from_fn(protocol_gate))
+}
+
+pub(crate) async fn serve(
+    store: Store,
+    listen: &str,
+    server_name: String,
+    retention_days: Option<i32>,
+    attachment_limits: AttachmentLimits,
+    link_previews: bool,
+    trusted_proxies: TrustedProxies,
+    media: anyhow::Result<MediaSettings>,
+) -> anyhow::Result<()> {
+    if let Some(days) = retention_days {
+        store
+            .prune_text(days)
+            .await
+            .context("Could not prune expired text at startup")?;
+    }
+    store
+        .prune_expired_attachment_drafts()
+        .await
+        .context("Could not prune expired attachment drafts at startup")?;
+    let persisted_limits = store
+        .attachment_settings()
+        .await
+        .context("Could not load stored attachment limits")?;
+    let attachment_limits = persisted_limits
+        .map(|settings| AttachmentLimits {
+            upload_max_bytes: settings.upload_max_bytes,
+            storage_max_bytes: settings.storage_max_bytes,
+        })
+        .unwrap_or(attachment_limits);
+    let updates = store
+        .listen_text()
+        .await
+        .context("Could not listen for committed text")?;
+    let (presence, _) = broadcast::channel(64);
+    let voice = match async { voice::VoiceState::start(media?, presence.clone()).await }.await {
+        Ok(state) => Some(state),
+        Err(error) => {
+            eprintln!("Voice media is unavailable: {error:#}");
+            None
+        }
+    };
+    let state = Arc::new(AppState {
+        store,
+        server_name,
+        text: text::TextState::new(retention_days, presence),
+        voice,
+        attachments: RwLock::new(attachment_limits),
+        previews: PreviewConfig::network(link_previews),
+        hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        dummy_hash: hash_password("voice-dummy-password-for-timing")
+            .map_err(|_| anyhow::anyhow!("Could not initialize password verifier"))?,
+    });
+    let app = app_router(Arc::clone(&state), trusted_proxies);
 
     let listener = TcpListener::bind(listen)
         .await
@@ -265,9 +283,12 @@ pub(crate) async fn serve(
         retention_days.map(|days| tokio::spawn(text::prune_periodically(Arc::clone(&state), days)));
     let attachment_cleanup = tokio::spawn(attachments::prune_periodically(Arc::clone(&state)));
     let typing_expiry = tokio::spawn(text::expire_typing_periodically(Arc::clone(&state)));
-    let result = axum::serve(listener, app)
-        .await
-        .context("HTTP server stopped");
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .context("HTTP server stopped");
     forwarding.abort();
     attachment_cleanup.abort();
     typing_expiry.abort();

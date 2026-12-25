@@ -197,6 +197,7 @@ pub enum ApiError {
     AccountAlreadyUpgraded,
     InvalidPasswordReset,
     AdminRequired,
+    RateLimited,
     Compatibility {
         message: String,
         action: CompatibilityAction,
@@ -275,6 +276,9 @@ impl ApiError {
                 "This membership already has a username. Sign in with it instead."
             }
             Self::AdminRequired => "Administrator access is required for this server.",
+            Self::RateLimited => {
+                "Too many authentication attempts. Wait a few minutes and try again."
+            }
             Self::InvalidPasswordReset => {
                 "That reset token is invalid, expired, already used, or for a different account. Ask an administrator for a new token."
             }
@@ -1102,6 +1106,7 @@ impl Api {
             (StatusCode::CREATED, StatusCode::FORBIDDEN) => ApiError::InviteUnusable,
             (StatusCode::CREATED, StatusCode::UNAUTHORIZED) => ApiError::MembershipUnknown,
             (StatusCode::CREATED, StatusCode::GONE) => ApiError::MembershipLost,
+            (_, StatusCode::TOO_MANY_REQUESTS) => ApiError::RateLimited,
             (StatusCode::CREATED, StatusCode::CONFLICT) if message.contains("username") => {
                 ApiError::UsernameTaken
             }

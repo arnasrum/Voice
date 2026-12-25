@@ -168,6 +168,7 @@ pub(crate) async fn run() -> Result<()> {
             let retention_days = text_retention_days()?;
             let attachment_limits = attachment_limits()?;
             let link_previews = link_previews_enabled()?;
+            let trusted_proxies = trusted_proxies()?;
             http::serve(
                 store,
                 &listen,
@@ -175,6 +176,7 @@ pub(crate) async fn run() -> Result<()> {
                 retention_days,
                 attachment_limits,
                 link_previews,
+                trusted_proxies,
                 media_settings(),
             )
             .await
@@ -365,6 +367,15 @@ fn parse_attachment_limits(upload: &str, storage: &str) -> Result<http::Attachme
         upload_max_bytes,
         storage_max_bytes,
     })
+}
+
+fn trusted_proxies() -> Result<http::TrustedProxies> {
+    let raw = setting("VOICE_TRUSTED_PROXIES", "")?;
+    if raw.trim().is_empty() {
+        Ok(http::TrustedProxies::loopback())
+    } else {
+        http::TrustedProxies::parse(&raw).map_err(anyhow::Error::msg)
+    }
 }
 
 fn link_previews_enabled() -> Result<bool> {
