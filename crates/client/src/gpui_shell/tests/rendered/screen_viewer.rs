@@ -425,9 +425,15 @@ fn rendered_screen_share_picker_start_and_stop(cx: &mut gpui::TestAppContext) {
         .unwrap();
     expect_controls(
         &mut view,
-        &["voice-share-screen-btn"],
+        &["voice-share-screen-btn", "voice-share-screen-menu-btn"],
         &["screen-picker", "voice-screen-sharing"],
     );
+    let share_control = view.debug_bounds("voice-share-screen-btn").unwrap();
+    let share_menu = view.debug_bounds("voice-share-screen-menu-btn").unwrap();
+    let leave = view.debug_bounds("voice-leave-btn").unwrap();
+    assert!(share_control.right() <= share_menu.left());
+    assert!(share_menu.right() <= leave.left());
+    assert!(leave.right() >= share_menu.right());
 
     click(&mut view, "voice-share-screen-btn");
     assert!(matches!(
@@ -514,14 +520,57 @@ fn rendered_screen_share_picker_start_and_stop(cx: &mut gpui::TestAppContext) {
         .unwrap();
     expect_controls(
         &mut view,
-        &["voice-screen-sharing", "voice-stop-sharing"],
+        &[
+            "voice-screen-sharing",
+            "voice-share-screen-btn",
+            "voice-share-screen-menu-btn",
+        ],
         &[
             "voice-screen-starting",
-            "voice-share-screen-btn",
+            "voice-stop-sharing",
             "voice-watch-screen",
         ],
     );
-    click(&mut view, "voice-stop-sharing");
+
+    click(&mut view, "voice-share-screen-menu-btn");
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::ListScreenSources { id }) if id == call_id
+    ));
+    expect_controls(&mut view, &["screen-picker"], &[]);
+    let replacement = capture_source(
+        crate::screen_capture::ScreenSourceId::Display(2),
+        "Second display",
+        "Display",
+    );
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ScreenSources {
+                id: call_id,
+                result: Ok(vec![replacement]),
+            },
+            cx,
+        );
+    });
+    click(&mut view, "screen-source-0");
+    match commands.try_recv() {
+        Ok(Command::Voice(_, _, voice::Command::StartScreenShare { id, source })) => {
+            assert_eq!(id, call_id);
+            assert_eq!(source.id, crate::screen_capture::ScreenSourceId::Display(2));
+        }
+        _ => panic!("expected StartScreenShare for the replacement source"),
+    }
+    expect_controls(
+        &mut view,
+        &[
+            "voice-screen-sharing",
+            "voice-share-screen-btn",
+            "voice-share-screen-menu-btn",
+        ],
+        &["screen-picker", "voice-stop-sharing"],
+    );
+
+    click(&mut view, "voice-share-screen-btn");
     assert!(matches!(
         commands.try_recv(),
         Ok(Command::Voice(_, _, voice::Command::StopScreenShare { id })) if id == call_id
@@ -554,8 +603,13 @@ fn rendered_own_share_survives_navigation_across_servers(cx: &mut gpui::TestAppC
         .unwrap();
     expect_controls(
         &mut view,
-        &["voice-screen-sharing", "voice-stop-sharing", "voice-bar"],
-        &["voice-watch-screen", "voice-share-screen-btn"],
+        &[
+            "voice-screen-sharing",
+            "voice-share-screen-btn",
+            "voice-share-screen-menu-btn",
+            "voice-bar",
+        ],
+        &["voice-watch-screen", "voice-stop-sharing"],
     );
     state.update(cx, |state, cx| {
         state.selected = Some(1);
@@ -565,11 +619,12 @@ fn rendered_own_share_survives_navigation_across_servers(cx: &mut gpui::TestAppC
         &mut view,
         &[
             "voice-screen-sharing",
-            "voice-stop-sharing",
+            "voice-share-screen-btn",
+            "voice-share-screen-menu-btn",
             "voice-other-server",
             "voice-bar",
         ],
-        &["voice-watch-screen", "voice-share-screen-btn"],
+        &["voice-watch-screen", "voice-stop-sharing"],
     );
 }
 

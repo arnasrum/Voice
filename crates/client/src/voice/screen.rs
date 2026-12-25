@@ -93,6 +93,7 @@ pub(super) struct Signaling {
     remote: Option<Uuid>,
     desired_source: Option<ScreenSource>,
     stop_share: bool,
+    restart_share: bool,
     sticky_error: bool,
     pending: Option<Request>,
     publisher: Option<Box<dyn PublisherControl>>,
@@ -158,6 +159,7 @@ pub(super) fn session(
             remote: None,
             desired_source: None,
             stop_share: false,
+            restart_share: false,
             sticky_error: false,
             pending: None,
             publisher: None,
@@ -206,6 +208,7 @@ impl Signaling {
         if self.enabled {
             if self.desired_source.is_some() && !self.can_publish() {
                 self.desired_source = None;
+                self.restart_share = false;
                 self.view.send_modify(|view| {
                     view.error = Some("Screen sharing is not available with this server.".into())
                 });
@@ -222,6 +225,7 @@ impl Signaling {
         self.remote = None;
         self.desired_source = None;
         self.stop_share = false;
+        self.restart_share = false;
         self.sticky_error = false;
         self.pending = None;
         self.target.send_replace(None);
@@ -258,6 +262,21 @@ impl Signaling {
                     return;
                 }
                 if self.own_share.is_some() {
+                    if !self.stop_share
+                        && self
+                            .desired_source
+                            .as_ref()
+                            .is_some_and(|desired| desired.id == source.id)
+                    {
+                        return;
+                    }
+                    self.desired_source = Some(source);
+                    self.restart_share = true;
+                    self.stop_share = true;
+                    self.sticky_error = false;
+                    self.stop_publisher();
+                    self.view.send_modify(|view| view.error = None);
+                    self.sync_view();
                     return;
                 }
                 if self.share.is_some() {
@@ -266,10 +285,8 @@ impl Signaling {
                     });
                     return;
                 }
-                if matches!(self.pending, Some(Request::StartShare)) {
-                    return;
-                }
                 self.desired_source = Some(source);
+                self.restart_share = false;
                 self.stop_share = false;
                 self.sticky_error = false;
                 self.view.send_modify(|view| view.error = None);
@@ -277,6 +294,7 @@ impl Signaling {
             }
             ShareCommand::Stop => {
                 self.desired_source = None;
+                self.restart_share = false;
                 if self.own_share.is_some() {
                     self.stop_share = true;
                     self.stop_publisher();
@@ -314,6 +332,7 @@ impl Signaling {
             if self.own_share != Some(id) {
                 self.own_share = Some(id);
                 self.stop_share = false;
+                self.restart_share = false;
                 if matches!(self.pending, Some(Request::StartShare)) {
                     self.pending = None;
                 }
@@ -325,8 +344,11 @@ impl Signaling {
                 }
             }
         } else if let Some(old) = self.own_share.take() {
+            let restart = std::mem::take(&mut self.restart_share);
             self.stop_share = false;
-            self.desired_source = None;
+            if !restart {
+                self.desired_source = None;
+            }
             self.stop_publisher();
             if matches!(self.pending, Some(Request::StopShare(id)) if id == old) {
                 self.pending = None;
@@ -386,6 +408,7 @@ impl Signaling {
             Some(Request::Watch(_)) => self.close_watch(error),
             Some(Request::StartShare) => {
                 self.desired_source = None;
+                self.restart_share = false;
                 self.view.send_modify(|view| view.error = Some(error));
                 self.sync_view();
             }
@@ -395,6 +418,7 @@ impl Signaling {
                     self.own_share = None;
                 }
                 self.stop_share = false;
+                self.restart_share = false;
                 self.stop_publisher();
                 self.sync_view();
             }
@@ -413,6 +437,7 @@ impl Signaling {
         }
         self.publisher = None;
         self.desired_source = None;
+        self.restart_share = false;
         self.stop_share = true;
         if let Some(error) = error {
             self.sticky_error = true;
@@ -703,6 +728,7 @@ mod tests {
             remote: None,
             desired_source: None,
             stop_share: false,
+            restart_share: false,
             sticky_error: false,
             pending: None,
             publisher: None,
@@ -780,6 +806,54 @@ mod tests {
         assert!(h.signaling.own_share.is_none());
         h.signaling.publisher_finished(id, Some("late".into()));
         assert!(!h.signaling.view.borrow().sharing);
+    }
+
+    #[test]
+    fn changing_source_stops_the_current_share_then_starts_the_new_source() {
+        let mut h = harness(false);
+        enable(&mut h);
+        h.signaling.command(ShareCommand::Start(source()));
+        assert!(matches!(
+            h.signaling.next_request(),
+            Some(VoiceRequest::StartScreenShare)
+        ));
+        let first = own_share(h.member);
+        let first_id = Uuid::parse_str(&first.id).unwrap();
+        h.signaling.state(Some(first.clone()), None);
+        assert_eq!(h.starts.lock().unwrap().len(), 1);
+        assert!(h.signaling.view.borrow().sharing);
+
+        let replacement = ScreenSource {
+            id: crate::screen_capture::ScreenSourceId::Window(7),
+            title: "Voice".into(),
+            subtitle: "Window".into(),
+            is_main: false,
+        };
+        h.signaling
+            .command(ShareCommand::Start(replacement.clone()));
+        assert!(!h.signaling.view.borrow().sharing);
+        assert_eq!(h.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(matches!(
+            h.signaling.next_request(),
+            Some(VoiceRequest::StopScreenShare { share_id }) if share_id == first.id
+        ));
+        h.signaling.state(None, None);
+        assert!(h.signaling.view.borrow().starting);
+        assert!(matches!(
+            h.signaling.next_request(),
+            Some(VoiceRequest::StartScreenShare)
+        ));
+        let second = own_share(h.member);
+        let second_id = Uuid::parse_str(&second.id).unwrap();
+        h.signaling.state(Some(second), None);
+        let starts = h.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0].0, first_id);
+        assert_eq!(starts[1].0, second_id);
+        assert_eq!(starts[1].1.id, replacement.id);
+        drop(starts);
+        assert!(h.signaling.view.borrow().sharing);
+        assert_eq!(h.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

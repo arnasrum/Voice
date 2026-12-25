@@ -90,9 +90,20 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
     let status = view.debug_bounds("voice-status-connected").unwrap();
     assert!(channel.bottom() <= status.top());
     let mute = view.debug_bounds("voice-mute-btn").unwrap();
-    for id in ["voice-input-device-btn", "voice-output-device-btn"] {
-        assert_eq!(view.debug_bounds(id).unwrap().top(), mute.top());
+    let input_menu = view.debug_bounds("voice-input-device-btn").unwrap();
+    let deafen = view.debug_bounds("voice-deafen-btn").unwrap();
+    let output_menu = view.debug_bounds("voice-output-device-btn").unwrap();
+    let leave = view.debug_bounds("voice-leave-btn").unwrap();
+    for control in [input_menu, deafen, output_menu, leave] {
+        assert_eq!(control.top(), mute.top());
     }
+    assert!(mute.right() <= input_menu.left());
+    assert!(input_menu.left() - mute.right() <= px(4.0));
+    assert!(input_menu.right() <= deafen.left());
+    assert!(deafen.right() <= output_menu.left());
+    assert!(output_menu.left() - deafen.right() <= px(4.0));
+    assert!(output_menu.right() <= leave.left());
+    assert!(leave.right() >= output_menu.right());
 
     let other_origin = Origin::parse("https://other.example").unwrap();
     state.update(cx, |state, cx| {
@@ -453,6 +464,15 @@ fn rendered_compact_voice_controls_and_device_picker(cx: &mut gpui::TestAppConte
             "{id} outside compact call controls: {bounds:?}"
         );
     }
+    let mute = view.debug_bounds("voice-mute-btn").unwrap();
+    let input_menu = view.debug_bounds("voice-input-device-btn").unwrap();
+    let deafen = view.debug_bounds("voice-deafen-btn").unwrap();
+    let output_menu = view.debug_bounds("voice-output-device-btn").unwrap();
+    let leave = view.debug_bounds("voice-leave-btn").unwrap();
+    assert!(mute.right() <= input_menu.left());
+    assert!(input_menu.right() <= deafen.left());
+    assert!(deafen.right() <= output_menu.left());
+    assert!(output_menu.right() <= leave.left());
     click(&mut view, "voice-output-device-btn");
     expect_controls(&mut view, &["call-device-picker"], &[]);
     state.read_with(cx, |state, _| {

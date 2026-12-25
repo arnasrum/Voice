@@ -56,6 +56,15 @@ pub(crate) struct Call {
 }
 
 impl Call {
+    pub(crate) fn owns_screen_share(&self) -> bool {
+        self.screen.sharing
+            || self.screen.share.as_ref().is_some_and(|share| {
+                self.member_id
+                    .zip(share.member_id.parse::<Uuid>().ok())
+                    .is_some_and(|(own, sharer)| own == sharer)
+            })
+    }
+
     fn microphone(&self, push_to_talk: bool) -> Microphone {
         if self.manual_mute {
             Microphone::Muted

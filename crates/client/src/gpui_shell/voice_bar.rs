@@ -189,34 +189,24 @@ impl ShellState {
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.leave_voice(cx);
             }));
-            let device_button = |id, icon, label, open| {
+            let menu_button = |id, label, open, disabled| {
                 ui::icon_button_sized(
                     call_palette,
                     id,
-                    icon,
+                    include_bytes!("../../assets/chevron-down.svg").as_slice(),
                     label,
                     ui::ButtonKind::Secondary,
                     open,
-                    false,
+                    disabled,
                     34.0,
                 )
-                .w(px(42.0))
-                .gap_1()
-                .when(!open, |button| {
-                    button.border_color(col(call_palette.hairline()))
-                })
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(col(call_palette.muted()))
-                        .child("▾"),
-                )
+                .w(px(26.0))
             };
-            let input_button = device_button(
+            let input_button = menu_button(
                 "voice-input-device-btn",
-                include_bytes!("../../assets/mic.svg").as_slice(),
                 format!("Choose microphone for next call. In use: {input_in_use}"),
                 self.call_device_menu == Some(CallDeviceKind::Input),
+                false,
             )
             .track_focus(&self.voice_input_device_focus)
             .on_click(cx.listener(|this, _ev, _w, cx| {
@@ -228,11 +218,11 @@ impl ShellState {
                 };
                 cx.notify();
             }));
-            let output_button = device_button(
+            let output_button = menu_button(
                 "voice-output-device-btn",
-                include_bytes!("../../assets/volume-2.svg").as_slice(),
                 format!("Choose speakers for next call. In use: {output_in_use}"),
                 self.call_device_menu == Some(CallDeviceKind::Output),
+                false,
             )
             .track_focus(&self.voice_output_device_focus)
             .on_click(cx.listener(|this, _ev, _w, cx| {
@@ -249,48 +239,122 @@ impl ShellState {
                 .screen_picker
                 .as_ref()
                 .is_some_and(|picker| picker.call_id == call.id);
-            let share_button = (call.screen.can_publish
-                && call.screen.share.is_none()
-                && !call.screen.sharing
-                && !call.screen.starting)
-                .then(|| {
-                    ui::icon_button_sized(
-                        call_palette,
-                        "voice-share-screen-btn",
-                        include_bytes!("../../assets/screen-share.svg").as_slice(),
-                        "Share screen",
-                        ui::ButtonKind::Secondary,
-                        share_picker_open,
-                        !call.connected,
-                        34.0,
-                    )
-                    .track_focus(&self.screen_share_focus)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_screen_picker(call_id, cx);
-                    }))
-                    .on_key_down(cx.listener(
-                        move |this, event: &KeyDownEvent, _window, cx| {
-                            if ui::activation_key(event) {
+            let own_share = call.owns_screen_share();
+            let share_controls = call.screen.can_publish
+                && !call.screen.starting
+                && (own_share || call.screen.share.is_none());
+            let share_stops = call.screen.sharing;
+            let share_enabled = call.connected && (!own_share || share_stops);
+            let share_options_enabled =
+                call.connected && (call.screen.share.is_none() || (own_share && share_stops));
+            let mut share_button = None;
+            let mut share_options_button = None;
+            if share_controls {
+                let label = if share_stops {
+                    "Stop sharing screen"
+                } else if own_share {
+                    "Stopping screen share…"
+                } else {
+                    "Share screen"
+                };
+                let mut button = ui::icon_button_sized(
+                    call_palette,
+                    "voice-share-screen-btn",
+                    include_bytes!("../../assets/screen-share.svg").as_slice(),
+                    label,
+                    ui::ButtonKind::Secondary,
+                    own_share || share_picker_open,
+                    !share_enabled,
+                    34.0,
+                )
+                .track_focus(&self.screen_share_focus);
+                if share_enabled {
+                    button = button
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if share_stops {
+                                this.stop_sharing_screen(call_id, window, cx);
+                            } else {
                                 this.open_screen_picker(call_id, cx);
+                            }
+                        }))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                            if ui::activation_key(event) {
+                                if share_stops {
+                                    this.stop_sharing_screen(call_id, window, cx);
+                                } else {
+                                    this.open_screen_picker(call_id, cx);
+                                }
                                 cx.stop_propagation();
                             }
-                        },
-                    ))
-                });
+                        }));
+                }
+                share_button = Some(button);
+
+                let options_label = if share_stops {
+                    "Change shared screen or window"
+                } else {
+                    "Choose screen or window to share"
+                };
+                let mut options = menu_button(
+                    "voice-share-screen-menu-btn",
+                    options_label.to_owned(),
+                    share_picker_open,
+                    !share_options_enabled,
+                );
+                if share_options_enabled {
+                    options = options
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_screen_picker(call_id, cx);
+                        }))
+                        .on_key_down(cx.listener(
+                            move |this, event: &KeyDownEvent, _window, cx| {
+                                if ui::activation_key(event) {
+                                    this.open_screen_picker(call_id, cx);
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ));
+                }
+                share_options_button = Some(options);
+            }
             let mut actions = div()
                 .flex()
                 .flex_none()
                 .flex_wrap()
+                .justify_end()
                 .max_w(gpui::relative(1.0))
                 .gap_1()
-                .child(mute_button)
-                .child(deafen_button)
-                .child(leave_button)
-                .child(input_button)
-                .child(output_button);
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_0p5()
+                        .child(mute_button)
+                        .child(input_button),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_0p5()
+                        .child(deafen_button)
+                        .child(output_button),
+                );
             if let Some(button) = share_button {
-                actions = actions.child(button);
+                let mut group = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_0p5()
+                    .child(button);
+                if let Some(options) = share_options_button {
+                    group = group.child(options);
+                }
+                actions = actions.child(group);
             }
+            actions = actions.child(leave_button);
             bar = bar.child(
                 div()
                     .flex()
@@ -310,55 +374,21 @@ impl ShellState {
                         .child("Starting screen share…"),
                 );
             }
-            let own_share = call.screen.sharing
-                || call.screen.share.as_ref().is_some_and(|share| {
-                    share
-                        .member_id
-                        .parse::<Uuid>()
-                        .ok()
-                        .is_some_and(|id| Some(id) == call.member_id)
-                });
             if own_share {
                 bar = bar.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("voice-screen-sharing")
-                                .debug_selector(|| "voice-screen-sharing".into())
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .child(if call.screen.sharing {
-                                    "You are sharing your screen"
-                                } else {
-                                    "Stopping screen share…"
-                                }),
-                        )
-                        .when(call.screen.sharing, |row| {
-                            row.child(
-                                ui::button(
-                                    call_palette,
-                                    "voice-stop-sharing",
-                                    "Stop sharing",
-                                    ui::ButtonKind::Secondary,
-                                )
-                                .flex_none()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.stop_sharing_screen(call_id, cx);
-                                }))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &KeyDownEvent, _window, cx| {
-                                        if ui::activation_key(event) {
-                                            this.stop_sharing_screen(call_id, cx);
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                )),
-                            )
-                        }),
+                    div().flex().items_center().gap_2().child(
+                        div()
+                            .id("voice-screen-sharing")
+                            .debug_selector(|| "voice-screen-sharing".into())
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(if call.screen.sharing {
+                                "You are sharing your screen"
+                            } else {
+                                "Stopping screen share…"
+                            }),
+                    ),
                 );
             } else if let Some(share) = &call.screen.share {
                 let sharer = format!("{} is sharing their screen", share.display_name);

@@ -72,14 +72,15 @@ impl ShellState {
     }
 
     pub(super) fn open_screen_picker(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        let Some(call) = self
-            .voice
-            .active()
-            .filter(|call| call.id == id && call.connected && call.screen.can_publish)
-        else {
-            return;
-        };
-        if call.screen.share.is_some() || call.screen.sharing || call.screen.starting {
+        let can_pick = self.voice.active().is_some_and(|call| {
+            call.id == id
+                && call.connected
+                && call.screen.can_publish
+                && !call.screen.starting
+                && (call.screen.share.is_none()
+                    || (call.owns_screen_share() && call.screen.sharing))
+        });
+        if !can_pick {
             return;
         }
         if self.screen_picker.is_some() {
@@ -104,7 +105,12 @@ impl ShellState {
         let had_picker = self.screen_picker.take().is_some();
         self.focus_screen_picker = false;
         self.restore_screen_share_focus = false;
-        if had_picker && self.voice.active().is_some() {
+        let share_control_visible = self.voice.active().is_some_and(|call| {
+            call.screen.can_publish
+                && !call.screen.starting
+                && (call.screen.share.is_none() || call.owns_screen_share())
+        });
+        if had_picker && share_control_visible {
             window.focus(&self.screen_share_focus, cx);
         }
         cx.notify();
@@ -193,17 +199,30 @@ impl ShellState {
         cx.notify();
     }
 
-    pub(super) fn stop_sharing_screen(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        let Some(call) = self
+    pub(super) fn stop_sharing_screen(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((origin, generation)) = self
             .voice
             .active()
             .filter(|call| call.id == id && call.screen.sharing)
+            .map(|call| (call.origin.clone(), call.generation))
         else {
             return;
         };
+        if self
+            .screen_picker
+            .as_ref()
+            .is_some_and(|picker| picker.call_id == id)
+        {
+            self.close_screen_picker(window, cx);
+        }
         let _ = self.commands.send(Command::Voice(
-            call.origin.clone(),
-            call.generation,
+            origin,
+            generation,
             voice::Command::StopScreenShare { id },
         ));
         cx.notify();
@@ -240,9 +259,9 @@ impl ShellState {
             let can_share = self.voice.active().is_some_and(|call| {
                 call.connected
                     && call.screen.can_publish
-                    && call.screen.share.is_none()
-                    && !call.screen.sharing
                     && !call.screen.starting
+                    && (call.screen.share.is_none()
+                        || (call.owns_screen_share() && call.screen.sharing))
             });
             if can_share {
                 window.focus(&self.screen_share_focus, cx);
