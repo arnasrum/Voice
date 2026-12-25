@@ -40,6 +40,45 @@ fn valid_theme_maps_to_palette() {
 }
 
 #[test]
+fn default_themes_are_distinct_and_server_themes_win() {
+    assert_eq!(DefaultTheme::default(), DefaultTheme::System);
+    assert_eq!(
+        DefaultTheme::System.resolved_palette(Palette::LIGHT),
+        Palette::LIGHT
+    );
+    assert_eq!(
+        DefaultTheme::System.resolved_palette(Palette::DARK),
+        Palette::DARK
+    );
+    assert_eq!(
+        DefaultTheme::Dark.resolved_palette(Palette::LIGHT),
+        Palette::DARK
+    );
+    assert_eq!(
+        DefaultTheme::Light.resolved_palette(Palette::DARK),
+        Palette::LIGHT
+    );
+    assert!(Palette::LIGHT.is_light());
+    assert!(!Palette::DARK.is_light());
+    assert_eq!(
+        resolve_palette_with_fallback(None, Palette::LIGHT),
+        Palette::LIGHT
+    );
+    assert_eq!(
+        resolve_palette_with_fallback(
+            Some(&theme("#FF8800", "#101010", "#202020", "#EEEEEE")),
+            Palette::LIGHT
+        ),
+        resolve_palette(Some(&theme("#FF8800", "#101010", "#202020", "#EEEEEE")))
+    );
+    let invalid = theme("orange", "#ffffff", "#ffffff", "#111111");
+    assert_eq!(
+        resolve_palette_with_fallback(Some(&invalid), Palette::LIGHT),
+        Palette::LIGHT
+    );
+}
+
+#[test]
 fn low_contrast_theme_is_discarded_wholesale() {
     assert_eq!(
         resolve_palette(Some(&theme("#FF8800", "#888888", "#202020", "#777777"))),
@@ -235,7 +274,7 @@ fn design_tokens_keep_contrast_across_themes() {
         surface: (25, 29, 36),
         text: (240, 243, 248),
     };
-    for palette in [Palette::DEFAULT, light, saturated] {
+    for palette in [Palette::DARK, Palette::LIGHT, light, saturated] {
         for surface in [
             palette.canvas(),
             palette.window_fill(),

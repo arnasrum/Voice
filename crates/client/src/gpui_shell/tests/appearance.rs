@@ -189,6 +189,31 @@ fn admin_attachment_limits_form_parses_and_emits_setting(cx: &mut gpui::TestAppC
 }
 
 #[gpui::test]
+fn system_appearance_changes_apply_only_to_the_system_theme(cx: &mut gpui::TestAppContext) {
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let state = cx.new(|cx| {
+        ShellState::new(
+            sender,
+            AudioSettings::default(),
+            false,
+            PathBuf::new(),
+            HashMap::new(),
+            cx,
+        )
+    });
+    state.update(cx, |state, _cx| {
+        assert_eq!(state.default_theme, DefaultTheme::System);
+        assert!(state.sync_system_appearance(WindowAppearance::Light));
+        assert_eq!(state.palette(), Palette::LIGHT);
+        assert!(state.sync_system_appearance(WindowAppearance::Dark));
+        assert_eq!(state.palette(), Palette::DARK);
+        state.default_theme = DefaultTheme::Light;
+        assert!(!state.sync_system_appearance(WindowAppearance::Light));
+        assert_eq!(state.palette(), Palette::LIGHT);
+    });
+}
+
+#[gpui::test]
 fn applied_theme_updates_server_and_form_immediately(cx: &mut gpui::TestAppContext) {
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
     let state = cx.new(|cx| {

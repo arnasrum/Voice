@@ -11,6 +11,7 @@ use tempfile::NamedTempFile;
 use crate::{
     api::Origin,
     audio::{AudioSettings, clamp_gain},
+    gpui_shell::DefaultTheme,
     notifications::NotificationPreferences,
 };
 
@@ -222,6 +223,17 @@ impl Profile {
         save_notification_preferences_in(&self.directory, preferences)
     }
 
+    pub fn load_default_theme(&self) -> Result<DefaultTheme, ProfileError> {
+        let file = match File::open(self.directory.join("theme.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(DefaultTheme::default());
+            }
+            Err(_) => return Err(ProfileError::Read),
+        };
+        serde_json::from_reader(BufReader::new(file)).map_err(|_| ProfileError::Invalid)
+    }
+
     pub fn load_member_gains(&self) -> Result<HashMap<String, f32>, ProfileError> {
         let file = match File::open(self.directory.join("member-gains.json")) {
             Ok(file) => file,
@@ -251,6 +263,15 @@ impl Profile {
         file.persist(self.directory.join("member-gains.json"))?;
         Ok(())
     }
+}
+
+pub fn save_default_theme_in(directory: &std::path::Path, theme: DefaultTheme) -> io::Result<()> {
+    let mut file = NamedTempFile::new_in(directory)?;
+    crate::private_fs::set_file_permissions(file.as_file(), 0o600)?;
+    serde_json::to_writer(file.as_file_mut(), &theme)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join("theme.json"))?;
+    Ok(())
 }
 
 pub fn save_notification_preferences_in(
@@ -437,6 +458,31 @@ mod tests {
             settings.push_to_talk_shortcut,
             crate::audio::Shortcut::key("space")
         );
+    }
+
+    #[test]
+    fn default_theme_round_trips_and_defaults_to_system() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::new(directory.path().to_owned());
+        assert_eq!(
+            profile
+                .load_default_theme()
+                .unwrap_or_else(|_| panic!("missing theme file should default")),
+            DefaultTheme::System
+        );
+        save_default_theme_in(directory.path(), DefaultTheme::Light).unwrap();
+        let reopened = Profile::new(directory.path().to_owned());
+        assert_eq!(
+            reopened
+                .load_default_theme()
+                .unwrap_or_else(|_| panic!("saved theme should load")),
+            DefaultTheme::Light
+        );
+        fs::write(directory.path().join("theme.json"), "not-json").unwrap();
+        assert!(matches!(
+            reopened.load_default_theme(),
+            Err(ProfileError::Invalid)
+        ));
     }
 
     #[test]

@@ -25,6 +25,78 @@ impl ShellState {
             .gap_4()
             .w_full();
 
+        let mut appearance = settings_section(
+            palette,
+            "Appearance",
+            "Choose the default theme for the app. A server theme overrides it while that server is selected.",
+        )
+        .child(
+            settings_row(palette)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_auto()
+                        .child(settings_label("Default theme"))
+                        .child(settings_description(
+                            palette,
+                            "System follows your OS appearance; Light uses bright off-white surfaces; Dark uses deep slate surfaces.",
+                        )),
+                )
+                .child(
+                    settings_actions()
+                        .gap_1()
+                        .child(
+                            settings_option(
+                                palette,
+                                "default-theme-system",
+                                "System",
+                                self.default_theme == DefaultTheme::System,
+                            )
+                            .aria_label("System default theme")
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.set_default_theme(DefaultTheme::System, cx);
+                            })),
+                        )
+                        .child(
+                            settings_option(
+                                palette,
+                                "default-theme-light",
+                                "Light",
+                                self.default_theme == DefaultTheme::Light,
+                            )
+                            .aria_label("Light default theme")
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.set_default_theme(DefaultTheme::Light, cx);
+                            })),
+                        )
+                        .child(
+                            settings_option(
+                                palette,
+                                "default-theme-dark",
+                                "Dark",
+                                self.default_theme == DefaultTheme::Dark,
+                            )
+                            .aria_label("Dark default theme")
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.set_default_theme(DefaultTheme::Dark, cx);
+                            })),
+                        ),
+                ),
+        );
+        if let Some(error) = self.theme_save_error {
+            appearance = appearance.child(
+                div()
+                    .id("default-theme-error")
+                    .debug_selector(|| "default-theme-error".into())
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error),
+            );
+        }
+        panel = panel.child(appearance);
+
         let mut preferences = settings_section(palette, "Account preferences", "").child(
             settings_toggle(
                 palette,

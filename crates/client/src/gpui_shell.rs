@@ -19,8 +19,8 @@ use gpui::{
     Focusable, Hsla, Image, ImageFormat, InteractiveText, KeyDownEvent, KeyUpEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point, QuitMode,
     RenderImage, ScrollAnchor, ScrollEvent, ScrollHandle, StyledImage, Task, TitlebarOptions,
-    UnderlineStyle, Window, WindowBounds, WindowOptions, anchored, canvas, deferred, div, img,
-    point, px, quad, rgb, size,
+    UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, anchored, canvas,
+    deferred, div, img, point, px, quad, rgb, size,
 };
 use gpui_platform::application;
 use time::{Date, OffsetDateTime, UtcOffset};
@@ -48,7 +48,7 @@ use crate::{
         NotificationContext, NotificationLevel, NotificationManager, NotificationPermission,
         UnreadCounts, apply_badge_state, focus_request_from_response,
     },
-    profile::{Profile, ProfileError, save_notification_preferences_in},
+    profile::{Profile, ProfileError, save_default_theme_in, save_notification_preferences_in},
     text, update, video, voice,
     worker::{
         AdminAction, AdminData, AppearanceAction, AppearanceKind, AppearanceResult, Command,
@@ -239,6 +239,25 @@ fn code_font_family() -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DefaultTheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl DefaultTheme {
+    fn resolved_palette(self, system_palette: Palette) -> Palette {
+        match self {
+            Self::System => system_palette,
+            Self::Light => Palette::LIGHT,
+            Self::Dark => Palette::DARK,
+        }
+    }
+}
+
 /// Four-color server theme plus derived shades — same semantics and
 /// values as the egui client's `Palette` (ticket 0.5-02), ported to
 /// RGB tuples for GPUI's `Hsla`.
@@ -251,12 +270,21 @@ struct Palette {
 }
 
 impl Palette {
-    const DEFAULT: Self = Self {
+    const DARK: Self = Self {
         accent: (150, 160, 255),
         background: (12, 14, 19),
         surface: (22, 26, 35),
         text: (236, 240, 248),
     };
+
+    const LIGHT: Self = Self {
+        accent: (79, 93, 230),
+        background: (246, 248, 252),
+        surface: (255, 255, 255),
+        text: (22, 26, 38),
+    };
+
+    const DEFAULT: Self = Self::DARK;
 
     fn window_fill(&self) -> Rgb {
         mix(self.background, self.surface, 0.5)
@@ -373,9 +401,14 @@ impl Palette {
     }
 }
 
+#[cfg(test)]
 fn resolve_palette(theme: Option<&ServerTheme>) -> Palette {
+    resolve_palette_with_fallback(theme, Palette::DEFAULT)
+}
+
+fn resolve_palette_with_fallback(theme: Option<&ServerTheme>, fallback: Palette) -> Palette {
     let Some(theme) = theme else {
-        return Palette::DEFAULT;
+        return fallback;
     };
     let parsed = (
         parse_hex_color(&theme.accent),
@@ -384,10 +417,10 @@ fn resolve_palette(theme: Option<&ServerTheme>) -> Palette {
         parse_hex_color(&theme.text),
     );
     let (Some(accent), Some(background), Some(surface), Some(text)) = parsed else {
-        return Palette::DEFAULT;
+        return fallback;
     };
     if contrast_ratio(text, background) < 3.0 || contrast_ratio(text, surface) < 3.0 {
-        return Palette::DEFAULT;
+        return fallback;
     }
     Palette {
         accent,
@@ -1423,6 +1456,10 @@ struct ShellState {
     admin_channel_notice: Option<String>,
     focus_admin_channel_rename: bool,
     admin_denied_origin: Option<Origin>,
+    default_theme: DefaultTheme,
+    system_palette: Palette,
+    system_appearance_observer: Option<gpui::Subscription>,
+    theme_save_error: Option<&'static str>,
     form_palette: Palette,
     commands: UnboundedSender<Command>,
     composer: Entity<TextInput>,
@@ -1592,6 +1629,13 @@ impl ShellState {
         } else {
             Profile::new(profile_dir.clone())
                 .load_notification_preferences()
+                .unwrap_or_default()
+        };
+        let default_theme = if profile_dir.as_os_str().is_empty() {
+            DefaultTheme::default()
+        } else {
+            Profile::new(profile_dir.clone())
+                .load_default_theme()
                 .unwrap_or_default()
         };
         let notifications = NotificationManager::new(notification_preferences);
@@ -1892,7 +1936,11 @@ impl ShellState {
             admin_channel_notice: None,
             focus_admin_channel_rename: false,
             admin_denied_origin: None,
-            form_palette: Palette::DEFAULT,
+            default_theme,
+            system_palette: Palette::DARK,
+            system_appearance_observer: None,
+            theme_save_error: None,
+            form_palette: default_theme.resolved_palette(Palette::DARK),
             commands,
             composer,
             editing: None,
@@ -6691,14 +6739,19 @@ impl ShellState {
         }
     }
 
+    fn default_palette(&self) -> Palette {
+        self.default_theme.resolved_palette(self.system_palette)
+    }
+
     fn palette(&self) -> Palette {
+        let fallback = self.default_palette();
         if self.show_join {
-            return Palette::DEFAULT;
+            return fallback;
         }
         self.selected
             .and_then(|index| self.servers.get(index))
-            .map(|server| resolve_palette(server.theme.as_ref()))
-            .unwrap_or(Palette::DEFAULT)
+            .map(|server| resolve_palette_with_fallback(server.theme.as_ref(), fallback))
+            .unwrap_or(fallback)
     }
 
     fn upsert_home(&mut self, origin: Origin, ready: ReadyServer, cx: &mut Context<Self>) -> usize {
@@ -8074,12 +8127,59 @@ impl ShellState {
         }
     }
 
+    fn set_default_theme(&mut self, theme: DefaultTheme, cx: &mut Context<Self>) {
+        if self.default_theme == theme {
+            return;
+        }
+        self.default_theme = theme;
+        self.theme_save_error = if self.profile_dir.as_os_str().is_empty() {
+            None
+        } else {
+            save_default_theme_in(&self.profile_dir, theme)
+                .err()
+                .map(|_| "Could not save theme preference.")
+        };
+        self.apply_window_appearance(cx);
+        if theme == DefaultTheme::System {
+            let appearance = cx.window_appearance();
+            self.sync_system_appearance(appearance);
+        }
+        let palette = self.palette();
+        self.sync_form_palette(palette, cx);
+        if self.show_settings {
+            self.sync_theme_form(cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_window_appearance(&self, cx: &mut Context<Self>) {
+        let appearance = match self.default_theme {
+            DefaultTheme::System => None,
+            DefaultTheme::Light => Some(WindowAppearance::Light),
+            DefaultTheme::Dark => Some(WindowAppearance::Dark),
+        };
+        cx.set_window_appearance(appearance);
+    }
+
+    fn sync_system_appearance(&mut self, appearance: WindowAppearance) -> bool {
+        let palette = match appearance {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Palette::LIGHT,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Palette::DARK,
+        };
+        if self.system_palette == palette {
+            return false;
+        }
+        self.system_palette = palette;
+        self.default_theme == DefaultTheme::System
+    }
+
     fn sync_form_palette(&mut self, palette: Palette, cx: &mut Context<Self>) {
         if self.form_palette == palette {
             return;
         }
         self.form_palette = palette;
         for entity in [
+            &self.composer,
             &self.join_origin,
             &self.join_invite,
             &self.join_display_name,
@@ -9369,6 +9469,7 @@ impl ShellState {
             .selected
             .and_then(|index| self.servers.get(index))
             .and_then(|server| server.theme.as_ref());
+        let fallback = self.default_palette();
         let (accent, background, surface, text) = match theme {
             Some(theme) => (
                 theme.accent.clone(),
@@ -9377,10 +9478,10 @@ impl ShellState {
                 theme.text.clone(),
             ),
             None => (
-                rgb_hex(Palette::DEFAULT.accent),
-                rgb_hex(Palette::DEFAULT.background),
-                rgb_hex(Palette::DEFAULT.surface),
-                rgb_hex(Palette::DEFAULT.text),
+                rgb_hex(fallback.accent),
+                rgb_hex(fallback.background),
+                rgb_hex(fallback.surface),
+                rgb_hex(fallback.text),
             ),
         };
         self.theme_accent.update(cx, |input, cx| {
@@ -12742,9 +12843,32 @@ impl Render for ShellState {
         self.sync_screen_focus(window, cx);
         self.ensure_thumbnails();
         self.ensure_attachment_images();
+        if self.system_appearance_observer.is_none() {
+            self.apply_window_appearance(cx);
+            self.sync_system_appearance(window.appearance());
+            let observer = cx.observe_window_appearance(window, |this, window, cx| {
+                if this.default_theme == DefaultTheme::System
+                    && this.sync_system_appearance(window.appearance())
+                {
+                    let palette = this.palette();
+                    this.sync_form_palette(palette, cx);
+                    if this.show_settings {
+                        this.sync_theme_form(cx);
+                    }
+                    cx.notify();
+                }
+            });
+            self.system_appearance_observer = Some(observer);
+        } else if self.sync_system_appearance(window.appearance()) {
+            let palette = self.palette();
+            self.sync_form_palette(palette, cx);
+            if self.show_settings {
+                self.sync_theme_form(cx);
+            }
+        }
         let palette = self.palette();
         self.sync_form_palette(palette, cx);
-        let default = Palette::DEFAULT;
+        let default = self.default_palette();
         let width = window.bounds().size.width;
         let wide = width >= px(760.0);
         let tile_size = if wide { 40.0 } else { 32.0 };

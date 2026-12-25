@@ -1,6 +1,96 @@
 use super::*;
 
 #[gpui::test]
+fn rendered_default_theme_switches_between_system_light_and_dark_and_persists(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _commands) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.show_settings = true;
+        state.settings_section = SettingsSection::Account;
+        cx.notify();
+    });
+    let window = cx.open_window(size(px(1100.0), px(750.0)), |_, _| {
+        MessageActionsView(state.clone())
+    });
+    let mut view = VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    expect_controls(
+        &mut view,
+        &[
+            "settings-account",
+            "default-theme-system",
+            "default-theme-light",
+            "default-theme-dark",
+            "remember-me",
+        ],
+        &[],
+    );
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.default_theme, DefaultTheme::System);
+        // The GPUI test window reports a light system appearance.
+        assert_eq!(state.palette(), Palette::LIGHT);
+    });
+    let has_quad = |view: &mut VisualTestContext, palette: Palette| {
+        view.update(|window, _| {
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.background == col(palette.canvas()).into())
+        })
+    };
+    assert!(has_quad(&mut view, Palette::LIGHT));
+
+    click(&mut view, "default-theme-dark");
+    assert_eq!(
+        state.read_with(cx, |state, _| state.default_theme),
+        DefaultTheme::Dark
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.palette()),
+        Palette::DARK
+    );
+    assert_eq!(
+        Profile::new(dir.path().to_path_buf())
+            .load_default_theme()
+            .unwrap_or_else(|_| panic!("saved theme should load")),
+        DefaultTheme::Dark
+    );
+    assert!(has_quad(&mut view, Palette::DARK));
+
+    click(&mut view, "default-theme-light");
+    assert_eq!(
+        state.read_with(cx, |state, _| state.default_theme),
+        DefaultTheme::Light
+    );
+    assert_eq!(
+        Profile::new(dir.path().to_path_buf())
+            .load_default_theme()
+            .unwrap_or_else(|_| panic!("saved theme should load")),
+        DefaultTheme::Light
+    );
+    assert!(has_quad(&mut view, Palette::LIGHT));
+
+    click(&mut view, "default-theme-system");
+    assert_eq!(
+        state.read_with(cx, |state, _| state.default_theme),
+        DefaultTheme::System
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.palette()),
+        Palette::LIGHT
+    );
+    assert_eq!(
+        Profile::new(dir.path().to_path_buf())
+            .load_default_theme()
+            .unwrap_or_else(|_| panic!("saved theme should load")),
+        DefaultTheme::System
+    );
+    assert!(has_quad(&mut view, Palette::LIGHT));
+}
+
+#[gpui::test]
 fn rendered_settings_dialog_groups_sections_preserves_state_and_admin_visibility(
     cx: &mut gpui::TestAppContext,
 ) {

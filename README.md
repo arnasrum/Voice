@@ -23,7 +23,8 @@ If you don't have a server yet, [try one locally](#try-voice-on-your-machine) or
 ## Chat and call
 
 - **Text channels:** Select a channel to read and send messages. Press **Enter** to send or **Shift+Enter** for a new line. Use the paperclip to attach a file or right-click a message for actions such as **Reply**.
-- **Direct messages:** Click the **V** logo, then open an existing conversation or select **New** and pick a member. Direct messages belong to the server you share with that member.
+- **Direct messages:** Click the **Voice** logo, then open an existing conversation or select **New** and pick a member. Direct messages belong to the server you share with that member.
+- **Default theme:** Open **Settings → Account → Appearance** to choose System (follows your OS appearance), Light, or Dark. A server's custom theme overrides your default while that server is selected.
 - **Voice channels:** Select a voice channel to join. You start muted; click the microphone to speak. The headphones button turns incoming audio off or back on, and the hang-up button leaves the call. Switching text channels or servers doesn't move your active call.
 - **Screen sharing (macOS):** In a call, use the screen control in the call strip to share your screen or a window; the arrow beside it opens or closes the picker and can change the shared source. Click the stop-sharing icon to end it; the first share may ask for Screen & System Audio Recording permission. Other members see who is sharing and can click the watch icon to view it in the main pane. Sharing and watching continue while you switch channels or servers.
 - **Server address:** Open **Settings → Account** or **Server settings** to see and change the current server URL. Changing it signs the server out on this device so you can sign in again at the new address; leave an active voice call first.

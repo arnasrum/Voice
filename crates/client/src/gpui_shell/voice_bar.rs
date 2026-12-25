@@ -9,6 +9,7 @@ impl ShellState {
         wide: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let default_palette = self.default_palette();
         let call_palette = self
             .voice
             .active()
@@ -16,8 +17,8 @@ impl ShellState {
                 self.servers
                     .iter()
                     .find(|s| s.origin == call.origin)
-                    .map(|s| resolve_palette(s.theme.as_ref()))
-                    .unwrap_or(Palette::DEFAULT)
+                    .map(|s| resolve_palette_with_fallback(s.theme.as_ref(), default_palette))
+                    .unwrap_or(default_palette)
             })
             .unwrap_or(palette);
         let bar_fill = if self.voice.active().is_some() {
