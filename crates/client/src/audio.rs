@@ -1,5 +1,6 @@
 mod denoise;
 mod device;
+mod limiter;
 mod local;
 mod pcm;
 mod playback;
@@ -539,7 +540,7 @@ fn run(
     noise_suppression: &AtomicU8,
 ) -> Result<(), String> {
     let mut capture = None;
-    let mut mixer = Mixer::default();
+    let mut mixer = Mixer::with_limiter();
     let mut resampler = Resampler::new(OPUS_RATE, output.rate);
     let mut mixed = [0.0; FRAME_SAMPLES];
     while !shared.stopped.load(Ordering::Acquire) && !outgoing.is_closed() {
@@ -577,6 +578,7 @@ fn run(
         }
         mixer.receive(&mut shared.inbox.lock().unwrap());
         if output_is_deafened(shared) {
+            mixer.reset_limiter();
             while output.needs_samples() {
                 output.samples.write(|batch| {
                     for _ in 0..FRAME_SAMPLES {

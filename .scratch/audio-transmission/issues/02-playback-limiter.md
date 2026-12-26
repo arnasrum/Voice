@@ -6,9 +6,22 @@ See the [spec](../spec.md).
 
 **Blocked by:** none.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Audio below the threshold passes through unchanged; peaks above it stay within full scale (no hard clipping) for a single member or summed/boosted members.
-- [ ] Gain reduction/recovery does not add latency, NaN/denormals, or discontinuities at frame boundaries; deafened playback and silence return the limiter to unity.
-- [ ] Unit tests cover transparent low-level audio, stacked/boosted peaks, bounded output, release/reset, and silence.
-- [ ] Existing playback mixer/gain tests remain unchanged and pass; `cargo fmt --all -- --check`, focused client audio tests, and workspace checks pass.
+- [x] Audio below the threshold passes through unchanged; peaks above it stay within full scale (no hard clipping) for a single member or summed/boosted members.
+- [x] Gain reduction/recovery does not add latency, NaN/denormals, or discontinuities at frame boundaries; deafened playback and silence return the limiter to unity.
+- [x] Unit tests cover transparent low-level audio, stacked/boosted peaks, bounded output, release/reset, and silence.
+- [x] Existing playback mixer/gain tests remain unchanged and pass; `cargo fmt --all -- --check`, focused client audio tests, and workspace checks pass.
+
+## Implementation notes
+
+- `crates/client/src/audio/limiter.rs`: zero-latency per-sample limiter with instant attack at the -1 dBFS threshold, exponential release toward 1.0, f32-progress snap to exact unity, and non-finite sample silencing.
+- `crates/client/src/audio/playback.rs`: `Mixer::with_limiter()` enables the limiter for the voice worker so mixed playback is limited before the AEC reference, resampler, and device output; `Mixer::mix` resets it when no source is audible and `Mixer::reset_limiter` is called on deafen. Existing `Mixer::default()` remains linear for exact-mix tests.
+- `crates/client/src/audio/playback.rs` tests render two boosted members through the limited mixer and verify the result is finite and bounded.
+
+## Verification
+
+- Independent review found release stalling on sustained above-threshold audio, f32 release never reaching exact unity, non-finite sample handling, and missing stacked/silence/non-finite tests; all were fixed.
+- `cargo fmt --all -- --check` clean.
+- `cargo test --locked -p voice-client --bin voice-client audio::`: 33 passed, 307 filtered out.
+- `cargo check --workspace --all-targets --locked` clean.

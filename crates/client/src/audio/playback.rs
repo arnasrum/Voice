@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use opus::{Channels, Decoder};
 
-use super::{FRAME_SAMPLES, GainTable, OPUS_RATE, clamp_gain, gain_key};
+use super::{FRAME_SAMPLES, GainTable, OPUS_RATE, clamp_gain, gain_key, limiter::Limiter};
 
 const JITTER_PACKETS: usize = 6;
 const START_PACKETS: usize = 3;
@@ -65,9 +65,23 @@ struct Packet {
 #[derive(Default)]
 pub(super) struct Mixer {
     sources: HashMap<u32, Source>,
+    limiter: Option<Limiter>,
 }
 
 impl Mixer {
+    pub(super) fn with_limiter() -> Self {
+        Self {
+            limiter: Some(Limiter::default()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn reset_limiter(&mut self) {
+        if let Some(limiter) = &mut self.limiter {
+            limiter.reset();
+        }
+    }
+
     pub(super) fn receive(&mut self, inbox: &mut Inbox) {
         self.sources.retain(|id, source| {
             inbox
@@ -114,6 +128,13 @@ impl Mixer {
                     .map_or(1.0, clamp_gain);
                 add_scaled(output, &pcm, gain);
                 audible = true;
+            }
+        }
+        if let Some(limiter) = &mut self.limiter {
+            if audible {
+                limiter.process(output);
+            } else {
+                limiter.reset();
             }
         }
         Ok(audible)
@@ -340,13 +361,13 @@ mod tests {
         packets
     }
 
-    fn render_tracks(
+    fn render_tracks_with(
         tracks: &[(&str, &[Vec<u8>])],
         gains: &GainTable,
         scope: &str,
+        mut mixer: Mixer,
     ) -> Vec<[f32; FRAME_SAMPLES]> {
         let mut inbox = Inbox::default();
-        let mut mixer = Mixer::default();
         for (offset, (member, packets)) in tracks.iter().enumerate() {
             for (index, packet) in packets.iter().enumerate() {
                 inbox.push(
@@ -367,6 +388,14 @@ mod tests {
             frames.push(output);
         }
         frames
+    }
+
+    fn render_tracks(
+        tracks: &[(&str, &[Vec<u8>])],
+        gains: &GainTable,
+        scope: &str,
+    ) -> Vec<[f32; FRAME_SAMPLES]> {
+        render_tracks_with(tracks, gains, scope, Mixer::default())
     }
 
     fn max_difference(a: &[[f32; FRAME_SAMPLES]], b: &[[f32; FRAME_SAMPLES]]) -> f32 {
@@ -452,6 +481,35 @@ mod tests {
             .map(|(a, b)| std::array::from_fn(|i| a[i] + b[i] * 2.0))
             .collect();
         assert!(max_difference(&scoped_mix, &expected_scoped) < 1e-5);
+    }
+
+    #[test]
+    fn boosted_members_stay_within_limiter_bounds() {
+        let ann_packets = encode_tone(440.0, 4);
+        let bob_packets = encode_tone(880.0, 4);
+        let scope = "https://a.example";
+        let gains = table(&[
+            (&gain_key(scope, "ann"), 2.0),
+            (&gain_key(scope, "bob"), 2.0),
+        ]);
+        let both = [
+            ("ann", ann_packets.as_slice()),
+            ("bob", bob_packets.as_slice()),
+        ];
+        let raw = render_tracks(&both, &gains, scope);
+        assert!(
+            raw.iter()
+                .flat_map(|frame| frame.iter())
+                .any(|sample| sample.abs() > 0.9)
+        );
+        let limited = render_tracks_with(&both, &gains, scope, Mixer::with_limiter());
+        assert_eq!(limited.len(), raw.len());
+        assert!(
+            limited
+                .iter()
+                .flat_map(|frame| frame.iter())
+                .all(|sample| sample.is_finite() && sample.abs() <= 0.891_251 + 1e-6)
+        );
     }
 
     #[test]
