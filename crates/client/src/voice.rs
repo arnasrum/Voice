@@ -2,6 +2,7 @@ mod screen;
 pub(crate) use screen::ScreenView;
 
 use std::{
+    future::Future,
     sync::{Arc, atomic::AtomicU8},
     time::Duration,
 };
@@ -81,6 +82,49 @@ const UDP_LOST: &str = "The UDP voice connection was lost. Join a voice channel 
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type AudioStartup = JoinHandle<Result<audio::Session, String>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteOutcome {
+    Written,
+    TimedOut,
+    Failed,
+}
+
+async fn write_with_timeout<F, E>(write_timeout: Duration, write: F) -> WriteOutcome
+where
+    F: Future<Output = Result<(), E>>,
+{
+    match time::timeout(write_timeout, write).await {
+        Ok(Ok(())) => WriteOutcome::Written,
+        Ok(Err(_)) => WriteOutcome::Failed,
+        Err(_) => WriteOutcome::TimedOut,
+    }
+}
+
+fn handle_write_outcome(
+    outcome: WriteOutcome,
+    write_timeout: Duration,
+    timed_out_writes: &mut u64,
+) -> Option<End> {
+    match outcome {
+        WriteOutcome::Written => None,
+        WriteOutcome::TimedOut => {
+            *timed_out_writes = timed_out_writes.saturating_add(1);
+            if *timed_out_writes == 1 || *timed_out_writes % 50 == 0 {
+                log::warn!(
+                    "Dropped a microphone frame after {write_timeout:?} without completing the media write ({} misses)",
+                    *timed_out_writes
+                );
+            }
+            None
+        }
+        WriteOutcome::Failed => Some(End::unavailable(UDP_LOST)),
+    }
+}
+
+fn capture_is_fresh(muted: bool, age: Duration) -> bool {
+    !muted && age <= MAX_CAPTURE_AGE
+}
 
 pub enum Command {
     Join {
@@ -769,6 +813,7 @@ impl Media {
         let mut listeners = JoinSet::new();
         let rtcp = drain_rtcp(sender);
         tokio::pin!(rtcp);
+        let mut timed_out_writes = 0_u64;
         loop {
             tokio::select! {
                 biased;
@@ -801,7 +846,7 @@ impl Media {
                     let Some(packet) = packet else {
                         return End::unavailable("The audio devices disconnected.");
                     };
-                    if !*muted.borrow() && packet.captured_at.elapsed() <= MAX_CAPTURE_AGE {
+                    if capture_is_fresh(*muted.borrow(), packet.captured_at.elapsed()) {
                         let sample = Sample {
                             data: packet.encoded.into(),
                             duration: PACKET_DURATION,
@@ -815,9 +860,13 @@ impl Media {
                                 }
                                 apply_mute(audio, &mut muted, &mut packets);
                             }
-                            written = time::timeout(AUDIO_WRITE_TIMEOUT, track.write_sample(&sample)) => {
-                                if !matches!(written, Ok(Ok(()))) {
-                                    return End::unavailable(UDP_LOST);
+                            outcome = write_with_timeout(AUDIO_WRITE_TIMEOUT, track.write_sample(&sample)) => {
+                                if let Some(end) = handle_write_outcome(
+                                    outcome,
+                                    AUDIO_WRITE_TIMEOUT,
+                                    &mut timed_out_writes,
+                                ) {
+                                    return end;
                                 }
                             }
                         }
@@ -882,4 +931,70 @@ async fn play_track(track: Arc<TrackRemote>, playback: audio::Playback) {
         );
     }
     playback.remove(ssrc);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use super::{
+        End, MAX_CAPTURE_AGE, UDP_LOST, WriteOutcome, capture_is_fresh, handle_write_outcome,
+        write_with_timeout,
+    };
+
+    struct Pending;
+
+    impl Future for Pending {
+        type Output = Result<(), ()>;
+
+        fn poll(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn write_outcomes_are_classified_after_timeout() {
+        assert_eq!(
+            write_with_timeout(Duration::from_millis(50), async { Ok::<(), ()>(()) }).await,
+            WriteOutcome::Written
+        );
+        assert_eq!(
+            write_with_timeout(Duration::from_millis(50), async { Err::<(), ()>(()) }).await,
+            WriteOutcome::Failed
+        );
+        assert_eq!(
+            write_with_timeout(Duration::from_millis(10), Pending).await,
+            WriteOutcome::TimedOut
+        );
+    }
+
+    #[test]
+    fn timed_out_write_keeps_session_while_failure_ends_it() {
+        let timeout = Duration::from_millis(100);
+        let mut misses = 0;
+        assert!(handle_write_outcome(WriteOutcome::Written, timeout, &mut misses).is_none());
+        assert!(handle_write_outcome(WriteOutcome::TimedOut, timeout, &mut misses).is_none());
+        assert!(handle_write_outcome(WriteOutcome::TimedOut, timeout, &mut misses).is_none());
+        assert_eq!(misses, 2);
+        match handle_write_outcome(WriteOutcome::Failed, timeout, &mut misses) {
+            Some(End::Unavailable(message)) => assert_eq!(message, UDP_LOST),
+            _ => panic!("a failed write should end the voice session"),
+        }
+        assert_eq!(misses, 2);
+    }
+
+    #[test]
+    fn stale_or_muted_captures_are_not_sent() {
+        assert!(capture_is_fresh(false, MAX_CAPTURE_AGE));
+        assert!(!capture_is_fresh(
+            false,
+            MAX_CAPTURE_AGE + Duration::from_millis(1)
+        ));
+        assert!(!capture_is_fresh(true, Duration::ZERO));
+    }
 }

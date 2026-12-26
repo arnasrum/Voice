@@ -6,9 +6,21 @@ See the [spec](../spec.md).
 
 **Blocked by:** none.
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A transient write timeout skips only that frame; the next fresh frame is sent when the writer recovers, and the voice session stays connected.
-- [ ] Peer-connection loss, RTCP reader failure, mute fencing, and device errors still end/report exactly as before.
-- [ ] Add a test at the voice send-loop seam (or a small extracted helper) proving a timed-out write continues rather than returning `UDP_LOST`, plus a check that stale frames are still dropped.
-- [ ] `cargo fmt --all -- --check`, focused voice tests, and workspace checks pass.
+- [x] A transient write timeout skips only that frame; the next fresh frame is sent when the writer recovers, and the voice session stays connected.
+- [x] Peer-connection loss, RTCP reader failure, mute fencing, and device errors still end/report exactly as before.
+- [x] Add a test at the voice send-loop seam (or a small extracted helper) proving a timed-out write continues rather than returning `UDP_LOST`, plus a check that stale frames are still dropped.
+- [x] `cargo fmt --all -- --check`, focused voice tests, and workspace checks pass.
+
+## Implementation notes
+
+- `crates/client/src/voice.rs`: `write_with_timeout` classifies a media write as written, timed out, or failed. `handle_write_outcome` counts/logs timed-out frames (first and every 50th) and continues; failed writes still end with `UDP_LOST`. `capture_is_fresh` keeps the mute and `MAX_CAPTURE_AGE` admission gate testable.
+- Verified `TrackLocalStaticSample::write_sample` is safe to cancel on timeout: it holds only Tokio locks, advances packetizer/sequencer state before the await, and releases the mutex guard when the future drops.
+
+## Verification
+
+- Independent review asked for a stale-frame regression test and timeout-aware logging; both were added.
+- `cargo fmt --all -- --check` clean.
+- `cargo test --locked -p voice-client --bin voice-client voice::tests`: 3 passed, 340 filtered out.
+- `cargo check --workspace --all-targets --locked` clean.
