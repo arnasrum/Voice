@@ -1154,6 +1154,8 @@ const MIB: u64 = 1024 * 1024;
 const MIN_ADMIN_UPLOAD_BYTES: u64 = 1024;
 const MAX_ADMIN_UPLOAD_BYTES: u64 = 256 * MIB;
 const MAX_ADMIN_STORAGE_BYTES: u64 = 1024 * 1024 * MIB;
+const MIN_MESSAGE_MAX_BYTES: u64 = 256;
+const MAX_MESSAGE_MAX_BYTES: u64 = MIB;
 
 fn parse_limit_mib(raw: &str) -> Result<u64, String> {
     let value: f64 = raw
@@ -1249,6 +1251,7 @@ struct ShellServer {
     self_id: String,
     generation: u64,
     upload_max_bytes: u64,
+    message_max_bytes: u64,
     signed_out: bool,
     removed: Option<bool>,
     unavailable: Option<String>,
@@ -1436,6 +1439,7 @@ struct ShellState {
     admin_attachment_saved_request: bool,
     attachment_upload_limit: Entity<TextInput>,
     attachment_storage_limit: Entity<TextInput>,
+    attachment_message_limit: Entity<TextInput>,
     admin_emote_name: Entity<TextInput>,
     admin_emote_file: Option<(String, Vec<u8>)>,
     admin_emote_picking: bool,
@@ -1754,6 +1758,13 @@ impl ShellState {
             false,
             "",
         );
+        let attachment_message_limit = input(
+            cx,
+            "attachment-message-limit-input",
+            "Message limit (bytes)",
+            false,
+            "",
+        );
         let admin_emote_name = input(
             cx,
             "admin-emote-name-input",
@@ -1916,6 +1927,7 @@ impl ShellState {
             admin_attachment_saved_request: false,
             attachment_upload_limit,
             attachment_storage_limit,
+            attachment_message_limit,
             admin_emote_name,
             admin_emote_file: None,
             admin_emote_picking: false,
@@ -5720,6 +5732,14 @@ impl ShellState {
         if body.trim().is_empty() && self.staged_attachments.is_empty() {
             return;
         }
+        let message_max_bytes = self.servers[index].message_max_bytes;
+        if body.len() as u64 > message_max_bytes {
+            self.attachment_error = Some(format!(
+                "Messages must be at most {message_max_bytes} UTF-8 bytes."
+            ));
+            cx.notify();
+            return;
+        }
         let server = &self.servers[index];
         let Conn::Online(epoch) = server.chat.connection else {
             return;
@@ -6770,6 +6790,7 @@ impl ShellState {
             server_icon,
             theme,
             upload_max_bytes,
+            message_max_bytes,
             emotes,
             channel_summaries,
         } = ready.home;
@@ -6802,6 +6823,7 @@ impl ShellState {
             self_id,
             generation,
             upload_max_bytes,
+            message_max_bytes,
             signed_out: false,
             removed: None,
             unavailable: None,
@@ -7143,6 +7165,8 @@ impl ShellState {
                 .update(cx, |input, cx| input.clear(cx));
             self.attachment_storage_limit
                 .update(cx, |input, cx| input.clear(cx));
+            self.attachment_message_limit
+                .update(cx, |input, cx| input.clear(cx));
             self.admin_emote_name
                 .update(cx, |input, cx| input.clear(cx));
             self.admin_emote_file = None;
@@ -7274,6 +7298,7 @@ impl ShellState {
         server.self_id.clear();
         server.generation = 0;
         server.upload_max_bytes = 0;
+        server.message_max_bytes = 0;
         server.chat = ChatData::default();
         self.prune_thumbnails();
         self.prune_media_state();
@@ -7521,6 +7546,7 @@ impl ShellState {
         }
         let upload_raw = self.attachment_upload_limit.read(cx).value().to_owned();
         let storage_raw = self.attachment_storage_limit.read(cx).value().to_owned();
+        let message_raw = self.attachment_message_limit.read(cx).value().to_owned();
         let upload = match parse_limit_mib(&upload_raw) {
             Ok(bytes) if (MIN_ADMIN_UPLOAD_BYTES..=MAX_ADMIN_UPLOAD_BYTES).contains(&bytes) => {
                 bytes
@@ -7545,6 +7571,17 @@ impl ShellState {
                 return;
             }
         };
+        let message = match message_raw.trim().parse::<u64>() {
+            Ok(bytes) if (MIN_MESSAGE_MAX_BYTES..=MAX_MESSAGE_MAX_BYTES).contains(&bytes) => bytes,
+            _ => {
+                self.admin_attachment_error =
+                    Some("Message limit must be between 256 and 1048576 UTF-8 bytes.".to_owned());
+                self.admin_attachment_notice = None;
+                self.admin_attachment_saved_request = false;
+                cx.notify();
+                return;
+            }
+        };
         self.admin_attachment_error = None;
         self.admin_attachment_notice = None;
         let sent = self
@@ -7554,6 +7591,7 @@ impl ShellState {
                 AdminAction::SetAttachmentLimits(AttachmentSettings {
                     upload_max_bytes: upload,
                     storage_max_bytes: storage,
+                    message_max_bytes: message,
                 }),
             ))
             .is_ok();
@@ -8079,6 +8117,8 @@ impl ShellState {
                 .update(cx, |input, cx| input.clear(cx));
             self.attachment_storage_limit
                 .update(cx, |input, cx| input.clear(cx));
+            self.attachment_message_limit
+                .update(cx, |input, cx| input.clear(cx));
             self.admin_emote_name
                 .update(cx, |input, cx| input.clear(cx));
             self.admin_emote_file = None;
@@ -8196,6 +8236,7 @@ impl ShellState {
             &self.theme_text,
             &self.attachment_upload_limit,
             &self.attachment_storage_limit,
+            &self.attachment_message_limit,
             &self.admin_emote_name,
             &self.admin_channel_create_name,
             &self.admin_channel_rename_input,
@@ -8489,6 +8530,7 @@ impl ShellState {
             &self.display_name_input,
             &self.attachment_upload_limit,
             &self.attachment_storage_limit,
+            &self.attachment_message_limit,
             &self.admin_emote_name,
             &self.admin_channel_create_name,
             &self.admin_channel_rename_input,
@@ -9743,6 +9785,7 @@ impl ShellState {
                             self_id: String::new(),
                             generation: 0,
                             upload_max_bytes: 0,
+                            message_max_bytes: 0,
                             signed_out,
                             removed: None,
                             unavailable: None,
@@ -9944,12 +9987,20 @@ impl ShellState {
                             self.attachment_storage_limit.update(cx, |input, cx| {
                                 input.set_content(storage, "Storage limit (MiB)".into(), cx)
                             });
+                            self.attachment_message_limit.update(cx, |input, cx| {
+                                input.set_content(
+                                    settings.message_max_bytes.to_string(),
+                                    "Message limit (bytes)".into(),
+                                    cx,
+                                )
+                            });
                             if let Some(server) = self
                                 .servers
                                 .iter_mut()
                                 .find(|server| server.origin == origin)
                             {
                                 server.upload_max_bytes = settings.upload_max_bytes;
+                                server.message_max_bytes = settings.message_max_bytes;
                             }
                         }
                         AdminData::Invite(invite) => {
@@ -10148,6 +10199,7 @@ impl ShellState {
                             self_id: String::new(),
                             generation: 0,
                             upload_max_bytes: 0,
+                            message_max_bytes: 0,
                             signed_out: false,
                             removed: None,
                             unavailable: Some(message),
@@ -10185,6 +10237,7 @@ impl ShellState {
                                 self_id: String::new(),
                                 generation: 0,
                                 upload_max_bytes: 0,
+                                message_max_bytes: 0,
                                 signed_out: false,
                                 removed: None,
                                 unavailable: Some(error.message().to_owned()),
@@ -10423,6 +10476,7 @@ impl ShellState {
                         server.self_id.clear();
                         server.generation = 0;
                         server.upload_max_bytes = 0;
+                        server.message_max_bytes = 0;
                         server.chat = ChatData::default();
                     }
                     if self.admin_origin.as_ref() == Some(&origin) {

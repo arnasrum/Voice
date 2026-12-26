@@ -522,21 +522,26 @@ impl Store {
     pub(crate) async fn attachment_settings(
         &self,
     ) -> Result<Option<AttachmentSettings>, DatabaseError> {
-        let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
-            "SELECT upload_max_bytes, storage_max_bytes
+        let row: Option<(Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT upload_max_bytes, storage_max_bytes, message_max_bytes
              FROM server_appearance WHERE id = true",
         )
         .fetch_optional(&self.0)
         .await?;
-        Ok(row.and_then(|(upload, storage)| match (upload, storage) {
-            (Some(upload), Some(storage)) if upload > 0 && storage >= 0 => {
-                Some(AttachmentSettings {
-                    upload_max_bytes: upload as u64,
-                    storage_max_bytes: storage as u64,
-                })
-            }
-            _ => None,
-        }))
+        Ok(
+            row.and_then(|(upload, storage, message)| match (upload, storage) {
+                (Some(upload), Some(storage)) if upload > 0 && storage >= 0 => {
+                    Some(AttachmentSettings {
+                        upload_max_bytes: upload as u64,
+                        storage_max_bytes: storage as u64,
+                        message_max_bytes: message
+                            .filter(|value| *value > 0)
+                            .map_or(crate::http::DEFAULT_MESSAGE_MAX_BYTES, |value| value as u64),
+                    })
+                }
+                _ => None,
+            }),
+        )
     }
 
     pub(crate) async fn set_attachment_settings(
@@ -545,10 +550,12 @@ impl Store {
     ) -> Result<(), DatabaseError> {
         sqlx::query(
             "UPDATE server_appearance
-             SET upload_max_bytes = $1, storage_max_bytes = $2 WHERE id = true",
+             SET upload_max_bytes = $1, storage_max_bytes = $2, message_max_bytes = $3
+             WHERE id = true",
         )
         .bind(settings.upload_max_bytes as i64)
         .bind(settings.storage_max_bytes as i64)
+        .bind(settings.message_max_bytes as i64)
         .execute(&self.0)
         .await?;
         Ok(())

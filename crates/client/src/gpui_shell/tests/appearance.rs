@@ -120,6 +120,7 @@ fn admin_attachment_limits_form_parses_and_emits_setting(cx: &mut gpui::TestAppC
             self_id: "me".into(),
             generation: 0,
             upload_max_bytes: 8 * MIB,
+            message_max_bytes: 4096,
             signed_out: false,
             removed: None,
             unavailable: None,
@@ -133,6 +134,7 @@ fn admin_attachment_limits_form_parses_and_emits_setting(cx: &mut gpui::TestAppC
                 data: AdminData::AttachmentLimits(AttachmentSettings {
                     upload_max_bytes: 16 * MIB,
                     storage_max_bytes: 512 * MIB,
+                    message_max_bytes: 4096,
                 }),
             },
             cx,
@@ -167,6 +169,7 @@ fn admin_attachment_limits_form_parses_and_emits_setting(cx: &mut gpui::TestAppC
                 data: AdminData::AttachmentLimits(AttachmentSettings {
                     upload_max_bytes: 32 * MIB,
                     storage_max_bytes: MIB + MIB / 2,
+                    message_max_bytes: 4096,
                 }),
             },
             cx,
@@ -246,6 +249,7 @@ fn applied_theme_updates_server_and_form_immediately(cx: &mut gpui::TestAppConte
             self_id: String::new(),
             generation: 0,
             upload_max_bytes: 100 * 1024 * 1024,
+            message_max_bytes: 4096,
             signed_out: false,
             removed: None,
             unavailable: None,

@@ -115,6 +115,7 @@ fn server(origin: &Options) -> ShellServer {
         self_id: "me".into(),
         generation: 3,
         upload_max_bytes: 100 * 1024 * 1024,
+        message_max_bytes: 4096,
         signed_out: false,
         removed: None,
         unavailable: None,

@@ -14,8 +14,9 @@ use uuid::Uuid;
 use voice_protocol::{AttachmentKind, AttachmentSettings};
 
 use super::{
-    ApiError, AppState, AttachmentLimits, MAX_STORAGE_MAX_BYTES, MAX_UPLOAD_MAX_BYTES,
-    MIN_UPLOAD_MAX_BYTES, bearer_digest, require_admin,
+    ApiError, AppState, AttachmentLimits, MAX_MESSAGE_MAX_BYTES, MAX_STORAGE_MAX_BYTES,
+    MAX_UPLOAD_MAX_BYTES, MIN_MESSAGE_MAX_BYTES, MIN_UPLOAD_MAX_BYTES, bearer_digest,
+    require_admin,
 };
 use crate::store::{AttachmentFile, AttachmentTarget, UploadError};
 
@@ -483,6 +484,12 @@ fn validate_attachment_settings(
             "The attachment storage limit must be between 0 and 1099511627776 bytes.",
         ));
     }
+    if !(MIN_MESSAGE_MAX_BYTES..=MAX_MESSAGE_MAX_BYTES).contains(&settings.message_max_bytes) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "The message length limit must be between 256 and 1048576 UTF-8 bytes.",
+        ));
+    }
     Ok(settings)
 }
 
@@ -495,6 +502,7 @@ pub(crate) async fn get_attachment_limits(
     Ok(Json(AttachmentSettings {
         upload_max_bytes: limits.upload_max_bytes,
         storage_max_bytes: limits.storage_max_bytes,
+        message_max_bytes: limits.message_max_bytes,
     }))
 }
 
@@ -507,7 +515,7 @@ pub(crate) async fn put_attachment_limits(
     let Json(settings) = request.map_err(|_| {
         ApiError(
             StatusCode::BAD_REQUEST,
-            "Send upload_max_bytes and storage_max_bytes as JSON.",
+            "Send upload_max_bytes, storage_max_bytes, and message_max_bytes as JSON.",
         )
     })?;
     let settings = validate_attachment_settings(settings)?;
@@ -521,6 +529,7 @@ pub(crate) async fn put_attachment_limits(
         *limits = AttachmentLimits {
             upload_max_bytes: settings.upload_max_bytes,
             storage_max_bytes: settings.storage_max_bytes,
+            message_max_bytes: settings.message_max_bytes,
         };
     }
     Ok(Json(settings))
@@ -774,20 +783,34 @@ mod tests {
         let valid = AttachmentSettings {
             upload_max_bytes: 256 * 1024 * 1024,
             storage_max_bytes: 1024 * 1024 * 1024 * 1024,
+            message_max_bytes: 1048576,
         };
         assert_eq!(validate_attachment_settings(valid).unwrap(), valid);
         for invalid in [
             AttachmentSettings {
                 upload_max_bytes: 1023,
                 storage_max_bytes: 0,
+                message_max_bytes: 4096,
             },
             AttachmentSettings {
                 upload_max_bytes: 256 * 1024 * 1024 + 1,
                 storage_max_bytes: 0,
+                message_max_bytes: 4096,
             },
             AttachmentSettings {
                 upload_max_bytes: 1024,
                 storage_max_bytes: 1024 * 1024 * 1024 * 1024 + 1,
+                message_max_bytes: 4096,
+            },
+            AttachmentSettings {
+                upload_max_bytes: 1024,
+                storage_max_bytes: 1024,
+                message_max_bytes: 255,
+            },
+            AttachmentSettings {
+                upload_max_bytes: 1024,
+                storage_max_bytes: 1024,
+                message_max_bytes: 1048577,
             },
         ] {
             assert_eq!(
@@ -911,6 +934,7 @@ mod tests {
             attachments: std::sync::RwLock::new(crate::http::AttachmentLimits {
                 upload_max_bytes: 1024,
                 storage_max_bytes: 1 << 40,
+                message_max_bytes: 4096,
             }),
             previews: crate::previews::PreviewConfig::disabled(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -968,6 +992,7 @@ mod tests {
         let updated = AttachmentSettings {
             upload_max_bytes: 2048,
             storage_max_bytes: 4096,
+            message_max_bytes: 8192,
         };
         assert_eq!(
             put_attachment_limits(
@@ -992,12 +1017,14 @@ mod tests {
         );
         assert_eq!(state.attachments.read().unwrap().upload_max_bytes, 2048);
         assert_eq!(state.attachments.read().unwrap().storage_max_bytes, 4096);
+        assert_eq!(state.attachments.read().unwrap().message_max_bytes, 8192);
         let _ = put_attachment_limits(
             State(state.clone()),
             request_headers(Some(&alice_token), Some("application/json")),
             Ok(Json(AttachmentSettings {
                 upload_max_bytes: 1024,
                 storage_max_bytes: 1 << 40,
+                message_max_bytes: 4096,
             })),
         )
         .await

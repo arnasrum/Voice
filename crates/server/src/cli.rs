@@ -337,10 +337,15 @@ const MAX_STORAGE_MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 fn attachment_limits() -> Result<http::AttachmentLimits> {
     let upload = setting("VOICE_UPLOAD_MAX_BYTES", "")?;
     let storage = setting("VOICE_STORAGE_MAX_BYTES", "")?;
-    parse_attachment_limits(&upload, &storage)
+    let message = setting("VOICE_MESSAGE_MAX_BYTES", "")?;
+    parse_attachment_limits(&upload, &storage, &message)
 }
 
-fn parse_attachment_limits(upload: &str, storage: &str) -> Result<http::AttachmentLimits> {
+fn parse_attachment_limits(
+    upload: &str,
+    storage: &str,
+    message: &str,
+) -> Result<http::AttachmentLimits> {
     let upload_max_bytes = if upload.is_empty() {
         DEFAULT_UPLOAD_MAX_BYTES
     } else {
@@ -363,9 +368,23 @@ fn parse_attachment_limits(upload: &str, storage: &str) -> Result<http::Attachme
                 anyhow!("VOICE_STORAGE_MAX_BYTES must be between 0 and 1099511627776 bytes.")
             })?
     };
+    let message_max_bytes = if message.is_empty() {
+        http::DEFAULT_MESSAGE_MAX_BYTES
+    } else {
+        message
+            .parse::<u64>()
+            .ok()
+            .filter(|value| {
+                (http::MIN_MESSAGE_MAX_BYTES..=http::MAX_MESSAGE_MAX_BYTES).contains(value)
+            })
+            .ok_or_else(|| {
+                anyhow!("VOICE_MESSAGE_MAX_BYTES must be between 256 and 1048576 bytes.")
+            })?
+    };
     Ok(http::AttachmentLimits {
         upload_max_bytes,
         storage_max_bytes,
+        message_max_bytes,
     })
 }
 
@@ -448,23 +467,28 @@ mod tests {
 
     #[test]
     fn attachment_limits_parse_defaults_boundaries_and_empty_values() {
-        let defaults = parse_attachment_limits("", "").unwrap();
+        let defaults = parse_attachment_limits("", "", "").unwrap();
         assert_eq!(defaults.upload_max_bytes, 100 * 1024 * 1024);
         assert_eq!(defaults.storage_max_bytes, 1024 * 1024 * 1024);
+        assert_eq!(defaults.message_max_bytes, 4096);
 
-        let bounds = parse_attachment_limits("1024", "0").unwrap();
+        let bounds = parse_attachment_limits("1024", "0", "256").unwrap();
         assert_eq!(bounds.upload_max_bytes, 1024);
         assert_eq!(bounds.storage_max_bytes, 0);
+        assert_eq!(bounds.message_max_bytes, 256);
 
-        let maximum = parse_attachment_limits("268435456", "1099511627776").unwrap();
+        let maximum = parse_attachment_limits("268435456", "1099511627776", "1048576").unwrap();
         assert_eq!(maximum.upload_max_bytes, 268_435_456);
         assert_eq!(maximum.storage_max_bytes, 1_099_511_627_776);
+        assert_eq!(maximum.message_max_bytes, 1_048_576);
 
-        assert!(parse_attachment_limits("1023", "").is_err());
-        assert!(parse_attachment_limits("268435457", "").is_err());
-        assert!(parse_attachment_limits("1024.5", "").is_err());
-        assert!(parse_attachment_limits("1024", "1099511627777").is_err());
-        assert!(parse_attachment_limits("1024", "-1").is_err());
+        assert!(parse_attachment_limits("1023", "", "").is_err());
+        assert!(parse_attachment_limits("268435457", "", "").is_err());
+        assert!(parse_attachment_limits("1024.5", "", "").is_err());
+        assert!(parse_attachment_limits("1024", "1099511627777", "").is_err());
+        assert!(parse_attachment_limits("1024", "-1", "").is_err());
+        assert!(parse_attachment_limits("1024", "1024", "255").is_err());
+        assert!(parse_attachment_limits("1024", "1024", "1048577").is_err());
     }
 
     #[test]

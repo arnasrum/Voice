@@ -144,6 +144,7 @@ async fn appearance_round_trip() {
     let limits = voice_protocol::AttachmentSettings {
         upload_max_bytes: 2 * 1024 * 1024,
         storage_max_bytes: 4 * 1024 * 1024 * 1024,
+        message_max_bytes: 8192,
     };
     store.set_attachment_settings(&limits).await.unwrap();
     assert_eq!(store.attachment_settings().await.unwrap(), Some(limits));

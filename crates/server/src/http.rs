@@ -47,6 +47,9 @@ const MAX_JOIN_BODY: usize = 4096;
 pub(crate) const MIN_UPLOAD_MAX_BYTES: u64 = 1024;
 pub(crate) const MAX_UPLOAD_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_STORAGE_MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+pub(crate) const MIN_MESSAGE_MAX_BYTES: u64 = 256;
+pub(crate) const MAX_MESSAGE_MAX_BYTES: u64 = 1024 * 1024;
+pub(crate) const DEFAULT_MESSAGE_MAX_BYTES: u64 = 4096;
 
 struct AppState {
     store: Store,
@@ -63,6 +66,7 @@ struct AppState {
 pub(crate) struct AttachmentLimits {
     pub(crate) upload_max_bytes: u64,
     pub(crate) storage_max_bytes: u64,
+    pub(crate) message_max_bytes: u64,
 }
 
 impl Default for AttachmentLimits {
@@ -70,6 +74,7 @@ impl Default for AttachmentLimits {
         Self {
             upload_max_bytes: 100 * 1024 * 1024,
             storage_max_bytes: 1024 * 1024 * 1024,
+            message_max_bytes: DEFAULT_MESSAGE_MAX_BYTES,
         }
     }
 }
@@ -97,6 +102,7 @@ impl AppState {
             server_icon: contents.server_icon,
             theme: contents.theme,
             upload_max_bytes: self.attachments.read().unwrap().upload_max_bytes,
+            message_max_bytes: self.attachments.read().unwrap().message_max_bytes,
             emotes: contents.emotes,
             channel_summaries,
         })
@@ -247,6 +253,7 @@ pub(crate) async fn serve(
         .map(|settings| AttachmentLimits {
             upload_max_bytes: settings.upload_max_bytes,
             storage_max_bytes: settings.storage_max_bytes,
+            message_max_bytes: settings.message_max_bytes,
         })
         .unwrap_or(attachment_limits);
     let updates = store

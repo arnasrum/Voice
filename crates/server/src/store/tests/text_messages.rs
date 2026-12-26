@@ -613,10 +613,17 @@ async fn message_mutations_enforce_channel_permissions_and_release_storage() {
     assert!(
         rejected_message(
             store
-                .edit_text(author, &channel.id, target.id, "é".repeat(2049), &[], None)
+                .edit_text(
+                    author,
+                    &channel.id,
+                    target.id,
+                    "é".repeat(524_289),
+                    &[],
+                    None
+                )
                 .await
         )
-        .contains("4096")
+        .contains("1048576")
     );
     let mentions = [
         admin.to_string(),

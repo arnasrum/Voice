@@ -34,6 +34,7 @@ pub(crate) struct TextActivity {
 pub(crate) enum TextError {
     MembershipRemoved,
     Rejected(&'static str),
+    RejectedOwned(String),
     Database(DatabaseError),
 }
 

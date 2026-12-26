@@ -29,7 +29,7 @@ use crate::{
     store::{DatabaseError, MembershipAccess, TextError},
 };
 
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const LISTENER_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -616,7 +616,7 @@ async fn session_events(
                                 Err(TextError::Database(error)) => {
                                     return Err(SessionEnd::Database(error));
                                 }
-                                Err(TextError::Rejected(_)) => continue,
+                                Err(TextError::Rejected(_) | TextError::RejectedOwned(_)) => continue,
                             }
                         }
                     }
@@ -649,7 +649,7 @@ async fn session_events(
                                 Err(TextError::Database(error)) => {
                                     return Err(SessionEnd::Database(error));
                                 }
-                                Err(TextError::Rejected(_)) => {}
+                                Err(TextError::Rejected(_) | TextError::RejectedOwned(_)) => {}
                             }
                         }
                     }
@@ -697,7 +697,7 @@ async fn session_events(
                                     Err(TextError::Database(error)) => {
                                         return Err(SessionEnd::Database(error));
                                     }
-                                    Err(TextError::Rejected(_)) => continue,
+                                    Err(TextError::Rejected(_) | TextError::RejectedOwned(_)) => continue,
                                 }
                             }
                             TypingTarget::Direct(conversation_id) => {
@@ -724,7 +724,7 @@ async fn session_events(
                                     Err(TextError::Database(error)) => {
                                         return Err(SessionEnd::Database(error));
                                     }
-                                    Err(TextError::Rejected(_)) => continue,
+                                    Err(TextError::Rejected(_) | TextError::RejectedOwned(_)) => continue,
                                 }
                             }
                         }
@@ -954,7 +954,7 @@ fn live_error(error: TextError) -> SessionEnd {
     match error {
         TextError::MembershipRemoved => SessionEnd::MembershipRemoved,
         TextError::Database(error) => SessionEnd::Database(error),
-        TextError::Rejected(_) => SessionEnd::Disconnected,
+        TextError::Rejected(_) | TextError::RejectedOwned(_) => SessionEnd::Disconnected,
     }
 }
 
@@ -1005,12 +1005,22 @@ async fn invalid_request(state: &AppState, member_id: Uuid) -> Result<TextEvent,
     })
 }
 
+fn validate_message_length(body: &str, max_bytes: u64) -> Result<(), TextError> {
+    if body.len() as u64 > max_bytes {
+        return Err(TextError::RejectedOwned(format!(
+            "Messages must be at most {max_bytes} UTF-8 bytes."
+        )));
+    }
+    Ok(())
+}
+
 async fn handle_request(
     state: &AppState,
     member_id: Uuid,
     selection: &mut Option<Selection>,
     request: TextRequest,
 ) -> Result<TextEvent, SessionEnd> {
+    let message_max_bytes = state.attachments.read().unwrap().message_max_bytes;
     let retention = state.text.retention_days;
     match request {
         TextRequest::ClearSelection => {
@@ -1049,6 +1059,9 @@ async fn handle_request(
             mentions,
             attachments,
         } => {
+            if let Err(error) = validate_message_length(&body, message_max_bytes) {
+                return text_error(error, Some(send_id));
+            }
             if let Ok(channel_id) = Uuid::parse_str(&channel_id) {
                 state
                     .text
@@ -1082,27 +1095,32 @@ async fn handle_request(
             request_id,
             body,
             mentions,
-        } => match state
-            .store
-            .edit_text(
-                member_id,
-                &channel_id,
-                message_id,
-                body,
-                &mentions,
-                retention,
-            )
-            .await
-        {
-            Ok(message) => {
-                spawn_text_preview(state, &message);
-                Ok(TextEvent::EditAccepted {
-                    request_id,
-                    message,
-                })
+        } => {
+            if let Err(error) = validate_message_length(&body, message_max_bytes) {
+                return mutation_error(error, request_id);
             }
-            Err(error) => mutation_error(error, request_id),
-        },
+            match state
+                .store
+                .edit_text(
+                    member_id,
+                    &channel_id,
+                    message_id,
+                    body,
+                    &mentions,
+                    retention,
+                )
+                .await
+            {
+                Ok(message) => {
+                    spawn_text_preview(state, &message);
+                    Ok(TextEvent::EditAccepted {
+                        request_id,
+                        message,
+                    })
+                }
+                Err(error) => mutation_error(error, request_id),
+            }
+        }
         TextRequest::Delete {
             channel_id,
             message_id,
@@ -1166,6 +1184,9 @@ async fn handle_request(
             reply_to_id,
             attachments,
         } => {
+            if let Err(error) = validate_message_length(&body, message_max_bytes) {
+                return text_error(error, Some(send_id));
+            }
             if let Ok(conversation_id) = Uuid::parse_str(&conversation_id) {
                 state
                     .text
@@ -1198,20 +1219,25 @@ async fn handle_request(
             message_id,
             request_id,
             body,
-        } => match state
-            .store
-            .edit_direct(member_id, &conversation_id, message_id, body, retention)
-            .await
-        {
-            Ok(message) => {
-                spawn_direct_preview(state, &message);
-                Ok(TextEvent::DirectEditAccepted {
-                    request_id,
-                    message,
-                })
+        } => {
+            if let Err(error) = validate_message_length(&body, message_max_bytes) {
+                return mutation_error(error, request_id);
             }
-            Err(error) => mutation_error(error, request_id),
-        },
+            match state
+                .store
+                .edit_direct(member_id, &conversation_id, message_id, body, retention)
+                .await
+            {
+                Ok(message) => {
+                    spawn_direct_preview(state, &message);
+                    Ok(TextEvent::DirectEditAccepted {
+                        request_id,
+                        message,
+                    })
+                }
+                Err(error) => mutation_error(error, request_id),
+            }
+        }
         TextRequest::DirectDelete {
             conversation_id,
             message_id,
@@ -1343,6 +1369,11 @@ fn marker_error(
             conversation_id,
             message: message.to_owned(),
         }),
+        TextError::RejectedOwned(message) => Ok(TextEvent::ReadMarkerRejected {
+            channel_id,
+            conversation_id,
+            message,
+        }),
         error => Err(live_error(error)),
     }
 }
@@ -1352,6 +1383,10 @@ fn mutation_error(error: TextError, request_id: String) -> Result<TextEvent, Ses
         TextError::Rejected(message) => Ok(TextEvent::MutationRejected {
             request_id,
             message: message.to_owned(),
+        }),
+        TextError::RejectedOwned(message) => Ok(TextEvent::MutationRejected {
+            request_id,
+            message,
         }),
         error => Err(live_error(error)),
     }
@@ -1446,6 +1481,7 @@ fn text_error(error: TextError, send_id: Option<String>) -> Result<TextEvent, Se
             send_id,
             message: message.to_owned(),
         }),
+        TextError::RejectedOwned(message) => Ok(TextEvent::Rejected { send_id, message }),
         // A lost database connection during commit can leave its outcome unknown.
         TextError::Database(error) => Err(SessionEnd::Database(error)),
     }

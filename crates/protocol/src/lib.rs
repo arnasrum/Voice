@@ -177,6 +177,10 @@ fn default_upload_max_bytes() -> u64 {
     100 * 1024 * 1024
 }
 
+fn default_message_max_bytes() -> u64 {
+    4096
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Emote {
     pub id: String,
@@ -194,6 +198,8 @@ pub struct Home {
     pub theme: Option<ServerTheme>,
     #[serde(default = "default_upload_max_bytes")]
     pub upload_max_bytes: u64,
+    #[serde(default = "default_message_max_bytes")]
+    pub message_max_bytes: u64,
     #[serde(default)]
     pub emotes: Vec<Emote>,
     #[serde(default)]
@@ -323,6 +329,8 @@ pub enum AttachmentKind {
 pub struct AttachmentSettings {
     pub upload_max_bytes: u64,
     pub storage_max_bytes: u64,
+    #[serde(default = "default_message_max_bytes")]
+    pub message_max_bytes: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

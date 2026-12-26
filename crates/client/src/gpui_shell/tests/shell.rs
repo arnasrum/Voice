@@ -239,6 +239,7 @@ fn server_status_text_matches_egui() {
         self_id: String::new(),
         generation: 0,
         upload_max_bytes: 0,
+        message_max_bytes: 0,
         signed_out: false,
         removed: None,
         unavailable: None,

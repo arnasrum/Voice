@@ -193,6 +193,7 @@ fn display_name_reply_updates_state_and_errors_keep_input(cx: &mut gpui::TestApp
             server_icon: None,
             theme: None,
             upload_max_bytes: 100 * 1024 * 1024,
+            message_max_bytes: 4096,
             emotes: Vec::new(),
             channel_summaries: Vec::new(),
         };
@@ -301,6 +302,7 @@ fn display_name_change_is_scoped_to_its_server(cx: &mut gpui::TestAppContext) {
             server_icon: None,
             theme: None,
             upload_max_bytes: 100 * 1024 * 1024,
+            message_max_bytes: 4096,
             emotes: Vec::new(),
             channel_summaries: Vec::new(),
         };

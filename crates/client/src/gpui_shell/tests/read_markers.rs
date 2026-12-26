@@ -780,6 +780,7 @@ fn home_refresh_preserves_live_channel_summaries_while_online(cx: &mut gpui::Tes
             server_icon: None,
             theme: None,
             upload_max_bytes: 100 * 1024 * 1024,
+            message_max_bytes: 4096,
             emotes: Vec::new(),
             channel_summaries: vec![ChannelSummary {
                 channel_id: "general".into(),

@@ -8,7 +8,7 @@ use super::text::lock_active_member;
 use super::{DatabaseError, Store, TextError};
 
 const MAX_ATTACHMENTS_PER_MESSAGE: usize = 4;
-const MAX_BODY_BYTES: usize = 4096;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 pub(crate) enum AttachmentTarget {
     Channel(String),
@@ -66,6 +66,9 @@ impl Store {
                 TextError::MembershipRemoved => UploadError::MembershipRemoved,
                 TextError::Database(error) => UploadError::Database(error),
                 TextError::Rejected(message) => UploadError::Rejected(message),
+                TextError::RejectedOwned(_) => {
+                    UploadError::Rejected("That attachment request was rejected.")
+                }
             });
         }
         let (channel_id, conversation_id) = match target {
@@ -253,9 +256,9 @@ pub(super) fn validate_body_with_attachments(
     attachment_count: usize,
 ) -> Result<(), TextError> {
     if body.len() > MAX_BODY_BYTES {
-        return Err(TextError::Rejected(
-            "Messages must be at most 4096 UTF-8 bytes.",
-        ));
+        return Err(TextError::RejectedOwned(format!(
+            "Messages must be at most {MAX_BODY_BYTES} UTF-8 bytes."
+        )));
     }
     if body
         .chars()

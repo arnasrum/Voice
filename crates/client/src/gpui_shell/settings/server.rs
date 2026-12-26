@@ -412,8 +412,8 @@ impl ShellState {
         let limits_origin = origin.clone();
         let mut limits = settings_section(
             palette,
-            "Attachment limits",
-            "Limits apply to new uploads, including ZIP archives. Set storage to 0 to disable uploads.",
+            "Message and attachment limits",
+            "Limits apply to new messages and uploads, including ZIP archives. Set storage to 0 to disable uploads.",
         )
         .child(
             settings_actions()
@@ -426,6 +426,14 @@ impl ShellState {
                     settings_field("Storage limit (MiB)", self.attachment_storage_limit.clone())
                         .flex_1()
                         .min_w(px(152.0)),
+                )
+                .child(
+                    settings_field(
+                        "Message limit (UTF-8 bytes)",
+                        self.attachment_message_limit.clone(),
+                    )
+                    .flex_1()
+                    .min_w(px(152.0)),
                 ),
         );
         if let Some(error) = &self.admin_attachment_error {

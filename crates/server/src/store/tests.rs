@@ -96,9 +96,10 @@ async fn direct_member(store: &Store, tag: &str) -> uuid::Uuid {
     home.membership.id.parse().unwrap()
 }
 
-fn rejected_message<T>(result: Result<T, TextError>) -> &'static str {
+fn rejected_message<T>(result: Result<T, TextError>) -> String {
     match result {
-        Err(TextError::Rejected(message)) => message,
+        Err(TextError::Rejected(message)) => message.to_owned(),
+        Err(TextError::RejectedOwned(message)) => message,
         _ => panic!("expected rejection"),
     }
 }

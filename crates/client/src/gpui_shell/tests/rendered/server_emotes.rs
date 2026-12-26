@@ -9,6 +9,7 @@ fn emote_home(emotes: Vec<Emote>) -> Home {
         server_icon: None,
         theme: None,
         upload_max_bytes: 100 * 1024 * 1024,
+        message_max_bytes: 4096,
         emotes,
         channel_summaries: Vec::new(),
     }

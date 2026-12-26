@@ -22,6 +22,7 @@ fn attachment_staging_limits_removal_switching_and_archived_rules(cx: &mut gpui:
             server_icon: None,
             theme: None,
             upload_max_bytes: 1000,
+            message_max_bytes: 4096,
             emotes: Vec::new(),
             channel_summaries: Vec::new(),
         };

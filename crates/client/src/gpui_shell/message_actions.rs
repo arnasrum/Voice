@@ -284,20 +284,29 @@ impl ShellState {
             return;
         };
         let body = edit.input.read(cx).value();
-        let validation = if body.len() > 4096 {
-            Some("Messages must be at most 4096 UTF-8 bytes.")
+        let max_message_bytes = self
+            .servers
+            .get(index)
+            .map_or(4096, |server| server.message_max_bytes);
+        let validation = if body.len() as u64 > max_message_bytes {
+            Some(format!(
+                "Messages must be at most {max_message_bytes} UTF-8 bytes."
+            ))
         } else if body
             .chars()
             .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
         {
-            Some("Messages cannot contain control characters other than line breaks and tabs.")
+            Some(
+                "Messages cannot contain control characters other than line breaks and tabs."
+                    .to_owned(),
+            )
         } else if body.trim().is_empty() && message.attachments.is_empty() {
-            Some("Enter a message.")
+            Some("Enter a message.".to_owned())
         } else {
             None
         };
         if let Some(error) = validation {
-            self.editing.as_mut().unwrap().error = Some(error.into());
+            self.editing.as_mut().unwrap().error = Some(error);
             cx.notify();
             return;
         }
