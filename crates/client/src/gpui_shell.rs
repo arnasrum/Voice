@@ -12971,6 +12971,268 @@ impl ShellState {
     }
 }
 
+fn titlebar_button(
+    palette: Palette,
+    id: &'static str,
+    label: &'static str,
+    glyph: &'static str,
+    close: bool,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(42.0))
+        .h_full()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(col(palette.text))
+        .hover(move |style| {
+            if close {
+                style
+                    .bg(col(palette.danger()))
+                    .text_color(col((255, 255, 255)))
+            } else {
+                style.bg(col(palette.hover()))
+            }
+        })
+        .child(glyph)
+}
+
+fn render_window_titlebar(
+    palette: Palette,
+    window: &Window,
+    cx: &mut Context<ShellState>,
+) -> gpui::Stateful<Div> {
+    let controls = window.window_controls();
+    let maximized = window.is_maximized();
+    let mut drag = div()
+        .id("window-titlebar-drag")
+        .debug_selector(|| "window-titlebar-drag".into())
+        .flex()
+        .flex_1()
+        .h_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .pl_3()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(col(palette.secondary_text()))
+                .child("Voice"),
+        );
+    #[cfg(target_os = "windows")]
+    {
+        drag = drag.window_control_area(gpui::WindowControlArea::Drag);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        drag = drag
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, event: &MouseDownEvent, window, _| {
+                    if event.click_count == 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, event: &MouseDownEvent, window, _| {
+                    window.show_window_menu(event.position);
+                }),
+            );
+    }
+    let mut buttons = div().flex().flex_row().h_full().flex_none();
+    if controls.minimize {
+        let button = titlebar_button(palette, "window-minimize", "Minimize", "–", false);
+        #[cfg(target_os = "windows")]
+        let button = button.window_control_area(gpui::WindowControlArea::Min);
+        #[cfg(not(target_os = "windows"))]
+        let button = button.on_click(cx.listener(|_, _, window, _| window.minimize_window()));
+        buttons = buttons.child(button);
+    }
+    if controls.maximize {
+        let glyph = if maximized { "❐" } else { "□" };
+        let button = titlebar_button(palette, "window-maximize", "Maximize", glyph, false);
+        #[cfg(target_os = "windows")]
+        let button = button.window_control_area(gpui::WindowControlArea::Max);
+        #[cfg(not(target_os = "windows"))]
+        let button = button.on_click(cx.listener(|_, _, window, _| window.zoom_window()));
+        buttons = buttons.child(button);
+    }
+    let button = titlebar_button(palette, "window-close", "Close", "×", true);
+    #[cfg(target_os = "windows")]
+    let button = button.window_control_area(gpui::WindowControlArea::Close);
+    #[cfg(not(target_os = "windows"))]
+    let button = button.on_click(cx.listener(|this, _, window, _| {
+        save_window_bounds(&this.profile_dir, window);
+        window.remove_window();
+    }));
+    buttons = buttons.child(button);
+    div()
+        .id("window-titlebar")
+        .debug_selector(|| "window-titlebar".into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(32.0))
+        .flex_none()
+        .bg(col(palette.window_fill()))
+        .border_b_1()
+        .border_color(col(palette.hairline()))
+        .text_color(col(palette.text))
+        .child(drag)
+        .child(buttons)
+}
+
+fn render_resize_handles(
+    tiling: gpui::Tiling,
+    cx: &mut Context<ShellState>,
+) -> gpui::Stateful<Div> {
+    let handle = |id: &'static str,
+                  edge: gpui::ResizeEdge,
+                  cursor: gpui::CursorStyle,
+                  cx: &mut Context<ShellState>| {
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .absolute()
+            .occlude()
+            .cursor(cursor)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _event: &MouseDownEvent, window, _| {
+                    window.start_window_resize(edge);
+                }),
+            )
+    };
+    let mut handles = div()
+        .id("window-resize-handles")
+        .debug_selector(|| "window-resize-handles".into())
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+    if !tiling.top {
+        handles = handles.child(
+            handle(
+                "window-resize-top",
+                gpui::ResizeEdge::Top,
+                gpui::CursorStyle::ResizeUp,
+                cx,
+            )
+            .top_0()
+            .left(px(8.0))
+            .right(px(8.0))
+            .h(px(5.0)),
+        );
+    }
+    if !tiling.bottom {
+        handles = handles.child(
+            handle(
+                "window-resize-bottom",
+                gpui::ResizeEdge::Bottom,
+                gpui::CursorStyle::ResizeDown,
+                cx,
+            )
+            .bottom_0()
+            .left(px(8.0))
+            .right(px(8.0))
+            .h(px(5.0)),
+        );
+    }
+    if !tiling.left {
+        handles = handles.child(
+            handle(
+                "window-resize-left",
+                gpui::ResizeEdge::Left,
+                gpui::CursorStyle::ResizeLeft,
+                cx,
+            )
+            .left_0()
+            .top(px(8.0))
+            .bottom(px(8.0))
+            .w(px(5.0)),
+        );
+    }
+    if !tiling.right {
+        handles = handles.child(
+            handle(
+                "window-resize-right",
+                gpui::ResizeEdge::Right,
+                gpui::CursorStyle::ResizeRight,
+                cx,
+            )
+            .right_0()
+            .top(px(8.0))
+            .bottom(px(8.0))
+            .w(px(5.0)),
+        );
+    }
+    if !tiling.top && !tiling.left {
+        handles = handles.child(
+            handle(
+                "window-resize-top-left",
+                gpui::ResizeEdge::TopLeft,
+                gpui::CursorStyle::ResizeUpLeftDownRight,
+                cx,
+            )
+            .top_0()
+            .left_0()
+            .size(px(8.0)),
+        );
+    }
+    if !tiling.top && !tiling.right {
+        handles = handles.child(
+            handle(
+                "window-resize-top-right",
+                gpui::ResizeEdge::TopRight,
+                gpui::CursorStyle::ResizeUpRightDownLeft,
+                cx,
+            )
+            .top_0()
+            .right_0()
+            .size(px(8.0)),
+        );
+    }
+    if !tiling.bottom && !tiling.left {
+        handles = handles.child(
+            handle(
+                "window-resize-bottom-left",
+                gpui::ResizeEdge::BottomLeft,
+                gpui::CursorStyle::ResizeUpRightDownLeft,
+                cx,
+            )
+            .bottom_0()
+            .left_0()
+            .size(px(8.0)),
+        );
+    }
+    if !tiling.bottom && !tiling.right {
+        handles = handles.child(
+            handle(
+                "window-resize-bottom-right",
+                gpui::ResizeEdge::BottomRight,
+                gpui::CursorStyle::ResizeUpLeftDownRight,
+                cx,
+            )
+            .bottom_0()
+            .right_0()
+            .size(px(8.0)),
+        );
+    }
+    handles
+}
+
 impl Render for ShellState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.focus_conversation_menu {
@@ -14938,6 +15200,17 @@ impl Render for ShellState {
         };
         let voice_bar = (self.voice.active().is_some() || self.voice.notice().is_some())
             .then(|| self.render_voice_bar(palette, wide, cx));
+        let decorations = window.window_decorations();
+        let custom_chrome = !window.is_fullscreen()
+            && (cfg!(target_os = "windows")
+                || matches!(decorations, gpui::Decorations::Client { .. }));
+        let titlebar = custom_chrome.then(|| render_window_titlebar(palette, window, cx));
+        let resize_handles = match decorations {
+            gpui::Decorations::Client { tiling } if !window.is_fullscreen() => {
+                Some(render_resize_handles(tiling, cx))
+            }
+            _ => None,
+        };
 
         let mut overlays: Vec<gpui::AnyElement> = Vec::new();
         if let Some(menu) = self.message_menu.clone()
@@ -15258,12 +15531,15 @@ impl Render for ShellState {
             )
             .font_family("Helvetica")
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(col(palette.background))
             .text_color(col(palette.text))
+            .when_some(titlebar, |root, bar| root.child(bar))
             .when_some(voice_bar, |root, bar| root.child(bar))
             .child(body)
+            .when_some(resize_handles, |root, handles| root.child(handles))
             .children(overlays)
     }
 }
@@ -15365,6 +15641,7 @@ pub fn run(profile: Profile) -> Result<(), String> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Voice".into()),
+                    appears_transparent: cfg!(target_os = "windows"),
                     ..Default::default()
                 }),
                 app_id: Some("voice".into()),
