@@ -99,6 +99,12 @@ fn main() {
             // Ubuntu 24.04 ships libvpx.so.9 while 26.04 ships libvpx.so.12;
             // link static libvpx so one release works on both.
             println!("cargo:rustc-link-lib=static=vpx");
+            // ALSA writes device-probing diagnostics directly to stderr; cpal
+            // still reports real open/configuration failures as errors.
+            println!("cargo:rerun-if-changed=src/alsa_quiet.c");
+            cc::Build::new()
+                .file("src/alsa_quiet.c")
+                .compile("voice_alsa_quiet");
         } else {
             println!("cargo:rustc-link-lib=vpx");
         }

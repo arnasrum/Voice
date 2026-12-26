@@ -22,7 +22,16 @@ use std::{env, path::PathBuf, process::ExitCode};
 
 use crate::profile::Profile;
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn voice_quiet_alsa_errors();
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        voice_quiet_alsa_errors();
+    }
     let directory = match profile_directory() {
         Ok(directory) => directory,
         Err(message) => {
