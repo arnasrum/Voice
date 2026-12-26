@@ -17,6 +17,26 @@ use crate::secret::Digest;
 
 pub(crate) use text::TextError;
 
+async fn notify_membership(
+    connection: &mut PgConnection,
+    membership_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_notify($1, format('membership:%s', $2::text))")
+        .bind(text::TEXT_EVENTS)
+        .bind(membership_id)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+async fn notify_channels(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_notify($1, 'channels')")
+        .bind(text::TEXT_EVENTS)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct Store(PgPool);
 
@@ -260,6 +280,7 @@ impl Store {
             .bind(membership_id)
             .execute(&mut *transaction)
             .await?;
+        notify_membership(&mut transaction, membership_id).await?;
         sqlx::query("DELETE FROM sessions WHERE membership_id = $1")
             .bind(membership_id)
             .execute(&mut *transaction)
@@ -534,15 +555,21 @@ impl Store {
     }
 
     pub(crate) async fn remove_member(&self, id: Uuid) -> Result<bool, DatabaseError> {
+        let mut transaction = self.0.begin().await?;
         let result = sqlx::query(
             "UPDATE memberships SET removed_at = statement_timestamp(),
              thumbnail = NULL, thumbnail_hash = NULL
              WHERE id = $1 AND removed_at IS NULL",
         )
         .bind(id)
-        .execute(&self.0)
+        .execute(&mut *transaction)
         .await?;
-        Ok(result.rows_affected() != 0)
+        let removed = result.rows_affected() != 0;
+        if removed {
+            notify_membership(&mut transaction, id).await?;
+        }
+        transaction.commit().await?;
+        Ok(removed)
     }
 
     pub(crate) async fn invite_usable(
@@ -853,15 +880,19 @@ impl Store {
         name: &str,
         kind: ChannelKind,
     ) -> Result<Channel, DatabaseError> {
-        Ok(sqlx::query_as::<_, ChannelRow>(
+        let mut transaction = self.0.begin().await?;
+        let channel: Channel = sqlx::query_as::<_, ChannelRow>(
             "INSERT INTO channels (name, kind) VALUES ($1, $2)
              RETURNING id, name, kind, archived",
         )
         .bind(name)
         .bind(StoredChannelKind::from(kind))
-        .fetch_one(&self.0)
+        .fetch_one(&mut *transaction)
         .await?
-        .into())
+        .into();
+        notify_channels(&mut transaction).await?;
+        transaction.commit().await?;
+        Ok(channel)
     }
 
     pub(crate) async fn rename_channel(
@@ -869,15 +900,21 @@ impl Store {
         id: Uuid,
         name: &str,
     ) -> Result<Option<Channel>, DatabaseError> {
-        Ok(sqlx::query_as::<_, ChannelRow>(
+        let mut transaction = self.0.begin().await?;
+        let channel = sqlx::query_as::<_, ChannelRow>(
             "UPDATE channels SET name = $2 WHERE id = $1
              RETURNING id, name, kind, archived",
         )
         .bind(id)
         .bind(name)
-        .fetch_optional(&self.0)
+        .fetch_optional(&mut *transaction)
         .await?
-        .map(Channel::from))
+        .map(Channel::from);
+        if channel.is_some() {
+            notify_channels(&mut transaction).await?;
+        }
+        transaction.commit().await?;
+        Ok(channel)
     }
 
     pub(crate) async fn set_channel_archived(
@@ -885,15 +922,21 @@ impl Store {
         id: Uuid,
         archived: bool,
     ) -> Result<Option<Channel>, DatabaseError> {
-        Ok(sqlx::query_as::<_, ChannelRow>(
+        let mut transaction = self.0.begin().await?;
+        let channel = sqlx::query_as::<_, ChannelRow>(
             "UPDATE channels SET archived = $2 WHERE id = $1
              RETURNING id, name, kind, archived",
         )
         .bind(id)
         .bind(archived)
-        .fetch_optional(&self.0)
+        .fetch_optional(&mut *transaction)
         .await?
-        .map(Channel::from))
+        .map(Channel::from);
+        if channel.is_some() {
+            notify_channels(&mut transaction).await?;
+        }
+        transaction.commit().await?;
+        Ok(channel)
     }
 
     pub(crate) async fn admit_voice<T>(

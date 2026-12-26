@@ -30,7 +30,7 @@ use crate::{
 };
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
-const CHANNEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const LISTENER_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_BUFFER: usize = 256;
@@ -316,6 +316,9 @@ enum LiveEvent {
         typing: bool,
     },
     ChannelsChanged,
+    MembershipChanged {
+        member_id: Uuid,
+    },
     Reload,
 }
 
@@ -363,7 +366,9 @@ pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener)
         match listener.try_recv().await {
             Ok(Some(notification)) => {
                 let payload = notification.payload();
-                if let Some(rest) = payload.strip_prefix("preview:") {
+                if payload == "channels" {
+                    let _ = state.text.live.send(LiveEvent::ChannelsChanged);
+                } else if let Some(rest) = payload.strip_prefix("preview:") {
                     if let Some((channel_id, message_id)) = rest.split_once(':')
                         && let (Ok(channel_id), Ok(message_id)) =
                             (Uuid::parse_str(channel_id), message_id.parse())
@@ -372,6 +377,13 @@ pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener)
                             channel_id,
                             message_id,
                         });
+                    }
+                } else if let Some(rest) = payload.strip_prefix("membership:") {
+                    if let Ok(member_id) = rest.parse() {
+                        let _ = state
+                            .text
+                            .live
+                            .send(LiveEvent::MembershipChanged { member_id });
                     }
                 } else if let Some(event) = parse_mutation(payload) {
                     let _ = state.text.live.send(event);
@@ -396,7 +408,7 @@ pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener)
                             let _ = state.text.live.send(LiveEvent::Reload);
                             break;
                         }
-                        Err(_) => time::sleep(CHANNEL_POLL_INTERVAL).await,
+                        Err(_) => time::sleep(LISTENER_RETRY_INTERVAL).await,
                     }
                 }
             }
@@ -519,22 +531,8 @@ async fn session_events(
     )
     .await?;
 
-    let mut poll = time::interval(CHANNEL_POLL_INTERVAL);
-    poll.reset();
-    poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            _ = poll.tick() => {
-                match state.store.credential_member(digest).await {
-                    Ok(MembershipAccess::Active(id)) if id == member_id => {}
-                    Ok(MembershipAccess::Active(_)) | Ok(MembershipAccess::Unknown) => {
-                        return Ok(());
-                    }
-                    Ok(MembershipAccess::Removed) => return Err(SessionEnd::MembershipRemoved),
-                    Err(error) => return Err(SessionEnd::Database(error)),
-                }
-                refresh_channels(socket, state, member_id, &mut published_channels).await?;
-            }
             frame = socket.recv() => {
                 let (event, marker) = match frame {
                     Some(Ok(Message::Text(json))) => match serde_json::from_str(json.as_str()) {
@@ -728,6 +726,19 @@ async fn session_events(
                         )
                         .await?;
                     }
+                    Ok(LiveEvent::MembershipChanged {
+                        member_id: changed_member,
+                    }) if changed_member == member_id => {
+                        match state.store.credential_member(digest).await {
+                            Ok(MembershipAccess::Active(id)) if id == member_id => {}
+                            Ok(MembershipAccess::Removed) => {
+                                return Err(SessionEnd::MembershipRemoved);
+                            }
+                            Ok(_) => return Ok(()),
+                            Err(error) => return Err(SessionEnd::Database(error)),
+                        }
+                    }
+                    Ok(LiveEvent::MembershipChanged { .. }) => {}
                     Ok(LiveEvent::ReadMarker {
                         member_id: target_member,
                         origin_session,

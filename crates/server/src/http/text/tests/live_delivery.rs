@@ -268,3 +268,109 @@ async fn live_text_delivery_sends_selected_message_and_unselected_activity() {
     server.abort();
     forwarding.abort();
 }
+
+#[tokio::test]
+async fn credential_rotation_closes_live_text_socket() {
+    use crate::secret::provided_digest;
+    use crate::store::{ResetOutcome, Store};
+
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let Ok(store) = Store::connect(&url).await else {
+        return;
+    };
+    let state = Arc::new(AppState {
+        store,
+        server_name: "test".to_owned(),
+        text: TextState::new(None, broadcast::channel(64).0),
+        voice: None,
+        attachments: std::sync::RwLock::new(crate::http::AttachmentLimits::default()),
+        previews: crate::previews::PreviewConfig::network(false),
+        hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        dummy_hash: crate::http::hash_password("voice-dummy-password-for-timing")
+            .map(|_| String::new())
+            .unwrap_or_default(),
+    });
+    let updates = state.store.listen_text().await.expect("listen");
+    let forwarding = tokio::spawn(forward_live(Arc::clone(&state), updates));
+    let app = axum::Router::new()
+        .route("/v1/text", axum::routing::get(upgrade))
+        .with_state(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let invite = code();
+    let token = code();
+    let username = tag("rot");
+    let display = tag("Rot");
+    let username_key = username.to_lowercase();
+    state
+        .store
+        .create_invite(&provided_digest(&invite).unwrap(), 24)
+        .await
+        .unwrap();
+    let home = state
+        .store
+        .signup(
+            &provided_digest(&invite).unwrap(),
+            &provided_digest(&token).unwrap(),
+            display.clone(),
+            &display.to_lowercase(),
+            username,
+            &username_key,
+            "$argon2id$test-hash".to_owned(),
+        )
+        .await
+        .ok()
+        .expect("signup");
+    let member_id: Uuid = home.membership.id.parse().unwrap();
+
+    let mut socket = ws_connect(addr, &token).await;
+    wait_ws_event(&mut socket, |event| {
+        matches!(event, TextEvent::VoicePresence { .. })
+    })
+    .await;
+
+    let reset_token = code();
+    state
+        .store
+        .issue_password_reset(member_id, &provided_digest(&reset_token).unwrap(), 1)
+        .await
+        .unwrap();
+    let reset = state
+        .store
+        .reset_password(
+            &username_key,
+            &provided_digest(&reset_token).unwrap(),
+            "$argon2id$new-hash".to_owned(),
+            &provided_digest(&code()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(reset, ResetOutcome::Reset(_)));
+
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match socket.next().await {
+                None | Some(Ok(WsMessage::Close(_))) | Some(Err(_)) => break true,
+                Some(Ok(WsMessage::Text(_) | WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                Some(Ok(_)) => break false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        closed,
+        "live text socket stayed open after credential rotation"
+    );
+
+    server.abort();
+    forwarding.abort();
+}
