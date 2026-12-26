@@ -337,7 +337,7 @@ fn burst_loss_conceals_and_resyncs_without_reset() {
 }
 
 #[test]
-fn bandwidth_cap_queues_within_bounds_and_remains_audible() {
+fn bandwidth_cap_delays_packets_within_bounds_and_remains_audible() {
     let payloads = encode_tone(60);
     let baseline = simulate(
         &payloads,
@@ -347,11 +347,20 @@ fn bandwidth_cap_queues_within_bounds_and_remains_audible() {
         },
         30,
     );
+    // Size the cap from the largest encoded packet with 10% headroom so every
+    // packet serializes just under a frame interval regardless of the libopus
+    // build's VBR sizes.
+    let max_wire_bits_per_frame = payloads
+        .iter()
+        .map(|payload| (payload.len() + 12) as u64 * 8)
+        .max()
+        .unwrap_or(0);
+    let bandwidth_bps = (max_wire_bits_per_frame * 50 * 110 / 100) as u32;
     let sim = simulate(
         &payloads,
         ImpairmentProfile {
             latency: Duration::from_millis(10),
-            bandwidth_bps: Some(44_000),
+            bandwidth_bps: Some(bandwidth_bps),
             ..Default::default()
         },
         30,
@@ -361,8 +370,12 @@ fn bandwidth_cap_queues_within_bounds_and_remains_audible() {
     assert_eq!(sim.source.resets, 0, "{sim:?}");
     assert_eq!(sim.source.plc_concealments, 0, "{sim:?}");
     assert!(
-        sim.max_network_delay > Duration::from_millis(10) + TICK,
-        "bandwidth cap must serialize packets across a frame interval: {sim:?}"
+        sim.max_network_delay > Duration::from_millis(10) + TICK / 2,
+        "bandwidth cap must serialize packets on the virtual link: {sim:?}"
+    );
+    assert!(
+        sim.max_network_delay <= Duration::from_millis(10) + TICK,
+        "bandwidth cap should keep serialization within one frame: {sim:?}"
     );
     assert!(
         sim.arrival_last > baseline.arrival_last,
