@@ -8,12 +8,24 @@ use super::{
     FRAME_SAMPLES, GainTable, OPUS_RATE, clamp_gain, gain_key, limiter::Limiter, stats::SourceStats,
 };
 
-const JITTER_PACKETS: usize = 6;
-const START_PACKETS: usize = 3;
-const START_DELAY: Duration = Duration::from_millis(45);
-const PAUSE_DELAY: Duration = Duration::from_millis(80);
-const MAX_PACKET_AGE: Duration = Duration::from_millis(140);
+const QUEUE_PACKETS: usize = 20;
+const START_PACKETS: usize = 2;
+const START_DELAY: Duration = Duration::from_millis(40);
+const MIN_TARGET_DELAY: Duration = Duration::from_millis(40);
+const MAX_TARGET_DELAY: Duration = Duration::from_millis(200);
+const TARGET_DECREASE_STEP: Duration = Duration::from_millis(2);
+const JITTER_MULTIPLIER: u32 = 4;
+const PAUSE_DELAY: Duration = Duration::from_millis(240);
+const MAX_PACKET_AGE: Duration = Duration::from_millis(500);
 const MAX_PAYLOAD_BYTES: usize = 1500;
+const FRAME_DURATION: Duration = Duration::from_millis(20);
+const DISCONTINUITY_PACKETS: i16 = 12;
+const DRIFT_WARMUP_FRAMES: u32 = 8;
+const DRIFT_MIN_SPEED: f32 = 0.98;
+const DRIFT_MAX_SPEED: f32 = 1.02;
+const DRIFT_DEADBAND: Duration = Duration::from_millis(10);
+const DRIFT_GAIN: f32 = 0.5;
+const DRIFT_SMOOTHING: f32 = 0.1;
 
 #[derive(Default)]
 pub(super) struct Inbox {
@@ -23,6 +35,29 @@ pub(super) struct Inbox {
 
 impl Inbox {
     pub(super) fn push(&mut self, stream: u32, member_id: &str, sequence: u16, opus: Vec<u8>) {
+        self.insert(stream, member_id, sequence, opus, Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_at(
+        &mut self,
+        stream: u32,
+        member_id: &str,
+        sequence: u16,
+        opus: Vec<u8>,
+        received: Instant,
+    ) {
+        self.insert(stream, member_id, sequence, opus, received);
+    }
+
+    fn insert(
+        &mut self,
+        stream: u32,
+        member_id: &str,
+        sequence: u16,
+        opus: Vec<u8>,
+        received: Instant,
+    ) {
         if opus.is_empty() || opus.len() > MAX_PAYLOAD_BYTES {
             return;
         }
@@ -32,7 +67,7 @@ impl Inbox {
             Pending {
                 revision: *revision,
                 member_id: member_id.to_owned(),
-                packets: VecDeque::with_capacity(JITTER_PACKETS),
+                packets: VecDeque::with_capacity(QUEUE_PACKETS),
                 received: 0,
                 sequence_gaps: 0,
                 expected_sequence: None,
@@ -53,13 +88,13 @@ impl Inbox {
                 }
             }
         }
-        if source.packets.len() == JITTER_PACKETS {
+        if source.packets.len() >= QUEUE_PACKETS {
             source.packets.pop_front();
         }
         source.packets.push_back(Packet {
             sequence,
             opus,
-            received: Instant::now(),
+            received,
         });
     }
 
@@ -144,15 +179,10 @@ impl Mixer {
         });
         for (&id, pending) in &mut inbox.sources {
             if !pending.packets.is_empty() {
-                let source = self.sources.entry(id).or_insert_with(|| Source {
-                    revision: pending.revision,
-                    member_id: pending.member_id.clone(),
-                    packets: VecDeque::with_capacity(JITTER_PACKETS),
-                    decoder: None,
-                    next: None,
-                    last_playout: None,
-                    stats: SourceStats::default(),
-                });
+                let source = self
+                    .sources
+                    .entry(id)
+                    .or_insert_with(|| Source::new(pending.revision, pending.member_id.clone()));
                 if source.member_id != pending.member_id {
                     source.member_id = pending.member_id.clone();
                 }
@@ -172,7 +202,16 @@ impl Mixer {
         gains: &GainTable,
         gain_origin: &str,
     ) -> Result<bool, String> {
-        let now = Instant::now();
+        self.mix_at(Instant::now(), output, gains, gain_origin)
+    }
+
+    fn mix_at(
+        &mut self,
+        now: Instant,
+        output: &mut [f32; FRAME_SAMPLES],
+        gains: &GainTable,
+        gain_origin: &str,
+    ) -> Result<bool, String> {
         let mut pcm = [0.0; FRAME_SAMPLES];
         output.fill(0.0);
         let mut audible = false;
@@ -206,24 +245,78 @@ struct Source {
     decoder: Option<Decoder>,
     next: Option<u16>,
     last_playout: Option<Instant>,
+    started: bool,
+    pcm: VecDeque<f32>,
+    phase: f32,
+    drift_speed: f32,
+    playout_frames: u32,
+    jitter: Duration,
+    target_delay: Duration,
+    last_arrival: Option<(u16, Instant)>,
+    last_received: Option<Instant>,
+    empty_concealed: Option<u16>,
+    high_water: Option<u16>,
     stats: SourceStats,
 }
 
 impl Source {
+    fn new(revision: u64, member_id: String) -> Self {
+        Self {
+            revision,
+            member_id,
+            packets: VecDeque::with_capacity(QUEUE_PACKETS),
+            decoder: None,
+            next: None,
+            last_playout: None,
+            started: false,
+            pcm: VecDeque::new(),
+            phase: 0.0,
+            drift_speed: 1.0,
+            playout_frames: 0,
+            jitter: Duration::ZERO,
+            target_delay: MIN_TARGET_DELAY,
+            last_arrival: None,
+            last_received: None,
+            empty_concealed: None,
+            high_water: None,
+            stats: SourceStats::default(),
+        }
+    }
+
     fn push(&mut self, packet: Packet) {
         let sequence = packet.sequence;
-        if let Some(next) = self.next {
-            let offset = distance(sequence, next);
+        if let Some(watermark) = self.high_water {
+            let offset = distance(sequence, watermark);
             if offset < 0 {
-                return;
-            }
-            if offset >= JITTER_PACKETS as i16 {
-                self.packets.clear();
-                self.next = None;
-                self.rebuffer();
+                let concealed = self
+                    .empty_concealed
+                    .is_some_and(|first| distance(sequence, first) >= 0);
+                if self.started
+                    && self.packets.is_empty()
+                    && concealed
+                    && offset >= -DISCONTINUITY_PACKETS
+                {
+                    self.next = Some(sequence);
+                    self.high_water = Some(sequence);
+                    self.decoder = None;
+                    self.pcm.clear();
+                    self.phase = 0.0;
+                    self.empty_concealed = None;
+                    self.stats.resets = self.stats.resets.saturating_add(1);
+                } else {
+                    return;
+                }
             }
         }
-        let mut position = self
+        if self.started
+            && let Some(next) = self.next
+            && distance(sequence, next) >= DISCONTINUITY_PACKETS
+        {
+            self.packets.clear();
+            self.rebuffer();
+            self.high_water = Some(sequence);
+        }
+        let position = self
             .packets
             .iter()
             .position(|queued| distance(queued.sequence, sequence) >= 0)
@@ -235,62 +328,209 @@ impl Source {
         {
             return;
         }
-        if self.packets.len() == JITTER_PACKETS {
-            // Skip ahead if the network or audio clock has accumulated backlog.
-            let skip = JITTER_PACKETS - START_PACKETS;
-            if position < skip {
-                return;
-            }
-            self.packets.drain(..skip);
-            self.rebuffer();
-            position -= skip;
+        self.observe_arrival(sequence, packet.received);
+        self.last_received = Some(match self.last_received {
+            Some(last) if last > packet.received => last,
+            _ => packet.received,
+        });
+        if self.packets.len() >= QUEUE_PACKETS {
+            self.packets.pop_front();
         }
+        let position = self
+            .packets
+            .iter()
+            .position(|queued| distance(queued.sequence, sequence) >= 0)
+            .unwrap_or(self.packets.len());
         self.packets.insert(position, packet);
+        self.refresh_target();
+    }
+
+    fn observe_arrival(&mut self, sequence: u16, received: Instant) {
+        if let Some((last_sequence, last_received)) = self.last_arrival {
+            let delta = distance(sequence, last_sequence);
+            if delta > 0 && delta <= QUEUE_PACKETS as i16 {
+                let expected = FRAME_DURATION * delta as u32;
+                let actual = received.saturating_duration_since(last_received);
+                let deviation = actual.abs_diff(expected);
+                let current = self.jitter.as_nanos();
+                let delta_nanos = i128::from(deviation.as_nanos() as i64) - current as i128;
+                let updated = (current as i128 + delta_nanos / 16).max(0) as u128;
+                self.jitter = Duration::from_nanos(updated.min(u64::MAX as u128) as u64);
+                self.last_arrival = Some((sequence, received));
+            } else if delta > 0 {
+                self.last_arrival = Some((sequence, received));
+            }
+        } else {
+            self.last_arrival = Some((sequence, received));
+        }
+    }
+
+    fn refresh_target(&mut self) {
+        let raw = MIN_TARGET_DELAY
+            .saturating_add(self.jitter * JITTER_MULTIPLIER)
+            .min(MAX_TARGET_DELAY);
+        if raw > self.target_delay {
+            self.target_delay = raw;
+        } else if self.target_delay > raw {
+            self.target_delay = self
+                .target_delay
+                .saturating_sub(TARGET_DECREASE_STEP)
+                .max(raw);
+        }
     }
 
     fn rebuffer(&mut self) {
-        self.last_playout = None;
         self.decoder = None;
+        self.next = None;
+        self.started = false;
+        self.pcm.clear();
+        self.phase = 0.0;
+        self.drift_speed = 1.0;
+        self.playout_frames = 0;
+        self.last_arrival = None;
+        self.last_received = None;
+        self.empty_concealed = None;
         self.stats.resets = self.stats.resets.saturating_add(1);
     }
 
-    fn decode(&mut self, now: Instant, pcm: &mut [f32; FRAME_SAMPLES]) -> Result<bool, String> {
+    fn update_drift(&mut self) {
+        if self.playout_frames < DRIFT_WARMUP_FRAMES {
+            return;
+        }
+        // PCM carry is the resampler lookahead, not arrival cushion; measuring
+        // it would hide a draining packet queue and keep the clock unlocked.
+        let buffered =
+            Duration::from_millis(self.packets.len() as u64 * FRAME_DURATION.as_millis() as u64);
+        let error = buffered.abs_diff(self.target_delay);
+        let desired = if error <= DRIFT_DEADBAND {
+            1.0
+        } else {
+            let correction = ((error - DRIFT_DEADBAND).as_secs_f32() * DRIFT_GAIN)
+                .clamp(DRIFT_MIN_SPEED - 1.0, DRIFT_MAX_SPEED - 1.0);
+            if buffered > self.target_delay {
+                1.0 + correction
+            } else {
+                1.0 - correction
+            }
+        };
+        self.drift_speed += (desired - self.drift_speed) * DRIFT_SMOOTHING;
+        self.drift_speed = self.drift_speed.clamp(DRIFT_MIN_SPEED, DRIFT_MAX_SPEED);
+        if (self.drift_speed - 1.0).abs() < 0.0001 {
+            self.drift_speed = 1.0;
+        }
+    }
+
+    fn decode(&mut self, now: Instant, output: &mut [f32; FRAME_SAMPLES]) -> Result<bool, String> {
+        self.refresh_target();
         // A delayed worker must not catch up by playing old speech.
         let before = self.packets.len();
         self.packets
-            .retain(|packet| now.duration_since(packet.received) <= MAX_PACKET_AGE);
-        if self.packets.len() != before
-            || self
+            .retain(|packet| now.saturating_duration_since(packet.received) <= MAX_PACKET_AGE);
+        let stale = self.packets.len() != before;
+        let paused = (self.started || !self.packets.is_empty())
+            && self
                 .last_playout
-                .is_some_and(|last| now.duration_since(last) >= PAUSE_DELAY)
+                .is_some_and(|last| now.saturating_duration_since(last) >= PAUSE_DELAY);
+        if stale {
+            self.rebuffer();
+            self.packets.clear();
+            self.last_playout = None;
+            return Ok(false);
+        }
+        if paused {
+            self.rebuffer();
+            self.packets
+                .retain(|packet| now.saturating_duration_since(packet.received) < PAUSE_DELAY);
+            self.last_playout = if self.packets.is_empty() {
+                None
+            } else {
+                Some(now)
+            };
+        }
+        if !self.started {
+            let Some(first) = self.packets.front() else {
+                return Ok(false);
+            };
+            if self.packets.len() < START_PACKETS
+                && now.saturating_duration_since(first.received) < START_DELAY
+            {
+                return Ok(false);
+            }
+            self.started = true;
+            self.next = Some(first.sequence);
+            self.high_water = Some(first.sequence);
+            self.playout_frames = 0;
+            self.drift_speed = 1.0;
+            self.phase = 0.0;
+            self.empty_concealed = None;
+            self.pcm.clear();
+        }
+        if self.packets.is_empty()
+            && self
+                .last_received
+                .is_some_and(|last| now.saturating_duration_since(last) >= PAUSE_DELAY)
         {
             self.rebuffer();
+            self.last_playout = None;
+            return Ok(false);
         }
-        let Some(first) = self.packets.front() else {
+        self.update_drift();
+        let speed = self.drift_speed;
+        if (speed - 1.0).abs() < f32::EPSILON && self.phase.abs() < 1e-6 && self.pcm.is_empty() {
+            let mut frame = [0.0; FRAME_SAMPLES];
+            if !self.produce_frame(now, &mut frame)? {
+                self.rebuffer();
+                return Ok(false);
+            }
+            output.copy_from_slice(&frame);
+        } else {
+            for sample in output.iter_mut() {
+                while self.pcm.len() < 2 {
+                    let mut frame = [0.0; FRAME_SAMPLES];
+                    if !self.produce_frame(now, &mut frame)? {
+                        self.rebuffer();
+                        return Ok(false);
+                    }
+                    self.pcm.extend(frame);
+                }
+                let a = self.pcm[0];
+                let b = self.pcm[1];
+                *sample = a + (b - a) * self.phase;
+                self.phase += speed;
+                while self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                    self.pcm.pop_front();
+                }
+            }
+        }
+        self.last_playout = Some(now);
+        self.playout_frames = self.playout_frames.saturating_add(1);
+        Ok(true)
+    }
+
+    fn produce_frame(
+        &mut self,
+        now: Instant,
+        pcm: &mut [f32; FRAME_SAMPLES],
+    ) -> Result<bool, String> {
+        let Some(next) = self.next else {
             return Ok(false);
         };
-        let first_sequence = first.sequence;
-        let first_received = first.received;
-        let sequence = if let Some(next) = self.next.filter(|_| self.last_playout.is_some()) {
-            if distance(first_sequence, next) < JITTER_PACKETS as i16 {
-                next
-            } else {
-                // Conceal brief gaps, not a long discontinuity.
+        let first_sequence = self.packets.front().map(|packet| packet.sequence);
+        let sequence = match first_sequence {
+            Some(first) if distance(first, next) < DISCONTINUITY_PACKETS => next,
+            Some(first) => {
                 self.decoder = None;
                 self.stats.resets = self.stats.resets.saturating_add(1);
-                first_sequence
+                first
             }
-        } else if self.packets.len() >= START_PACKETS
-            || now.duration_since(first_received) >= START_DELAY
-        {
-            first_sequence
-        } else {
-            return Ok(false);
+            None => next,
         };
         self.next = Some(sequence.wrapping_add(1));
+        self.high_water = self.next;
 
-        if first_sequence == sequence {
-            self.last_playout = Some(now);
+        if first_sequence == Some(sequence) {
+            self.empty_concealed = None;
             let packet = self.packets.pop_front().expect("front packet exists");
             self.stats.buffer_delay = now.saturating_duration_since(packet.received);
             // Empty input requests loss concealment for a gap before a queued packet.
@@ -314,9 +554,9 @@ impl Source {
         // shortcut: libopus does not expose LBRR presence, so a SILK/hybrid
         // packet without redundancy is still counted as FEC; upgrade if the
         // binding exposes opus_packet_has_lbrr.
-        let fec = (distance(first_sequence, sequence) == 1)
-            .then(|| self.packets.front())
-            .flatten()
+        let fec = first_sequence
+            .filter(|first| distance(*first, sequence) == 1)
+            .and_then(|_| self.packets.front())
             .map(|packet| frame_payload(&packet.opus))
             .filter(|payload| !payload.is_empty() && packet_supports_fec(payload));
         let decoder = match &mut self.decoder {
@@ -335,6 +575,9 @@ impl Source {
         let concealed = decoder.decode_float(&[], pcm, false).ok() == Some(FRAME_SAMPLES);
         if concealed {
             self.stats.plc_concealments = self.stats.plc_concealments.saturating_add(1);
+            if first_sequence.is_none() && self.empty_concealed.is_none() {
+                self.empty_concealed = Some(sequence);
+            }
         }
         Ok(concealed)
     }
@@ -367,7 +610,8 @@ fn distance(sequence: u16, anchor: u16) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{HashMap, VecDeque};
+    use crate::audio::frame_rms;
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -663,15 +907,7 @@ mod tests {
     }
 
     fn source_from(kept: &[(u16, &[u8])], now: Instant) -> Source {
-        let mut source = Source {
-            revision: 1,
-            member_id: "ann".to_owned(),
-            packets: VecDeque::new(),
-            decoder: None,
-            next: None,
-            last_playout: None,
-            stats: SourceStats::default(),
-        };
+        let mut source = Source::new(1, "ann".to_owned());
         for (sequence, opus) in kept {
             source.push(Packet {
                 sequence: *sequence,
@@ -920,6 +1156,428 @@ mod tests {
         let ann = stats.get(&7).expect("ann stats");
         assert_eq!(ann.packets_received, 8);
         assert_eq!(ann.sequence_gaps, 1);
+    }
+
+    #[test]
+    fn adaptive_target_rises_with_jitter_and_lowers_gradually() {
+        let now = Instant::now();
+        let mut source = Source::new(1, "ann".to_owned());
+        for index in 0..20u64 {
+            let arrival = now
+                + Duration::from_millis(index * 20)
+                + Duration::from_millis(if index % 2 == 0 { 0 } else { 20 });
+            source.push(Packet {
+                sequence: (index + 1) as u16,
+                opus: vec![0xF8],
+                received: arrival,
+            });
+        }
+        let raised = source.target_delay;
+        assert!(raised > MIN_TARGET_DELAY, "jitter should raise target");
+        assert!(raised <= MAX_TARGET_DELAY);
+
+        let mut before = source.target_delay;
+        let mut max_step = Duration::ZERO;
+        let mut arrival = now + Duration::from_millis(20);
+        for sequence in 21..=60u16 {
+            arrival += Duration::from_millis(20);
+            source.push(Packet {
+                sequence,
+                opus: vec![0xF8],
+                received: arrival,
+            });
+            let step = before.saturating_sub(source.target_delay);
+            max_step = max_step.max(step);
+            before = source.target_delay;
+        }
+        assert!(
+            max_step <= TARGET_DECREASE_STEP,
+            "target decrease must be gradual, moved {max_step:?}"
+        );
+        let lowered = source.target_delay;
+        assert!(lowered < raised, "steady arrivals should lower target");
+        assert!(lowered >= MIN_TARGET_DELAY);
+    }
+
+    #[test]
+    fn reordered_duplicated_packets_play_once_in_sequence_order() {
+        let mut encoder = crate::audio::voice_encoder().expect("voice encoder");
+        let frames = (0..6)
+            .map(|index| {
+                let frequency = 300.0 + index as f32 * 100.0;
+                let mut input = [0.0_f32; FRAME_SAMPLES];
+                for (i, sample) in input.iter_mut().enumerate() {
+                    let t = (index * FRAME_SAMPLES + i) as f32 / OPUS_RATE as f32;
+                    *sample = (2.0 * std::f32::consts::PI * frequency * t).sin() * 0.4;
+                }
+                let mut packet = [0_u8; 1500];
+                let len = encoder.encode_float(&input, &mut packet).expect("encode");
+                packet[..len].to_vec()
+            })
+            .collect::<Vec<_>>();
+        let mut source = Source::new(1, "ann".to_owned());
+        let now = Instant::now();
+        for (sequence, received_ms) in [
+            (1u16, 0u64),
+            (3, 40),
+            (2, 50),
+            (4, 60),
+            (4, 70),
+            (5, 80),
+            (6, 90),
+        ] {
+            source.push(Packet {
+                sequence,
+                opus: frames[usize::from(sequence - 1)].clone(),
+                received: now + Duration::from_millis(received_ms),
+            });
+        }
+        let mut decoder = Decoder::new(OPUS_RATE, Channels::Mono).unwrap();
+        let mut expected = vec![[0.0; FRAME_SAMPLES]; 6];
+        for (index, packet) in frames.iter().enumerate() {
+            let mut pcm = [0.0; FRAME_SAMPLES];
+            assert_eq!(
+                decoder
+                    .decode_float(packet, &mut pcm, false)
+                    .expect("reference decode"),
+                FRAME_SAMPLES
+            );
+            expected[index] = pcm;
+        }
+        let mut play_time = now + Duration::from_millis(100);
+        for frame in &expected {
+            let mut pcm = [0.0; FRAME_SAMPLES];
+            assert!(source.decode(play_time, &mut pcm).expect("decode"));
+            assert_eq!(&pcm, frame);
+            play_time += Duration::from_millis(20);
+        }
+        assert_eq!(source.packets.len(), 0);
+        assert_eq!(source.stats.resets, 0);
+    }
+
+    #[test]
+    fn packets_arriving_during_pause_do_not_replay_stale_speech() {
+        let frames = encode_voice_tone(440.0, 40);
+        let base = Instant::now();
+        let mut source = Source::new(1, "ann".to_owned());
+        for sequence in 1..=2u16 {
+            source.push(Packet {
+                sequence,
+                opus: frames[usize::from(sequence - 1)].clone(),
+                received: base,
+            });
+        }
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        assert!(source.decode(base, &mut pcm).expect("first"));
+        assert!(
+            source
+                .decode(base + Duration::from_millis(20), &mut pcm)
+                .expect("second")
+        );
+
+        for sequence in 3..=18u16 {
+            source.push(Packet {
+                sequence,
+                opus: frames[usize::from(sequence - 1)].clone(),
+                received: base + Duration::from_millis(u64::from(sequence) * 20),
+            });
+        }
+        assert!(!source.started);
+        assert!(
+            source.packets.front().expect("queued packet").sequence >= 15,
+            "discontinuity reset should discard packets older than the fresh window"
+        );
+        let resume = base + Duration::from_millis(380);
+        assert!(source.decode(resume, &mut pcm).expect("resume"));
+        assert_eq!(source.next, Some(16));
+        assert_eq!(source.packets.len(), 3);
+    }
+
+    #[test]
+    fn late_duplicates_after_pause_or_discontinuity_reset_are_rejected() {
+        let frames = encode_voice_tone(440.0, 40);
+        let base = Instant::now();
+        let mut source = Source::new(1, "ann".to_owned());
+        for sequence in 1..=5u16 {
+            source.push(Packet {
+                sequence,
+                opus: frames[usize::from(sequence - 1)].clone(),
+                received: base,
+            });
+        }
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        for index in 0..5u64 {
+            assert!(
+                source
+                    .decode(base + Duration::from_millis(index * 20), &mut pcm)
+                    .expect("frame")
+            );
+        }
+        let paused = base + Duration::from_millis(80 + 300);
+        assert!(!source.decode(paused, &mut pcm).expect("pause"));
+        assert_eq!(source.stats.resets, 1);
+        source.push(Packet {
+            sequence: 2,
+            opus: frames[1].clone(),
+            received: paused,
+        });
+        assert!(source.packets.is_empty());
+        assert_eq!(source.stats.resets, 1);
+
+        for sequence in [10u16, 11] {
+            source.push(Packet {
+                sequence,
+                opus: frames[usize::from(sequence - 1)].clone(),
+                received: paused,
+            });
+        }
+        assert!(
+            source
+                .decode(paused + Duration::from_millis(20), &mut pcm)
+                .expect("fresh start")
+        );
+        source.push(Packet {
+            sequence: 30,
+            opus: frames[29].clone(),
+            received: paused + Duration::from_millis(40),
+        });
+        assert!(!source.started);
+        assert_eq!(source.stats.resets, 2);
+        source.push(Packet {
+            sequence: 20,
+            opus: frames[19].clone(),
+            received: paused + Duration::from_millis(40),
+        });
+        source.push(Packet {
+            sequence: 8,
+            opus: frames[7].clone(),
+            received: paused + Duration::from_millis(40),
+        });
+        assert_eq!(source.packets.len(), 1);
+        assert_eq!(source.packets.front().expect("fresh packet").sequence, 30);
+    }
+
+    #[test]
+    fn idle_source_does_not_reset_every_pause_interval() {
+        let frames = encode_voice_tone(440.0, 2);
+        let now = Instant::now();
+        let kept = [(1u16, frames[0].as_slice()), (2, frames[1].as_slice())];
+        let mut source = source_from(&kept, now);
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        assert!(source.decode(now, &mut pcm).expect("first"));
+        assert!(
+            source
+                .decode(now + Duration::from_millis(20), &mut pcm)
+                .expect("second")
+        );
+        for step in 1..=5u64 {
+            assert!(
+                !source
+                    .decode(now + Duration::from_millis(320 * step), &mut pcm)
+                    .expect("idle")
+            );
+        }
+        assert_eq!(source.stats.resets, 1);
+    }
+
+    #[test]
+    fn late_duplicate_after_empty_queue_is_not_replayed() {
+        let frames = encode_voice_tone(440.0, 4);
+        let now = Instant::now();
+        let mut source = Source::new(1, "ann".to_owned());
+        for sequence in 1..=2u16 {
+            source.push(Packet {
+                sequence,
+                opus: frames[usize::from(sequence - 1)].clone(),
+                received: now,
+            });
+        }
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        assert!(source.decode(now, &mut pcm).expect("first"));
+        assert!(
+            source
+                .decode(now + Duration::from_millis(20), &mut pcm)
+                .expect("second")
+        );
+        assert!(
+            source
+                .decode(now + Duration::from_millis(40), &mut pcm)
+                .expect("conceal")
+        );
+
+        source.push(Packet {
+            sequence: 2,
+            opus: frames[1].clone(),
+            received: now + Duration::from_millis(50),
+        });
+        assert_eq!(source.stats.resets, 0);
+        assert_eq!(source.next, Some(4));
+        assert!(!source.packets.iter().any(|packet| packet.sequence == 2));
+        assert!(
+            source
+                .decode(now + Duration::from_millis(60), &mut pcm)
+                .expect("next gap")
+        );
+    }
+
+    #[test]
+    fn long_pause_after_resampling_clears_queued_packets_and_resumes() {
+        let frames = encode_voice_tone(440.0, 20);
+        let mut source = Source::new(1, "ann".to_owned());
+        let now = Instant::now();
+        for index in 0..14u16 {
+            source.push(Packet {
+                sequence: index + 1,
+                opus: frames[usize::from(index)].clone(),
+                received: now,
+            });
+        }
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        let mut play = now;
+        for _ in 0..10 {
+            assert!(source.decode(play, &mut pcm).expect("decode"));
+            play += Duration::from_millis(20);
+        }
+        assert!(source.playout_frames >= DRIFT_WARMUP_FRAMES);
+        assert!(!source.packets.is_empty());
+        let paused = now + Duration::from_millis(180 + 300);
+        assert!(!source.decode(paused, &mut pcm).expect("pause"));
+        assert_eq!(source.stats.resets, 1);
+        assert!(!source.started);
+        assert!(source.packets.is_empty());
+
+        source.push(Packet {
+            sequence: 30,
+            opus: frames[0].clone(),
+            received: paused,
+        });
+        source.push(Packet {
+            sequence: 31,
+            opus: frames[1].clone(),
+            received: paused,
+        });
+        assert!(
+            source
+                .decode(paused + Duration::from_millis(20), &mut pcm)
+                .expect("resume")
+        );
+        assert_eq!(source.stats.resets, 1);
+        assert!(frame_rms(&pcm) > 0.05);
+    }
+
+    #[test]
+    fn long_pause_resets_decoder_and_resumes_from_fresh_packet() {
+        let frames = encode_voice_tone(440.0, 4);
+        let now = Instant::now();
+        let kept = [(1u16, frames[0].as_slice()), (2, frames[1].as_slice())];
+        let mut source = source_from(&kept, now);
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        assert!(source.decode(now, &mut pcm).expect("first frame"));
+        assert!(
+            source
+                .decode(now + Duration::from_millis(20), &mut pcm)
+                .expect("second frame")
+        );
+        assert_eq!(source.stats.resets, 0);
+
+        let resumed = now + PAUSE_DELAY + Duration::from_millis(20);
+        source.push(Packet {
+            sequence: 3,
+            opus: frames[2].clone(),
+            received: resumed,
+        });
+        assert!(
+            source
+                .decode(resumed + Duration::from_millis(40), &mut pcm)
+                .expect("resumed frame")
+        );
+        assert_eq!(source.stats.resets, 1);
+    }
+
+    #[test]
+    fn clock_drift_is_absorbed_without_queue_growth_or_resets() {
+        let frames = encode_voice_tone(440.0, 900);
+        let expected_end = (frames.len() + 1) as u16;
+        for period_ns in [19_900_000_u64, 20_100_000_u64] {
+            let faster_sender = period_ns < 20_000_000;
+            let base = Instant::now();
+            let gains: GainTable = Arc::new(Mutex::new(HashMap::new()));
+            let mut inbox = Inbox::default();
+            let mut mixer = Mixer::default();
+            let mut next = 0_usize;
+            let mut non_silent = 0_usize;
+            let mut max_queue = 0_usize;
+            let mut min_speed = 1.0_f32;
+            let mut max_speed = 1.0_f32;
+            for tick in 0..1100_u64 {
+                let at = Duration::from_millis(tick * 20);
+                while next < frames.len() {
+                    let arrival = Duration::from_nanos(next as u64 * period_ns);
+                    if arrival > at {
+                        break;
+                    }
+                    inbox.push_at(
+                        1,
+                        "ann",
+                        (next + 1) as u16,
+                        frames[next].clone(),
+                        base + arrival,
+                    );
+                    next += 1;
+                }
+                mixer.receive(&mut inbox);
+                let mut output = [0.0; FRAME_SAMPLES];
+                if mixer
+                    .mix_at(base + at, &mut output, &gains, "scope")
+                    .expect("mix")
+                    && frame_rms(&output) > 0.01
+                {
+                    non_silent += 1;
+                }
+                if let Some(source) = mixer.sources.get(&1) {
+                    max_queue = max_queue.max(source.packets.len());
+                    min_speed = min_speed.min(source.drift_speed);
+                    max_speed = max_speed.max(source.drift_speed);
+                    if next == frames.len()
+                        && source.packets.is_empty()
+                        && source.next == Some(expected_end)
+                    {
+                        break;
+                    }
+                }
+            }
+            let source = mixer.sources.get(&1).expect("source");
+            assert_eq!(
+                source.stats.resets, 0,
+                "clock drift must not force decoder resets (period {period_ns}ns)"
+            );
+            assert_eq!(
+                source.stats.plc_concealments, 0,
+                "clock drift must not run out of buffered audio (period {period_ns}ns)"
+            );
+            assert!(max_queue <= 8, "peak queue {max_queue} for {period_ns}ns");
+            assert!(
+                max_queue > 0,
+                "stream must remain queued during drift, period {period_ns}ns"
+            );
+            if faster_sender {
+                assert!(
+                    max_speed > 1.0,
+                    "faster sender must speed up playout (period {period_ns}ns)"
+                );
+            } else {
+                assert!(
+                    min_speed < 1.0,
+                    "slower sender must slow playout (period {period_ns}ns)"
+                );
+            }
+            assert!(source.drift_speed >= DRIFT_MIN_SPEED);
+            assert!(source.drift_speed <= DRIFT_MAX_SPEED);
+            assert!(
+                non_silent >= frames.len() - 5,
+                "expected continuous tone under drift, got {non_silent} frames (period {period_ns}ns)"
+            );
+        }
     }
 
     #[test]
