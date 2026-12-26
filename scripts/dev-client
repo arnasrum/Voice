@@ -4,8 +4,10 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
-ca=$(mktemp "${TMPDIR:-/tmp}/voice-dev-ca.XXXXXX")
-trap 'rm -f "$ca"' EXIT
+dir=$(mktemp -d "${TMPDIR:-/tmp}/voice-dev-ca.XXXXXX")
+trap 'rm -rf "$dir"' EXIT
+dev_ca="$dir/caddy.pem"
+ca="$dir/bundle.pem"
 if docker compose version >/dev/null 2>&1; then
     compose() { docker compose "$@"; }
 elif command -v docker-compose >/dev/null 2>&1; then
@@ -14,10 +16,36 @@ else
     printf '%s\n' 'Docker Compose is required (docker compose or docker-compose).' >&2
     exit 1
 fi
-if ! compose -f compose.dev.yaml cp caddy:/data/caddy/pki/authorities/local/root.crt "$ca"; then
+if ! compose -f compose.dev.yaml cp caddy:/data/caddy/pki/authorities/local/root.crt "$dev_ca"; then
     printf '%s\n' 'Start the local stack first: docker compose -f compose.dev.yaml up --build --wait' >&2
     exit 1
 fi
+
+# SSL_CERT_FILE replaces rustls' native trust store, so bundle the system roots
+# with Caddy's CA to keep other servers reachable from the dev client.
+case $(uname -s) in
+Darwin)
+    for keychain in \
+        /System/Library/Keychains/SystemRootCertificates.keychain \
+        /Library/Keychains/System.keychain; do
+        security find-certificate -a -p "$keychain" >> "$ca" 2>/dev/null || true
+    done
+    ;;
+*)
+    for bundle in \
+        /etc/ssl/certs/ca-certificates.crt \
+        /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
+        /etc/pki/tls/certs/ca-bundle.crt \
+        /etc/ssl/cert.pem \
+        /etc/ssl/ca-bundle.pem; do
+        if [ -r "$bundle" ]; then
+            cat "$bundle" >> "$ca"
+            break
+        fi
+    done
+    ;;
+esac
+cat "$dev_ca" >> "$ca"
 
 if [ -z "${VOICE_APP_VERSION-}" ]; then
     latest_tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)

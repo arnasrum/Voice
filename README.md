@@ -57,7 +57,7 @@ docker compose -f compose.dev.yaml exec -T server voice-server invite create
 ./scripts/dev-client
 ```
 
-Join `https://localhost:8443` using the `code` field from the invite output. Try **General** under both text channels and voice channels. The launcher uses a separate development profile and trusts the local CA only for the client process.
+Join `https://localhost:8443` using the `code` field from the invite output. Try **General** under both text channels and voice channels. The launcher uses a separate development profile and trusts the local CA in addition to the system roots for the client process.
 
 To test with two members, create another invite with the same command and run `./scripts/dev-client --profile .dev/client-b`. Choose a different username and display name. Use headphones or leave one mic muted to avoid feedback. Stop the stack with `docker compose -f compose.dev.yaml down`; this keeps the database and local CA for next time.
 
