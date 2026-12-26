@@ -390,6 +390,7 @@ impl ShellState {
             || self.quick_switcher.open
             || self.message_menu.is_some()
             || self.profile_popup.is_some()
+            || self.gain_menu.is_some()
             || self.conversation_menu.is_some()
             || self.image_modal.is_some()
             || self.screen_picker.is_some()

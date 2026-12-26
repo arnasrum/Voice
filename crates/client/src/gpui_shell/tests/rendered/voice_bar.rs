@@ -806,21 +806,29 @@ fn rendered_voice_participants_show_state_and_volume_entry(cx: &mut gpui::TestAp
             "participant-bob",
             "participant-carol",
             "participant-sharing-bob",
-            "gain-toggle-bob",
-            "gain-toggle-carol",
         ],
-        &["participant-sharing-carol", "gain-track-bob"],
+        &[
+            "participant-sharing-carol",
+            "gain-track-bob",
+            "member-volume-menu",
+        ],
     );
-    click(&mut view, "gain-toggle-bob");
-    view.run_until_parked();
-    expect_controls(&mut view, &["gain-track-bob"], &[]);
+    right_click(&mut view, "participant-bob");
+    expect_controls(
+        &mut view,
+        &["member-volume-menu", "gain-track-bob"],
+        &["gain-toggle-bob"],
+    );
     state.read_with(cx, |state, _| {
         let origin = &state.servers[0].origin;
         assert!(
             state
-                .gain_open
+                .gain_menu
                 .as_ref()
-                .is_some_and(|(open_origin, id)| open_origin == origin && id == "bob")
+                .is_some_and(|menu| &menu.origin == origin && menu.member_id == "bob")
         );
     });
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    expect_controls(&mut view, &[], &["member-volume-menu", "gain-track-bob"]);
 }

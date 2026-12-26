@@ -1387,6 +1387,14 @@ enum ChannelAdminRequest {
     Restore,
 }
 
+#[derive(Clone)]
+struct MemberVolumeMenu {
+    origin: Origin,
+    member_id: String,
+    display_name: String,
+    position: Point<Pixels>,
+}
+
 struct ShellState {
     servers: Vec<ShellServer>,
     server_versions: HashMap<Origin, ServerVersion>,
@@ -1601,7 +1609,7 @@ struct ShellState {
     dm_view: bool,
     dm_picker_open: bool,
     member_gains: HashMap<String, f32>,
-    gain_open: Option<(Origin, String)>,
+    gain_menu: Option<MemberVolumeMenu>,
     gain_error: Option<Origin>,
     update_config: Option<update::UpdateConfig>,
     update_status: UpdateUi,
@@ -2103,7 +2111,7 @@ impl ShellState {
             dm_view: open_dms,
             dm_picker_open: false,
             member_gains,
-            gain_open: None,
+            gain_menu: None,
             gain_error: None,
             update_config,
             update_status,
@@ -11389,11 +11397,9 @@ fn participant_row(
     sharing_screen: bool,
     avatar: Option<&Arc<Image>>,
     is_self: bool,
-    gain: f32,
-    gain_open: bool,
     cx: &mut Context<ShellState>,
 ) -> gpui::AnyElement {
-    let mut root = div().flex().flex_col().w_full();
+    let root = div().flex().flex_col().w_full();
     let participant_debug = member_id.to_owned();
     let voice_state = if muted {
         "muted"
@@ -11488,36 +11494,87 @@ fn participant_row(
         );
     }
     if !is_self {
-        let toggle_origin = origin.clone();
-        let toggle_member = member_id.to_owned();
-        row = row.child(
-            ui::focusable_button(
-                palette,
-                format!("gain-toggle-{member_id}"),
-                "Volume",
-                if gain_open {
-                    ui::ButtonKind::Primary
-                } else {
-                    ui::ButtonKind::Secondary
-                },
-            )
-            .aria_label(format!("Adjust volume for {display_name}"))
-            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                let target = (toggle_origin.clone(), toggle_member.clone());
-                this.gain_open = if this.gain_open.as_ref() == Some(&target) {
-                    None
-                } else {
-                    Some(target)
-                };
+        let menu_origin = origin.clone();
+        let menu_member = member_id.to_owned();
+        let menu_name = display_name.to_owned();
+        row = row
+            .aria_label(format!(
+                "{display_name}: {voice_state}. Right-click to adjust volume."
+            ))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    this.gain_menu = Some(MemberVolumeMenu {
+                        origin: menu_origin.clone(),
+                        member_id: menu_member.clone(),
+                        display_name: menu_name.clone(),
+                        position: event.position,
+                    });
+                    cx.notify();
+                }),
+            );
+    }
+    root.child(row).into_any_element()
+}
+
+impl ShellState {
+    fn render_member_volume_menu(
+        &self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let menu = self.gain_menu.clone()?;
+        let gain = self.member_gain(&menu.origin, &menu.member_id);
+        let card = div()
+            .id("member-volume-menu")
+            .debug_selector(|| "member-volume-menu".into())
+            .role(gpui::Role::MenuListPopup)
+            .aria_label(format!("Volume for {}", menu.display_name))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w(px(232.0))
+            .p_3()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(col(palette.outline()))
+            .bg(col(palette.raised()))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.gain_menu = None;
                 cx.notify();
-            })),
-        );
+            }))
+            .child(
+                div().flex().flex_row().items_center().gap_2().child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(col(palette.text))
+                        .child(menu.display_name.clone()),
+                ),
+            )
+            .child(gain_slider(
+                palette,
+                &menu.origin,
+                &menu.member_id,
+                gain,
+                cx,
+            ));
+        Some(
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(card),
+            )
+            .with_priority(22)
+            .into_any_element(),
+        )
     }
-    root = root.child(row);
-    if !is_self && gain_open {
-        root = root.child(gain_slider(palette, origin, member_id, gain, cx));
-    }
-    root.into_any_element()
 }
 
 fn slider_gain_from_x(x: f32, left: f32, width: f32) -> f32 {
@@ -11572,29 +11629,50 @@ fn media_slider<V: 'static>(
                 }
             },
             move |bounds, _, window, _| {
+                let width: f32 = bounds.size.width.into();
+                let height: f32 = bounds.size.height.into();
+                let (left, top) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let track_height = 8.0;
+                let track_bounds = Bounds {
+                    origin: point(px(left), px(top + (height - track_height) / 2.0)),
+                    size: size(px(width), px(track_height)),
+                };
                 window.paint_quad(quad(
-                    bounds,
-                    px(3.0),
-                    col(palette.surface),
+                    track_bounds,
+                    px(4.0),
+                    col(palette.input_bg()),
                     px(1.0),
-                    col(palette.text),
+                    col(palette.outline()),
                     Default::default(),
                 ));
                 if fraction > 0.0 {
-                    let width: f32 = bounds.size.width.into();
                     let filled = Bounds {
-                        origin: bounds.origin,
-                        size: size(px(width * fraction), bounds.size.height),
+                        origin: track_bounds.origin,
+                        size: size(px(width * fraction), track_bounds.size.height),
                     };
                     window.paint_quad(quad(
                         filled,
-                        px(3.0),
-                        col(palette.accent),
+                        px(4.0),
+                        col(palette.accent_text()),
                         px(0.0),
                         gpui::transparent_black(),
                         Default::default(),
                     ));
                 }
+                let knob = 12.0;
+                let knob_x =
+                    (left + width * fraction - knob / 2.0).clamp(left, left + width - knob);
+                window.paint_quad(quad(
+                    Bounds {
+                        origin: point(px(knob_x), px(top + (height - knob) / 2.0)),
+                        size: size(px(knob), px(knob)),
+                    },
+                    px(6.0),
+                    col(palette.text),
+                    px(1.0),
+                    col(palette.outline()),
+                    Default::default(),
+                ));
             },
         ));
     if let Some((on_change, geometry)) = on_change.zip(geometry) {
@@ -11678,7 +11756,7 @@ fn gain_slider(
         .debug_selector(move || format!("gain-track-{gain_track_debug}"))
         .flex_1()
         .min_w(px(36.0))
-        .h(px(14.0))
+        .h(px(18.0))
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
@@ -11699,30 +11777,51 @@ fn gain_slider(
                     Some((f32::from(bounds.origin.x), f32::from(bounds.size.width)));
             },
             move |bounds, _, window, _| {
+                let width: f32 = bounds.size.width.into();
+                let (left, top) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let height: f32 = bounds.size.height.into();
+                let track_height = 8.0;
+                let track_bounds = Bounds {
+                    origin: point(px(left), px(top + (height - track_height) / 2.0)),
+                    size: size(px(width), px(track_height)),
+                };
                 window.paint_quad(quad(
-                    bounds,
-                    px(3.0),
-                    col(palette.surface),
+                    track_bounds,
+                    px(4.0),
+                    col(palette.input_bg()),
                     px(1.0),
                     col(palette.outline()),
                     Default::default(),
                 ));
                 let fraction = (gain / audio::MAX_GAIN).clamp(0.0, 1.0);
                 if fraction > 0.0 {
-                    let width: f32 = bounds.size.width.into();
                     let filled = Bounds {
-                        origin: bounds.origin,
-                        size: size(px(width * fraction), bounds.size.height),
+                        origin: track_bounds.origin,
+                        size: size(px(width * fraction), track_bounds.size.height),
                     };
                     window.paint_quad(quad(
                         filled,
-                        px(3.0),
-                        col(palette.accent),
+                        px(4.0),
+                        col(palette.accent_text()),
                         px(0.0),
                         gpui::transparent_black(),
                         Default::default(),
                     ));
                 }
+                let knob = 12.0;
+                let knob_x =
+                    (left + width * fraction - knob / 2.0).clamp(left, left + width - knob);
+                window.paint_quad(quad(
+                    Bounds {
+                        origin: point(px(knob_x), px(top + (height - knob) / 2.0)),
+                        size: size(px(knob), px(knob)),
+                    },
+                    px(6.0),
+                    col(palette.text),
+                    px(1.0),
+                    col(palette.outline()),
+                    Default::default(),
+                ));
             },
         ));
 
@@ -11735,6 +11834,7 @@ fn gain_slider(
             .rounded_md()
             .border_1()
             .border_color(col(palette.outline()))
+            .bg(col(palette.input_bg()))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -11755,6 +11855,7 @@ fn gain_slider(
             .rounded_md()
             .border_1()
             .border_color(col(palette.outline()))
+            .bg(col(palette.input_bg()))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -11774,6 +11875,7 @@ fn gain_slider(
             .cursor_pointer()
             .border_1()
             .border_color(col(palette.outline()))
+            .bg(col(palette.input_bg()))
             .rounded_md()
             .px_2()
             .py_1()
@@ -11800,7 +11902,7 @@ fn gain_slider(
             div()
                 .w(px(34.0))
                 .text_xs()
-                .text_color(col(palette.muted()))
+                .text_color(col(palette.text))
                 .child(format!("{:.0}%", gain * 100.0)),
         )
         .child(reset)
@@ -14210,10 +14312,6 @@ impl Render for ShellState {
                                 continue;
                             };
                             let is_self = roster.self_id == *member_id;
-                            let gain = self.member_gain(&roster.origin, member_id);
-                            let gain_open = self.gain_open.as_ref().is_some_and(|(origin, id)| {
-                                origin == &roster.origin && id == member_id
-                            });
                             sidebar = sidebar.child(participant_row(
                                 palette,
                                 &roster.origin,
@@ -14224,8 +14322,6 @@ impl Render for ShellState {
                                 *sharing_screen,
                                 avatar.as_ref(),
                                 is_self,
-                                gain,
-                                gain_open,
                                 cx,
                             ));
                         }
@@ -14795,10 +14891,6 @@ impl Render for ShellState {
                                 continue;
                             };
                             let is_self = roster.self_id == *member_id;
-                            let gain = self.member_gain(&roster.origin, member_id);
-                            let gain_open = self.gain_open.as_ref().is_some_and(|(origin, id)| {
-                                origin == &roster.origin && id == member_id
-                            });
                             voice_section = voice_section.child(participant_row(
                                 palette,
                                 &roster.origin,
@@ -14809,8 +14901,6 @@ impl Render for ShellState {
                                 *sharing_screen,
                                 avatar.as_ref(),
                                 is_self,
-                                gain,
-                                gain_open,
                                 cx,
                             ));
                         }
@@ -14896,6 +14986,9 @@ impl Render for ShellState {
             }
         }
 
+        if let Some(menu) = self.render_member_volume_menu(palette, cx) {
+            overlays.push(menu);
+        }
         if let Some(popup) = self.render_profile_popup(palette, cx) {
             let backdrop = div()
                 .id("profile-backdrop")
@@ -15078,6 +15171,12 @@ impl Render for ShellState {
                 }
                 if key == "escape" && this.profile_popup.is_some() {
                     this.profile_popup = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.gain_menu.is_some() {
+                    this.gain_menu = None;
                     cx.notify();
                     cx.stop_propagation();
                     return;
