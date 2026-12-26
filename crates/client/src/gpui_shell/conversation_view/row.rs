@@ -131,7 +131,7 @@ pub(super) fn message_row(
     anchor: Option<ScrollAnchor>,
     anchors: &Rc<HashMap<i64, ScrollAnchor>>,
     can_reply: bool,
-    highlighted: bool,
+    highlighted: f32,
     group_start: bool,
     tab_stop: bool,
     keyboard_focused: bool,
@@ -153,7 +153,7 @@ pub(super) fn message_row(
         preview,
     } = row;
     let body_visible = message_body_visible(&body, !attachments.is_empty());
-    let meta_color = if highlighted {
+    let meta_color = if highlighted > 0.35 {
         palette.text
     } else {
         palette.muted()
@@ -442,10 +442,10 @@ pub(super) fn message_row(
                     }
                 }))
         })
-        .when(highlighted, |this| {
-            this.bg(col(palette.selection_fill()))
+        .when(highlighted > 0.0, |this| {
+            this.bg(col(palette.selection_fill()).opacity(highlighted))
                 .border_l_2()
-                .border_color(col(palette.accent))
+                .border_color(col(palette.accent).opacity(highlighted))
                 .pl_2()
         })
         .when(anchor.is_some(), |this| this.anchor_scroll(anchor))
@@ -467,8 +467,8 @@ pub(super) fn message_row(
             .left_0()
             .size_full(),
         )
-        .when_some(action_bar, |this, bar| this.child(bar))
         .child(avatar)
         .child(inner)
+        .when_some(action_bar, |this, bar| this.child(bar))
         .into_any_element()
 }

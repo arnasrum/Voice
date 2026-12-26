@@ -453,6 +453,7 @@ impl InlineAutocomplete {
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const RECONCILE_BATCH: usize = 256;
+const HIGHLIGHT_FADE: Duration = Duration::from_millis(1600);
 
 #[derive(Clone, PartialEq)]
 enum Conn {
@@ -1595,6 +1596,7 @@ struct ShellState {
     audio_starter: fn(Vec<u8>, f32) -> Result<Box<dyn media::AudioControl>, String>,
     video_opener: fn(&std::path::Path) -> Result<media::OpenVideo, String>,
     highlight_message: Option<i64>,
+    highlight_since: Instant,
     dm_filter: Option<Origin>,
     dm_view: bool,
     dm_picker_open: bool,
@@ -2096,6 +2098,7 @@ impl ShellState {
             audio_starter: media::start_inline_audio,
             video_opener: media::open_video_file,
             highlight_message: None,
+            highlight_since: Instant::now(),
             dm_filter: None,
             dm_view: open_dms,
             dm_picker_open: false,
@@ -3926,11 +3929,25 @@ impl ShellState {
         self.pending_reply = None;
     }
 
+    fn set_highlight_message(&mut self, id: i64) {
+        self.highlight_message = Some(id);
+        self.highlight_since = Instant::now();
+    }
+
+    fn highlight_strength(&self, id: i64) -> f32 {
+        if self.highlight_message != Some(id) {
+            return 0.0;
+        }
+        let elapsed = self.highlight_since.elapsed().as_secs_f32();
+        let progress = (elapsed / HIGHLIGHT_FADE.as_secs_f32()).clamp(0.0, 1.0);
+        (1.0 - progress).powi(2)
+    }
+
     fn jump_to_reply(&mut self, index: usize, target_id: i64) -> bool {
         if !self.message_is_loaded(index, target_id) {
             return false;
         }
-        self.highlight_message = Some(target_id);
+        self.set_highlight_message(target_id);
         true
     }
 
@@ -6118,7 +6135,7 @@ impl ShellState {
                             |conversation| conversation.messages.contains_key(&target_id),
                         );
                         if found {
-                            self.highlight_message = Some(target_id);
+                            self.set_highlight_message(target_id);
                             self.servers[index].chat.scroll.scroll_to_bottom();
                         } else {
                             self.servers[index].chat.warning =
@@ -6658,7 +6675,7 @@ impl ShellState {
                             .as_ref()
                             .is_some_and(|open| open.messages.contains_key(&target_id));
                         if found {
-                            self.highlight_message = Some(target_id);
+                            self.set_highlight_message(target_id);
                             if let Some(open) = self.servers[index].chat.direct.open.as_ref() {
                                 open.scroll.scroll_to_bottom();
                             }
@@ -8888,6 +8905,12 @@ impl ShellState {
             self.flush_drafts(cx);
         }
         let mut changed = false;
+        if self.highlight_message.is_some() {
+            if self.highlight_since.elapsed() >= HIGHLIGHT_FADE {
+                self.highlight_message = None;
+            }
+            changed = true;
+        }
         if cx.active_window().is_none()
             && let Some(command) = self.voice.cancel_push_to_talk()
         {
