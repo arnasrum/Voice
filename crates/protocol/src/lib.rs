@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub mod media_stats;
+
 /// Release version baked into both binaries, overridable for build-then-tag releases.
 pub const APP_VERSION: &str = match option_env!("VOICE_APP_VERSION") {
     Some(version) if !version.is_empty() => version,

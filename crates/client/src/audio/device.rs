@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -150,6 +150,7 @@ pub(super) struct Output {
     _stream: Stream,
     failure: Failure,
     demand: Arc<AtomicUsize>,
+    underruns: Arc<AtomicU64>,
     pub(super) samples: Producer,
     pub(super) rate: u32,
     label: String,
@@ -185,6 +186,7 @@ impl Output {
         let (samples, reader) = pcm::ring(rate as usize / 5);
         let failure = Failure::default();
         let demand = Arc::new(AtomicUsize::new(0));
+        let underruns = Arc::new(AtomicU64::new(0));
         let stream = build_stream!(
             default.sample_format(),
             output_stream(
@@ -194,6 +196,7 @@ impl Output {
                 failure.clone(),
                 demand.clone(),
                 stopped,
+                underruns.clone(),
             )
         )
         .map_err(|error| format!("Could not open {label}: {error}"))?;
@@ -204,6 +207,7 @@ impl Output {
             _stream: stream,
             failure,
             demand,
+            underruns,
             samples,
             rate,
             label,
@@ -226,6 +230,10 @@ impl Output {
             .clamp(rate / 100, rate / 10);
         self.samples.queued() < period + rate / 200
     }
+
+    pub(super) fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
+    }
 }
 
 fn output_stream<T>(
@@ -235,6 +243,7 @@ fn output_stream<T>(
     failure: Failure,
     demand: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
+    underruns: Arc<AtomicU64>,
 ) -> Result<Stream, cpal::BuildStreamError>
 where
     T: SizedSample + FromSample<f32>,
@@ -248,18 +257,68 @@ where
                 return;
             }
             demand.store(data.len() / channels, Ordering::Relaxed);
+            let mut missing = 0_u64;
             reader.read(|batch| {
-                for frame in data.chunks_exact_mut(channels) {
-                    let value = batch.pop().map_or(T::EQUILIBRIUM, |sample| {
-                        T::from_sample(sample.clamp(-1.0, 1.0 - f32::EPSILON))
-                    });
-                    frame.fill(value);
-                }
+                missing = fill_output(data, channels, batch);
             });
+            if missing > 0 {
+                underruns.fetch_add(missing, Ordering::Relaxed);
+            }
         },
         move |error| {
             let _ = failure.set(error);
         },
         None,
     )
+}
+
+fn fill_output<T>(data: &mut [T], channels: usize, batch: &mut pcm::Reader<'_>) -> u64
+where
+    T: Sample + FromSample<f32>,
+{
+    let mut missing = 0_u64;
+    for frame in data.chunks_exact_mut(channels) {
+        let value = match batch.pop() {
+            Some(sample) => T::from_sample(sample.clamp(-1.0, 1.0 - f32::EPSILON)),
+            None => {
+                missing += 1;
+                T::EQUILIBRIUM
+            }
+        };
+        frame.fill(value);
+    }
+    missing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fill_output, pcm};
+
+    #[test]
+    fn output_underruns_count_missing_frames() {
+        let (mut producer, mut consumer) = pcm::ring(8);
+        producer.write(|batch| {
+            batch.push(0.5);
+            batch.push(-0.5);
+        });
+        let mut data = [0.0_f32; 6];
+        let mut missing = 0;
+        consumer.read(|batch| {
+            missing = fill_output(&mut data, 1, batch);
+        });
+        assert_eq!(missing, 4);
+        assert_eq!(data[..2], [0.5, -0.5]);
+        assert_eq!(data[2..], [0.0, 0.0, 0.0, 0.0]);
+
+        producer.write(|batch| {
+            for _ in 0..3 {
+                batch.push(0.25);
+            }
+        });
+        consumer.read(|batch| {
+            missing = fill_output(&mut data[..2], 1, batch);
+        });
+        assert_eq!(missing, 0);
+        assert_eq!(data[..2], [0.25, 0.25]);
+    }
 }

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // Each end owns its cursor; publish it once per batch. The other end can only
 // access the new slots after acquiring that cursor, so callbacks never lock.
@@ -11,6 +11,7 @@ pub(super) fn ring(capacity: usize) -> (Producer, Consumer) {
         written: AtomicUsize::new(0),
         read: AtomicUsize::new(0),
         overflow: AtomicBool::new(false),
+        overflow_events: AtomicU64::new(0),
     });
     (
         Producer {
@@ -27,6 +28,7 @@ struct Ring {
     written: AtomicUsize,
     read: AtomicUsize,
     overflow: AtomicBool,
+    overflow_events: AtomicU64,
 }
 
 pub(super) struct Producer {
@@ -38,6 +40,10 @@ impl Producer {
     pub(super) fn queued(&self) -> usize {
         self.position
             .wrapping_sub(self.ring.read.load(Ordering::Acquire))
+    }
+
+    pub(super) fn overflow_total(&self) -> u64 {
+        self.ring.overflow_events.load(Ordering::Relaxed)
     }
 
     pub(super) fn write(&mut self, fill: impl FnOnce(&mut Writer<'_>)) {
@@ -55,6 +61,7 @@ impl Producer {
         }
         if writer.overflow {
             self.ring.overflow.store(true, Ordering::Release);
+            self.ring.overflow_events.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -87,6 +94,10 @@ pub(super) struct Consumer {
 impl Consumer {
     pub(super) fn take_overflow(&self) -> bool {
         self.ring.overflow.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn overflow_total(&self) -> u64 {
+        self.ring.overflow_events.load(Ordering::Relaxed)
     }
 
     pub(super) fn read(&mut self, take: impl FnOnce(&mut Reader<'_>)) {
@@ -169,6 +180,38 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::Resampler;
+
+    #[test]
+    fn ring_tracks_overflow_events_without_breaking_spotting() {
+        let (mut producer, mut consumer) = super::ring(4);
+        producer.write(|batch| {
+            let mut written = 0;
+            for sample in 0..6 {
+                if batch.push(sample as f32) {
+                    written += 1;
+                }
+            }
+            assert_eq!(written, 4);
+        });
+        assert_eq!(consumer.overflow_total(), 1);
+        assert!(consumer.take_overflow());
+        assert!(!consumer.take_overflow());
+        assert_eq!(consumer.overflow_total(), 1);
+
+        consumer.read(|batch| while batch.pop().is_some() {});
+        producer.write(|batch| {
+            for sample in 0..2 {
+                assert!(batch.push(sample as f32));
+            }
+        });
+        assert_eq!(consumer.overflow_total(), 1);
+        producer.write(|batch| {
+            for sample in 0..5 {
+                batch.push(sample as f32);
+            }
+        });
+        assert_eq!(consumer.overflow_total(), 2);
+    }
 
     #[test]
     fn resamples_standard_device_rates_without_phase_drift() {

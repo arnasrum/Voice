@@ -49,6 +49,7 @@ use super::{
     room::{Participation, Source},
 };
 
+mod audio_stats;
 mod screen;
 pub(super) use screen::ScreenMedia;
 
@@ -178,6 +179,8 @@ impl Peer {
                 Some(transceiver_init(RTCRtpTransceiverDirection::Recvonly)),
             )
             .await?;
+        let receiver = uplink.receiver().await;
+        tokio::spawn(audio_stats::drain_receiver_rtcp(receiver));
         let uplink = Arc::downgrade(&uplink);
         let (screen, mut screen_input) = ScreenMedia::new(&self.0, &source, caps).await?;
         let (notify, state) = watch::channel(self.0.connection_state());
@@ -261,6 +264,7 @@ struct ForwardSlot {
     member_id: Uuid,
     sender: Arc<RTCRtpSender>,
     track: Arc<TrackLocalStaticSample>,
+    stats: audio_stats::SharedStats,
     rtcp: JoinHandle<()>,
     active: Option<ForwardSource>,
 }
@@ -303,11 +307,11 @@ impl ForwardTracks {
                 .iter()
                 .any(|slot| slot.active.as_ref().is_some_and(|source| source.id == id))
         }) {
-            let slot = if let Some(index) = self
+            let existing = self
                 .slots
                 .iter()
-                .position(|slot| slot.active.is_none() && slot.member_id == source.member_id)
-            {
+                .position(|slot| slot.active.is_none() && slot.member_id == source.member_id);
+            let slot = if let Some(index) = existing {
                 &mut self.slots[index]
             } else {
                 // Reuse negotiated senders across rejoins, but keep each
@@ -326,16 +330,21 @@ impl ForwardTracks {
                     .await?;
                 let sender = transceiver.sender().await;
                 let rtcp_sender = Arc::clone(&sender);
+                let stats = audio_stats::new_stats();
                 self.slots.push(ForwardSlot {
                     member_id: source.member_id,
                     sender,
                     track,
-                    rtcp: tokio::spawn(async move { drain_rtcp(&rtcp_sender).await }),
+                    stats: Arc::clone(&stats),
+                    rtcp: tokio::spawn(audio_stats::drain_rtcp(rtcp_sender, stats)),
                     active: None,
                 });
                 changed = true;
                 self.slots.last_mut().expect("slot just added")
             };
+            if existing.is_some() {
+                audio_stats::reset_stats(&slot.stats);
+            }
             slot.active = Some(ForwardSource {
                 id,
                 stopped: source.stopped.clone(),
@@ -371,11 +380,6 @@ async fn relay(
         _ = recipient_stop.cancelled() => {}
         _ = forward_audio(&source, &sender, &track) => {}
     }
-}
-
-async fn drain_rtcp(sender: &RTCRtpSender) {
-    let mut buffer = [0; PACKET_BUFFER];
-    while sender.read(&mut buffer).await.is_ok() {}
 }
 
 async fn forward_audio(source: &Source, sender: &RTCRtpSender, track: &TrackLocalStaticSample) {

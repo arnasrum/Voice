@@ -4,9 +4,10 @@ mod limiter;
 mod local;
 mod pcm;
 mod playback;
+mod stats;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc as ready_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,6 +25,8 @@ use device::{Input, Output};
 pub(crate) use local::{LocalPlayback, MicTest, SampleState, play_tone};
 use pcm::Resampler;
 use playback::{Inbox, Mixer};
+pub(crate) use stats::AudioStats;
+use stats::SourceStats;
 
 const OPUS_RATE: u32 = 48_000;
 const FRAME_SAMPLES: usize = OPUS_RATE as usize / 50;
@@ -361,6 +364,10 @@ struct Shared {
     inbox: Mutex<Inbox>,
     gains: GainTable,
     gain_origin: String,
+    source_stats: Arc<Mutex<HashMap<u32, SourceStats>>>,
+    input_overflows: AtomicU64,
+    output_overflows: AtomicU64,
+    output_underruns: AtomicU64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -390,6 +397,10 @@ impl Session {
             inbox: Mutex::new(Inbox::default()),
             gains,
             gain_origin,
+            source_stats: Arc::new(Mutex::new(HashMap::new())),
+            input_overflows: AtomicU64::new(0),
+            output_overflows: AtomicU64::new(0),
+            output_underruns: AtomicU64::new(0),
         });
         let output_label = match &devices.output {
             DeviceChoice::SystemDefault => "default audio output".to_owned(),
@@ -527,6 +538,16 @@ impl Playback {
             shared.inbox.lock().unwrap().remove(stream);
         }
     }
+
+    pub(crate) fn stats(&self) -> Option<AudioStats> {
+        let shared = self.shared.upgrade()?;
+        Some(AudioStats {
+            sources: shared.source_stats.lock().unwrap().clone(),
+            input_overflows: shared.input_overflows.load(Ordering::Relaxed),
+            output_overflows: shared.output_overflows.load(Ordering::Relaxed),
+            output_underruns: shared.output_underruns.load(Ordering::Relaxed),
+        })
+    }
 }
 
 fn run(
@@ -540,7 +561,7 @@ fn run(
     noise_suppression: &AtomicU8,
 ) -> Result<(), String> {
     let mut capture = None;
-    let mut mixer = Mixer::with_limiter();
+    let mut mixer = Mixer::with_limiter_and_stats(shared.source_stats.clone());
     let mut resampler = Resampler::new(OPUS_RATE, output.rate);
     let mut mixed = [0.0; FRAME_SAMPLES];
     while !shared.stopped.load(Ordering::Acquire) && !outgoing.is_closed() {
@@ -575,6 +596,9 @@ fn run(
                 outgoing,
                 SuppressionMode::from_u8(noise_suppression.load(Ordering::Relaxed)),
             )?;
+            shared
+                .input_overflows
+                .store(capture.input.samples.overflow_total(), Ordering::Relaxed);
         }
         mixer.receive(&mut shared.inbox.lock().unwrap());
         if output_is_deafened(shared) {
@@ -601,6 +625,12 @@ fn run(
                 });
             }
         }
+        shared
+            .output_overflows
+            .store(output.samples.overflow_total(), Ordering::Relaxed);
+        shared
+            .output_underruns
+            .store(output.underruns(), Ordering::Relaxed);
         thread::park_timeout(OWNER_INTERVAL);
     }
     Ok(())
@@ -644,13 +674,13 @@ mod tests {
         collections::HashMap,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
     };
 
     use super::{
-        CaptureSetting, SPEAKING_HANGOVER_FRAMES, Shared, SpeakingDetector, frame_rms,
-        output_is_deafened,
+        CaptureSetting, Playback, SPEAKING_HANGOVER_FRAMES, Shared, SourceStats, SpeakingDetector,
+        frame_rms, output_is_deafened,
     };
     use crate::audio::playback::Inbox;
 
@@ -705,6 +735,42 @@ mod tests {
     }
 
     #[test]
+    fn playback_stats_snapshot_reads_shared_counters() {
+        let source_stats = Arc::new(Mutex::new(HashMap::from([(
+            9,
+            SourceStats {
+                packets_received: 2,
+                sequence_gaps: 1,
+                ..Default::default()
+            },
+        )])));
+        let shared = Arc::new(Shared {
+            stopped: Arc::new(AtomicBool::new(false)),
+            deafened: AtomicBool::new(false),
+            capture: Mutex::new(CaptureSetting {
+                muted: true,
+                revision: 0,
+            }),
+            inbox: Mutex::new(Inbox::default()),
+            gains: Arc::new(Mutex::new(HashMap::new())),
+            gain_origin: String::new(),
+            source_stats,
+            input_overflows: AtomicU64::new(3),
+            output_overflows: AtomicU64::new(4),
+            output_underruns: AtomicU64::new(5),
+        });
+        let playback = Playback {
+            shared: Arc::downgrade(&shared),
+        };
+        let stats = playback.stats().expect("stats snapshot");
+        assert_eq!(stats.sources[&9].packets_received, 2);
+        assert_eq!(stats.sources[&9].sequence_gaps, 1);
+        assert_eq!(stats.input_overflows, 3);
+        assert_eq!(stats.output_overflows, 4);
+        assert_eq!(stats.output_underruns, 5);
+    }
+
+    #[test]
     fn deafen_flag_gates_output_silencing() {
         let shared = Shared {
             stopped: Arc::new(AtomicBool::new(false)),
@@ -716,6 +782,10 @@ mod tests {
             inbox: Mutex::new(Inbox::default()),
             gains: Arc::new(Mutex::new(HashMap::new())),
             gain_origin: String::new(),
+            source_stats: Arc::new(Mutex::new(HashMap::new())),
+            input_overflows: AtomicU64::new(0),
+            output_overflows: AtomicU64::new(0),
+            output_underruns: AtomicU64::new(0),
         };
         assert!(!output_is_deafened(&shared));
         shared.deafened.store(true, Ordering::Release);

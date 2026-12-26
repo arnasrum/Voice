@@ -3,8 +3,8 @@ pub(crate) use screen::ScreenView;
 
 use std::{
     future::Future,
-    sync::{Arc, atomic::AtomicU8},
-    time::Duration,
+    sync::{Arc, Mutex, atomic::AtomicU8},
+    time::{Duration, SystemTime},
 };
 
 use futures_util::{SinkExt, StreamExt};
@@ -28,6 +28,7 @@ use uuid::Uuid;
 use voice_protocol::{
     APP_VERSION, CLIENT_VERSION_HEADER, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION,
     ScreenCapabilities, VoiceEvent, VoiceRequest,
+    media_stats::{LegStats, ReceiverReportBlock, audio_stats_enabled},
 };
 use webrtc::{
     api::{
@@ -44,9 +45,11 @@ use webrtc::{
         peer_connection_state::RTCPeerConnectionState,
         sdp::session_description::RTCSessionDescription,
     },
+    rtcp::{packet::Packet as RtcpPacket, receiver_report::ReceiverReport},
     rtp_transceiver::{
         RTCPFeedback, RTCRtpTransceiver, RTCRtpTransceiverInit,
         rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
+        rtp_receiver::RTCRtpReceiver,
         rtp_sender::RTCRtpSender,
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
@@ -73,6 +76,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const PACKET_DURATION: Duration = Duration::from_millis(20);
 const MAX_CAPTURE_AGE: Duration = Duration::from_millis(100);
 const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const RTC_SETUP: &str = "Could not set up WebRTC voice with this server.";
 const SIGNAL_CLOSED: &str = "The voice connection closed. Join a voice channel to try again.";
 const SIGNAL_STALLED: &str = "The server did not respond to voice signaling in time.";
@@ -396,6 +400,7 @@ async fn run(
         match track.kind() {
             RTPCodecType::Audio => {
                 let _ = track_tx.send(track);
+                tokio::spawn(drain_receiver_rtcp(receiver));
             }
             RTPCodecType::Video => {
                 let _ = video_tx.try_send((track, receiver));
@@ -811,12 +816,21 @@ impl Media {
         }
         let playback = audio.playback();
         let mut listeners = JoinSet::new();
-        let rtcp = drain_rtcp(sender);
+        let uplink_stats = Arc::new(Mutex::new(LegStats::default()));
+        let rtcp = drain_rtcp(sender, uplink_stats.clone());
         tokio::pin!(rtcp);
         let mut timed_out_writes = 0_u64;
+        let stats_logging = audio_stats_enabled();
+        let mut stats_log = time::interval(STATS_LOG_INTERVAL);
+        stats_log.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
+                _ = stats_log.tick(), if stats_logging => {
+                    let uplink = uplink_stats.lock().unwrap().clone();
+                    let playback = playback.stats().unwrap_or_default();
+                    eprintln!("voice audio stats uplink={uplink:?} playback={playback:?}");
+                }
                 state = states.recv() => {
                     if connection_lost(state) {
                         return End::unavailable(UDP_LOST);
@@ -914,9 +928,82 @@ fn connection_lost(state: Option<RTCPeerConnectionState>) -> bool {
     )
 }
 
-async fn drain_rtcp(sender: Arc<RTCRtpSender>) {
+async fn drain_rtcp(sender: Arc<RTCRtpSender>, stats: Arc<Mutex<LegStats>>) {
+    let expected_ssrc = sender
+        .get_parameters()
+        .await
+        .encodings
+        .first()
+        .map(|encoding| encoding.ssrc)
+        .filter(|ssrc| *ssrc != 0);
     let mut buffer = [0; 1500];
-    while sender.read(&mut buffer).await.is_ok() {}
+    loop {
+        match sender.read(&mut buffer).await {
+            Ok((packets, _)) => {
+                observe_receiver_reports(&packets, expected_ssrc, &stats, SystemTime::now());
+            }
+            Err(error) if malformed_rtcp(&error) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+fn observe_receiver_reports(
+    packets: &[Box<dyn RtcpPacket + Send + Sync>],
+    expected_ssrc: Option<u32>,
+    stats: &Mutex<LegStats>,
+    now: SystemTime,
+) {
+    let mut stats = stats.lock().unwrap();
+    for packet in packets {
+        let Some(report) = packet.as_any().downcast_ref::<ReceiverReport>() else {
+            continue;
+        };
+        for block in &report.reports {
+            if expected_ssrc.is_some_and(|ssrc| block.ssrc != ssrc) {
+                continue;
+            }
+            stats.observe(
+                ReceiverReportBlock {
+                    fraction_lost: block.fraction_lost,
+                    total_lost: block.total_lost,
+                    jitter: block.jitter,
+                    last_sender_report: block.last_sender_report,
+                    delay: block.delay,
+                },
+                now,
+            );
+        }
+    }
+}
+
+fn malformed_rtcp(error: &webrtc::Error) -> bool {
+    use webrtc::{Error, interceptor::Error as InterceptorError, srtp::Error as SrtpError};
+
+    match error {
+        Error::Rtcp(_) | Error::Interceptor(InterceptorError::Rtcp(_)) => true,
+        Error::Srtp(SrtpError::Rtcp(_))
+        | Error::Interceptor(InterceptorError::Srtp(SrtpError::Rtcp(_))) => true,
+        Error::Util(error) | Error::Interceptor(InterceptorError::Util(error)) => {
+            error.downcast_ref::<Error>().is_some_and(malformed_rtcp)
+        }
+        Error::Srtp(SrtpError::Util(error))
+        | Error::Interceptor(InterceptorError::Srtp(SrtpError::Util(error))) => {
+            error.downcast_ref::<Error>().is_some_and(malformed_rtcp)
+        }
+        _ => false,
+    }
+}
+
+async fn drain_receiver_rtcp(receiver: Arc<RTCRtpReceiver>) {
+    let mut buffer = [0; 1500];
+    loop {
+        match receiver.read(&mut buffer).await {
+            Ok(_) => {}
+            Err(error) if malformed_rtcp(&error) => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 async fn play_track(track: Arc<TrackRemote>, playback: audio::Playback) {
@@ -938,13 +1025,20 @@ mod tests {
     use std::{
         future::Future,
         pin::Pin,
+        sync::Mutex,
         task::{Context, Poll},
-        time::Duration,
+        time::{Duration, SystemTime},
+    };
+
+    use voice_protocol::media_stats::{LegStats, ntp_middle};
+    use webrtc::rtcp::{
+        packet::Packet as RtcpPacket, receiver_report::ReceiverReport,
+        reception_report::ReceptionReport,
     };
 
     use super::{
         End, MAX_CAPTURE_AGE, UDP_LOST, WriteOutcome, capture_is_fresh, handle_write_outcome,
-        write_with_timeout,
+        malformed_rtcp, observe_receiver_reports, write_with_timeout,
     };
 
     struct Pending;
@@ -996,5 +1090,64 @@ mod tests {
             MAX_CAPTURE_AGE + Duration::from_millis(1)
         ));
         assert!(!capture_is_fresh(true, Duration::ZERO));
+    }
+
+    #[test]
+    fn receiver_reports_update_uplink_stats_for_the_sender_ssrc() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let now_middle = ntp_middle(now);
+        let block =
+            |ssrc, fraction_lost, total_lost, jitter, last_sender_report, delay| ReceptionReport {
+                ssrc,
+                fraction_lost,
+                total_lost,
+                jitter,
+                last_sender_report,
+                delay,
+                last_sequence_number: 0,
+            };
+        let report: Box<dyn RtcpPacket + Send + Sync> = Box::new(ReceiverReport {
+            ssrc: 7,
+            reports: vec![
+                block(42, 25, 7, 480, now_middle.wrapping_sub(2 * 65_536), 32_768),
+                block(99, 200, 100, 9999, 0, 0),
+            ],
+            ..Default::default()
+        });
+        let stats = Mutex::new(LegStats::default());
+        observe_receiver_reports(&[report], Some(42), &stats, now);
+        {
+            let observed = stats.lock().unwrap();
+            assert_eq!(observed.reports, 1);
+            assert_eq!(observed.fraction_lost, 25);
+            assert_eq!(observed.cumulative_lost, 7);
+            assert_eq!(observed.jitter, 480);
+            assert_eq!(observed.rtt, Some(Duration::from_millis(1500)));
+        }
+
+        // Non-receiver-report packets are ignored.
+        let other: Box<dyn RtcpPacket + Send + Sync> =
+            Box::new(webrtc::rtcp::sender_report::SenderReport::default());
+        observe_receiver_reports(&[other], None, &stats, now);
+        assert_eq!(stats.lock().unwrap().reports, 1);
+    }
+
+    #[test]
+    fn malformed_rtcp_errors_keep_the_drain_loop_alive() {
+        use webrtc::{
+            Error, interceptor::Error as InterceptorError, rtcp::Error as RtcpError,
+            srtp::Error as SrtpError,
+        };
+
+        assert!(malformed_rtcp(&Error::Interceptor(InterceptorError::Rtcp(
+            RtcpError::InvalidHeader
+        ))));
+        assert!(!malformed_rtcp(&Error::ErrClosedPipe));
+        assert!(!malformed_rtcp(&Error::Srtp(SrtpError::SessionEof)));
+        let closed = Error::Srtp(SrtpError::Util(webrtc::util::Error::ErrBufferClosed));
+        let wrapped = Error::Interceptor(InterceptorError::Util(webrtc::util::Error::from_std(
+            closed,
+        )));
+        assert!(!malformed_rtcp(&wrapped));
     }
 }
