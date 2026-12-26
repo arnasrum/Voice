@@ -376,6 +376,35 @@ impl ShellState {
         removed
     }
 
+    pub(super) fn dismiss_pending(&mut self, index: usize, send_id: &str, cx: &mut Context<Self>) {
+        let Some(position) = self.pending_position(index, send_id) else {
+            return;
+        };
+        let item = self.servers[index].chat.pending.remove(position);
+        let server = &self.servers[index];
+        let key = match &item.target {
+            UploadTarget::Channel(id) => Self::draft_key(&server.origin, id),
+            UploadTarget::Direct(id) => Self::dm_draft_key(&server.origin, id),
+        };
+        let mut changed = false;
+        if self
+            .pending_drafts
+            .get(&key)
+            .is_some_and(|(id, _)| id == send_id)
+        {
+            self.pending_drafts.remove(&key);
+            changed = true;
+        }
+        if !item.body.is_empty() && self.drafts.get(&key) == Some(&item.body) {
+            self.drafts.remove(&key);
+            changed = true;
+        }
+        if changed {
+            self.flush_drafts(cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn reconcile_pending(
         &mut self,
         index: usize,

@@ -435,6 +435,7 @@ impl ShellState {
                         .text_color(col(palette.muted()))
                         .child(status_text),
                 );
+                let dismiss_id = send_id.clone();
                 if retryable {
                     let retry_id = send_id.clone();
                     row = row.child(
@@ -453,6 +454,19 @@ impl ShellState {
                         })),
                     );
                 }
+                row = row.child(
+                    ui::button(
+                        palette,
+                        format!("dm-dismiss-{dismiss_id}"),
+                        "Dismiss",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if let Some(index) = this.selected {
+                            this.dismiss_pending(index, &dismiss_id, cx);
+                        }
+                    })),
+                );
                 messages_column = messages_column.child(row);
             }
             column = column.child(
@@ -1029,6 +1043,7 @@ impl ShellState {
                         .text_color(col(palette.muted()))
                         .child(status_text),
                 );
+                let dismiss_id = send_id.clone();
                 if retryable {
                     let retry_id = send_id.clone();
                     row = row.child(
@@ -1047,6 +1062,19 @@ impl ShellState {
                         })),
                     );
                 }
+                row = row.child(
+                    ui::button(
+                        palette,
+                        format!("dismiss-{dismiss_id}"),
+                        "Dismiss",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if let Some(idx) = this.selected {
+                            this.dismiss_pending(idx, &dismiss_id, cx);
+                        }
+                    })),
+                );
                 messages_column = messages_column.child(row);
             }
 
