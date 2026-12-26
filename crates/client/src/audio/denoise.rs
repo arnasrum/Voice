@@ -204,6 +204,9 @@ pub(super) struct LiveSuppression {
     warming: Option<Warming>,
     spare: Option<Suppressor>,
     warmer: Option<Warmer>,
+    /// Whether the outgoing stream currently carries the shared three-frame
+    /// suppression lookahead. Off is zero-latency until a model activates.
+    delayed: bool,
 }
 
 impl Default for LiveSuppression {
@@ -214,6 +217,7 @@ impl Default for LiveSuppression {
             warming: None,
             spare: None,
             warmer: None,
+            delayed: false,
         }
     }
 }
@@ -274,24 +278,36 @@ impl LiveSuppression {
                 });
             } else {
                 self.request_enhanced();
-                return self.step_active(input).unwrap_or(dry);
+                return if self.delayed {
+                    self.step_active(input).unwrap_or(dry)
+                } else {
+                    input
+                };
             }
         }
+        // Introduces the model's lookahead once when leaving Off, fading from
+        // the live sample to the aligned dry stream over one frame.
+        let adjusted = if self.delayed {
+            None
+        } else {
+            self.delayed = true;
+            Some(crossfade(&input, &dry))
+        };
         let old = self.step_active(input).unwrap_or(dry);
         let warming = self.warming.as_mut().expect("warming model");
         let mut frame = input;
         match warming.next.step(&mut frame) {
             Err(()) => {
                 self.warming = None;
-                old
+                adjusted.unwrap_or(old)
             }
             Ok(wet) => {
                 warming.remaining = warming.remaining.saturating_sub(1);
                 if warming.remaining != 0 {
-                    return old;
+                    return adjusted.unwrap_or(old);
                 }
                 let Some(wet) = wet else {
-                    return old;
+                    return adjusted.unwrap_or(old);
                 };
                 self.suppressor = self.warming.take().map(|warming| warming.next);
                 if model == NoiseSuppressionModel::Enhanced {
@@ -305,23 +321,27 @@ impl LiveSuppression {
     pub(super) fn process(&mut self, chunk: &mut [f32; PERIOD], mode: SuppressionMode) {
         self.pull_ready();
         let input = *chunk;
-        // Every path shares DELAY_FRAMES of lookahead so toggling or switching
-        // models never skips or repeats microphone samples.
         let dry = self.history[0];
         let out = match mode.model() {
             Some(model) if self.suppressor.as_ref().is_some_and(|s| s.model() == model) => {
                 self.warming = None;
+                self.delayed = true;
                 self.step_active(input).unwrap_or(dry)
             }
             Some(model) => self.advance_transition(model, input, dry),
             None => {
                 self.warming = None;
-                let wet = self.step_active(input);
+                let out = if self.delayed {
+                    // Drops back to zero lookahead by fading from the aligned
+                    // delayed output to the current live sample over one frame.
+                    let previous = self.step_active(input).unwrap_or(dry);
+                    self.delayed = false;
+                    crossfade(&previous, &input)
+                } else {
+                    input
+                };
                 self.suppressor = None;
-                match wet {
-                    Some(wet) => crossfade(&wet, &dry),
-                    None => dry,
-                }
+                out
             }
         };
         *chunk = out;
@@ -332,7 +352,7 @@ impl LiveSuppression {
 
 #[cfg(test)]
 mod tests {
-    use super::{DELAY_FRAMES, LiveSuppression, PERIOD, Suppressor, WARMUP_FRAMES};
+    use super::{DELAY_FRAMES, LiveSuppression, PERIOD, Suppressor, WARMUP_FRAMES, crossfade};
     use crate::audio::{NoiseSuppressionModel, SuppressionMode};
 
     fn mode(model: NoiseSuppressionModel) -> SuppressionMode {
@@ -355,36 +375,82 @@ mod tests {
     }
 
     #[test]
-    fn live_switches_keep_delayed_samples_and_crossfade() {
+    fn off_path_has_zero_lookahead() {
         let mut live = LiveSuppression::default();
-        for frame in 1..=DELAY_FRAMES {
-            let mut chunk = [frame as f32; PERIOD];
+        for value in 0..10 {
+            let input = [10.0 + value as f32; PERIOD];
+            let mut chunk = input;
             live.process(&mut chunk, SuppressionMode::Off);
-            assert_eq!(chunk, [0.0; PERIOD]);
+            assert_eq!(chunk, input);
+        }
+    }
+
+    #[test]
+    fn enabling_standard_from_off_has_bounded_latency_adjustment() {
+        let mut live = LiveSuppression::default();
+        for value in 0..DELAY_FRAMES {
+            let input = [10.0 + value as f32; PERIOD];
+            let mut chunk = input;
+            live.process(&mut chunk, SuppressionMode::Off);
+            assert_eq!(chunk, input);
         }
 
-        // A fresh model warms for WARMUP_FRAMES while dry continues, then
-        // crossfades from its aligned dry sample.
-        let end = DELAY_FRAMES as i32 + WARMUP_FRAMES as i32;
-        for value in (DELAY_FRAMES as i32 + 1)..=end {
-            let mut chunk = [value as f32; PERIOD];
+        // Leaving Off fades from the live sample to the aligned dry stream over
+        // one frame instead of clicking or leaving a silent gap.
+        let enable_value = 10.0 + DELAY_FRAMES as f32;
+        let mut transition = [enable_value; PERIOD];
+        live.process(&mut transition, mode(NoiseSuppressionModel::Standard));
+        assert_eq!(transition[0], enable_value);
+        assert_eq!(*transition.last().unwrap(), 10.0);
+        assert!(
+            transition.windows(2).all(|pair| pair[0] >= pair[1]),
+            "transition should fade monotonically"
+        );
+        assert!(
+            transition.windows(2).all(|pair| pair[0] - pair[1] < 0.01),
+            "transition should not click"
+        );
+
+        // Warm-up continues the freshly delayed dry stream without skipping.
+        for offset in 1..WARMUP_FRAMES - 1 {
+            let input = [10.0 + (DELAY_FRAMES + offset) as f32; PERIOD];
+            let mut chunk = input;
             live.process(&mut chunk, mode(NoiseSuppressionModel::Standard));
-            if value < end {
-                assert_eq!(chunk, [(value - DELAY_FRAMES as i32) as f32; PERIOD]);
-            } else {
-                assert_eq!(chunk[0], (value - DELAY_FRAMES as i32) as f32);
-            }
+            assert_eq!(chunk, [10.0 + offset as f32; PERIOD]);
+        }
+        let mut activation = [10.0 + (DELAY_FRAMES + WARMUP_FRAMES - 1) as f32; PERIOD];
+        live.process(&mut activation, mode(NoiseSuppressionModel::Standard));
+        assert_eq!(activation[0], 10.0 + (WARMUP_FRAMES - 1) as f32);
+        assert!(energy(&activation) > 0.0, "activation should not be silent");
+    }
+
+    #[test]
+    fn disabling_standard_fades_to_live_input_then_is_zero_latency() {
+        let mut disabling = LiveSuppression::default();
+        let mut reference = LiveSuppression::default();
+        let mut rng = 29_u32;
+        for _ in 0..(WARMUP_FRAMES + 5) {
+            let input = noise_chunk(&mut rng);
+            let (mut left, mut right) = (input, input);
+            disabling.process(&mut left, mode(NoiseSuppressionModel::Standard));
+            reference.process(&mut right, mode(NoiseSuppressionModel::Standard));
+            assert_eq!(left, right);
         }
 
-        // Disabling ends the frame on the aligned dry sample three inputs back.
-        let mut steady = [100.0; PERIOD];
-        live.process(&mut steady, mode(NoiseSuppressionModel::Standard));
-        let mut disabling = [101.0; PERIOD];
-        live.process(&mut disabling, SuppressionMode::Off);
-        assert_eq!(*disabling.last().unwrap(), 27.0);
-        let mut dry_again = [102.0; PERIOD];
-        live.process(&mut dry_again, SuppressionMode::Off);
-        assert_eq!(dry_again, [28.0; PERIOD]);
+        let input = noise_chunk(&mut rng);
+        let mut disabling_out = input;
+        let mut reference_out = input;
+        disabling.process(&mut disabling_out, SuppressionMode::Off);
+        reference.process(&mut reference_out, mode(NoiseSuppressionModel::Standard));
+        assert_eq!(disabling_out, crossfade(&reference_out, &input));
+        assert_eq!(disabling_out[0], reference_out[0]);
+        assert_eq!(*disabling_out.last().unwrap(), input[PERIOD - 1]);
+        assert!(energy(&disabling_out) > 0.0);
+
+        let next = noise_chunk(&mut rng);
+        let mut dry = next;
+        disabling.process(&mut dry, SuppressionMode::Off);
+        assert_eq!(dry, next);
     }
 
     #[test]
@@ -392,18 +458,23 @@ mod tests {
         let mut live = LiveSuppression::default();
         live.spare = Some(Suppressor::new(NoiseSuppressionModel::Enhanced));
         let mut rng = 17_u32;
-        for frame in 0..(WARMUP_FRAMES + 5) {
-            let mut chunk = noise_chunk(&mut rng);
+        let inputs: Vec<[f32; PERIOD]> = (0..(WARMUP_FRAMES + 12))
+            .map(|_| noise_chunk(&mut rng))
+            .collect();
+        for (frame, input) in inputs.iter().enumerate() {
+            let mut chunk = *input;
             let raw = energy(&chunk);
             live.process(&mut chunk, mode(NoiseSuppressionModel::Enhanced));
             let out = energy(&chunk);
-            if frame < DELAY_FRAMES {
+            if frame == 0 {
+                assert_eq!(chunk, crossfade(input, &[0.0; PERIOD]));
+            } else if frame < DELAY_FRAMES {
                 assert_eq!(chunk, [0.0; PERIOD]);
-            } else if frame + 1 < WARMUP_FRAMES {
-                assert!(
-                    (out - raw).abs() < raw * 0.5,
-                    "frame {frame} should stay dry: {out} vs {raw}"
-                );
+            } else if frame < WARMUP_FRAMES - 1 {
+                assert_eq!(chunk, inputs[frame - DELAY_FRAMES]);
+            } else if frame == WARMUP_FRAMES - 1 {
+                assert_eq!(chunk[0], inputs[frame - DELAY_FRAMES][0]);
+                assert!(out > 0.0, "activation should not be silent");
             } else if frame > WARMUP_FRAMES {
                 assert!(
                     out < raw * 0.1,
@@ -417,10 +488,10 @@ mod tests {
         }
         let mut disabling = [103.0; PERIOD];
         live.process(&mut disabling, SuppressionMode::Off);
-        assert_eq!(*disabling.last().unwrap(), 100.0);
+        assert_eq!(*disabling.last().unwrap(), 103.0);
         let mut dry_again = [104.0; PERIOD];
         live.process(&mut dry_again, SuppressionMode::Off);
-        assert_eq!(dry_again, [101.0; PERIOD]);
+        assert_eq!(dry_again, [104.0; PERIOD]);
     }
 
     #[test]
@@ -446,7 +517,46 @@ mod tests {
             }
         }
         let (frame, left, right) = discontinuity.expect("Enhanced never took over");
+        assert_eq!(
+            frame,
+            switch_at + WARMUP_FRAMES - 1,
+            "Enhanced should take over after its warm-up"
+        );
         assert_eq!(left, right, "switch discontinuity at frame {frame}");
+        assert!(left.abs() > 0.0, "switch should not be silent");
+    }
+
+    #[test]
+    fn switching_to_standard_crossfades_from_the_previous_output() {
+        let mut switched = LiveSuppression::default();
+        let mut reference = LiveSuppression::default();
+        switched.spare = Some(Suppressor::new(NoiseSuppressionModel::Enhanced));
+        reference.spare = Some(Suppressor::new(NoiseSuppressionModel::Enhanced));
+        let mut rng = 61_u32;
+        let switch_at = WARMUP_FRAMES + 5;
+        let activation = switch_at + WARMUP_FRAMES - 1;
+        for frame in 0..(activation + 6) {
+            let chunk = noise_chunk(&mut rng);
+            let selected = if frame < switch_at {
+                NoiseSuppressionModel::Enhanced
+            } else {
+                NoiseSuppressionModel::Standard
+            };
+            let (mut left, mut right) = (chunk, chunk);
+            switched.process(&mut left, mode(selected));
+            reference.process(&mut right, mode(NoiseSuppressionModel::Enhanced));
+            if frame < activation {
+                assert_eq!(left, right, "unexpected switch at frame {frame}");
+            } else if frame == activation {
+                assert_eq!(
+                    left[0], right[0],
+                    "switch should start from previous output"
+                );
+                assert!(energy(&left) > 0.0, "switch should not be silent");
+            } else if frame > activation {
+                assert_ne!(left, right, "Standard never took over");
+            }
+        }
     }
 
     #[test]
