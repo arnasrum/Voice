@@ -300,7 +300,7 @@ impl ShellState {
                 .gap_2()
                 .px_2()
                 .py_3();
-            if open.awaiting.is_some() {
+            if open.awaiting.is_some() && !open.loaded {
                 messages_column = messages_column.child(conversation_state(
                     palette,
                     "dm-loading-history",
@@ -892,7 +892,7 @@ impl ShellState {
                 .gap_2()
                 .px_2()
                 .py_3();
-            if conversation.awaiting.is_some() {
+            if conversation.awaiting.is_some() && !conversation.loaded {
                 messages_column = messages_column.child(conversation_state(
                     palette,
                     "loading-history",

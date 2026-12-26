@@ -690,7 +690,7 @@ fn aggregate_rows_merge_servers_and_filter(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-fn opening_other_server_dm_switches_server_and_polls_all(cx: &mut gpui::TestAppContext) {
+fn opening_other_server_dm_switches_server_without_polling(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
     let origin_b = Origin::parse("https://second.example").unwrap();
@@ -745,11 +745,9 @@ fn opening_other_server_dm_switches_server_and_polls_all(cx: &mut gpui::TestAppC
         read_requested,
         "opening a DM should request its latest history"
     );
-    // Both connected servers were polled for DirectList; the direct read
-    // request was issued for the newly opened conversation (asserted above).
     assert!(
-        requests.len() >= 2,
-        "expected DirectList for both servers, got {requests:?}"
+        requests.len() <= 1 && requests.iter().all(|origin| origin == origin_b.as_str()),
+        "opening a DM should only load the selected server, got {requests:?}"
     );
 }
 
@@ -818,5 +816,61 @@ fn opening_member_from_server_enters_dm_view(cx: &mut gpui::TestAppContext) {
         state.open_server(0, cx);
         assert!(!state.dm_view);
         assert!(state.servers[0].chat.direct.open.is_none());
+    });
+}
+
+#[gpui::test]
+fn direct_live_message_survives_initial_history_loading(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.apply_text_event(
+            0,
+            TextEvent::DirectConversations {
+                conversations: vec![conversation("c-bob", member("bob", "Bob"), true, None)],
+            },
+            cx,
+        );
+        state.select_dm(0, "c-bob".into(), cx);
+        state.apply_text_event(
+            0,
+            TextEvent::DirectConversationUpdated {
+                conversation: conversation(
+                    "c-bob",
+                    member("bob", "Bob"),
+                    true,
+                    Some(message(
+                        5,
+                        "c-bob",
+                        "bob",
+                        "Bob",
+                        "live while loading",
+                        1_700_000_005_000,
+                    )),
+                ),
+            },
+            cx,
+        );
+        state.apply_text_event(
+            0,
+            TextEvent::DirectHistory {
+                conversation_id: "c-bob".into(),
+                before: None,
+                messages: vec![message(
+                    4,
+                    "c-bob",
+                    "bob",
+                    "Bob",
+                    "history",
+                    1_700_000_004_000,
+                )],
+                has_more: false,
+            },
+            cx,
+        );
+        let open = state.servers[0].chat.direct.open.as_ref().unwrap();
+        assert!(open.loaded);
+        assert!(open.messages.contains_key(&4));
+        assert!(open.messages.contains_key(&5));
     });
 }

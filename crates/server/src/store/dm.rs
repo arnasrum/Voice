@@ -496,6 +496,7 @@ impl Store {
         .bind(id)
         .execute(&mut *transaction)
         .await?;
+        notify_direct_mutation(&mut transaction, conversation_id, id, "direct_send").await?;
         let message =
             retained_direct_message(&mut transaction, id, Some(conversation_id), retention_days)
                 .await?;

@@ -304,6 +304,10 @@ enum LiveEvent {
         participants: [Uuid; 2],
         deleted: bool,
     },
+    DirectSend {
+        conversation_id: Uuid,
+        participants: [Uuid; 2],
+    },
     ReadMarker {
         member_id: Uuid,
         origin_session: u64,
@@ -431,11 +435,20 @@ pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener)
 fn parse_mutation(payload: &str) -> Option<LiveEvent> {
     let mut parts = payload.split(':');
     let kind = parts.next()?;
-    if !matches!(kind, "edit" | "delete" | "direct_edit" | "direct_delete") {
+    if !matches!(
+        kind,
+        "edit" | "delete" | "direct_edit" | "direct_delete" | "direct_send"
+    ) {
         return None;
     }
     let target = parts.next()?.parse().ok()?;
     let message_id = parts.next()?.parse().ok()?;
+    if kind == "direct_send" {
+        return Some(LiveEvent::DirectSend {
+            conversation_id: target,
+            participants: [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?],
+        });
+    }
     if matches!(kind, "direct_edit" | "direct_delete") {
         return Some(LiveEvent::DirectMutation {
             conversation_id: target,
@@ -662,6 +675,28 @@ async fn session_events(
                         ).await? {
                             write_event(socket, &event).await?;
                         }
+                    }
+                    Ok(LiveEvent::DirectSend {
+                        conversation_id,
+                        participants,
+                    }) => {
+                        if !participants.contains(&member_id) {
+                            continue;
+                        }
+                        let conversation = state
+                            .store
+                            .direct_conversation(
+                                member_id,
+                                &conversation_id.to_string(),
+                                state.text.retention_days,
+                            )
+                            .await
+                            .map_err(live_error)?;
+                        write_event(
+                            socket,
+                            &TextEvent::DirectConversationUpdated { conversation },
+                        )
+                        .await?;
                     }
                     Ok(LiveEvent::Typing {
                         target,

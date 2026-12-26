@@ -6460,7 +6460,7 @@ impl ShellState {
             TextEvent::DirectConversationUpdated { conversation } => {
                 let origin = self.servers[index].origin.clone();
                 let conversation_id = conversation.id.clone();
-                if self.observe_direct_last_message(index, &conversation, false) {
+                if self.observe_direct_last_message(index, &conversation, true) {
                     self.notify_direct_conversation(index, &conversation, cx);
                 }
                 self.read_marker_rollbacks.remove(&Self::read_rollback_key(
@@ -6476,7 +6476,55 @@ impl ShellState {
                         &conversation_id,
                     ));
                 }
+                let last_message = conversation.last_message.clone();
                 self.upsert_direct_conversation(index, conversation);
+                if let Some(message) = last_message {
+                    let self_id = self.servers[index].self_id.clone();
+                    let visible = self.selected == Some(index)
+                        && self.servers[index]
+                            .chat
+                            .direct
+                            .open
+                            .as_ref()
+                            .is_some_and(|open| open.conversation_id == conversation_id);
+                    let own = message.author_id == self_id;
+                    let message_id = message.id;
+                    let author_id = message.author_id.clone();
+                    let inserted = if let Some(open) = self.servers[index]
+                        .chat
+                        .direct
+                        .open
+                        .as_mut()
+                        .filter(|open| open.conversation_id == conversation_id)
+                    {
+                        let latest = open.messages.keys().next_back().copied().unwrap_or(0);
+                        if message_id > latest {
+                            let was_bottom =
+                                open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
+                            open.messages
+                                .insert(message_id, DirectVisible::from(message));
+                            if own || was_bottom {
+                                open.scroll.scroll_to_bottom();
+                            }
+                            open.visit.note_live_message(own || was_bottom, visible);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if inserted {
+                        self.servers[index].chat.typing_peers.remove(&author_id);
+                        if visible {
+                            self.advance_visit_read(
+                                index,
+                                VisitTarget::Direct(&conversation_id),
+                                Some(message_id),
+                            );
+                        }
+                    }
+                }
             }
             TextEvent::DirectHistory {
                 conversation_id,
@@ -6529,13 +6577,6 @@ impl ShellState {
                         open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
                     let latest = before.is_none();
                     let before_max = open.messages.keys().next_back().copied().unwrap_or(0);
-                    let newest = messages.last().map(|message| {
-                        (
-                            message.id,
-                            message.author_id.clone(),
-                            message.sent_at_unix_ms,
-                        )
-                    });
                     if jump_target.is_some() {
                         open.messages.clear();
                         open.loaded = true;
@@ -6548,7 +6589,8 @@ impl ShellState {
                                 open.messages.contains_key(&message.id) || message.id <= before_max
                             });
                         if !open.loaded {
-                            open.messages.clear();
+                            // Live messages that arrived while history was loading
+                            // stay in the map and merge with this page.
                             open.loaded = true;
                             open.has_more = has_more;
                             open.oldest = first;
@@ -6587,13 +6629,12 @@ impl ShellState {
                         }),
                         &self_id,
                     );
-                    if latest {
-                        if let Some((id, author_id, _)) = newest {
-                            if id > before_max && (author_id == self_id || was_bottom) {
-                                open.scroll.scroll_to_bottom();
-                            }
-                            latest_message_id = Some(id);
+                    if latest && let Some(newest) = open.messages.values().next_back() {
+                        let id = newest.message.id;
+                        if id > before_max && (newest.message.author_id == self_id || was_bottom) {
+                            open.scroll.scroll_to_bottom();
                         }
+                        latest_message_id = Some(id);
                     }
                     true
                 };
@@ -6673,7 +6714,7 @@ impl ShellState {
                         .direct
                         .open
                         .as_mut()
-                        .filter(|open| open.conversation_id == conversation_id && open.loaded)
+                        .filter(|open| open.conversation_id == conversation_id)
                     {
                         let was_bottom =
                             open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
@@ -8927,19 +8968,6 @@ impl ShellState {
             self.test_playback = None;
             self.playback_error = result.err();
             changed = true;
-        }
-        if self.tick_count % 20 == 0 {
-            for index in 0..self.servers.len() {
-                if matches!(self.servers[index].chat.connection, Conn::Online(_)) {
-                    self.request_direct_list(index);
-                }
-            }
-            if let Some(index) = self.selected
-                && matches!(self.servers[index].chat.connection, Conn::Online(_))
-                && self.servers[index].chat.direct.open.is_some()
-            {
-                self.read_direct(index, None);
-            }
         }
         let now = Instant::now();
         for server in &mut self.servers {
