@@ -228,7 +228,7 @@ async fn rejecting_publish_mline_keeps_watch_and_audio() -> anyhow::Result<()> {
         loop {
             tokio::select! {
                 received = audio.recv() => {
-                    assert_eq!(received?, sample.payload);
+                    assert_eq!(received?.payload, sample.payload);
                     break;
                 }
                 _ = pacing.tick() => {

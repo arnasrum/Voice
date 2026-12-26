@@ -6,11 +6,11 @@ use std::{
     },
 };
 
-use bytes::Bytes;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use voice_protocol::{VoiceParticipant, VoiceRoomPresence};
+use webrtc::rtp::packet::Packet;
 
 mod screen;
 pub(super) use screen::Share;
@@ -42,7 +42,7 @@ struct Room {
 
 pub(super) struct Source {
     pub(super) member_id: Uuid,
-    pub(super) packets: broadcast::Sender<Bytes>,
+    pub(super) packets: broadcast::Sender<Packet>,
     pub(super) ready: CancellationToken,
     pub(super) stopped: CancellationToken,
     pub(super) revoked: AtomicBool,

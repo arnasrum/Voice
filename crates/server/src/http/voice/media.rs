@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::Context;
 use tokio::{
@@ -24,12 +27,12 @@ use webrtc::{
     },
     ice_transport::ice_candidate_type::RTCIceCandidateType,
     interceptor::registry::Registry,
-    media::Sample,
     peer_connection::{
         RTCPeerConnection, configuration::RTCConfiguration,
         peer_connection_state::RTCPeerConnectionState, policy::bundle_policy::RTCBundlePolicy,
         sdp::session_description::RTCSessionDescription,
     },
+    rtp::packet::Packet,
     rtp_transceiver::{
         RTCPFeedback, RTCRtpTransceiverInit,
         rtp_codec::{
@@ -40,7 +43,8 @@ use webrtc::{
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
     track::{
-        track_local::track_local_static_sample::TrackLocalStaticSample, track_remote::TrackRemote,
+        track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
+        track_remote::TrackRemote,
     },
 };
 
@@ -55,6 +59,7 @@ pub(super) use screen::ScreenMedia;
 
 const PACKET_BUFFER: usize = 1500;
 const VP8_PAYLOAD_TYPE: u8 = 96;
+const AUDIO_FRAME_SAMPLES: u32 = 960;
 
 pub(super) struct Media {
     api: API,
@@ -263,7 +268,8 @@ pub(super) struct ForwardTracks {
 struct ForwardSlot {
     member_id: Uuid,
     sender: Arc<RTCRtpSender>,
-    track: Arc<TrackLocalStaticSample>,
+    track: Arc<TrackLocalStaticRTP>,
+    timeline: Arc<Mutex<Timeline>>,
     stats: audio_stats::SharedStats,
     rtcp: JoinHandle<()>,
     active: Option<ForwardSource>,
@@ -316,7 +322,7 @@ impl ForwardTracks {
             } else {
                 // Reuse negotiated senders across rejoins, but keep each
                 // member's track id stable so listeners can map RTP to a member.
-                let track = Arc::new(TrackLocalStaticSample::new(
+                let track = Arc::new(TrackLocalStaticRTP::new(
                     opus(),
                     source.member_id.to_string(),
                     "voice".into(),
@@ -335,6 +341,7 @@ impl ForwardTracks {
                     member_id: source.member_id,
                     sender,
                     track,
+                    timeline: Arc::new(Mutex::new(Timeline::default())),
                     stats: Arc::clone(&stats),
                     rtcp: tokio::spawn(audio_stats::drain_rtcp(rtcp_sender, stats)),
                     active: None,
@@ -353,6 +360,7 @@ impl ForwardTracks {
                     room.source.stopped.clone(),
                     Arc::clone(&slot.sender),
                     Arc::clone(&slot.track),
+                    Arc::clone(&slot.timeline),
                 )),
             });
         }
@@ -364,7 +372,7 @@ async fn receive_audio(source: &Source, track: &TrackRemote) {
     source.ready.cancelled().await;
     let mut buffer = [0; PACKET_BUFFER];
     while let Ok((packet, _)) = track.read(&mut buffer).await {
-        let _ = source.packets.send(packet.payload);
+        let _ = source.packets.send(packet);
     }
 }
 
@@ -372,32 +380,106 @@ async fn relay(
     source: Arc<Source>,
     recipient_stop: CancellationToken,
     sender: Arc<RTCRtpSender>,
-    track: Arc<TrackLocalStaticSample>,
+    track: Arc<TrackLocalStaticRTP>,
+    timeline: Arc<Mutex<Timeline>>,
 ) {
     tokio::select! {
         biased;
         _ = source.stopped.cancelled() => {}
         _ = recipient_stop.cancelled() => {}
-        _ = forward_audio(&source, &sender, &track) => {}
+        _ = forward_audio(&source, &sender, &track, &timeline) => {}
     }
 }
 
-async fn forward_audio(source: &Source, sender: &RTCRtpSender, track: &TrackLocalStaticSample) {
-    sender.wait_for_send().await;
+async fn forward_audio(
+    source: &Source,
+    sender: &RTCRtpSender,
+    track: &TrackLocalStaticRTP,
+    timeline: &Mutex<Timeline>,
+) {
     let mut packets = source.packets.subscribe();
+    sender.wait_for_send().await;
+    let mut started = false;
     loop {
         match packets.recv().await {
-            Ok(data) => {
-                let sample = Sample {
-                    data,
-                    duration: Duration::from_millis(20),
-                    ..Default::default()
-                };
-                let _ = track.write_sample(&sample).await;
+            Ok(mut packet) => {
+                if started {
+                    if !timeline.lock().unwrap().map_packet(&mut packet) {
+                        continue;
+                    }
+                } else {
+                    timeline.lock().unwrap().start_source(&mut packet);
+                    started = true;
+                }
+                packet.header.version = 2;
+                // Voice media negotiates no end-to-end RTP header extensions;
+                // transport-cc is hop-by-hop and must not leak between legs.
+                packet.header.extension = false;
+                packet.header.extension_profile = 0;
+                packet.header.extensions.clear();
+                packet.header.extensions_padding = 0;
+                let _ = track.write_rtp(&packet).await;
             }
             Err(broadcast::error::RecvError::Lagged(_)) => packets = source.packets.subscribe(),
             Err(broadcast::error::RecvError::Closed) => break,
         }
+    }
+}
+
+#[derive(Default)]
+struct Timeline {
+    sequence_offset: u16,
+    timestamp_offset: u32,
+    last_sequence: Option<u16>,
+    last_timestamp: u32,
+    replacement_floor: Option<u16>,
+}
+
+impl Timeline {
+    fn start_source(&mut self, packet: &mut Packet) {
+        let sender_sequence = packet.header.sequence_number;
+        let sender_timestamp = packet.header.timestamp;
+        if let Some(last_sequence) = self.last_sequence {
+            self.replacement_floor = Some(last_sequence);
+            self.sequence_offset = last_sequence.wrapping_add(1).wrapping_sub(sender_sequence);
+            self.timestamp_offset = self
+                .last_timestamp
+                .wrapping_add(AUDIO_FRAME_SAMPLES)
+                .wrapping_sub(sender_timestamp);
+        } else {
+            self.replacement_floor = None;
+            self.sequence_offset = 0;
+            self.timestamp_offset = 0;
+        }
+        self.apply(packet, true);
+    }
+
+    fn map_packet(&mut self, packet: &mut Packet) -> bool {
+        self.apply(packet, false)
+    }
+
+    fn apply(&mut self, packet: &mut Packet, first: bool) -> bool {
+        let sequence = packet
+            .header
+            .sequence_number
+            .wrapping_add(self.sequence_offset);
+        let timestamp = packet.header.timestamp.wrapping_add(self.timestamp_offset);
+        if let Some(floor) = self.replacement_floor
+            && (sequence.wrapping_sub(floor) as i16) <= 0
+        {
+            return false;
+        }
+        packet.header.sequence_number = sequence;
+        packet.header.timestamp = timestamp;
+        let newer = self.last_sequence.is_none_or(|last| {
+            let distance = sequence.wrapping_sub(last) as i16;
+            distance > 0
+        });
+        if first || newer {
+            self.last_sequence = Some(sequence);
+            self.last_timestamp = timestamp;
+        }
+        true
     }
 }
 
