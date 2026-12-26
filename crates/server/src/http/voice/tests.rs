@@ -951,3 +951,71 @@ async fn screen_relay_authenticates_arbitrates_and_revokes_media() -> Result<()>
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn pushed_access_changes_end_live_voice_sessions() -> Result<()> {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return Ok(());
+    };
+    let store = Store::connect(&url)
+        .await
+        .context("connect to test DATABASE_URL")?;
+    let (presence, _) = broadcast::channel(64);
+    let state = Arc::new(AppState {
+        store,
+        server_name: "voice push test".into(),
+        text: TextState::new(None, presence.clone()),
+        voice: Some(test_voice_state(presence).await),
+        attachments: RwLock::new(AttachmentLimits::default()),
+        previews: PreviewConfig::disabled(),
+        hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        dummy_hash: String::new(),
+    });
+    let app = Router::new()
+        .route("/v1/voice", get(upgrade))
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let updates = state.store.listen_text().await?;
+    let forwarding = tokio::spawn(crate::http::text::forward_live(Arc::clone(&state), updates));
+
+    let room = state
+        .store
+        .create_channel(&format!("push {}", Uuid::new_v4()), ChannelKind::Voice)
+        .await?
+        .id;
+
+    let rotated = member(&state.store, "push-rot").await?;
+    let mut rotated_client = Client::join(addr, &rotated, &room, None).await?;
+    let reset_token = Secret::generate().map_err(|err| anyhow::anyhow!("reset token: {err}"))?;
+    let new_session = Secret::generate().map_err(|err| anyhow::anyhow!("session: {err}"))?;
+    state
+        .store
+        .issue_password_reset(Uuid::parse_str(&rotated.id)?, &reset_token.digest, 1)
+        .await?;
+    let reset = state
+        .store
+        .reset_password(
+            &rotated.name,
+            &reset_token.digest,
+            "$argon2id$test-hash".into(),
+            &new_session.digest,
+        )
+        .await?;
+    assert!(matches!(reset, crate::store::ResetOutcome::Reset(_)));
+    rotated_client.ended("session has ended").await?;
+
+    let watcher = member(&state.store, "push-watch").await?;
+    let mut watching = Client::join(addr, &watcher, &room, None).await?;
+    let archived = state
+        .store
+        .set_channel_archived(Uuid::parse_str(&room)?, true)
+        .await?;
+    assert!(archived.is_some());
+    watching.ended("archived").await?;
+
+    forwarding.abort();
+    server.abort();
+    Ok(())
+}

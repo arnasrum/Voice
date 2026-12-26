@@ -47,7 +47,7 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const SDP_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
-const ACCESS_POLL: Duration = Duration::from_millis(500);
+const ACCESS_RECHECK: Duration = Duration::from_secs(30);
 const ACCESS_TIMEOUT: Duration = Duration::from_secs(2);
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -120,9 +120,16 @@ enum End {
     Message(&'static str),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum AccessEvent {
+    MembershipChanged(Uuid),
+    Recheck,
+}
+
 pub(super) struct VoiceState {
     media: Media,
     pub(super) rooms: Rooms,
+    access: broadcast::Sender<AccessEvent>,
 }
 
 #[cfg(test)]
@@ -162,10 +169,24 @@ impl VoiceState {
         settings: MediaSettings,
         presence: broadcast::Sender<()>,
     ) -> anyhow::Result<Self> {
+        let (access, _) = broadcast::channel(64);
         Ok(Self {
             media: Media::listen(settings).await?,
             rooms: Rooms::new(presence),
+            access,
         })
+    }
+
+    pub(super) fn access_events(&self) -> broadcast::Receiver<AccessEvent> {
+        self.access.subscribe()
+    }
+
+    pub(super) fn notify_membership_changed(&self, member_id: Uuid) {
+        let _ = self.access.send(AccessEvent::MembershipChanged(member_id));
+    }
+
+    pub(super) fn notify_recheck(&self) {
+        let _ = self.access.send(AccessEvent::Recheck);
     }
 }
 
@@ -239,6 +260,7 @@ async fn serve_session(
     digest: &crate::secret::Digest,
 ) -> Result<()> {
     let voice = state.voice.as_ref().expect("upgrade requires voice media");
+    let access_events = voice.access_events();
     let first = time::timeout(JOIN_TIMEOUT, read_request(input))
         .await
         .map_err(|_| End::Message("Join a voice channel to start a voice session."))??;
@@ -305,7 +327,15 @@ async fn serve_session(
     tokio::select! {
         biased;
         _ = participation.archived.cancelled() => Err(End::Message(ARCHIVED)),
-        access = monitor_access(&state.store, member_id, channel_id, revision, &participation, digest) => access,
+        access = monitor_access(
+            &state.store,
+            member_id,
+            channel_id,
+            revision,
+            &participation,
+            digest,
+            access_events,
+        ) => access,
         _ = participation.source.stopped.cancelled() => Err(End::Message(
             if participation.source.revoked.load(Ordering::Acquire) {
                 REMOVED
@@ -352,11 +382,21 @@ async fn monitor_access(
     revision: i64,
     participation: &Participation<'_>,
     digest: &crate::secret::Digest,
+    mut events: broadcast::Receiver<AccessEvent>,
 ) -> Result<()> {
-    let mut poll = time::interval_at(Instant::now() + ACCESS_POLL, ACCESS_POLL);
-    poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut recheck = time::interval_at(Instant::now() + ACCESS_RECHECK, ACCESS_RECHECK);
+    recheck.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        poll.tick().await;
+        tokio::select! {
+            _ = recheck.tick() => {}
+            event = events.recv() => match event {
+                Ok(AccessEvent::MembershipChanged(changed)) if changed != member_id => continue,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(End::Message(UNAVAILABLE));
+                }
+            },
+        }
         match time::timeout(ACCESS_TIMEOUT, store.credential_member(digest)).await {
             Ok(Ok(crate::store::MembershipAccess::Active(id))) if id == member_id => {}
             Ok(Ok(crate::store::MembershipAccess::Active(_)))

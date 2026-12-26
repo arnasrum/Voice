@@ -368,6 +368,9 @@ pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener)
                 let payload = notification.payload();
                 if payload == "channels" {
                     let _ = state.text.live.send(LiveEvent::ChannelsChanged);
+                    if let Some(voice) = &state.voice {
+                        voice.notify_recheck();
+                    }
                 } else if let Some(rest) = payload.strip_prefix("preview:") {
                     if let Some((channel_id, message_id)) = rest.split_once(':')
                         && let (Ok(channel_id), Ok(message_id)) =
@@ -384,6 +387,9 @@ pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener)
                             .text
                             .live
                             .send(LiveEvent::MembershipChanged { member_id });
+                        if let Some(voice) = &state.voice {
+                            voice.notify_membership_changed(member_id);
+                        }
                     }
                 } else if let Some(event) = parse_mutation(payload) {
                     let _ = state.text.live.send(event);
@@ -396,6 +402,9 @@ pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener)
             Ok(None) => {
                 // The listener resubscribed; reconnect clients to repair the gap from history.
                 let _ = state.text.live.send(LiveEvent::Reload);
+                if let Some(voice) = &state.voice {
+                    voice.notify_recheck();
+                }
             }
             Err(error) => {
                 let error = DatabaseError::from(error);
@@ -406,6 +415,9 @@ pub(super) async fn forward_live(state: Arc<AppState>, mut listener: PgListener)
                         Ok(active) => {
                             listener = active;
                             let _ = state.text.live.send(LiveEvent::Reload);
+                            if let Some(voice) = &state.voice {
+                                voice.notify_recheck();
+                            }
                             break;
                         }
                         Err(_) => time::sleep(LISTENER_RETRY_INTERVAL).await,
