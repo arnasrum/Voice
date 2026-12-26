@@ -334,14 +334,14 @@ impl LocalPlayback {
                         return Ok(());
                     }
                     let host = cpal::default_host();
-                    let mut output =
+                    let (output, mut feeder) =
                         Output::open(&host, thread_stopped.clone(), &choice).map_err(test_error)?;
                     if thread_stopped.load(Ordering::Acquire) {
                         return Ok(());
                     }
                     let mut source = source();
                     let mut chunk = [0.0; PERIOD];
-                    let mut resampler = Resampler::new(OPUS_RATE, output.rate);
+                    let mut resampler = Resampler::new(OPUS_RATE, feeder.rate);
                     let mut exhausted = false;
                     let mut drained = None;
                     while !thread_stopped.load(Ordering::Acquire) {
@@ -353,20 +353,20 @@ impl LocalPlayback {
                             return Err("Playback test timed out".to_owned());
                         }
                         if exhausted {
-                            if output.samples.queued() == 0 {
+                            if feeder.samples.queued() == 0 {
                                 // shortcut: allow the device queue to drain; use backend timing if this clips high-latency outputs.
                                 let drain = drained.get_or_insert(now + Duration::from_millis(900));
                                 if now >= *drain {
                                     break;
                                 }
                             }
-                        } else if output.needs_samples() {
+                        } else if feeder.needs_samples() {
                             let len = source(&mut chunk, &thread_stopped);
                             if thread_stopped.load(Ordering::Acquire) {
                                 break;
                             }
                             if len > 0 {
-                                output.samples.write(|batch| {
+                                feeder.samples.write(|batch| {
                                     for &sample in &chunk[..len] {
                                         resampler.push(sample, |sample| {
                                             batch.push(sample);

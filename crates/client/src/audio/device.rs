@@ -11,6 +11,9 @@ use super::{
 
 type Failure = Arc<OnceLock<cpal::StreamError>>;
 
+const OUTPUT_RING_MS: u32 = 400;
+const OUTPUT_CUSHION_MS: u32 = 20;
+
 macro_rules! build_stream {
     ($format:expr, $build:ident($($argument:expr),* $(,)?)) => {
         match $format {
@@ -149,11 +152,33 @@ where
 pub(super) struct Output {
     _stream: Stream,
     failure: Failure,
+    label: String,
+}
+
+pub(super) struct OutputFeeder {
+    pub(super) samples: Producer,
     demand: Arc<AtomicUsize>,
     underruns: Arc<AtomicU64>,
-    pub(super) samples: Producer,
     pub(super) rate: u32,
-    label: String,
+}
+
+impl OutputFeeder {
+    pub(super) fn needs_samples(&self) -> bool {
+        let rate = self.rate as usize;
+        // Some backends request several periods at startup. Follow the current
+        // callback size, plus a bounded cushion so a scheduling hiccup does not
+        // immediately produce silence.
+        let period = self
+            .demand
+            .load(Ordering::Relaxed)
+            .clamp(rate / 100, rate / 10);
+        let cushion = rate * OUTPUT_CUSHION_MS as usize / 1000;
+        self.samples.queued() < period + cushion.max(1)
+    }
+
+    pub(super) fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
+    }
 }
 
 impl Output {
@@ -161,7 +186,7 @@ impl Output {
         host: &Host,
         stopped: Arc<AtomicBool>,
         choice: &DeviceChoice,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, OutputFeeder), String> {
         let (device, label) = match choice {
             DeviceChoice::SystemDefault => (
                 host.default_output_device()
@@ -183,7 +208,8 @@ impl Output {
             .map_err(|error| format!("Could not configure {label}: {error}"))?;
         let config = default.config();
         let rate = config.sample_rate.0;
-        let (samples, reader) = pcm::ring(rate as usize / 5);
+        let (samples, reader) =
+            pcm::ring((u64::from(rate) * u64::from(OUTPUT_RING_MS) / 1000) as usize);
         let failure = Failure::default();
         let demand = Arc::new(AtomicUsize::new(0));
         let underruns = Arc::new(AtomicU64::new(0));
@@ -203,36 +229,25 @@ impl Output {
         stream
             .play()
             .map_err(|error| format!("Could not start {label}: {error}"))?;
-        Ok(Self {
-            _stream: stream,
-            failure,
-            demand,
-            underruns,
-            samples,
-            rate,
-            label,
-        })
+        Ok((
+            Self {
+                _stream: stream,
+                failure,
+                label,
+            },
+            OutputFeeder {
+                samples,
+                demand,
+                underruns,
+                rate,
+            },
+        ))
     }
 
     pub(super) fn error(&self) -> Option<String> {
         self.failure
             .get()
             .map(|error| format!("{} stream failed: {error}", self.label))
-    }
-
-    pub(super) fn needs_samples(&self) -> bool {
-        let rate = self.rate as usize;
-        // Some backends request several periods at startup. Follow the current
-        // callback size, but never buffer more than a bounded amount of speech.
-        let period = self
-            .demand
-            .load(Ordering::Relaxed)
-            .clamp(rate / 100, rate / 10);
-        self.samples.queued() < period + rate / 200
-    }
-
-    pub(super) fn underruns(&self) -> u64 {
-        self.underruns.load(Ordering::Relaxed)
     }
 }
 
@@ -291,8 +306,29 @@ where
 }
 
 #[cfg(test)]
+pub(super) fn test_feeder(
+    rate: u32,
+    capacity: usize,
+    period: usize,
+) -> (OutputFeeder, pcm::Consumer) {
+    let (samples, consumer) = pcm::ring(capacity);
+    (
+        OutputFeeder {
+            samples,
+            demand: Arc::new(AtomicUsize::new(period)),
+            underruns: Arc::new(AtomicU64::new(0)),
+            rate,
+        },
+        consumer,
+    )
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{fill_output, pcm};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    use super::{OUTPUT_CUSHION_MS, OutputFeeder, fill_output, pcm};
 
     #[test]
     fn output_underruns_count_missing_frames() {
@@ -320,5 +356,38 @@ mod tests {
         });
         assert_eq!(missing, 0);
         assert_eq!(data[..2], [0.25, 0.25]);
+    }
+
+    #[test]
+    fn feeder_uses_bounded_cushion_and_wakes_after_consumption() {
+        let rate = 48_000_u32;
+        let (producer, mut consumer) = pcm::ring(rate as usize / 2);
+        let mut feeder = OutputFeeder {
+            samples: producer,
+            demand: Arc::new(AtomicUsize::new(480)),
+            underruns: Arc::new(AtomicU64::new(0)),
+            rate,
+        };
+        let target = 480 + rate as usize * OUTPUT_CUSHION_MS as usize / 1000;
+        assert!(feeder.needs_samples());
+        let mut written = 0;
+        while feeder.needs_samples() {
+            feeder.samples.write(|batch| {
+                for index in 0..480 {
+                    batch.push(index as f32);
+                    written += 1;
+                }
+            });
+        }
+        assert!(written >= target);
+        assert!(written <= target + 480);
+        assert_eq!(feeder.samples.queued(), written);
+
+        consumer.read(|batch| {
+            for _ in 0..240 {
+                assert!(batch.pop().is_some());
+            }
+        });
+        assert!(feeder.needs_samples());
     }
 }

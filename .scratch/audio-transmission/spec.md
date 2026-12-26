@@ -1,6 +1,6 @@
 # Voice audio transmission quality
 
-Status: ready-for-agent
+Status: ready-for-human
 
 Extends the voice channel path from [desktop-voice](../desktop-voice/spec.md) and the local audio processing from [noise-suppression](../noise-suppression/spec.md) without changing their user-facing controls.
 

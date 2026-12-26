@@ -1,3 +1,4 @@
+mod aec;
 mod denoise;
 mod device;
 mod limiter;
@@ -7,7 +8,7 @@ mod playback;
 mod stats;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc as ready_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,8 +21,9 @@ use tokio::sync::{
     watch,
 };
 
+use aec::EchoCanceller;
 use denoise::LiveSuppression;
-use device::{Input, Output};
+use device::{Input, Output, OutputFeeder};
 pub(crate) use local::{LocalPlayback, MicTest, SampleState, play_tone};
 use pcm::Resampler;
 use playback::{Inbox, Mixer};
@@ -31,10 +33,19 @@ use stats::SourceStats;
 const OPUS_RATE: u32 = 48_000;
 const FRAME_SAMPLES: usize = OPUS_RATE as usize / 50;
 const OWNER_INTERVAL: Duration = Duration::from_millis(4);
+const PLAYBACK_INTERVAL: Duration = Duration::from_millis(2);
+const ECHO_REFERENCES: usize = 16;
 const START_TIMEOUT: Duration = Duration::from_secs(3);
 const VOICE_BITRATE: i32 = 32_000;
 const VOICE_COMPLEXITY: i32 = 6;
 const VOICE_LOSS_PERC: i32 = 10;
+const ADAPT_INTERVAL_FRAMES: u32 = 5;
+const ENTER_PROTECTED: u8 = 40;
+const ENTER_EMERGENCY: u8 = 90;
+const EXIT_PROTECTED: u8 = 16;
+const EXIT_EMERGENCY: u8 = 55;
+const ADAPT_RISE_FRAMES: u8 = 3;
+const ADAPT_FALL_FRAMES: u8 = 5;
 
 pub(crate) const DEFAULT_GAIN: f32 = 1.0;
 pub(crate) const MAX_GAIN: f32 = 2.0;
@@ -368,6 +379,8 @@ struct Shared {
     input_overflows: AtomicU64,
     output_overflows: AtomicU64,
     output_underruns: AtomicU64,
+    uplink_loss: AtomicU8,
+    uplink_jitter: AtomicU32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -401,6 +414,8 @@ impl Session {
             input_overflows: AtomicU64::new(0),
             output_overflows: AtomicU64::new(0),
             output_underruns: AtomicU64::new(0),
+            uplink_loss: AtomicU8::new(0),
+            uplink_jitter: AtomicU32::new(0),
         });
         let output_label = match &devices.output {
             DeviceChoice::SystemDefault => "default audio output".to_owned(),
@@ -413,19 +428,21 @@ impl Session {
             .name("voice-audio".into())
             .spawn(move || {
                 let host = cpal::default_host();
-                let output = match Output::open(&host, owned.stopped.clone(), &devices.output) {
-                    Ok(output) => output,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                        return;
-                    }
-                };
+                let (output, feeder) =
+                    match Output::open(&host, owned.stopped.clone(), &devices.output) {
+                        Ok(output) => output,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    };
                 if ready_tx.send(Ok(())).is_err() {
                     return;
                 }
                 let result = run(
                     &host,
                     output,
+                    feeder,
                     &owned,
                     setting,
                     &outgoing,
@@ -463,6 +480,13 @@ impl Session {
         if let Some(owner) = &self.owner {
             owner.thread().unpark();
         }
+    }
+
+    pub(crate) fn set_uplink_quality(&self, loss_fraction: u8, jitter: u32) {
+        self.shared
+            .uplink_loss
+            .store(loss_fraction, Ordering::Release);
+        self.shared.uplink_jitter.store(jitter, Ordering::Release);
     }
 
     pub(crate) fn set_muted(&self, muted: bool) {
@@ -552,88 +576,173 @@ impl Playback {
 
 fn run(
     host: &cpal::Host,
-    mut output: Output,
-    shared: &Shared,
+    output: Output,
+    feeder: OutputFeeder,
+    shared: &Arc<Shared>,
     mut setting: CaptureSetting,
     outgoing: &Sender<Packet>,
     speaking: &watch::Sender<bool>,
     input_choice: &DeviceChoice,
     noise_suppression: &AtomicU8,
 ) -> Result<(), String> {
+    let (reference_tx, reference_rx) = ready_channel::sync_channel(ECHO_REFERENCES);
+    let reference_dropped = Arc::new(AtomicBool::new(false));
+    let stop_playback = Arc::new(AtomicBool::new(false));
+    let playback_error = Arc::new(Mutex::new(None));
+    let playback = {
+        let shared = Arc::clone(shared);
+        let stop = Arc::clone(&stop_playback);
+        let error = Arc::clone(&playback_error);
+        let dropped = Arc::clone(&reference_dropped);
+        thread::Builder::new()
+            .name("voice-playback".into())
+            .spawn(move || {
+                if let Err(message) = playback_loop(shared, feeder, reference_tx, &dropped, &stop) {
+                    *error.lock().unwrap() = Some(message);
+                }
+            })
+            .map_err(|error| format!("Could not start the playback worker: {error}"))?
+    };
     let mut capture = None;
-    let mut mixer = Mixer::with_limiter_and_stats(shared.source_stats.clone());
-    let mut resampler = Resampler::new(OPUS_RATE, output.rate);
-    let mut mixed = [0.0; FRAME_SAMPLES];
-    while !shared.stopped.load(Ordering::Acquire) && !outgoing.is_closed() {
-        if let Some(error) = output.error() {
-            return Err(error);
-        }
-        let current = *shared.capture.lock().unwrap();
-        if current != setting {
-            capture = None;
-            setting = current;
-            if !setting.muted {
-                let opened = Capture::open(host, speaking.clone(), input_choice);
-                if shared.stopped.load(Ordering::Acquire)
-                    || *shared.capture.lock().unwrap() != setting
-                {
-                    continue;
-                }
-                let opened = opened?;
-                opened.input.start()?;
-                if shared.stopped.load(Ordering::Acquire)
-                    || *shared.capture.lock().unwrap() != setting
-                {
-                    continue;
-                }
-                capture = Some(opened);
+    let mut echo = EchoCanceller::new();
+    let result = (|| -> Result<(), String> {
+        while !shared.stopped.load(Ordering::Acquire) && !outgoing.is_closed() {
+            if let Some(error) = playback_error.lock().unwrap().take() {
+                return Err(error);
             }
-        }
-        if let Some(capture) = &mut capture {
-            capture.send(
-                shared,
-                setting,
-                outgoing,
-                SuppressionMode::from_u8(noise_suppression.load(Ordering::Relaxed)),
-            )?;
-            shared
-                .input_overflows
-                .store(capture.input.samples.overflow_total(), Ordering::Relaxed);
-        }
-        mixer.receive(&mut shared.inbox.lock().unwrap());
-        if output_is_deafened(shared) {
-            mixer.reset_limiter();
-            while output.needs_samples() {
-                output.samples.write(|batch| {
-                    for _ in 0..FRAME_SAMPLES {
-                        resampler.push(0.0, |sample| {
-                            batch.push(sample);
-                        });
+            if playback.is_finished() {
+                return Err("The playback worker stopped unexpectedly.".to_owned());
+            }
+            if let Some(error) = output.error() {
+                return Err(error);
+            }
+            let current = *shared.capture.lock().unwrap();
+            if current != setting {
+                capture = None;
+                setting = current;
+                if !setting.muted {
+                    let opened = Capture::open(host, speaking.clone(), input_choice);
+                    if shared.stopped.load(Ordering::Acquire)
+                        || *shared.capture.lock().unwrap() != setting
+                    {
+                        continue;
                     }
-                });
+                    let opened = opened?;
+                    opened.input.start()?;
+                    if shared.stopped.load(Ordering::Acquire)
+                        || *shared.capture.lock().unwrap() != setting
+                    {
+                        continue;
+                    }
+                    capture = Some(opened);
+                }
+            }
+            if output_is_deafened(shared) || reference_dropped.swap(false, Ordering::AcqRel) {
+                echo.suspend();
+                while reference_rx.try_recv().is_ok() {}
+            } else if capture.is_some() {
+                while let Ok(reference) = reference_rx.try_recv() {
+                    echo.push_reference(&reference);
+                }
+            } else {
+                echo.suspend();
+                while reference_rx.try_recv().is_ok() {}
+            }
+            if let Some(capture) = &mut capture {
+                capture.send(
+                    shared,
+                    setting,
+                    outgoing,
+                    SuppressionMode::from_u8(noise_suppression.load(Ordering::Relaxed)),
+                    &mut echo,
+                )?;
+                shared
+                    .input_overflows
+                    .store(capture.input.samples.overflow_total(), Ordering::Relaxed);
+            }
+            thread::park_timeout(OWNER_INTERVAL);
+        }
+        Ok(())
+    })();
+    stop_playback.store(true, Ordering::Release);
+    playback.thread().unpark();
+    let joined = playback.join();
+    result?;
+    if joined.is_err() {
+        return Err("The playback worker stopped unexpectedly.".to_owned());
+    }
+    if let Some(error) = playback_error.lock().unwrap().take() {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn playback_loop(
+    shared: Arc<Shared>,
+    mut feeder: OutputFeeder,
+    reference: ready_channel::SyncSender<[f32; FRAME_SAMPLES]>,
+    reference_dropped: &AtomicBool,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let mut mixer = Mixer::with_limiter_and_stats(shared.source_stats.clone());
+    let mut resampler = Resampler::new(OPUS_RATE, feeder.rate);
+    let mut mixed = [0.0; FRAME_SAMPLES];
+    let silence = [0.0; FRAME_SAMPLES];
+    while !stop.load(Ordering::Acquire) && !shared.stopped.load(Ordering::Acquire) {
+        mixer.receive(&mut shared.inbox.lock().unwrap());
+        if output_is_deafened(&shared) {
+            mixer.reset_limiter();
+            while feeder.needs_samples() {
+                write_output(&mut feeder, &mut resampler, &silence);
+                send_reference(&reference, reference_dropped, &silence);
             }
         } else {
-            while output.needs_samples()
-                && mixer.mix(&mut mixed, &shared.gains, &shared.gain_origin)?
-            {
-                output.samples.write(|batch| {
-                    for sample in mixed.iter().copied() {
-                        resampler.push(sample, |sample| {
-                            batch.push(sample);
-                        });
+            while feeder.needs_samples() {
+                if !mixer.mix(&mut mixed, &shared.gains, &shared.gain_origin)? {
+                    // Keep the device fed with silence while no member is audible.
+                    while feeder.needs_samples() {
+                        write_output(&mut feeder, &mut resampler, &mixed);
+                        send_reference(&reference, reference_dropped, &mixed);
                     }
-                });
+                    break;
+                }
+                write_output(&mut feeder, &mut resampler, &mixed);
+                send_reference(&reference, reference_dropped, &mixed);
             }
         }
         shared
             .output_overflows
-            .store(output.samples.overflow_total(), Ordering::Relaxed);
+            .store(feeder.samples.overflow_total(), Ordering::Relaxed);
         shared
             .output_underruns
-            .store(output.underruns(), Ordering::Relaxed);
-        thread::park_timeout(OWNER_INTERVAL);
+            .store(feeder.underruns(), Ordering::Relaxed);
+        thread::park_timeout(PLAYBACK_INTERVAL);
     }
     Ok(())
+}
+
+fn send_reference(
+    reference: &ready_channel::SyncSender<[f32; FRAME_SAMPLES]>,
+    dropped: &AtomicBool,
+    frame: &[f32; FRAME_SAMPLES],
+) {
+    if reference.try_send(*frame).is_err() {
+        dropped.store(true, Ordering::Release);
+    }
+}
+
+fn write_output(
+    feeder: &mut OutputFeeder,
+    resampler: &mut Resampler,
+    frame: &[f32; FRAME_SAMPLES],
+) {
+    feeder.samples.write(|batch| {
+        for sample in frame.iter().copied() {
+            resampler.push(sample, |sample| {
+                batch.push(sample);
+            });
+        }
+    });
 }
 
 const SPEAKING_THRESHOLD: f32 = 0.02;
@@ -674,8 +783,10 @@ mod tests {
         collections::HashMap,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
         },
+        thread,
+        time::{Duration, Instant},
     };
 
     use super::{
@@ -735,6 +846,304 @@ mod tests {
     }
 
     #[test]
+    fn encoder_adaptation_rises_and_recovers_with_hysteresis() {
+        use super::{
+            DEFAULT_ENCODER_PROFILE, EMERGENCY_ENCODER_PROFILE, EncoderAdaptation,
+            PROTECTED_ENCODER_PROFILE,
+        };
+
+        let mut adaptation = EncoderAdaptation::default();
+        assert_eq!(adaptation.profile(), DEFAULT_ENCODER_PROFILE);
+        for _ in 0..5 {
+            adaptation.observe(0, 0);
+        }
+        assert_eq!(adaptation.profile(), DEFAULT_ENCODER_PROFILE);
+
+        // A single loss spike smooths away without changing the profile.
+        assert_eq!(adaptation.observe(180, 0), DEFAULT_ENCODER_PROFILE);
+        assert_eq!(adaptation.observe(0, 0), DEFAULT_ENCODER_PROFILE);
+        assert_eq!(adaptation.observe(0, 0), DEFAULT_ENCODER_PROFILE);
+
+        let mut reached_protected = false;
+        for _ in 0..20 {
+            if adaptation.observe(60, 0) == PROTECTED_ENCODER_PROFILE {
+                reached_protected = true;
+                break;
+            }
+        }
+        assert!(reached_protected);
+        assert_eq!(adaptation.profile(), PROTECTED_ENCODER_PROFILE);
+        assert!(PROTECTED_ENCODER_PROFILE.bitrate < DEFAULT_ENCODER_PROFILE.bitrate);
+        assert!(PROTECTED_ENCODER_PROFILE.loss_perc > DEFAULT_ENCODER_PROFILE.loss_perc);
+        assert!(PROTECTED_ENCODER_PROFILE.inband_fec);
+
+        let mut reached_emergency = false;
+        for _ in 0..20 {
+            if adaptation.observe(190, 0) == EMERGENCY_ENCODER_PROFILE {
+                reached_emergency = true;
+                break;
+            }
+        }
+        assert!(reached_emergency);
+        assert!(EMERGENCY_ENCODER_PROFILE.bitrate < PROTECTED_ENCODER_PROFILE.bitrate);
+        assert!(EMERGENCY_ENCODER_PROFILE.loss_perc > PROTECTED_ENCODER_PROFILE.loss_perc);
+        assert!(EMERGENCY_ENCODER_PROFILE.bitrate >= 16_000);
+        assert!(EMERGENCY_ENCODER_PROFILE.loss_perc <= 40);
+
+        // Recovery steps down only after sustained clean reports.
+        let mut protected_again = false;
+        for _ in 0..20 {
+            if adaptation.observe(0, 0) == PROTECTED_ENCODER_PROFILE {
+                protected_again = true;
+                break;
+            }
+        }
+        assert!(protected_again);
+        assert_eq!(adaptation.observe(0, 0), PROTECTED_ENCODER_PROFILE);
+        let mut normal_again = false;
+        for _ in 0..20 {
+            if adaptation.observe(0, 0) == DEFAULT_ENCODER_PROFILE {
+                normal_again = true;
+                break;
+            }
+        }
+        assert!(normal_again);
+        assert_eq!(adaptation.profile(), DEFAULT_ENCODER_PROFILE);
+
+        // An exact threshold reaches the next level (rounding must not stall).
+        let mut threshold = EncoderAdaptation::default();
+        for _ in 0..20 {
+            threshold.observe(40, 0);
+        }
+        assert_eq!(threshold.profile(), PROTECTED_ENCODER_PROFILE);
+    }
+
+    #[test]
+    fn high_jitter_contributes_to_encoder_protection() {
+        use super::{
+            DEFAULT_ENCODER_PROFILE, EMERGENCY_ENCODER_PROFILE, EncoderAdaptation,
+            PROTECTED_ENCODER_PROFILE,
+        };
+
+        let mut moderate = EncoderAdaptation::default();
+        let mut protected = false;
+        for _ in 0..20 {
+            if moderate.observe(0, 2_400) == PROTECTED_ENCODER_PROFILE {
+                protected = true;
+                break;
+            }
+        }
+        assert!(protected);
+        assert_ne!(moderate.profile(), DEFAULT_ENCODER_PROFILE);
+
+        let mut severe = EncoderAdaptation::default();
+        let mut emergency = false;
+        for _ in 0..20 {
+            if severe.observe(0, 9_600) == EMERGENCY_ENCODER_PROFILE {
+                emergency = true;
+                break;
+            }
+        }
+        assert!(emergency);
+    }
+
+    #[test]
+    fn session_publishes_uplink_quality_for_capture_adaptation() {
+        use super::Session;
+
+        let shared = Arc::new(Shared {
+            stopped: Arc::new(AtomicBool::new(false)),
+            deafened: AtomicBool::new(false),
+            capture: Mutex::new(CaptureSetting {
+                muted: true,
+                revision: 0,
+            }),
+            inbox: Mutex::new(Inbox::default()),
+            gains: Arc::new(Mutex::new(HashMap::new())),
+            gain_origin: String::new(),
+            source_stats: Arc::new(Mutex::new(HashMap::new())),
+            input_overflows: AtomicU64::new(0),
+            output_overflows: AtomicU64::new(0),
+            output_underruns: AtomicU64::new(0),
+            uplink_loss: AtomicU8::new(0),
+            uplink_jitter: AtomicU32::new(0),
+        });
+        let session = Session {
+            shared: Arc::clone(&shared),
+            owner: None,
+        };
+        session.set_uplink_quality(64, 3_200);
+        assert_eq!(shared.uplink_loss.load(Ordering::Acquire), 64);
+        assert_eq!(shared.uplink_jitter.load(Ordering::Acquire), 3_200);
+    }
+
+    #[test]
+    fn encoder_profiles_apply_bounded_settings_without_dropping_fec() {
+        use super::{
+            DEFAULT_ENCODER_PROFILE, EMERGENCY_ENCODER_PROFILE, PROTECTED_ENCODER_PROFILE,
+            configure_encoder,
+        };
+        use opus::{Application, Bitrate, Signal};
+
+        for profile in [
+            DEFAULT_ENCODER_PROFILE,
+            PROTECTED_ENCODER_PROFILE,
+            EMERGENCY_ENCODER_PROFILE,
+        ] {
+            let mut encoder = opus::Encoder::new(48_000, opus::Channels::Mono, Application::Voip)
+                .expect("encoder");
+            configure_encoder(&mut encoder, profile).expect("configure");
+            assert_eq!(
+                encoder.get_bitrate().unwrap(),
+                Bitrate::Bits(profile.bitrate)
+            );
+            assert_eq!(encoder.get_complexity().unwrap(), profile.complexity);
+            assert_eq!(encoder.get_signal().unwrap(), Signal::Voice);
+            assert!(encoder.get_vbr().unwrap());
+            assert_eq!(encoder.get_inband_fec().unwrap(), profile.inband_fec);
+            assert_eq!(encoder.get_packet_loss_perc().unwrap(), profile.loss_perc);
+        }
+    }
+
+    #[test]
+    fn playback_feeder_runs_without_capture_processing() {
+        use super::{PLAYBACK_INTERVAL, Shared, playback_loop, ready_channel};
+        use crate::audio::device::test_feeder;
+
+        let shared = Arc::new(Shared {
+            stopped: Arc::new(AtomicBool::new(false)),
+            deafened: AtomicBool::new(false),
+            capture: Mutex::new(CaptureSetting {
+                muted: true,
+                revision: 0,
+            }),
+            inbox: Mutex::new(Inbox::default()),
+            gains: Arc::new(Mutex::new(HashMap::new())),
+            gain_origin: String::new(),
+            source_stats: Arc::new(Mutex::new(HashMap::new())),
+            input_overflows: AtomicU64::new(0),
+            output_overflows: AtomicU64::new(0),
+            output_underruns: AtomicU64::new(0),
+            uplink_loss: AtomicU8::new(0),
+            uplink_jitter: AtomicU32::new(0),
+        });
+        let (feeder, mut consumer) = test_feeder(super::OPUS_RATE, 24_000, 480);
+        let (tx, _rx) = ready_channel::sync_channel(4);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_dropped = Arc::clone(&dropped);
+        let thread_shared = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            playback_loop(thread_shared, feeder, tx, &thread_dropped, &thread_stop)
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut popped = 0;
+        while Instant::now() < deadline && popped < 480 {
+            consumer.read(|batch| {
+                while popped < 480 && batch.pop().is_some() {
+                    popped += 1;
+                }
+            });
+            thread::sleep(PLAYBACK_INTERVAL);
+        }
+        stop.store(true, Ordering::Release);
+        handle.thread().unpark();
+        handle
+            .join()
+            .expect("playback thread")
+            .expect("playback loop");
+        assert_eq!(popped, 480);
+    }
+
+    #[test]
+    fn deafening_silences_playback_output() {
+        use super::{
+            FRAME_SAMPLES, OPUS_RATE, Shared, playback_loop, ready_channel, voice_encoder,
+        };
+        use crate::audio::device::test_feeder;
+
+        let shared = Arc::new(Shared {
+            stopped: Arc::new(AtomicBool::new(false)),
+            deafened: AtomicBool::new(false),
+            capture: Mutex::new(CaptureSetting {
+                muted: true,
+                revision: 0,
+            }),
+            inbox: Mutex::new(Inbox::default()),
+            gains: Arc::new(Mutex::new(HashMap::new())),
+            gain_origin: String::new(),
+            source_stats: Arc::new(Mutex::new(HashMap::new())),
+            input_overflows: AtomicU64::new(0),
+            output_overflows: AtomicU64::new(0),
+            output_underruns: AtomicU64::new(0),
+            uplink_loss: AtomicU8::new(0),
+            uplink_jitter: AtomicU32::new(0),
+        });
+        let mut encoder = voice_encoder().expect("encoder");
+        {
+            let mut inbox = shared.inbox.lock().unwrap();
+            for sequence in 1..=8u16 {
+                let mut frame = [0.0_f32; FRAME_SAMPLES];
+                for (index, sample) in frame.iter_mut().enumerate() {
+                    let t =
+                        (usize::from(sequence) * FRAME_SAMPLES + index) as f32 / OPUS_RATE as f32;
+                    *sample = 0.5 * (std::f32::consts::TAU * 440.0 * t).sin();
+                }
+                let mut payload = [0u8; 1276];
+                let len = encoder
+                    .encode_float(&frame, &mut payload)
+                    .expect("encode test packet");
+                inbox.push(1, "ann", sequence, payload[..len].to_vec());
+            }
+        }
+        let (feeder, mut consumer) = test_feeder(OPUS_RATE, 24_000, 480);
+        let (tx, _rx) = ready_channel::sync_channel(16);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_dropped = Arc::clone(&dropped);
+        let thread_shared = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            playback_loop(thread_shared, feeder, tx, &thread_dropped, &thread_stop)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut heard = false;
+        while Instant::now() < deadline && !heard {
+            consumer.read(|batch| {
+                while let Some(sample) = batch.pop() {
+                    if sample.abs() > 0.001 {
+                        heard = true;
+                    }
+                }
+            });
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(heard, "test source never became audible");
+
+        shared.deafened.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(60));
+        consumer.read(|batch| while batch.pop().is_some() {});
+        thread::sleep(Duration::from_millis(40));
+        let mut silent_samples = 0;
+        consumer.read(|batch| {
+            while let Some(sample) = batch.pop() {
+                assert_eq!(sample, 0.0, "deafen replayed stale playback audio");
+                silent_samples += 1;
+            }
+        });
+        assert!(silent_samples > 0, "deafen did not keep feeding silence");
+
+        stop.store(true, Ordering::Release);
+        handle.thread().unpark();
+        handle
+            .join()
+            .expect("playback thread")
+            .expect("playback loop");
+    }
+
+    #[test]
     fn playback_stats_snapshot_reads_shared_counters() {
         let source_stats = Arc::new(Mutex::new(HashMap::from([(
             9,
@@ -758,6 +1167,8 @@ mod tests {
             input_overflows: AtomicU64::new(3),
             output_overflows: AtomicU64::new(4),
             output_underruns: AtomicU64::new(5),
+            uplink_loss: AtomicU8::new(0),
+            uplink_jitter: AtomicU32::new(0),
         });
         let playback = Playback {
             shared: Arc::downgrade(&shared),
@@ -786,6 +1197,8 @@ mod tests {
             input_overflows: AtomicU64::new(0),
             output_overflows: AtomicU64::new(0),
             output_underruns: AtomicU64::new(0),
+            uplink_loss: AtomicU8::new(0),
+            uplink_jitter: AtomicU32::new(0),
         };
         assert!(!output_is_deafened(&shared));
         shared.deafened.store(true, Ordering::Release);
@@ -795,18 +1208,149 @@ mod tests {
     }
 }
 
-fn voice_encoder() -> Result<Encoder, String> {
-    let mut encoder = Encoder::new(OPUS_RATE, Channels::Mono, Application::Voip)
-        .map_err(|error| format!("Could not start the Opus encoder: {error}"))?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EncoderProfile {
+    bitrate: i32,
+    loss_perc: i32,
+    complexity: i32,
+    inband_fec: bool,
+}
+
+const DEFAULT_ENCODER_PROFILE: EncoderProfile = EncoderProfile {
+    bitrate: VOICE_BITRATE,
+    loss_perc: VOICE_LOSS_PERC,
+    complexity: VOICE_COMPLEXITY,
+    inband_fec: true,
+};
+const PROTECTED_ENCODER_PROFILE: EncoderProfile = EncoderProfile {
+    bitrate: 24_000,
+    loss_perc: 25,
+    complexity: VOICE_COMPLEXITY,
+    inband_fec: true,
+};
+const EMERGENCY_ENCODER_PROFILE: EncoderProfile = EncoderProfile {
+    bitrate: 16_000,
+    loss_perc: 40,
+    complexity: VOICE_COMPLEXITY,
+    inband_fec: true,
+};
+
+struct EncoderAdaptation {
+    level: u8,
+    average: u8,
+    rise: u8,
+    fall: u8,
+}
+
+impl Default for EncoderAdaptation {
+    fn default() -> Self {
+        Self {
+            level: 0,
+            average: 0,
+            rise: 0,
+            fall: 0,
+        }
+    }
+}
+
+impl EncoderAdaptation {
+    fn profile(&self) -> EncoderProfile {
+        match self.level {
+            0 => DEFAULT_ENCODER_PROFILE,
+            1 => PROTECTED_ENCODER_PROFILE,
+            _ => EMERGENCY_ENCODER_PROFILE,
+        }
+    }
+
+    fn observe(&mut self, loss_fraction: u8, jitter: u32) -> EncoderProfile {
+        // RTCP jitter is in RTP timestamp units (48 kHz); ~50 ms starts
+        // protecting, ~200 ms is treated as severe congestion.
+        let jitter_pressure = if jitter >= 9_600 {
+            110
+        } else if jitter >= 2_400 {
+            48
+        } else {
+            0
+        };
+        let target = loss_fraction.max(jitter_pressure);
+        self.average = ((u16::from(self.average) + u16::from(target) + 1) / 2).min(255) as u8;
+        match self.level {
+            0 => {
+                if self.average >= ENTER_EMERGENCY {
+                    self.rise = self.rise.saturating_add(1);
+                    if self.rise >= ADAPT_RISE_FRAMES {
+                        self.level = 2;
+                        self.rise = 0;
+                        self.fall = 0;
+                    }
+                } else if self.average >= ENTER_PROTECTED {
+                    self.rise = self.rise.saturating_add(1);
+                    if self.rise >= ADAPT_RISE_FRAMES {
+                        self.level = 1;
+                        self.rise = 0;
+                        self.fall = 0;
+                    }
+                } else {
+                    self.rise = 0;
+                    self.fall = 0;
+                }
+            }
+            1 => {
+                if self.average >= ENTER_EMERGENCY {
+                    self.rise = self.rise.saturating_add(1);
+                    if self.rise >= ADAPT_RISE_FRAMES {
+                        self.level = 2;
+                        self.rise = 0;
+                        self.fall = 0;
+                    }
+                } else if self.average <= EXIT_PROTECTED {
+                    self.rise = 0;
+                    self.fall = self.fall.saturating_add(1);
+                    if self.fall >= ADAPT_FALL_FRAMES {
+                        self.level = 0;
+                        self.rise = 0;
+                        self.fall = 0;
+                    }
+                } else {
+                    self.rise = 0;
+                    self.fall = 0;
+                }
+            }
+            _ => {
+                self.rise = 0;
+                if self.average <= EXIT_EMERGENCY {
+                    self.fall = self.fall.saturating_add(1);
+                    if self.fall >= ADAPT_FALL_FRAMES {
+                        self.level = 1;
+                        self.rise = 0;
+                        self.fall = 0;
+                    }
+                } else {
+                    self.fall = 0;
+                }
+            }
+        }
+        self.profile()
+    }
+}
+
+fn configure_encoder(encoder: &mut Encoder, profile: EncoderProfile) -> Result<(), String> {
     let configure = |result: opus::Result<()>| {
         result.map_err(|error| format!("Could not configure the Opus encoder: {error}"))
     };
-    configure(encoder.set_bitrate(Bitrate::Bits(VOICE_BITRATE)))?;
-    configure(encoder.set_complexity(VOICE_COMPLEXITY))?;
+    configure(encoder.set_bitrate(Bitrate::Bits(profile.bitrate)))?;
+    configure(encoder.set_complexity(profile.complexity))?;
     configure(encoder.set_vbr(true))?;
     configure(encoder.set_signal(Signal::Voice))?;
-    configure(encoder.set_inband_fec(true))?;
-    configure(encoder.set_packet_loss_perc(VOICE_LOSS_PERC))?;
+    configure(encoder.set_inband_fec(profile.inband_fec))?;
+    configure(encoder.set_packet_loss_perc(profile.loss_perc))?;
+    Ok(())
+}
+
+fn voice_encoder() -> Result<Encoder, String> {
+    let mut encoder = Encoder::new(OPUS_RATE, Channels::Mono, Application::Voip)
+        .map_err(|error| format!("Could not start the Opus encoder: {error}"))?;
+    configure_encoder(&mut encoder, DEFAULT_ENCODER_PROFILE)?;
     Ok(encoder)
 }
 
@@ -817,6 +1361,9 @@ struct Capture {
     suppression: LiveSuppression,
     frame: [f32; FRAME_SAMPLES],
     filled: usize,
+    adaptation: EncoderAdaptation,
+    profile: EncoderProfile,
+    quality_frames: u32,
     detector: SpeakingDetector,
     speaking: watch::Sender<bool>,
 }
@@ -837,6 +1384,9 @@ impl Capture {
             suppression: LiveSuppression::default(),
             frame: [0.0; FRAME_SAMPLES],
             filled: 0,
+            adaptation: EncoderAdaptation::default(),
+            profile: DEFAULT_ENCODER_PROFILE,
+            quality_frames: 0,
             detector: SpeakingDetector::default(),
             speaking,
         };
@@ -850,16 +1400,14 @@ impl Capture {
         setting: CaptureSetting,
         outgoing: &Sender<Packet>,
         suppress: SuppressionMode,
+        echo: &mut EchoCanceller,
     ) -> Result<(), String> {
         if let Some(error) = self.input.error() {
             return Err(error);
         }
         if self.input.samples.take_overflow() {
+            // Drop the stale backlog and keep resampler/filter state running.
             self.input.samples.read(|reader| reader.discard());
-            self.resampler.reset();
-            self.filled = 0;
-            self.suppression = LiveSuppression::default();
-            return Ok(());
         }
         let mut result = Ok(());
         self.input.samples.read(|batch| {
@@ -872,6 +1420,23 @@ impl Capture {
                         return;
                     }
                     self.filled = 0;
+                    self.quality_frames = self.quality_frames.saturating_add(1);
+                    if self.quality_frames >= ADAPT_INTERVAL_FRAMES {
+                        self.quality_frames = 0;
+                        let next = self.adaptation.observe(
+                            shared.uplink_loss.load(Ordering::Acquire),
+                            shared.uplink_jitter.load(Ordering::Acquire),
+                        );
+                        if next != self.profile {
+                            match configure_encoder(&mut self.encoder, next) {
+                                Ok(()) => self.profile = next,
+                                Err(error) => {
+                                    log::warn!("Could not adapt the Opus encoder: {error}")
+                                }
+                            }
+                        }
+                    }
+                    echo.process(&mut self.frame);
                     for chunk in self.frame.as_chunks_mut::<{ denoise::PERIOD }>().0 {
                         self.suppression.process(chunk, suppress);
                     }

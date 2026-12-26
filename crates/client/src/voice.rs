@@ -77,6 +77,7 @@ const PACKET_DURATION: Duration = Duration::from_millis(20);
 const MAX_CAPTURE_AGE: Duration = Duration::from_millis(100);
 const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const QUALITY_INTERVAL: Duration = Duration::from_millis(200);
 const RTC_SETUP: &str = "Could not set up WebRTC voice with this server.";
 const SIGNAL_CLOSED: &str = "The voice connection closed. Join a voice channel to try again.";
 const SIGNAL_STALLED: &str = "The server did not respond to voice signaling in time.";
@@ -866,9 +867,18 @@ impl Media {
         let stats_logging = audio_stats_enabled();
         let mut stats_log = time::interval(STATS_LOG_INTERVAL);
         stats_log.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut quality_control = time::interval(QUALITY_INTERVAL);
+        quality_control.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
+                _ = quality_control.tick() => {
+                    let (loss, jitter) = {
+                        let uplink = uplink_stats.lock().unwrap();
+                        (uplink.fraction_lost, uplink.jitter)
+                    };
+                    audio.set_uplink_quality(loss, jitter);
+                }
                 _ = stats_log.tick(), if stats_logging => {
                     let uplink = uplink_stats.lock().unwrap().clone();
                     let playback = playback.stats().unwrap_or_default();
