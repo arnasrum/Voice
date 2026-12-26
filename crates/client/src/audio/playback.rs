@@ -608,6 +608,9 @@ fn distance(sequence: u16, anchor: u16) -> i16 {
 }
 
 #[cfg(test)]
+mod harness;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::audio::frame_rms;

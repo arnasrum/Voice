@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod impairment;
 pub mod media_stats;
 
 /// Release version baked into both binaries, overridable for build-then-tag releases.

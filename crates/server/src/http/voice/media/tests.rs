@@ -25,6 +25,76 @@ async fn loopback_media() -> anyhow::Result<Media> {
     .await
 }
 
+#[test]
+fn relay_timeline_preserves_an_impaired_rtp_stream() {
+    use voice_protocol::impairment::{Impairment, ImpairmentProfile, Packet as WirePacket};
+
+    let wire: Vec<WirePacket> = (0..20u16)
+        .map(|index| WirePacket {
+            sequence: 100 + index,
+            timestamp: u32::from(index) * 960,
+            marker: index % 5 == 0,
+            payload: vec![index as u8; 80],
+        })
+        .collect();
+    let arrivals = Impairment::new(ImpairmentProfile {
+        latency: Duration::from_millis(10),
+        jitter: Duration::from_millis(8),
+        loss_every: Some(6),
+        loss_offset: 2,
+        loss_burst: 1,
+        duplicate_every: Some(7),
+        duplicate_delay: Duration::from_millis(15),
+        reorder_every: Some(5),
+        reorder_delay: Duration::from_millis(25),
+        bandwidth_bps: Some(64_000),
+        seed: 11,
+    })
+    .run(&wire);
+
+    assert_eq!(arrivals.len(), 19);
+    let missing = wire
+        .iter()
+        .filter(|packet| {
+            !arrivals
+                .iter()
+                .any(|arrival| arrival.packet.sequence == packet.sequence)
+        })
+        .count();
+    assert_eq!(missing, 3, "dropped packets must be absent from arrivals");
+    assert!(
+        arrivals
+            .windows(2)
+            .any(|pair| pair[1].packet.sequence < pair[0].packet.sequence),
+        "reordering must be visible in arrival order"
+    );
+    let mut timeline = Timeline::default();
+    for (arrival_index, arrival) in arrivals.iter().enumerate() {
+        let mut packet = Packet {
+            header: Header {
+                version: 2,
+                sequence_number: arrival.packet.sequence,
+                timestamp: arrival.packet.timestamp,
+                marker: arrival.packet.marker,
+                ..Default::default()
+            },
+            payload: Bytes::from(arrival.packet.payload.clone()),
+        };
+        if arrival_index == 0 {
+            timeline.start_source(&mut packet);
+        } else {
+            assert!(
+                timeline.map_packet(&mut packet),
+                "arrival {arrival_index} was rejected by the relay timeline"
+            );
+        }
+        assert_eq!(packet.header.sequence_number, arrival.packet.sequence);
+        assert_eq!(packet.header.timestamp, arrival.packet.timestamp);
+        assert_eq!(packet.header.marker, arrival.packet.marker);
+        assert_eq!(packet.payload, Bytes::from(arrival.packet.payload.clone()));
+    }
+}
+
 #[tokio::test]
 async fn existing_voice_offer_stays_audio_only() -> anyhow::Result<()> {
     let media = loopback_media().await?;
