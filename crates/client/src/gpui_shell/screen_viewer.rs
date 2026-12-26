@@ -672,6 +672,18 @@ impl ShellState {
             );
         }
 
+        let fullscreen_target = div().flex().flex_1().min_h_0().min_w_0().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if event.click_count == 2 {
+                    let entering = !window.is_fullscreen();
+                    window.toggle_fullscreen();
+                    this.screen_viewer_fullscreen = entering;
+                    cx.notify();
+                }
+            }),
+        );
+
         let viewer_video = match (&screen.frame, self.screen_zoom.percent()) {
             (Some(frame), None) => div()
                 .id("screen-viewer-video")
@@ -737,7 +749,7 @@ impl ShellState {
                 .bg(col(palette.canvas()))
                 .child(header)
                 .child(toolbar)
-                .child(viewer_video)
+                .child(fullscreen_target.child(viewer_video))
                 .into_any_element(),
         )
     }
