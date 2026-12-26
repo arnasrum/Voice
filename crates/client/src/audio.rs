@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait};
-use opus::{Application, Channels, Encoder};
+use opus::{Application, Bitrate, Channels, Encoder, Signal};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{
     mpsc::{Sender, UnboundedSender},
@@ -28,6 +28,9 @@ const OPUS_RATE: u32 = 48_000;
 const FRAME_SAMPLES: usize = OPUS_RATE as usize / 50;
 const OWNER_INTERVAL: Duration = Duration::from_millis(4);
 const START_TIMEOUT: Duration = Duration::from_secs(3);
+const VOICE_BITRATE: i32 = 32_000;
+const VOICE_COMPLEXITY: i32 = 6;
+const VOICE_LOSS_PERC: i32 = 10;
 
 pub(crate) const DEFAULT_GAIN: f32 = 1.0;
 pub(crate) const MAX_GAIN: f32 = 2.0;
@@ -680,6 +683,26 @@ mod tests {
     }
 
     #[test]
+    fn voice_encoder_uses_loss_resilient_profile() {
+        use opus::{Application, Bitrate, Signal};
+
+        let mut encoder = super::voice_encoder().expect("voice encoder");
+        assert_eq!(encoder.get_application().unwrap(), Application::Voip);
+        assert_eq!(
+            encoder.get_bitrate().unwrap(),
+            Bitrate::Bits(super::VOICE_BITRATE)
+        );
+        assert_eq!(encoder.get_complexity().unwrap(), super::VOICE_COMPLEXITY);
+        assert!(encoder.get_vbr().unwrap());
+        assert_eq!(encoder.get_signal().unwrap(), Signal::Voice);
+        assert!(encoder.get_inband_fec().unwrap());
+        assert_eq!(
+            encoder.get_packet_loss_perc().unwrap(),
+            super::VOICE_LOSS_PERC
+        );
+    }
+
+    #[test]
     fn deafen_flag_gates_output_silencing() {
         let shared = Shared {
             stopped: Arc::new(AtomicBool::new(false)),
@@ -698,6 +721,21 @@ mod tests {
         shared.deafened.store(false, Ordering::Release);
         assert!(!output_is_deafened(&shared));
     }
+}
+
+fn voice_encoder() -> Result<Encoder, String> {
+    let mut encoder = Encoder::new(OPUS_RATE, Channels::Mono, Application::Voip)
+        .map_err(|error| format!("Could not start the Opus encoder: {error}"))?;
+    let configure = |result: opus::Result<()>| {
+        result.map_err(|error| format!("Could not configure the Opus encoder: {error}"))
+    };
+    configure(encoder.set_bitrate(Bitrate::Bits(VOICE_BITRATE)))?;
+    configure(encoder.set_complexity(VOICE_COMPLEXITY))?;
+    configure(encoder.set_vbr(true))?;
+    configure(encoder.set_signal(Signal::Voice))?;
+    configure(encoder.set_inband_fec(true))?;
+    configure(encoder.set_packet_loss_perc(VOICE_LOSS_PERC))?;
+    Ok(encoder)
 }
 
 struct Capture {
@@ -719,8 +757,7 @@ impl Capture {
     ) -> Result<Self, String> {
         let input = Input::open(host, input_choice)?;
         let resampler = Resampler::new(input.rate, OPUS_RATE);
-        let encoder = Encoder::new(OPUS_RATE, Channels::Mono, Application::Voip)
-            .map_err(|error| format!("Could not start the Opus encoder: {error}"))?;
+        let encoder = voice_encoder()?;
         let capture = Self {
             input,
             resampler,

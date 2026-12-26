@@ -188,40 +188,47 @@ impl Source {
         let Some(first) = self.packets.front() else {
             return Ok(false);
         };
+        let first_sequence = first.sequence;
+        let first_received = first.received;
         let sequence = if let Some(next) = self.next.filter(|_| self.last_playout.is_some()) {
-            if distance(first.sequence, next) < JITTER_PACKETS as i16 {
+            if distance(first_sequence, next) < JITTER_PACKETS as i16 {
                 next
             } else {
                 // Conceal brief gaps, not a long discontinuity.
                 self.decoder = None;
-                first.sequence
+                first_sequence
             }
         } else if self.packets.len() >= START_PACKETS
-            || now.duration_since(first.received) >= START_DELAY
+            || now.duration_since(first_received) >= START_DELAY
         {
-            first.sequence
+            first_sequence
         } else {
             return Ok(false);
         };
         self.next = Some(sequence.wrapping_add(1));
 
-        let packet = if first.sequence == sequence {
+        if first_sequence == sequence {
             self.last_playout = Some(now);
-            self.packets.pop_front()
-        } else {
-            None
-        };
-        let payload = packet
-            .as_ref()
-            .map_or(&[][..], |packet| packet.opus.as_slice());
-        // Empty input requests loss concealment for a gap before a queued packet.
-        let payload = if !payload.is_empty()
-            && opus::packet::get_nb_samples(payload, OPUS_RATE).ok() != Some(FRAME_SAMPLES)
-        {
-            &[]
-        } else {
-            payload
-        };
+            let packet = self.packets.pop_front().expect("front packet exists");
+            // Empty input requests loss concealment for a gap before a queued packet.
+            let payload = frame_payload(&packet.opus);
+            let decoder = match &mut self.decoder {
+                Some(decoder) => decoder,
+                slot => slot.insert(
+                    Decoder::new(OPUS_RATE, Channels::Mono)
+                        .map_err(|error| format!("Could not start an Opus decoder: {error}"))?,
+                ),
+            };
+            return Ok(decoder.decode_float(payload, pcm, false).ok() == Some(FRAME_SAMPLES));
+        }
+
+        // A one-frame gap can be recovered from the FEC data carried by the
+        // next packet; larger gaps conceal with PLC until the gap closes.
+        let fec = (distance(first_sequence, sequence) == 1)
+            .then(|| self.packets.front())
+            .flatten()
+            .map(|packet| frame_payload(&packet.opus))
+            .filter(|payload| !payload.is_empty());
         let decoder = match &mut self.decoder {
             Some(decoder) => decoder,
             slot => slot.insert(
@@ -229,7 +236,22 @@ impl Source {
                     .map_err(|error| format!("Could not start an Opus decoder: {error}"))?,
             ),
         };
-        Ok(decoder.decode_float(payload, pcm, false).ok() == Some(FRAME_SAMPLES))
+        if let Some(payload) = fec
+            && decoder.decode_float(payload, pcm, true).ok() == Some(FRAME_SAMPLES)
+        {
+            return Ok(true);
+        }
+        Ok(decoder.decode_float(&[], pcm, false).ok() == Some(FRAME_SAMPLES))
+    }
+}
+
+fn frame_payload(payload: &[u8]) -> &[u8] {
+    if !payload.is_empty()
+        && opus::packet::get_nb_samples(payload, OPUS_RATE).ok() != Some(FRAME_SAMPLES)
+    {
+        &[]
+    } else {
+        payload
     }
 }
 
@@ -246,7 +268,7 @@ fn distance(sequence: u16, anchor: u16) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -486,5 +508,177 @@ mod tests {
             other,
         );
         assert!(max_difference(&ann_other, &expected_other) < 1e-5);
+    }
+
+    fn encode_voice_tone(frequency: f32, frames: usize) -> Vec<Vec<u8>> {
+        let mut encoder = crate::audio::voice_encoder().expect("voice encoder");
+        let mut packets = Vec::new();
+        for frame in 0..frames {
+            let mut pcm = [0.0_f32; FRAME_SAMPLES];
+            for (index, sample) in pcm.iter_mut().enumerate() {
+                let t = (frame * FRAME_SAMPLES + index) as f32 / OPUS_RATE as f32;
+                *sample = (2.0 * std::f32::consts::PI * frequency * t).sin() * 0.4;
+            }
+            let mut packet = [0_u8; 1500];
+            let len = encoder.encode_float(&pcm, &mut packet).expect("encode");
+            packets.push(packet[..len].to_vec());
+        }
+        packets
+    }
+
+    fn source_from(kept: &[(u16, &[u8])], now: Instant) -> Source {
+        let mut source = Source {
+            revision: 1,
+            member_id: "ann".to_owned(),
+            packets: VecDeque::new(),
+            decoder: None,
+            next: None,
+            last_playout: None,
+        };
+        for (sequence, opus) in kept {
+            source.push(Packet {
+                sequence: *sequence,
+                opus: opus.to_vec(),
+                received: now,
+            });
+        }
+        source
+    }
+
+    #[test]
+    fn fec_recovers_one_missing_frame_without_consuming_the_next() {
+        let frames = encode_voice_tone(440.0, 5);
+        let now = Instant::now();
+        let kept = [
+            (1_u16, frames[0].as_slice()),
+            (3, frames[2].as_slice()),
+            (4, frames[3].as_slice()),
+            (5, frames[4].as_slice()),
+        ];
+        let mut source = source_from(&kept, now);
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        assert!(source.decode(now, &mut pcm).unwrap());
+        assert_eq!(source.next, Some(2));
+
+        let mut recovered = [0.0; FRAME_SAMPLES];
+        assert!(source.decode(now, &mut recovered).unwrap());
+        assert_eq!(source.next, Some(3));
+        assert_eq!(source.packets.front().unwrap().sequence, 3);
+
+        let mut reference = Decoder::new(OPUS_RATE, Channels::Mono).unwrap();
+        let mut discard = [0.0; FRAME_SAMPLES];
+        assert_eq!(
+            reference
+                .decode_float(&frames[0], &mut discard, false)
+                .unwrap(),
+            FRAME_SAMPLES
+        );
+        let mut expected = [0.0; FRAME_SAMPLES];
+        assert_eq!(
+            reference
+                .decode_float(&frames[2], &mut expected, true)
+                .unwrap(),
+            FRAME_SAMPLES
+        );
+        assert_eq!(recovered, expected);
+        let recovered_rms = (recovered.iter().map(|sample| sample * sample).sum::<f32>()
+            / FRAME_SAMPLES as f32)
+            .sqrt();
+        assert!(recovered_rms > 0.05, "FEC recovery must not be silent");
+
+        let mut plc_reference = Decoder::new(OPUS_RATE, Channels::Mono).unwrap();
+        let mut plc = [0.0; FRAME_SAMPLES];
+        assert_eq!(
+            plc_reference
+                .decode_float(&frames[0], &mut plc, false)
+                .unwrap(),
+            FRAME_SAMPLES
+        );
+        assert_eq!(
+            plc_reference.decode_float(&[], &mut plc, false).unwrap(),
+            FRAME_SAMPLES
+        );
+        assert_ne!(recovered, plc, "voice profile must carry and use FEC");
+
+        // The following packet is still consumed on the next frame.
+        assert!(source.decode(now, &mut pcm).unwrap());
+        assert_eq!(source.next, Some(4));
+        assert_eq!(source.packets.front().unwrap().sequence, 4);
+    }
+
+    #[test]
+    fn multi_frame_gap_conceals_then_uses_fec_before_resync() {
+        let frames = encode_voice_tone(660.0, 6);
+        let now = Instant::now();
+        let kept = [
+            (1_u16, frames[0].as_slice()),
+            (4, frames[3].as_slice()),
+            (5, frames[4].as_slice()),
+            (6, frames[5].as_slice()),
+        ];
+        let mut source = source_from(&kept, now);
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        assert!(source.decode(now, &mut pcm).unwrap());
+        assert_eq!(source.next, Some(2));
+        assert!(source.decode(now, &mut pcm).unwrap());
+        assert_eq!(source.next, Some(3));
+        assert_eq!(source.packets.front().unwrap().sequence, 4);
+
+        let mut reference = Decoder::new(OPUS_RATE, Channels::Mono).unwrap();
+        let mut discard = [0.0; FRAME_SAMPLES];
+        reference
+            .decode_float(&frames[0], &mut discard, false)
+            .unwrap();
+        let mut expected_plc = [0.0; FRAME_SAMPLES];
+        reference
+            .decode_float(&[], &mut expected_plc, false)
+            .unwrap();
+        assert_eq!(pcm, expected_plc, "a two-frame gap starts with PLC");
+
+        assert!(source.decode(now, &mut pcm).unwrap());
+        assert_eq!(source.next, Some(4));
+        assert_eq!(source.packets.front().unwrap().sequence, 4);
+        let mut expected_fec = [0.0; FRAME_SAMPLES];
+        reference
+            .decode_float(&frames[3], &mut expected_fec, true)
+            .unwrap();
+        assert_eq!(pcm, expected_fec);
+
+        assert!(source.decode(now, &mut pcm).unwrap());
+        assert_eq!(source.next, Some(5));
+        assert_eq!(source.packets.front().unwrap().sequence, 5);
+    }
+
+    #[test]
+    fn unexpected_sample_count_falls_back_to_plc_and_resyncs() {
+        use opus::{Application, Encoder};
+
+        let frames = encode_voice_tone(880.0, 4);
+        let mut ten_ms = Encoder::new(OPUS_RATE, Channels::Mono, Application::Voip).unwrap();
+        let mut packet = [0_u8; 1500];
+        let len = ten_ms
+            .encode_float(&[0.2; 480], &mut packet)
+            .expect("10 ms encode");
+        let short = packet[..len].to_vec();
+        assert!(frame_payload(&short).is_empty());
+
+        let now = Instant::now();
+        let kept = [
+            (1_u16, frames[0].as_slice()),
+            (3, short.as_slice()),
+            (4, frames[1].as_slice()),
+            (5, frames[2].as_slice()),
+        ];
+        let mut source = source_from(&kept, now);
+        let mut pcm = [0.0; FRAME_SAMPLES];
+        assert!(source.decode(now, &mut pcm).unwrap());
+        assert!(source.decode(now, &mut pcm).unwrap());
+        assert_eq!(source.next, Some(3));
+        assert_eq!(source.packets.front().unwrap().sequence, 3);
+        assert!(source.decode(now, &mut pcm).unwrap());
+        assert_eq!(source.next, Some(4));
+        assert!(source.decode(now, &mut pcm).unwrap());
+        assert_eq!(source.next, Some(5));
+        assert_eq!(source.packets.front().unwrap().sequence, 5);
     }
 }
