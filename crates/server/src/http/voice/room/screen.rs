@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 use voice_protocol::ScreenShare;
 use webrtc::rtp::packet::Packet;
@@ -9,7 +10,9 @@ pub(in crate::http::voice) struct Share {
     pub(super) owner: Uuid,
     pub(in crate::http::voice) stopped: CancellationToken,
     pub(in crate::http::voice) packets: broadcast::Sender<Packet>,
+    pub(in crate::http::voice) audio_packets: broadcast::Sender<Packet>,
     pub(in crate::http::voice) keyframe: Notify,
+    pub(in crate::http::voice) audio: AtomicBool,
     changes: watch::Sender<()>,
     presence: broadcast::Sender<()>,
 }
@@ -51,7 +54,9 @@ impl Participation<'_> {
             owner: self.member_id,
             stopped: self.source.stopped.child_token(),
             packets: broadcast::channel(128).0,
+            audio_packets: broadcast::channel(32).0,
             keyframe: Notify::new(),
+            audio: AtomicBool::new(self.source.screen_audio.load(Ordering::Acquire)),
             changes: room.screen_changes.clone(),
             presence: self.rooms.presence.clone(),
         });
@@ -104,6 +109,7 @@ impl Participation<'_> {
             id: share.id.to_string(),
             member_id: share.owner.to_string(),
             display_name: registry.names.get(session)?.clone(),
+            audio: share.audio.load(Ordering::Acquire),
         })
     }
 }

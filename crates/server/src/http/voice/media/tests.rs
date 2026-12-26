@@ -269,6 +269,32 @@ fn assert_relayed(
 }
 
 #[test]
+fn relay_timeline_accepts_a_replacement_source_past_half_the_sequence_space() {
+    let mut timeline = Timeline::default();
+    let mut first = relay_packet(100, 0, false, b"old");
+    timeline.start_source(&mut first);
+
+    let mut replacement = relay_packet(1, 0, false, b"new");
+    timeline.start_source(&mut replacement);
+    assert_eq!(replacement.header.sequence_number, 101);
+    let mut too_old = relay_packet(0, 0, false, b"old");
+    assert!(!timeline.map_packet(&mut too_old));
+
+    for sequence in 2..=33_500u16 {
+        let mut packet = relay_packet(sequence, u32::from(sequence) * 960, false, b"new");
+        assert!(
+            timeline.map_packet(&mut packet),
+            "replacement stream dropped at source sequence {sequence}"
+        );
+        assert_eq!(
+            packet.header.sequence_number,
+            sequence.wrapping_add(100),
+            "unexpected mapped sequence"
+        );
+    }
+}
+
+#[test]
 fn relay_timeline_preserves_gaps_late_packets_and_source_changes() {
     let mut timeline = Timeline::default();
     let mut first = relay_packet(100, 1_000, false, b"a");

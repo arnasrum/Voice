@@ -706,11 +706,12 @@ pub const SCREEN_SHARE_RTP_EXTENSION: &str = "urn:voice:screen-share-id";
 pub struct ScreenCapabilities {
     pub publish: bool,
     pub watch: bool,
+    pub audio: bool,
 }
 
 impl ScreenCapabilities {
     pub fn is_empty(&self) -> bool {
-        !self.publish && !self.watch
+        !self.publish && !self.watch && !self.audio
     }
 }
 
@@ -719,6 +720,8 @@ pub struct ScreenShare {
     pub id: String,
     pub member_id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub audio: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

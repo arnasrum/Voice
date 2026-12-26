@@ -1,7 +1,11 @@
 //! ScreenCaptureKit capture of one display or window, scaled to the encoder budget.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::{
+    ffi::c_void,
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use block2::RcBlock;
 use futures_channel::oneshot;
@@ -10,8 +14,12 @@ use objc2::{
     rc::Retained,
     runtime::{NSObject, NSObjectProtocol, ProtocolObject},
 };
+use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGMainDisplayID;
-use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
+use objc2_core_media::{
+    CMAudioFormatDescriptionGetStreamBasicDescription, CMBlockBuffer, CMSampleBuffer, CMTime,
+    CMTimeFlags,
+};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
@@ -24,13 +32,17 @@ use objc2_screen_capture_kit::{
 };
 
 use super::{
-    BgraFrame, CaptureEvent, FRAME_QUEUE, ScreenQuality, ScreenSource, ScreenSourceId,
+    AudioFrame, BgraFrame, CaptureEvent, FRAME_QUEUE, ScreenQuality, ScreenSource, ScreenSourceId,
     fit_dimensions,
 };
 
 pub(crate) const USES_NATIVE_PICKER: bool = false;
 
 pub(crate) fn supported() -> bool {
+    true
+}
+
+pub(crate) fn audio_supported() -> bool {
     true
 }
 
@@ -60,6 +72,9 @@ impl Drop for CaptureHandle {
             let _ = self
                 .stream
                 .removeStreamOutput_type_error(output, SCStreamOutputType::Screen);
+            let _ = self
+                .stream
+                .removeStreamOutput_type_error(output, SCStreamOutputType::Audio);
             self.stream.stopCaptureWithCompletionHandler(None);
         }
     }
@@ -234,11 +249,13 @@ pub(crate) async fn source_exists(id: &ScreenSourceId) -> bool {
 pub(crate) async fn start(
     source: ScreenSource,
     quality: ScreenQuality,
+    capture_audio: bool,
 ) -> Result<
     (
         u32,
         u32,
         tokio::sync::mpsc::Receiver<CaptureEvent>,
+        Option<tokio::sync::mpsc::Receiver<AudioFrame>>,
         CaptureHandle,
     ),
     String,
@@ -252,13 +269,13 @@ pub(crate) async fn start(
         let result = if let Some(error) = unsafe { error.as_ref() } {
             Err(describe_error(error))
         } else if let Some(content) = unsafe { content.as_ref() } {
-            build_capture(content, &source, quality)
+            build_capture(content, &source, quality, capture_audio)
         } else {
             Err("Screen sharing returned no screens or windows.".into())
         };
         let _ = tx.send(result);
     });
-    let (width, height, events, handle) = tokio::time::timeout(REQUEST_TIMEOUT, rx)
+    let (width, height, events, audio, handle) = tokio::time::timeout(REQUEST_TIMEOUT, rx)
         .await
         .map_err(|_| "Screen sharing did not respond. Try again.".to_owned())?
         .map_err(|_| "Screen sharing was canceled.".to_owned())??;
@@ -287,7 +304,7 @@ pub(crate) async fn start(
         .await
         .map_err(|_| "Screen capture did not start in time. Try again.".to_owned())?
     {
-        Ok(Ok(())) => Ok((width, height, events, handle)),
+        Ok(Ok(())) => Ok((width, height, events, audio, handle)),
         Ok(Err(error)) => Err(error),
         Err(_) => Err("Screen capture was canceled.".into()),
     }
@@ -297,11 +314,13 @@ fn build_capture(
     content: &SCShareableContent,
     source: &ScreenSource,
     quality: ScreenQuality,
+    capture_audio: bool,
 ) -> Result<
     (
         u32,
         u32,
         tokio::sync::mpsc::Receiver<CaptureEvent>,
+        Option<tokio::sync::mpsc::Receiver<AudioFrame>>,
         CaptureHandle,
     ),
     String,
@@ -362,12 +381,18 @@ fn build_capture(
         config.setScalesToFit(true);
         config.setPreservesAspectRatio(true);
         config.setShowsCursor(true);
-        config.setCapturesAudio(false);
+        config.setCapturesAudio(capture_audio);
+        if capture_audio {
+            config.setSampleRate(48_000);
+            config.setChannelCount(2);
+            config.setExcludesCurrentProcessAudio(true);
+        }
         config.setQueueDepth(5);
     }
 
     let (events_tx, events_rx) = tokio::sync::mpsc::channel(FRAME_QUEUE);
-    let output = StreamOutput::new(events_tx.clone(), width, height);
+    let (audio_tx, audio_rx) = tokio::sync::mpsc::channel(32);
+    let output = StreamOutput::new(events_tx.clone(), audio_tx, width, height);
     let delegate = StreamDelegate::new(events_tx);
     let stream = unsafe {
         SCStream::initWithFilter_configuration_delegate(
@@ -385,11 +410,21 @@ fn build_capture(
                 None,
             )
             .map_err(|error| describe_error(&error))?;
+        if capture_audio {
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*output),
+                    SCStreamOutputType::Audio,
+                    None,
+                )
+                .map_err(|error| describe_error(&error))?;
+        }
     }
     Ok((
         width,
         height,
         events_rx,
+        capture_audio.then_some(audio_rx),
         CaptureHandle {
             stream,
             output,
@@ -400,6 +435,7 @@ fn build_capture(
 
 struct OutputIvars {
     events: tokio::sync::mpsc::Sender<CaptureEvent>,
+    audio: tokio::sync::mpsc::Sender<AudioFrame>,
     width: u32,
     height: u32,
 }
@@ -420,6 +456,12 @@ define_class!(
             sample_buffer: &CMSampleBuffer,
             buffer_type: SCStreamOutputType,
         ) {
+            if buffer_type == SCStreamOutputType::Audio {
+                if let Some(frame) = unsafe { read_audio(sample_buffer) } {
+                    let _ = self.ivars().audio.try_send(frame);
+                }
+                return;
+            }
             if buffer_type != SCStreamOutputType::Screen {
                 return;
             }
@@ -456,16 +498,130 @@ define_class!(
 impl StreamOutput {
     fn new(
         events: tokio::sync::mpsc::Sender<CaptureEvent>,
+        audio: tokio::sync::mpsc::Sender<AudioFrame>,
         width: u32,
         height: u32,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
             events,
+            audio,
             width,
             height,
         });
         unsafe { msg_send![super(this), init] }
     }
+}
+
+#[repr(C)]
+struct AudioBuffer {
+    channels: u32,
+    size: u32,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct AudioBufferListHeader {
+    count: u32,
+    buffers: [AudioBuffer; 1],
+}
+
+unsafe fn read_audio(sample_buffer: &CMSampleBuffer) -> Option<AudioFrame> {
+    let format = unsafe { sample_buffer.format_description() }?;
+    let asbd = unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(&format) };
+    if asbd.is_null() {
+        return None;
+    }
+    let asbd = unsafe { &*asbd };
+    let rate = asbd.mSampleRate;
+    if !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    let channels = asbd.mChannelsPerFrame as usize;
+    if channels == 0 || channels > 8 {
+        return None;
+    }
+    let is_float = asbd.mFormatFlags & 1 != 0;
+    let is_big_endian = asbd.mFormatFlags & 2 != 0;
+    if !is_float || asbd.mBitsPerChannel != 32 || is_big_endian {
+        return None;
+    }
+    let mut needed = 0usize;
+    let status = unsafe {
+        sample_buffer.audio_buffer_list_with_retained_block_buffer(
+            &mut needed,
+            std::ptr::null_mut(),
+            0,
+            None,
+            None,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 || needed < std::mem::size_of::<AudioBufferListHeader>() {
+        return None;
+    }
+    let mut storage = vec![0_u64; needed.div_ceil(8)];
+    let mut block: *mut CMBlockBuffer = std::ptr::null_mut();
+    let status = unsafe {
+        sample_buffer.audio_buffer_list_with_retained_block_buffer(
+            std::ptr::null_mut(),
+            storage.as_mut_ptr().cast(),
+            storage.len() * 8,
+            None,
+            None,
+            0,
+            &mut block,
+        )
+    };
+    let retained_block = NonNull::new(block).map(|block| unsafe { CFRetained::from_raw(block) });
+    if status != 0 {
+        return None;
+    }
+    let _retained_block = retained_block;
+    let list = storage.as_ptr() as *const AudioBufferListHeader;
+    let buffer_count = unsafe { (*list).count } as usize;
+    let max_buffers = needed.saturating_sub(8) / std::mem::size_of::<AudioBuffer>();
+    if buffer_count == 0 || buffer_count > max_buffers {
+        return None;
+    }
+    let buffers = unsafe { (*list).buffers.as_ptr() };
+    let mut planar = Vec::with_capacity(buffer_count);
+    let mut frames = usize::MAX;
+    let mut total_channels = 0usize;
+    for index in 0..buffer_count {
+        let buffer = unsafe { &*buffers.add(index) };
+        let buffer_channels = buffer.channels as usize;
+        let byte_size = buffer.size as usize;
+        if buffer_channels == 0 || buffer.data.is_null() || byte_size % 4 != 0 {
+            return None;
+        }
+        let values =
+            unsafe { std::slice::from_raw_parts(buffer.data as *const f32, byte_size / 4) };
+        let buffer_frames = values.len() / buffer_channels;
+        if buffer_frames == 0 {
+            return None;
+        }
+        frames = frames.min(buffer_frames);
+        total_channels += buffer_channels;
+        planar.push((values, buffer_channels));
+    }
+    if frames == usize::MAX || frames == 0 || total_channels == 0 || total_channels > 8 {
+        return None;
+    }
+    let scale = 1.0 / total_channels as f32;
+    let mut samples = Vec::with_capacity(frames);
+    for frame in 0..frames {
+        let mut sum = 0.0_f32;
+        for (values, buffer_channels) in &planar {
+            let start = frame * buffer_channels;
+            sum += values[start..start + buffer_channels].iter().sum::<f32>();
+        }
+        samples.push(sum * scale);
+    }
+    Some(AudioFrame {
+        sample_rate: rate.round() as u32,
+        samples,
+    })
 }
 
 unsafe fn read_bgra(
@@ -546,9 +702,10 @@ mod tests {
     async fn screen_capture_kit_enumerates_and_streams_a_frame() {
         let sources = list_sources().await.expect("screen capture sources");
         let source = sources.into_iter().next().expect("at least one source");
-        let (width, height, mut events, _handle) = start(source, ScreenQuality::default())
-            .await
-            .expect("start capture");
+        let (width, height, mut events, _audio, _handle) =
+            start(source, ScreenQuality::default(), false)
+                .await
+                .expect("start capture");
         let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
             .expect("first frame in time")

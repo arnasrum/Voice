@@ -22,8 +22,14 @@ use webrtc::{
         packet::Packet,
         packetizer::Payloader,
     },
-    rtp_transceiver::rtp_sender::RTCRtpSender,
-    track::track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
+    rtp_transceiver::{
+        RTCRtpTransceiver, rtp_sender::RTCRtpSender,
+        rtp_transceiver_direction::RTCRtpTransceiverDirection,
+    },
+    track::track_local::{
+        TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP,
+        track_local_static_sample::TrackLocalStaticSample,
+    },
 };
 
 use super::{PublisherControl, ShareTarget, encode::Vp8Encoder};
@@ -35,14 +41,39 @@ use crate::screen_capture::{
 const MTU: usize = 1200;
 const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
+pub(crate) struct PublishAudio {
+    pub(super) track: Arc<TrackLocalStaticSample>,
+    pub(super) sender: Arc<RTCRtpSender>,
+    pub(super) transceiver: Arc<RTCRtpTransceiver>,
+}
+
 pub(crate) struct PublishMedia {
     pub(super) track: Arc<TrackLocalStaticRTP>,
     pub(super) sender: Arc<RTCRtpSender>,
+    pub(super) audio: Option<PublishAudio>,
 }
 
 impl PublishMedia {
     pub(crate) fn new(track: Arc<TrackLocalStaticRTP>, sender: Arc<RTCRtpSender>) -> Self {
-        Self { track, sender }
+        Self {
+            track,
+            sender,
+            audio: None,
+        }
+    }
+
+    pub(crate) fn with_audio(
+        mut self,
+        track: Arc<TrackLocalStaticSample>,
+        sender: Arc<RTCRtpSender>,
+        transceiver: Arc<RTCRtpTransceiver>,
+    ) -> Self {
+        self.audio = Some(PublishAudio {
+            track,
+            sender,
+            transceiver,
+        });
+        self
     }
 }
 
@@ -136,18 +167,42 @@ async fn run(
         _ = wait_stop(&mut stop) => return None,
         _ = media.sender.wait_for_send() => {}
     }
+    let audio_negotiated = media.audio.as_ref().is_some_and(|audio| {
+        audio.transceiver.current_direction() == RTCRtpTransceiverDirection::Sendonly
+    });
     let mut capture = tokio::select! {
         biased;
         _ = wait_stop(&mut stop) => return None,
-        capture = screen_capture::start(source.clone(), target.quality) => match capture {
-            Ok(capture) => capture,
-            Err(error) => return Some(error),
+        capture = screen_capture::start(source.clone(), target.quality, audio_negotiated) => {
+            match capture {
+                Ok(capture) => capture,
+                Err(error) => return Some(error),
+            }
         },
+    };
+    let audio_task = match (
+        capture.audio.take(),
+        audio_negotiated.then(|| media.audio.as_ref()).flatten(),
+    ) {
+        (Some(input), Some(audio)) => {
+            let track = Arc::clone(&audio.track);
+            let sender = Arc::clone(&audio.sender);
+            let audio_stop = stop.clone();
+            Some(tokio::spawn(async move {
+                super::audio::publish(input, track, sender, audio_stop).await;
+            }))
+        }
+        _ => None,
     };
     let (width, height) = (capture.width, capture.height);
     let encoder = match Vp8Encoder::new(width, height, fps) {
         Ok(encoder) => Arc::new(Mutex::new(encoder)),
-        Err(error) => return Some(error),
+        Err(error) => {
+            if let Some(task) = audio_task {
+                task.abort();
+            }
+            return Some(error);
+        }
     };
     let pli = Arc::new(Notify::new());
     let rtcp = {
@@ -177,6 +232,9 @@ async fn run(
     )
     .await;
     rtcp.abort();
+    if let Some(task) = audio_task {
+        task.abort();
+    }
     reason
 }
 

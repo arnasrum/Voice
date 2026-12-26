@@ -2,7 +2,7 @@ mod denoise;
 mod device;
 mod limiter;
 mod local;
-mod pcm;
+pub(crate) mod pcm;
 mod playback;
 mod stats;
 

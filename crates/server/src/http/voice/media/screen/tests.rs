@@ -102,6 +102,7 @@ async fn rejecting_publish_mline_keeps_watch_and_audio() -> anyhow::Result<()> {
             ScreenCapabilities {
                 publish: true,
                 watch: true,
+                audio: false,
             },
         )
         .await?;
@@ -214,7 +215,8 @@ async fn rejecting_publish_mline_keeps_watch_and_audio() -> anyhow::Result<()> {
             screen.capabilities().await,
             ScreenCapabilities {
                 publish: false,
-                watch: true
+                watch: true,
+                audio: false,
             }
         );
         uplink
@@ -265,6 +267,195 @@ async fn rejecting_publish_mline_keeps_watch_and_audio() -> anyhow::Result<()> {
     })
     .await;
     result.context("audio with rejected video timed out")??;
+    closed.context("closing loopback timed out")??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn screen_audio_publish_reaches_watchers() -> anyhow::Result<()> {
+    let media = Media::listen(MediaSettings {
+        listen: "127.0.0.1:0".parse()?,
+        advertise: None,
+    })
+    .await?;
+    let peer = media.peer().await?;
+    let rooms = Rooms::new(broadcast::channel(1).0);
+    let room = (uuid::Uuid::new_v4(), 1);
+    let publisher = rooms.join(uuid::Uuid::new_v4(), "Publisher".into(), room);
+    let (mut uplink, screen) = peer
+        .uplink(
+            Arc::clone(&publisher.source),
+            ScreenCapabilities {
+                publish: true,
+                watch: true,
+                audio: true,
+            },
+        )
+        .await?;
+    publisher.activate();
+    publisher.start_share().map_err(anyhow::Error::msg)?;
+    let share = publisher
+        .source
+        .screen
+        .borrow()
+        .clone()
+        .context("no test share")?;
+
+    let mut codecs = MediaEngine::default();
+    codecs.register_default_codecs()?;
+    codecs.register_header_extension(
+        RTCRtpHeaderExtensionCapability {
+            uri: SCREEN_SHARE_RTP_EXTENSION.into(),
+        },
+        RTPCodecType::Video,
+        None,
+    )?;
+    let mut ice = SettingEngine::default();
+    ice.set_include_loopback_candidate(true);
+    ice.set_ip_filter(Box::new(|ip| ip.is_loopback()));
+    ice.set_network_types(vec![NetworkType::Udp4]);
+    ice.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+    let client = APIBuilder::new()
+        .with_media_engine(codecs)
+        .with_setting_engine(ice)
+        .build()
+        .new_peer_connection(RTCConfiguration {
+            bundle_policy: RTCBundlePolicy::MaxBundle,
+            ..Default::default()
+        })
+        .await?;
+
+    let result = timeout(Duration::from_secs(10), async {
+        let (audio_tx, mut audio_rx) = mpsc::channel(2);
+        client.on_track(Box::new(move |track, _, _| {
+            if track.kind() == RTPCodecType::Audio && track.id() == "screen-audio" {
+                let _ = audio_tx.try_send(track);
+            }
+            Box::pin(async {})
+        }));
+        let microphone = Arc::new(TrackLocalStaticRTP::new(
+            opus(),
+            "mic".into(),
+            "voice".into(),
+        ));
+        client
+            .add_transceiver_from_track(
+                microphone,
+                Some(transceiver_init(RTCRtpTransceiverDirection::Sendonly)),
+            )
+            .await?;
+        let screen_audio = Arc::new(TrackLocalStaticRTP::new(
+            opus(),
+            "screen-audio".into(),
+            "voice".into(),
+        ));
+        client
+            .add_transceiver_from_track(
+                screen_audio.clone(),
+                Some(transceiver_init(RTCRtpTransceiverDirection::Sendonly)),
+            )
+            .await?;
+        client
+            .set_remote_description(RTCSessionDescription::offer(peer.offer().await?)?)
+            .await?;
+        let mut gathered = client.gathering_complete_promise().await;
+        client
+            .set_local_description(client.create_answer(None).await?)
+            .await?;
+        gathered.recv().await;
+        let mut answer = client
+            .local_description()
+            .await
+            .context("no answer")?
+            .unmarshal()?;
+        let first_video = answer
+            .media_descriptions
+            .iter_mut()
+            .find(|media| media.media_name.media == "video")
+            .context("no publish m-line")?;
+        first_video.media_name.port.value = 0;
+        first_video.attributes.retain(|attr| {
+            !matches!(
+                attr.key.as_str(),
+                "rtpmap"
+                    | "fmtp"
+                    | "rtcp-fb"
+                    | "extmap"
+                    | "sendonly"
+                    | "recvonly"
+                    | "sendrecv"
+                    | "inactive"
+            )
+        });
+        first_video.attributes.push(Attribute {
+            key: "inactive".into(),
+            value: None,
+        });
+        let rejected_mid = first_video.attribute("mid").flatten().context("no mid")?;
+        if let Some(group) = answer
+            .attributes
+            .iter_mut()
+            .find(|attr| attr.key == "group")
+            && let Some(value) = &mut group.value
+        {
+            *value = value
+                .split_ascii_whitespace()
+                .filter(|part| *part != rejected_mid)
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        peer.set_answer(RTCSessionDescription::answer(answer.marshal())?)
+            .await?;
+        assert_eq!(
+            screen.capabilities().await,
+            ScreenCapabilities {
+                publish: false,
+                watch: true,
+                audio: true,
+            }
+        );
+        assert!(publisher.screen_share().context("no active share")?.audio);
+        uplink
+            .state
+            .wait_for(|state| *state == RTCPeerConnectionState::Connected)
+            .await?;
+        screen.watch(Some(Arc::clone(&share)));
+        let mut sample = packet(1, b"\xf8\xff\xfe");
+        sample.header.version = 2;
+        let mut pacing = tokio::time::interval(Duration::from_millis(20));
+        let track = loop {
+            tokio::select! {
+                received = audio_rx.recv() => break received.context("no screen audio track")?,
+                _ = pacing.tick() => {
+                    screen_audio.write_rtp(&sample).await?;
+                    sample.header.sequence_number = sample.header.sequence_number.wrapping_add(1);
+                    sample.header.timestamp = sample.header.timestamp.wrapping_add(960);
+                }
+            }
+        };
+        let received = loop {
+            tokio::select! {
+                _ = pacing.tick() => {
+                    screen_audio.write_rtp(&sample).await?;
+                    sample.header.sequence_number = sample.header.sequence_number.wrapping_add(1);
+                    sample.header.timestamp = sample.header.timestamp.wrapping_add(960);
+                }
+                result = track.read_rtp() => break result?,
+            }
+        };
+        assert_eq!(received.0.payload, b"\xf8\xff\xfe".as_slice());
+        assert_eq!(
+            received.0.header.timestamp,
+            u32::from(received.0.header.sequence_number.wrapping_sub(1)) * 960
+        );
+        anyhow::Ok(())
+    })
+    .await;
+    let closed = timeout(Duration::from_secs(3), async {
+        tokio::try_join!(client.close(), peer.connection().close())
+    })
+    .await;
+    result.context("screen audio relay timed out")??;
     closed.context("closing loopback timed out")??;
     Ok(())
 }

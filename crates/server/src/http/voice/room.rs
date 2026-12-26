@@ -47,6 +47,7 @@ pub(super) struct Source {
     pub(super) stopped: CancellationToken,
     pub(super) revoked: AtomicBool,
     pub(super) screen: watch::Sender<Option<Arc<Share>>>,
+    pub(super) screen_audio: AtomicBool,
     muted: AtomicBool,
     speaking: AtomicBool,
 }
@@ -168,6 +169,7 @@ impl Rooms {
             stopped: current.archived.child_token(),
             revoked: AtomicBool::new(false),
             screen: watch::channel(None).0,
+            screen_audio: AtomicBool::new(false),
             muted: AtomicBool::new(true),
             speaking: AtomicBool::new(false),
         });

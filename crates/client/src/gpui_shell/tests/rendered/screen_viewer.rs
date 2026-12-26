@@ -6,6 +6,7 @@ fn screen_share(id: &str, name: &str) -> voice_protocol::ScreenShare {
         id: id.into(),
         member_id: "member-1".into(),
         display_name: name.into(),
+        audio: false,
     }
 }
 
@@ -1161,4 +1162,49 @@ fn rendered_screen_picker_errors_escape_and_compact(cx: &mut gpui::TestAppContex
     click(&mut view, "screen-picker-cancel");
     expect_controls(&mut view, &["voice-share-screen-btn"], &["screen-picker"]);
     assert!(commands.try_recv().is_err());
+}
+
+#[gpui::test]
+fn rendered_screen_viewer_shows_audio_volume_when_available(cx: &mut gpui::TestAppContext) {
+    let ScreenSetup {
+        mut view,
+        screen,
+        share,
+        ..
+    } = setup_screen_viewer(cx, 1100.0, 760.0, true);
+    screen
+        .send(voice::ScreenView {
+            share: Some(share.clone()),
+            watching: true,
+            audio: true,
+            frame: Some(test_frame()),
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(
+        &mut view,
+        &[
+            "screen-viewer-volume-row",
+            "screen-viewer-volume",
+            "screen-viewer-fullscreen",
+        ],
+        &[],
+    );
+    let slider = view.debug_bounds("screen-viewer-volume").unwrap();
+    let pane = view.debug_bounds("screen-viewer").unwrap();
+    assert!(slider.left() >= pane.left() && slider.right() <= pane.right());
+    screen
+        .send(voice::ScreenView {
+            share: Some(share),
+            watching: true,
+            audio: false,
+            frame: Some(test_frame()),
+            ..Default::default()
+        })
+        .unwrap();
+    expect_controls(
+        &mut view,
+        &["screen-viewer-fullscreen"],
+        &["screen-viewer-volume-row", "screen-viewer-volume"],
+    );
 }

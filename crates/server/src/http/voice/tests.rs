@@ -67,14 +67,17 @@ const WAIT: Duration = Duration::from_secs(6);
 const PUBLISH: ScreenCapabilities = ScreenCapabilities {
     publish: true,
     watch: false,
+    audio: false,
 };
 const WATCH: ScreenCapabilities = ScreenCapabilities {
     publish: false,
     watch: true,
+    audio: false,
 };
 const BOTH: ScreenCapabilities = ScreenCapabilities {
     publish: true,
     watch: true,
+    audio: false,
 };
 const OPUS: &[u8] = &[0xf8, 0xff, 0xfe]; // Opus comfort noise.
 // VP8 RTP start descriptor followed by an encoded 16×16 black keyframe.

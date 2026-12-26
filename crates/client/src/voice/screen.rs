@@ -1,3 +1,4 @@
+mod audio;
 mod encode;
 mod media;
 mod publish;
@@ -30,6 +31,7 @@ pub(super) use publish::{PublishFormat, PublishMedia};
 pub(crate) struct ScreenView {
     pub(crate) share: Option<ScreenShare>,
     pub(crate) watching: bool,
+    pub(crate) audio: bool,
     pub(crate) frame: Option<Arc<RenderImage>>,
     pub(crate) error: Option<String>,
     pub(crate) sharing: bool,
@@ -198,7 +200,7 @@ impl Signaling {
         caps: ScreenCapabilities,
         updates: &mpsc::UnboundedSender<Update>,
     ) {
-        let any = caps.watch || caps.publish;
+        let any = !caps.is_empty();
         if any && !self.enabled {
             self.enabled = true;
             let _ = updates.send(Update::Screen(self.view.subscribe()));
@@ -251,6 +253,8 @@ impl Signaling {
             view.sharing = sharing;
             view.starting = starting;
             view.can_publish = can_publish;
+            view.audio =
+                self.capabilities.audio && view.share.as_ref().is_some_and(|share| share.audio);
         });
     }
 
@@ -632,6 +636,7 @@ mod tests {
                 id: id.to_string(),
                 member_id: "other".into(),
                 display_name: "Other member".into(),
+                audio: false,
             },
         )
     }
@@ -645,6 +650,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             member_id: owner.to_string(),
             display_name: name.into(),
+            audio: false,
         }
     }
 
@@ -769,6 +775,7 @@ mod tests {
             ScreenCapabilities {
                 publish: true,
                 watch: true,
+                audio: false,
             },
             &updates,
         );
@@ -777,6 +784,65 @@ mod tests {
             payload_type: 96,
             extension: 3,
         }));
+    }
+
+    #[test]
+    fn screen_audio_capability_is_optional_on_the_wire() {
+        let old_client: VoiceRequest = serde_json::from_str(
+            r#"{"type":"join","channel_id":"c","screen":{"publish":true,"watch":true}}"#,
+        )
+        .expect("legacy join");
+        assert!(matches!(
+            old_client,
+            VoiceRequest::Join {
+                screen: ScreenCapabilities {
+                    publish: true,
+                    watch: true,
+                    audio: false
+                },
+                ..
+            }
+        ));
+        let new_client: VoiceRequest = serde_json::from_str(
+            r#"{"type":"join","channel_id":"c","screen":{"publish":true,"watch":true,"audio":true}}"#,
+        )
+        .expect("audio join");
+        assert!(matches!(
+            new_client,
+            VoiceRequest::Join {
+                screen: ScreenCapabilities { audio: true, .. },
+                ..
+            }
+        ));
+        let empty = serde_json::to_value(VoiceRequest::Join {
+            channel_id: "c".into(),
+            screen: ScreenCapabilities::default(),
+        })
+        .expect("serialize default");
+        assert!(empty.get("screen").is_none());
+        assert!(ScreenCapabilities::default().is_empty());
+    }
+
+    #[test]
+    fn audio_slider_flag_requires_share_audio() {
+        let mut h = harness(false);
+        let (updates, rx) = mpsc::unbounded_channel();
+        h.signaling.enable(
+            ScreenCapabilities {
+                publish: true,
+                watch: true,
+                audio: true,
+            },
+            &updates,
+        );
+        h.updates = rx;
+        let (id, mut share) = share();
+        share.audio = false;
+        h.signaling.state(Some(share.clone()), Some(id.to_string()));
+        assert!(!h.signaling.view.borrow().audio);
+        share.audio = true;
+        h.signaling.state(Some(share), Some(id.to_string()));
+        assert!(h.signaling.view.borrow().audio);
     }
 
     #[test]

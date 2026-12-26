@@ -514,7 +514,10 @@ impl ShellState {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let screen = &self.voice.active()?.screen;
+        let (screen, call_origin) = {
+            let call = self.voice.active()?;
+            (call.screen.clone(), call.origin.clone())
+        };
         if !screen.watching {
             return None;
         }
@@ -635,6 +638,38 @@ impl ShellState {
                     },
                 )),
             );
+        let mut toolbar = toolbar;
+        if screen.audio {
+            let gain = self.member_gain(&call_origin, "screen-audio");
+            let volume_origin = call_origin.clone();
+            let volume = media_slider(
+                palette,
+                "screen-viewer-volume".into(),
+                gain / audio::MAX_GAIN,
+                false,
+                Some(
+                    move |this: &mut ShellState, fraction, cx: &mut Context<ShellState>| {
+                        this.set_member_gain(
+                            volume_origin.clone(),
+                            "screen-audio".into(),
+                            fraction * audio::MAX_GAIN,
+                            cx,
+                        );
+                    },
+                ),
+                cx,
+            );
+            toolbar = toolbar.child(
+                div()
+                    .id("screen-viewer-volume-row")
+                    .debug_selector(|| "screen-viewer-volume-row".into())
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .text_color(col(palette.text))
+                    .child(media_volume_row(palette, gain / audio::MAX_GAIN, volume)),
+            );
+        }
 
         let viewer_video = match (&screen.frame, self.screen_zoom.percent()) {
             (Some(frame), None) => div()

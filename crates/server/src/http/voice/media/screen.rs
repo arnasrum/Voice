@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 
@@ -30,7 +30,7 @@ use webrtc::{
 use super::{
     PACKET_BUFFER, RTCPeerConnection, RTCRtpSender, RTCRtpTransceiverDirection,
     RTCSessionDescription, RTPCodecType, SCREEN_SHARE_RTP_EXTENSION, ScreenCapabilities, Source,
-    TrackRemote, VP8_PAYLOAD_TYPE, transceiver_init, vp8,
+    TrackRemote, VP8_PAYLOAD_TYPE, opus, transceiver_init, vp8,
 };
 use crate::http::voice::room::Share;
 
@@ -39,11 +39,16 @@ const VIDEO_IDLE: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub(super) type Incoming = (Weak<RTCRtpTransceiver>, mpsc::Sender<Arc<TrackRemote>>);
+pub(super) type AudioIncoming = (Weak<RTCRtpTransceiver>, mpsc::Sender<Arc<TrackRemote>>);
 
 pub(in super::super) struct ScreenMedia {
     peer: Weak<RTCPeerConnection>,
+    source: Arc<Source>,
     receive: Option<Arc<RTCRtpTransceiver>>,
     send: Option<Arc<RTCRtpTransceiver>>,
+    audio_receive: Option<Arc<RTCRtpTransceiver>>,
+    audio_send: Option<Arc<RTCRtpTransceiver>>,
+    audio: bool,
     negotiated: OnceCell<Negotiated>,
     publish: watch::Sender<Option<Format>>,
     watching: watch::Sender<Option<Arc<Watch>>>,
@@ -59,6 +64,7 @@ struct Format {
 struct Negotiated {
     publish: Option<Format>,
     watch: Option<Format>,
+    audio: bool,
 }
 
 struct Watch {
@@ -73,20 +79,69 @@ impl ScreenMedia {
         peer: &Arc<RTCPeerConnection>,
         source: &Arc<Source>,
         caps: ScreenCapabilities,
-    ) -> webrtc::error::Result<(Self, Option<Incoming>)> {
+    ) -> webrtc::error::Result<(Self, Option<Incoming>, Option<AudioIncoming>)> {
         let stopped = source.stopped.child_token();
         let (publish, format) = watch::channel(None);
         let (watching, watches) = watch::channel(None);
         let mut screen = Self {
             peer: Arc::downgrade(peer),
+            source: Arc::clone(source),
             receive: None,
             send: None,
+            audio_receive: None,
+            audio_send: None,
+            audio: caps.audio,
             negotiated: OnceCell::new(),
             publish,
             watching,
             _stop: stopped.clone().drop_guard(),
         };
         let mut incoming = None;
+        let mut audio_incoming = None;
+        if caps.publish && caps.audio {
+            let transceiver = peer
+                .add_transceiver_from_kind(
+                    RTPCodecType::Audio,
+                    Some(transceiver_init(RTCRtpTransceiverDirection::Recvonly)),
+                )
+                .await?;
+            let (tx, rx) = mpsc::channel(1);
+            audio_incoming = Some((Arc::downgrade(&transceiver), tx));
+            screen.audio_receive = Some(Arc::clone(&transceiver));
+            let source = Arc::clone(source);
+            let stopped = stopped.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => {}
+                    _ = ingest_audio(&source, rx) => {}
+                }
+            });
+        }
+        if caps.watch && caps.audio {
+            let track = Arc::new(TrackLocalStaticRTP::new(
+                opus(),
+                "screen-audio".into(),
+                "voice".into(),
+            ));
+            let transceiver = peer
+                .add_transceiver_from_track(
+                    track.clone(),
+                    Some(transceiver_init(RTCRtpTransceiverDirection::Sendonly)),
+                )
+                .await?;
+            screen.audio_send = Some(Arc::clone(&transceiver));
+            let sender = transceiver.sender().await;
+            let audio_watches = watches.clone();
+            let audio_stopped = stopped.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = audio_stopped.cancelled() => {}
+                    _ = forward_audio(audio_watches, &sender, &track) => {}
+                }
+            });
+        }
         if caps.publish {
             let transceiver = peer
                 .add_transceiver_from_kind(
@@ -131,7 +186,7 @@ impl ScreenMedia {
                 }
             });
         }
-        Ok((screen, incoming))
+        Ok((screen, incoming, audio_incoming))
     }
 
     pub(in super::super) async fn capabilities(&self) -> ScreenCapabilities {
@@ -160,13 +215,38 @@ impl ScreenMedia {
                     RTCRtpTransceiverDirection::Sendonly,
                     Direction::RecvOnly,
                 );
+                let audio = self.audio
+                    && (self.audio_receive.is_some() || self.audio_send.is_some())
+                    && self.audio_receive.as_deref().is_none_or(|transceiver| {
+                        negotiated_audio(
+                            sdp.as_ref(),
+                            transceiver,
+                            RTCRtpTransceiverDirection::Recvonly,
+                        )
+                    })
+                    && self.audio_send.as_deref().is_none_or(|transceiver| {
+                        negotiated_audio(
+                            sdp.as_ref(),
+                            transceiver,
+                            RTCRtpTransceiverDirection::Sendonly,
+                        )
+                    });
                 self.publish.send_replace(publish);
-                Negotiated { publish, watch }
+                self.source.screen_audio.store(audio, Ordering::Release);
+                if let Some(share) = self.source.screen.borrow().clone() {
+                    share.audio.store(audio, Ordering::Release);
+                }
+                Negotiated {
+                    publish,
+                    watch,
+                    audio,
+                }
             })
             .await;
         ScreenCapabilities {
             publish: negotiated.publish.is_some(),
             watch: negotiated.watch.is_some(),
+            audio: negotiated.audio,
         }
     }
 
@@ -238,6 +318,45 @@ fn negotiated_format(
         extension: extension.value as u8,
         payload_type,
     })
+}
+
+fn negotiated_audio(
+    sdp: Option<&SessionDescription>,
+    transceiver: &RTCRtpTransceiver,
+    local_direction: RTCRtpTransceiverDirection,
+) -> bool {
+    let Some(sdp) = sdp else {
+        return false;
+    };
+    if transceiver.current_direction() != local_direction {
+        return false;
+    }
+    let Some(mid) = transceiver.mid() else {
+        return false;
+    };
+    sdp.media_descriptions.iter().any(|media| {
+        media.media_name.media == "audio"
+            && media.media_name.port.value != 0
+            && media.attribute("mid").flatten() == Some(mid.as_str())
+            && audio_media_supports_opus(media)
+    })
+}
+
+fn audio_media_supports_opus(media: &MediaDescription) -> bool {
+    if media.attributes.iter().any(|attr| attr.key == "inactive") {
+        return false;
+    }
+    media
+        .attributes
+        .iter()
+        .filter(|attr| attr.key == "rtpmap")
+        .filter_map(|attr| attr.value.as_deref())
+        .any(|value| {
+            value.split_once(' ').is_some_and(|(_, codec)| {
+                codec.eq_ignore_ascii_case("opus/48000/2")
+                    || codec.eq_ignore_ascii_case("opus/48000/1")
+            })
+        })
 }
 
 fn vp8_payload_type(media: &MediaDescription) -> Option<u8> {
@@ -322,6 +441,110 @@ pub(super) fn normalize_rejected_video(
         answer.sdp = sdp.marshal();
     }
     Ok(())
+}
+
+async fn ingest_audio(source: &Source, mut incoming: mpsc::Receiver<Arc<TrackRemote>>) {
+    let mut shares = source.screen.subscribe();
+    let mut share = shares.borrow_and_update().clone();
+    let mut track: Option<Arc<TrackRemote>> = None;
+    let mut budget = IngressBudget::new();
+    loop {
+        tokio::select! {
+            biased;
+            changed = shares.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                share = shares.borrow_and_update().clone();
+            }
+            next = incoming.recv(), if track.is_none() => match next {
+                Some(next) => track = Some(next),
+                None => return,
+            },
+            result = async {
+                track.as_ref().expect("incoming audio track").read_rtp().await
+            }, if track.is_some() => {
+                match result {
+                    Ok((packet, _)) => {
+                        if packet.payload.is_empty() {
+                            continue;
+                        }
+                        if !budget.take(packet.marshal_size(), Instant::now()) {
+                            sleep(Duration::from_millis(1)).await;
+                            continue;
+                        }
+                        if let Some(share) = &share
+                            && !share.stopped.is_cancelled()
+                        {
+                            share.audio.store(true, Ordering::Release);
+                            let _ = share.audio_packets.send(packet);
+                        }
+                    }
+                    Err(_) => {
+                        track = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn forward_audio(
+    mut watches: watch::Receiver<Option<Arc<Watch>>>,
+    sender: &RTCRtpSender,
+    track: &TrackLocalStaticRTP,
+) {
+    sender.wait_for_send().await;
+    let mut timeline = super::Timeline::default();
+    loop {
+        let watch = watches.borrow_and_update().clone();
+        if let Some(watch) = watch {
+            tokio::select! {
+                biased;
+                _ = watch.stopped.cancelled() => {}
+                _ = watch.share.stopped.cancelled() => {}
+                _ = relay_audio(&watch, track, &mut timeline) => {}
+            }
+        }
+        if watches.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn relay_audio(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut super::Timeline) {
+    let mut incoming = watch.share.audio_packets.subscribe();
+    let mut started = false;
+    loop {
+        match incoming.recv().await {
+            Ok(mut packet) => {
+                if started {
+                    if !timeline.map_packet(&mut packet) {
+                        continue;
+                    }
+                } else {
+                    timeline.start_source(&mut packet);
+                    started = true;
+                }
+                packet.header.version = 2;
+                // Audio has no end-to-end RTP extensions; do not leak hop-by-hop ones.
+                packet.header.extension = false;
+                packet.header.extension_profile = 0;
+                packet.header.extensions.clear();
+                packet.header.extensions_padding = 0;
+                match timeout(WRITE_TIMEOUT, track.write_rtp(&packet)).await {
+                    Ok(Ok(bytes)) if bytes > 0 => {}
+                    // Drop stalled or transiently failed frames; keeping the loop
+                    // alive lets the relay recover without waiting for a rewatch.
+                    Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {}
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                incoming = watch.share.audio_packets.subscribe();
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
 }
 
 async fn ingest(

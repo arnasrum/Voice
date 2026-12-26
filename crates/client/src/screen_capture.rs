@@ -152,6 +152,12 @@ pub(crate) struct BgraFrame {
     pub(crate) pixels: Vec<u8>,
 }
 
+/// Mono system audio captured alongside a screen share.
+pub(crate) struct AudioFrame {
+    pub(crate) sample_rate: u32,
+    pub(crate) samples: Vec<f32>,
+}
+
 pub(crate) enum CaptureEvent {
     Frame(BgraFrame),
     Stopped(Option<String>),
@@ -161,11 +167,16 @@ pub(crate) struct Capture {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) events: tokio::sync::mpsc::Receiver<CaptureEvent>,
+    pub(crate) audio: Option<tokio::sync::mpsc::Receiver<AudioFrame>>,
     _platform: platform::CaptureHandle,
 }
 
 pub(crate) fn supported() -> bool {
     platform::supported()
+}
+
+pub(crate) fn audio_supported() -> bool {
+    platform::audio_supported()
 }
 
 /// Whether the platform supplies its own OS picker for choosing a source.
@@ -204,12 +215,18 @@ pub(crate) async fn list_sources() -> Result<Vec<ScreenSource>, String> {
     platform::list_sources().await
 }
 
-pub(crate) async fn start(source: ScreenSource, quality: ScreenQuality) -> Result<Capture, String> {
-    let (width, height, events, handle) = platform::start(source, quality).await?;
+pub(crate) async fn start(
+    source: ScreenSource,
+    quality: ScreenQuality,
+    capture_audio: bool,
+) -> Result<Capture, String> {
+    let (width, height, events, audio, handle) =
+        platform::start(source, quality, capture_audio).await?;
     Ok(Capture {
         width,
         height,
         events,
+        audio,
         _platform: handle,
     })
 }

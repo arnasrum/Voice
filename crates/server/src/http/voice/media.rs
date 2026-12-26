@@ -60,6 +60,7 @@ pub(super) use screen::ScreenMedia;
 const PACKET_BUFFER: usize = 1500;
 const VP8_PAYLOAD_TYPE: u8 = 96;
 const AUDIO_FRAME_SAMPLES: u32 = 960;
+const REPLACEMENT_GUARD_PACKETS: u32 = 64;
 
 pub(super) struct Media {
     api: API,
@@ -187,7 +188,8 @@ impl Peer {
         let receiver = uplink.receiver().await;
         tokio::spawn(audio_stats::drain_receiver_rtcp(receiver));
         let uplink = Arc::downgrade(&uplink);
-        let (screen, mut screen_input) = ScreenMedia::new(&self.0, &source, caps).await?;
+        let (screen, mut screen_input, mut screen_audio_input) =
+            ScreenMedia::new(&self.0, &source, caps).await?;
         let (notify, state) = watch::channel(self.0.connection_state());
         self.0
             .on_peer_connection_state_change(Box::new(move |state| {
@@ -212,6 +214,12 @@ impl Peer {
                 .as_ref()
                 .is_some_and(|(video, _)| video.as_ptr() == Arc::as_ptr(&transceiver))
                 && let Some((_, incoming)) = screen_input.take()
+            {
+                let _ = incoming.try_send(track);
+            } else if screen_audio_input
+                .as_ref()
+                .is_some_and(|(audio, _)| audio.as_ptr() == Arc::as_ptr(&transceiver))
+                && let Some((_, incoming)) = screen_audio_input.take()
             {
                 let _ = incoming.try_send(track);
             }
@@ -433,6 +441,7 @@ struct Timeline {
     last_sequence: Option<u16>,
     last_timestamp: u32,
     replacement_floor: Option<u16>,
+    replacement_packets: u32,
 }
 
 impl Timeline {
@@ -441,6 +450,7 @@ impl Timeline {
         let sender_timestamp = packet.header.timestamp;
         if let Some(last_sequence) = self.last_sequence {
             self.replacement_floor = Some(last_sequence);
+            self.replacement_packets = 0;
             self.sequence_offset = last_sequence.wrapping_add(1).wrapping_sub(sender_sequence);
             self.timestamp_offset = self
                 .last_timestamp
@@ -448,6 +458,7 @@ impl Timeline {
                 .wrapping_sub(sender_timestamp);
         } else {
             self.replacement_floor = None;
+            self.replacement_packets = 0;
             self.sequence_offset = 0;
             self.timestamp_offset = 0;
         }
@@ -468,6 +479,13 @@ impl Timeline {
             && (sequence.wrapping_sub(floor) as i16) <= 0
         {
             return false;
+        }
+        if self.replacement_floor.is_some() {
+            self.replacement_packets = self.replacement_packets.saturating_add(1);
+            if self.replacement_packets >= REPLACEMENT_GUARD_PACKETS {
+                self.replacement_floor = None;
+                self.replacement_packets = 0;
+            }
         }
         packet.header.sequence_number = sequence;
         packet.header.timestamp = timestamp;

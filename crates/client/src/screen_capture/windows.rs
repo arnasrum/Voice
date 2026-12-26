@@ -50,11 +50,15 @@ use windows_capture::{
 use windows_future::AsyncStatus;
 
 use super::{
-    BgraFrame, CaptureEvent, FRAME_QUEUE, ScreenQuality, ScreenSource, ScreenSourceId,
+    AudioFrame, BgraFrame, CaptureEvent, FRAME_QUEUE, ScreenQuality, ScreenSource, ScreenSourceId,
     fit_dimensions, frame_interval, scale_bgra_to_fit,
 };
 
 pub(crate) const USES_NATIVE_PICKER: bool = true;
+
+pub(crate) fn audio_supported() -> bool {
+    supported()
+}
 
 fn active_picker_cancel() -> &'static Mutex<Option<Arc<AtomicBool>>> {
     static ACTIVE: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
@@ -157,11 +161,13 @@ pub(crate) async fn list_sources() -> Result<Vec<ScreenSource>, String> {
 pub(crate) async fn start(
     source: ScreenSource,
     quality: ScreenQuality,
+    capture_audio: bool,
 ) -> Result<
     (
         u32,
         u32,
         tokio::sync::mpsc::Receiver<CaptureEvent>,
+        Option<tokio::sync::mpsc::Receiver<AudioFrame>>,
         CaptureHandle,
     ),
     String,
@@ -202,16 +208,138 @@ pub(crate) async fn start(
         }
         return Err("The screen picker closed before sharing started. Start sharing again.".into());
     }
+    let (audio, audio_handle) = if capture_audio {
+        start_loopback()
+    } else {
+        (None, None)
+    };
     Ok((
         width,
         height,
         receiver,
+        audio,
         CaptureHandle {
             stop,
             thread_id,
             thread,
+            _audio: audio_handle,
         },
     ))
+}
+
+struct AudioHandle {
+    stop: Arc<AtomicBool>,
+    _thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for AudioHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn start_loopback() -> (
+    Option<tokio::sync::mpsc::Receiver<AudioFrame>>,
+    Option<AudioHandle>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread = thread::Builder::new()
+        .name("voice-screen-audio".into())
+        .spawn(move || {
+            if let Err(error) = run_loopback(tx, thread_stop) {
+                eprintln!("Screen audio capture is unavailable: {error}");
+            }
+        });
+    match thread {
+        Ok(thread) => (
+            Some(rx),
+            Some(AudioHandle {
+                stop,
+                _thread: Some(thread),
+            }),
+        ),
+        Err(_) => (None, None),
+    }
+}
+
+fn run_loopback(
+    tx: tokio::sync::mpsc::Sender<AudioFrame>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "No default output device is available.".to_owned())?;
+    let default = device
+        .default_output_config()
+        .map_err(|error| format!("Could not read the output format: {error}"))?;
+    let sample_format = default.sample_format();
+    let config = default.config();
+    let rate = config.sample_rate.0;
+    let channels = usize::from(config.channels);
+    macro_rules! open {
+        ($sample:ty) => {
+            build_loopback_stream::<$sample>(&device, &config, tx, rate, channels)
+        };
+    }
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => open!(f32),
+        cpal::SampleFormat::F64 => open!(f64),
+        cpal::SampleFormat::I8 => open!(i8),
+        cpal::SampleFormat::I16 => open!(i16),
+        cpal::SampleFormat::I32 => open!(i32),
+        cpal::SampleFormat::I64 => open!(i64),
+        cpal::SampleFormat::U8 => open!(u8),
+        cpal::SampleFormat::U16 => open!(u16),
+        cpal::SampleFormat::U32 => open!(u32),
+        cpal::SampleFormat::U64 => open!(u64),
+        other => Err(format!("Unsupported output sample format: {other}")),
+    }?;
+    stream
+        .play()
+        .map_err(|error| format!("Could not start system audio capture: {error}"))?;
+    while !stop.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn build_loopback_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    tx: tokio::sync::mpsc::Sender<AudioFrame>,
+    rate: u32,
+    channels: usize,
+) -> Result<cpal::Stream, String>
+where
+    T: cpal::SizedSample + Send + 'static,
+    f32: cpal::FromSample<T>,
+{
+    use cpal::traits::DeviceTrait;
+    use cpal::{FromSample, Sample};
+    device
+        .build_input_stream::<T, _, _>(
+            config,
+            move |data: &[T], _| {
+                let mut samples = Vec::with_capacity(data.len() / channels);
+                for frame in data.chunks_exact(channels) {
+                    let sum: f32 = frame.iter().map(|sample| f32::from_sample(*sample)).sum();
+                    samples.push(sum / channels as f32);
+                }
+                if !samples.is_empty() {
+                    let _ = tx.try_send(AudioFrame {
+                        sample_rate: rate,
+                        samples,
+                    });
+                }
+            },
+            |_error| {},
+            None,
+        )
+        .map_err(|error| format!("Could not open system audio loopback: {error}"))
 }
 
 pub(crate) async fn source_exists(id: &ScreenSourceId) -> bool {
@@ -262,6 +390,7 @@ pub(crate) struct CaptureHandle {
     stop: Arc<AtomicBool>,
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
+    _audio: Option<AudioHandle>,
 }
 
 impl Drop for CaptureHandle {

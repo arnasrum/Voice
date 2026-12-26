@@ -137,7 +137,7 @@ impl Reader<'_> {
 
 // Streaming linear interpolation for voice PCM. Integer phase avoids sample
 // drift and preserves continuity across packets and device callback boundaries.
-pub(super) struct Resampler {
+pub(crate) struct Resampler {
     input_rate: u64,
     output_rate: u64,
     phase: u64,
@@ -145,7 +145,7 @@ pub(super) struct Resampler {
 }
 
 impl Resampler {
-    pub(super) fn new(input_rate: u32, output_rate: u32) -> Self {
+    pub(crate) fn new(input_rate: u32, output_rate: u32) -> Self {
         Self {
             input_rate: u64::from(input_rate),
             output_rate: u64::from(output_rate),
@@ -158,7 +158,7 @@ impl Resampler {
         self.previous = None;
     }
 
-    pub(super) fn push(&mut self, sample: f32, mut emit: impl FnMut(f32)) {
+    pub(crate) fn push(&mut self, sample: f32, mut emit: impl FnMut(f32)) {
         if self.input_rate == self.output_rate {
             emit(sample);
             return;

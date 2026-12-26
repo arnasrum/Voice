@@ -26,10 +26,12 @@ use pw::spa::{
     buffer::{ChunkFlags, DataType},
     param::{
         ParamType,
+        audio::{AudioFormat, AudioInfoRaw},
         format::{MediaSubtype, MediaType},
         video::{VideoFormat, VideoInfoRaw},
     },
-    pod::Pod,
+    pod::{Object, Pod, Value, serialize::PodSerializer},
+    utils::{Direction, SpaTypes},
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use zbus::{
@@ -38,8 +40,8 @@ use zbus::{
 };
 
 use super::{
-    BgraFrame, CaptureEvent, FRAME_QUEUE, RgbLayout, ScreenQuality, ScreenSource, ScreenSourceId,
-    fit_dimensions, frame_interval, rgb_rows_to_bgra, scale_bgra_to_fit,
+    AudioFrame, BgraFrame, CaptureEvent, FRAME_QUEUE, RgbLayout, ScreenQuality, ScreenSource,
+    ScreenSourceId, fit_dimensions, frame_interval, rgb_rows_to_bgra, scale_bgra_to_fit,
 };
 
 pub(crate) const USES_NATIVE_PICKER: bool = true;
@@ -62,6 +64,10 @@ pub(crate) fn supported() -> bool {
     let has_session_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
         || std::env::var_os("XDG_RUNTIME_DIR").is_some();
     has_display && has_session_bus
+}
+
+pub(crate) fn audio_supported() -> bool {
+    supported()
 }
 
 fn active_picker_cancel() -> &'static Mutex<Option<ActivePicker>> {
@@ -343,7 +349,17 @@ async fn portal_open(
 pub(crate) async fn start(
     source: ScreenSource,
     quality: ScreenQuality,
-) -> Result<(u32, u32, mpsc::Receiver<CaptureEvent>, CaptureHandle), String> {
+    capture_audio: bool,
+) -> Result<
+    (
+        u32,
+        u32,
+        mpsc::Receiver<CaptureEvent>,
+        Option<mpsc::Receiver<AudioFrame>>,
+        CaptureHandle,
+    ),
+    String,
+> {
     let ScreenSourceId::Native(id) = source.id else {
         return Err("Use the desktop screen picker to choose a screen or window.".into());
     };
@@ -422,14 +438,21 @@ pub(crate) async fn start(
         return Err(error);
     }
 
+    let (audio_rx, audio_handle) = if capture_audio {
+        start_audio_capture()
+    } else {
+        (None, None)
+    };
     Ok((
         width,
         height,
         events_rx,
+        audio_rx,
         CaptureHandle {
             gate,
             stop: stop_tx,
             _thread: Some(thread),
+            _audio: audio_handle,
         },
     ))
 }
@@ -719,6 +742,177 @@ pub(crate) struct CaptureHandle {
     gate: Arc<LoopGate>,
     stop: watch::Sender<bool>,
     _thread: Option<JoinHandle<()>>,
+    _audio: Option<AudioCaptureHandle>,
+}
+
+struct AudioCaptureHandle {
+    gate: Arc<LoopGate>,
+    _thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for AudioCaptureHandle {
+    fn drop(&mut self) {
+        self.gate.request_stop();
+    }
+}
+
+fn start_audio_capture() -> (
+    Option<mpsc::Receiver<AudioFrame>>,
+    Option<AudioCaptureHandle>,
+) {
+    let (tx, rx) = mpsc::channel(32);
+    let gate = Arc::new(LoopGate::new());
+    let thread_gate = Arc::clone(&gate);
+    let thread = std::thread::Builder::new()
+        .name("voice-screen-audio".into())
+        .spawn(move || {
+            if let Err(error) = run_audio_pipewire(thread_gate, tx) {
+                eprintln!("Screen audio capture is unavailable: {error}");
+            }
+        });
+    match thread {
+        Ok(thread) => (
+            Some(rx),
+            Some(AudioCaptureHandle {
+                gate,
+                _thread: Some(thread),
+            }),
+        ),
+        Err(_) => (None, None),
+    }
+}
+
+struct AudioCaptureState {
+    tx: mpsc::Sender<AudioFrame>,
+    format: AudioInfoRaw,
+}
+
+fn run_audio_pipewire(gate: Arc<LoopGate>, tx: mpsc::Sender<AudioFrame>) -> Result<(), String> {
+    pw::init();
+    let main_loop = pw::main_loop::MainLoopBox::new(None)
+        .map_err(|error| format!("Could not start PipeWire audio capture ({error})."))?;
+    if gate.install(main_loop.as_raw_ptr() as usize) {
+        return Ok(());
+    }
+    let _clear = ClearGate(Arc::clone(&gate));
+    let context = pw::context::ContextBox::new(main_loop.loop_(), None)
+        .map_err(|error| format!("Could not create the PipeWire audio context ({error})."))?;
+    let core = context
+        .connect(None)
+        .map_err(|error| format!("Could not connect to PipeWire for system audio ({error})."))?;
+    let stream = pw::stream::StreamBox::new(
+        &core,
+        "voice-screen-audio",
+        pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Music",
+            *pw::keys::STREAM_CAPTURE_SINK => "true",
+            "node.dont-fallback" => "true",
+        },
+    )
+    .map_err(|error| format!("Could not create the PipeWire audio stream ({error})."))?;
+    let _listener = stream
+        .add_local_listener_with_user_data(AudioCaptureState {
+            tx,
+            format: AudioInfoRaw::default(),
+        })
+        .param_changed(|_, user_data, id, param| {
+            if id != ParamType::Format.as_raw() {
+                return;
+            }
+            let Some(param) = param else {
+                return;
+            };
+            let Ok((media_type, media_subtype)) = spa::param::format_utils::parse_format(param)
+            else {
+                return;
+            };
+            if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
+                return;
+            }
+            let mut format = AudioInfoRaw::default();
+            if format.parse(param).is_ok() && format.format() == AudioFormat::F32LE {
+                user_data.format = format;
+            }
+        })
+        .process(|stream, user_data| {
+            let channels = user_data.format.channels() as usize;
+            let rate = user_data.format.rate();
+            if channels == 0 || rate == 0 {
+                return;
+            }
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
+            let chunk = data.chunk();
+            let chunk_size = chunk.size() as usize;
+            let offset = chunk.offset() as usize;
+            if chunk_size < channels * 4 || chunk.flags().contains(ChunkFlags::CORRUPTED) {
+                return;
+            }
+            let max_size = data.as_raw().maxsize as usize;
+            if max_size == 0 {
+                return;
+            }
+            let offset = offset % max_size;
+            let Some(end) = offset.checked_add(chunk_size) else {
+                return;
+            };
+            let Some(bytes) = data.data() else {
+                return;
+            };
+            if end > bytes.len() {
+                return;
+            }
+            let samples: Vec<f32> = bytes[offset..end]
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                .collect();
+            let mut mono = Vec::with_capacity(samples.len() / channels);
+            let scale = 1.0 / channels as f32;
+            for frame in samples.chunks_exact(channels) {
+                mono.push(frame.iter().sum::<f32>() * scale);
+            }
+            if !mono.is_empty() {
+                let _ = user_data.tx.try_send(AudioFrame {
+                    sample_rate: rate,
+                    samples: mono,
+                });
+            }
+        })
+        .register()
+        .map_err(|error| format!("Could not register the PipeWire audio stream ({error})."))?;
+    let mut audio_info = AudioInfoRaw::new();
+    audio_info.set_format(AudioFormat::F32LE);
+    let object = Object {
+        type_: SpaTypes::ObjectParamFormat.as_raw(),
+        id: ParamType::EnumFormat.as_raw(),
+        properties: audio_info.into(),
+    };
+    let values = PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
+        .map_err(|error| format!("Could not negotiate system audio format ({error:?})."))?
+        .0
+        .into_inner();
+    let Some(pod) = Pod::from_bytes(&values) else {
+        return Err("Could not build the system audio format request.".into());
+    };
+    let mut params = [pod];
+    stream
+        .connect(
+            Direction::Input,
+            None,
+            pw::stream::StreamFlags::AUTOCONNECT
+                | pw::stream::StreamFlags::MAP_BUFFERS
+                | pw::stream::StreamFlags::RT_PROCESS,
+            &mut params,
+        )
+        .map_err(|error| format!("Could not capture system audio ({error})."))?;
+    main_loop.run();
+    Ok(())
 }
 
 impl Drop for CaptureHandle {
@@ -1158,9 +1352,10 @@ mod tests {
             .into_iter()
             .next()
             .expect("a selected portal screen or window");
-        let (width, height, mut events, handle) = start(source, ScreenQuality::default())
-            .await
-            .expect("PipeWire capture start");
+        let (width, height, mut events, _audio, handle) =
+            start(source, ScreenQuality::default(), true)
+                .await
+                .expect("PipeWire capture start");
         assert!(width >= 2 && width <= 1920 && width % 2 == 0);
         assert!(height >= 2 && height <= 1080 && height % 2 == 0);
 

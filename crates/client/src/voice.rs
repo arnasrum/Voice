@@ -355,6 +355,35 @@ async fn run(
             return End::unavailable(RTC_SETUP);
         }
     };
+    let mut publish_audio_track = None;
+    let mut publish_audio_uplink = None;
+    if crate::screen_capture::audio_supported() {
+        let capability = RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48_000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            ..Default::default()
+        };
+        let track = Arc::new(TrackLocalStaticSample::new(
+            capability,
+            "screen-audio".into(),
+            "voice".into(),
+        ));
+        if let Ok(transceiver) = peer
+            .add_transceiver_from_track(
+                track.clone(),
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendonly,
+                    send_encodings: vec![],
+                }),
+            )
+            .await
+        {
+            publish_audio_track = Some(track);
+            publish_audio_uplink = Some(transceiver);
+        }
+    }
     // Bind the screen video sender before applying the offer so the matching
     // send-only answer is placed on the server's publish m-line, not the watch one.
     let publish_supported = crate::screen_capture::supported();
@@ -411,13 +440,24 @@ async fn run(
     }));
     let sender = uplink.sender().await;
     let publish_media = match (&publish_track, &publish_uplink) {
-        (Some(track), Some(transceiver)) => Some(Arc::new(screen::PublishMedia::new(
-            Arc::clone(track),
-            transceiver.sender().await,
-        ))),
+        (Some(track), Some(transceiver)) => {
+            let mut media =
+                screen::PublishMedia::new(Arc::clone(track), transceiver.sender().await);
+            if let (Some(audio_track), Some(audio_uplink)) =
+                (&publish_audio_track, &publish_audio_uplink)
+            {
+                media = media.with_audio(
+                    Arc::clone(audio_track),
+                    audio_uplink.sender().await,
+                    Arc::clone(audio_uplink),
+                );
+            }
+            Some(Arc::new(media))
+        }
         _ => None,
     };
     let advertise_publish = publish_media.is_some();
+    let advertise_audio = publish_audio_track.is_some();
     let mut starting_audio = None;
     let mut active_audio = None;
     let (mut screen, video) = screen::session(
@@ -451,6 +491,7 @@ async fn run(
                 &uplink,
                 publish_uplink.as_deref(),
                 advertise_publish,
+                advertise_audio,
                 channel_id,
                 signaling_muted,
                 speaking_changes,
@@ -571,6 +612,7 @@ async fn signaling(
     uplink: &RTCRtpTransceiver,
     publish: Option<&RTCRtpTransceiver>,
     advertise_publish: bool,
+    advertise_audio: bool,
     channel_id: String,
     mut muted: watch::Receiver<bool>,
     mut speaking: watch::Receiver<bool>,
@@ -584,6 +626,7 @@ async fn signaling(
             screen: ScreenCapabilities {
                 publish: advertise_publish,
                 watch: true,
+                audio: advertise_audio,
             },
         },
     )
