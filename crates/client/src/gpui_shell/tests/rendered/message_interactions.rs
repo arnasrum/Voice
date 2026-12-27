@@ -1491,6 +1491,8 @@ fn rendered_hover_action_bar_preserves_layout_and_menu_permissions(cx: &mut gpui
     let after = view.debug_bounds("message-0-1").unwrap();
     assert_eq!(before.origin, after.origin);
     assert_eq!(before.size, after.size);
+    let reply = view.debug_bounds("reply-0-1").unwrap();
+    assert!((reply.center().y - after.center().y).abs() <= px(1.0));
 
     click(&mut view, "more-0-1");
     expect_controls(

@@ -236,9 +236,6 @@ pub(super) fn message_row(
     let action_bar = (can_reply_action || actions_enabled).then(|| {
         let mut bar = div()
             .id(format!("message-actions-{index}-{id}"))
-            .absolute()
-            .top(px(5.0))
-            .right(px(8.0))
             .flex()
             .flex_row()
             .items_center()
@@ -292,7 +289,14 @@ pub(super) fn message_row(
                 cx,
             ));
         }
-        bar
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(px(8.0))
+            .flex()
+            .items_center()
+            .child(bar)
     });
     let mut inner = div()
         .flex_1()
