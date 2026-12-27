@@ -15284,7 +15284,7 @@ impl Render for ShellState {
             self.profile_popup = None;
         }
 
-        if let Some(modal) = self.render_image_modal(palette, cx) {
+        if let Some(modal) = self.render_image_modal(palette, window.viewport_size(), cx) {
             overlays.push(modal);
         } else if self.image_modal.is_some() {
             self.image_modal = None;

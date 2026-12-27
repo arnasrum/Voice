@@ -409,13 +409,18 @@ pub(crate) fn attachment_content_type(name: &str, bytes: &[u8]) -> &'static str 
     }
 }
 
+pub(crate) fn attachment_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let reader = image::ImageReader::with_format(Cursor::new(bytes), ImageCodecFormat::Png);
+    let (width, height) = reader.into_dimensions().ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 /// Validate PNG bytes and dimension bounds before handing them to GPUI's
 /// image renderer, so malformed or oversized downloads become placeholders.
 pub(crate) fn decode_attachment_image(bytes: &[u8]) -> Result<Arc<Image>, String> {
     let invalid = || "That image could not be read.".to_owned();
-    let reader = image::ImageReader::with_format(Cursor::new(bytes), ImageCodecFormat::Png);
-    let (width, height) = reader.into_dimensions().map_err(|_| invalid())?;
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+    let (width, height) = attachment_image_dimensions(bytes).ok_or_else(invalid)?;
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
         return Err("That image is too large.".to_owned());
     }
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), ImageCodecFormat::Png);

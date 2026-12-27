@@ -1,6 +1,10 @@
-use gpui::relative;
-
 use super::*;
+
+const MODAL_BACKDROP_PADDING: f32 = 16.0;
+const MODAL_IMAGE_PADDING: f32 = 16.0;
+const MODAL_HEADER_HEIGHT: f32 = 49.0;
+const MODAL_CARD_CHROME_HEIGHT: f32 = MODAL_HEADER_HEIGHT + 2.0 * MODAL_IMAGE_PADDING + 2.0;
+const MODAL_MIN_WIDTH: f32 = 280.0;
 
 #[derive(Clone)]
 pub(super) struct ImageModal {
@@ -39,6 +43,7 @@ impl ShellState {
     pub(super) fn render_image_modal(
         &self,
         palette: Palette,
+        viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let modal = self.image_modal.as_ref()?;
@@ -46,6 +51,25 @@ impl ShellState {
         let image = self.media_images.get(&key)?.clone();
         let attachment = modal.attachment.clone();
         let size = media::format_size(attachment.size_bytes);
+        let (natural_width, natural_height) = attachment
+            .width
+            .zip(attachment.height)
+            .filter(|&(width, height)| width > 0 && height > 0)
+            .or_else(|| media::attachment_image_dimensions(&image.bytes))?;
+        let max_card_width = (viewport.width.as_f32() - 2.0 * MODAL_BACKDROP_PADDING).max(1.0);
+        let max_card_height = (viewport.height.as_f32() - 2.0 * MODAL_BACKDROP_PADDING).max(1.0);
+        let max_image_width = (max_card_width - 2.0 * MODAL_IMAGE_PADDING).max(1.0);
+        let max_image_height = (max_card_height - MODAL_CARD_CHROME_HEIGHT).max(1.0);
+        let natural_width = natural_width as f32;
+        let natural_height = natural_height as f32;
+        let scale = (max_image_width / natural_width)
+            .min(max_image_height / natural_height)
+            .min(1.0);
+        let image_width = (natural_width * scale).max(1.0);
+        let image_height = (natural_height * scale).max(1.0);
+        let card_width = (image_width + 2.0 * MODAL_IMAGE_PADDING)
+            .max(MODAL_MIN_WIDTH)
+            .min(max_card_width);
 
         let close = ui::button(
             palette,
@@ -60,8 +84,7 @@ impl ShellState {
         let mut content = div()
             .id("image-modal-content")
             .debug_selector(|| "image-modal-content".into())
-            .w(relative(0.94))
-            .h(relative(0.92))
+            .w(px(card_width))
             .flex()
             .flex_col()
             .rounded(px(12.0))
@@ -101,8 +124,6 @@ impl ShellState {
             );
         content = content.child(
             div()
-                .flex_1()
-                .min_h_0()
                 .w_full()
                 .flex()
                 .items_center()
@@ -110,10 +131,13 @@ impl ShellState {
                 .p_4()
                 .bg(col(palette.background))
                 .child(
-                    img(image)
-                        .max_w(relative(0.96))
-                        .max_h(relative(0.94))
-                        .object_fit(ObjectFit::Contain),
+                    div()
+                        .id("image-modal-image")
+                        .debug_selector(|| "image-modal-image".into())
+                        .flex_none()
+                        .w(px(image_width))
+                        .h(px(image_height))
+                        .child(img(image).size_full().object_fit(ObjectFit::Contain)),
                 ),
         );
 
