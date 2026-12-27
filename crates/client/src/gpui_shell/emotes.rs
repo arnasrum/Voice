@@ -295,7 +295,18 @@ fn emote_boundary_char(c: char) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum EmotePiece<'a> {
     Text(&'a str),
-    Emote { name: &'a str, url: &'a str },
+    BuiltinEmoji {
+        name: &'static str,
+        glyph: &'static str,
+    },
+    Emote {
+        name: &'a str,
+        url: &'a str,
+    },
+}
+
+fn builtin_emoji(name: &str) -> Option<&'static BuiltinEmoji> {
+    BUILTIN_EMOJI.iter().find(|emoji| emoji.name == name)
 }
 
 pub(super) fn split_emote_pieces<'a>(
@@ -322,25 +333,31 @@ pub(super) fn split_emote_pieces<'a>(
             .chars()
             .next()
             .is_none_or(|c| !emote_boundary_char(c));
-        if before_ok
-            && after_ok
-            && valid_name_bytes(name)
-            && let Some(emote) = emotes.iter().find(|emote| {
-                emote.name == name
-                    && valid_emote_asset_url(&emote.url)
-                    && images.contains_key(&emote.url)
-            })
-        {
-            if text_start < start {
-                pieces.push(EmotePiece::Text(&text[text_start..start]));
+        if before_ok && after_ok {
+            let matched = match emotes
+                .iter()
+                .find(|emote| valid_name_bytes(name) && emote.name == name)
+            {
+                Some(emote) => (valid_emote_asset_url(&emote.url)
+                    && images.contains_key(&emote.url))
+                .then_some(EmotePiece::Emote {
+                    name: &emote.name,
+                    url: &emote.url,
+                }),
+                None => builtin_emoji(name).map(|emoji| EmotePiece::BuiltinEmoji {
+                    name: emoji.name,
+                    glyph: emoji.glyph,
+                }),
+            };
+            if let Some(piece) = matched {
+                if text_start < start {
+                    pieces.push(EmotePiece::Text(&text[text_start..start]));
+                }
+                pieces.push(piece);
+                text_start = token_end;
+                index = token_end;
+                continue;
             }
-            pieces.push(EmotePiece::Emote {
-                name: &emote.name,
-                url: &emote.url,
-            });
-            text_start = token_end;
-            index = token_end;
-            continue;
         }
         index = start + 1;
     }
@@ -478,6 +495,31 @@ mod tests {
             vec![EmotePiece::Emote {
                 name: "party",
                 url: &emote.url
+            }]
+        );
+        assert_eq!(
+            parse("hi :eyes:!", &emotes, &images),
+            vec![
+                EmotePiece::Text("hi "),
+                EmotePiece::BuiltinEmoji {
+                    name: "eyes",
+                    glyph: "👀",
+                },
+                EmotePiece::Text("!"),
+            ]
+        );
+        assert_eq!(
+            parse(":eyes:", &emotes, &images),
+            vec![EmotePiece::BuiltinEmoji {
+                name: "eyes",
+                glyph: "👀",
+            }]
+        );
+        assert_eq!(
+            parse(":x:", &emotes, &images),
+            vec![EmotePiece::BuiltinEmoji {
+                name: "x",
+                glyph: "❌",
             }]
         );
         for literal in [

@@ -986,6 +986,11 @@ fn inline_element(
                     chunk.text = text.to_owned();
                     current.push(chunk);
                 }
+                EmotePiece::BuiltinEmoji { glyph, .. } => {
+                    let mut chunk = span.clone();
+                    chunk.text = glyph.to_owned();
+                    current.push(chunk);
+                }
                 EmotePiece::Emote { name, url } => {
                     has_emote = true;
                     if !current.is_empty() {
@@ -1001,11 +1006,11 @@ fn inline_element(
             }
         }
     }
+    if !has_emote {
+        return styled_text_element(palette, element_id, &current, context);
+    }
     if !current.is_empty() {
         pieces.push(InlinePiece::Text(current));
-    }
-    if !has_emote {
-        return styled_text_element(palette, element_id, spans, context);
     }
     let mut row = div().flex().flex_row().flex_wrap().items_center().min_w_0();
     let mut part = 0usize;
@@ -1422,6 +1427,38 @@ mod tests {
                 Some(self.context.clone()),
             ))
         }
+    }
+
+    fn selected_rendered_body(cx: &mut gpui::TestAppContext, body: &str) -> String {
+        let holder: Rc<RefCell<Option<MessageTextContext>>> = Rc::new(RefCell::new(None));
+        let holder_view = holder.clone();
+        let body = body.to_owned();
+        let (_view, cx) = cx.add_window_view(move |_, cx| {
+            let context = MessageTextContext::new(cx.focus_handle());
+            *holder_view.borrow_mut() = Some(context.clone());
+            SelectableBodyView { context, body }
+        });
+        let context = holder.borrow().clone().expect("context");
+        cx.run_until_parked();
+        let start = gpui::point(px(1.0), px(10.0));
+        let end = gpui::point(px(600.0), px(10.0));
+        cx.simulate_mouse_move(start, None, gpui::Modifiers::none());
+        cx.simulate_mouse_down(start, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), gpui::Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        context.selected_text().unwrap_or_default()
+    }
+
+    #[gpui::test]
+    fn rendered_builtin_emoji_shortcodes_resolve_outside_code_and_urls(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        assert_eq!(selected_rendered_body(cx, "hi :eyes:!"), "hi 👀!");
+        assert_eq!(
+            selected_rendered_body(cx, "`:eyes:` https://example.com/:eyes:"),
+            ":eyes: https://example.com/:eyes:"
+        );
     }
 
     #[gpui::test]
