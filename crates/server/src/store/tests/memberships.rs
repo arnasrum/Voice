@@ -148,6 +148,73 @@ async fn sessions_coexist_with_the_installation_token() {
 }
 
 #[tokio::test]
+async fn signup_rejects_bound_token_and_concurrent_username_conflicts() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let invite = unique_code();
+    let installation = unique_code();
+    store.create_invite(&digest(&invite), 24).await.unwrap();
+    assert!(
+        signup(
+            &store,
+            &invite,
+            &installation,
+            &unique_name("boundmember"),
+            &unique_name("BoundMember")
+        )
+        .await
+        .is_ok()
+    );
+    let second_invite = unique_code();
+    store
+        .create_invite(&digest(&second_invite), 24)
+        .await
+        .unwrap();
+    let reuse = signup(
+        &store,
+        &second_invite,
+        &installation,
+        &unique_name("reuse"),
+        &unique_name("Reuse"),
+    )
+    .await;
+    assert!(matches!(reuse, Err(SignupError::TokenInUse)));
+
+    let username = unique_name("raceuser");
+    let mut invites = Vec::new();
+    for _ in 0..12 {
+        let invite = unique_code();
+        store.create_invite(&digest(&invite), 24).await.unwrap();
+        invites.push(invite);
+    }
+    let results = futures_util::future::join_all(invites.into_iter().map(|invite| {
+        let store = &store;
+        let username = username.clone();
+        async move {
+            signup(
+                store,
+                &invite,
+                &unique_code(),
+                &username,
+                &unique_name("Race"),
+            )
+            .await
+        }
+    }))
+    .await;
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    for result in results {
+        if let Err(error) = result {
+            assert!(
+                matches!(error, SignupError::UsernameTaken),
+                "unexpected signup error"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn upgrade_preserves_identity_and_rejects_duplicates() {
     let Some(store) = test_store().await else {
         return;

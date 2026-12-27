@@ -135,6 +135,11 @@ The payload:
   again before install.
 - Versions are stable `MAJOR.MINOR.PATCH`; prereleases and versions not newer
   than the running client are ignored.
+- Sparkle compares the app's `CFBundleVersion` with the appcast
+  `sparkle:version`. Release CI sets both to the same GitHub run number
+  (`package-macos --build-number` and `release_metadata.py --build-number`).
+  Local packaging defaults both to the release version, so pass the same
+  `--build-number` to both helpers when testing updates.
 - The feed URL may be a GitHub release asset such as
   `releases/latest/download/voice-update.json`; it is fetched once per check
   and the signature is verified before any version content is trusted.

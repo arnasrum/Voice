@@ -346,6 +346,54 @@ async fn reciprocal_direct_sends_run_concurrently() {
 }
 
 #[tokio::test]
+async fn concurrent_direct_retries_share_one_message_and_receipt() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let a = direct_member(&store, "dra").await;
+    let b = direct_member(&store, "drb").await;
+    let ab = store
+        .open_direct_conversation(a, &b.to_string(), None)
+        .await
+        .unwrap();
+    let send_id = uuid::Uuid::new_v4().to_string();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        let conversation_id = ab.id.clone();
+        let send_id = send_id.clone();
+        tasks.push(tokio::spawn(async move {
+            store
+                .send_direct(
+                    a,
+                    &conversation_id,
+                    &send_id,
+                    "retry".into(),
+                    None,
+                    &[],
+                    None,
+                )
+                .await
+        }));
+    }
+    let mut ids = Vec::new();
+    for task in tasks {
+        let result = task.await.unwrap().expect("retry succeeds");
+        let message = result.expect("retained");
+        ids.push(message.id);
+    }
+    assert!(ids.windows(2).all(|pair| pair[0] == pair[1]));
+    let page = store.direct_history(a, &ab.id, None, None).await.unwrap();
+    assert_eq!(
+        page.messages
+            .iter()
+            .filter(|message| message.body == "retry")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn direct_replies_are_scoped_to_conversation_and_retained_target() {
     use uuid::Uuid;
 

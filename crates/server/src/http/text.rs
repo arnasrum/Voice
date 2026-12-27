@@ -306,6 +306,7 @@ enum LiveEvent {
     },
     DirectSend {
         conversation_id: Uuid,
+        message_id: i64,
         participants: [Uuid; 2],
     },
     ReadMarker {
@@ -446,6 +447,7 @@ fn parse_mutation(payload: &str) -> Option<LiveEvent> {
     if kind == "direct_send" {
         return Some(LiveEvent::DirectSend {
             conversation_id: target,
+            message_id,
             participants: [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?],
         });
     }
@@ -678,25 +680,20 @@ async fn session_events(
                     }
                     Ok(LiveEvent::DirectSend {
                         conversation_id,
+                        message_id,
                         participants,
                     }) => {
-                        if !participants.contains(&member_id) {
-                            continue;
-                        }
-                        let conversation = state
-                            .store
-                            .direct_conversation(
-                                member_id,
-                                &conversation_id.to_string(),
-                                state.text.retention_days,
-                            )
-                            .await
-                            .map_err(live_error)?;
-                        write_event(
-                            socket,
-                            &TextEvent::DirectConversationUpdated { conversation },
+                        if let Some(event) = direct_send_event(
+                            state,
+                            member_id,
+                            conversation_id,
+                            message_id,
+                            participants,
                         )
-                        .await?;
+                        .await?
+                        {
+                            write_event(socket, &event).await?;
+                        }
                     }
                     Ok(LiveEvent::Typing {
                         target,
@@ -862,6 +859,33 @@ async fn session_events(
             }
         }
     }
+}
+
+async fn direct_send_event(
+    state: &AppState,
+    member_id: Uuid,
+    conversation_id: Uuid,
+    message_id: i64,
+    participants: [Uuid; 2],
+) -> Result<Option<TextEvent>, SessionEnd> {
+    if !participants.contains(&member_id) {
+        return Ok(None);
+    }
+    let retention = state.text.retention_days();
+    let message = state
+        .store
+        .live_direct_message(member_id, conversation_id, message_id, retention)
+        .await
+        .map_err(live_error)?;
+    let mut conversation = state
+        .store
+        .direct_conversation(member_id, &conversation_id.to_string(), retention)
+        .await
+        .map_err(live_error)?;
+    if let Some(message) = message {
+        conversation.last_message = Some(message);
+    }
+    Ok(Some(TextEvent::DirectConversationUpdated { conversation }))
 }
 
 async fn mutation_event(

@@ -2,7 +2,7 @@ use std::{io::Cursor, sync::Arc};
 
 use axum::{
     Json,
-    body::Bytes,
+    body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -11,12 +11,16 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use super::{ApiError, AppState, bearer_digest, require_admin};
+use super::{
+    ApiError, AppState, acquire_upload_slot, bearer_digest, read_limited_body,
+    reject_oversized_content_length, require_admin,
+};
 use crate::store::EmoteCreateOutcome;
 
 pub(crate) const MAX_EMOTE_BYTES: usize = 256 * 1024;
 const MAX_EMOTE_DIMENSION: u32 = 256;
 const MAX_EMOTE_ALLOC: u64 = 16 * 1024 * 1024;
+const EMOTE_TOO_LARGE: &str = "That emote image is too large (256 KiB limit).";
 
 #[derive(Deserialize)]
 pub(crate) struct EmoteQuery {
@@ -52,10 +56,7 @@ fn validate_emote_image(bytes: &[u8]) -> Result<(Vec<u8>, String), ApiError> {
         ));
     }
     if bytes.len() > MAX_EMOTE_BYTES {
-        return Err(ApiError(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "That emote image is too large (256 KiB limit).",
-        ));
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, EMOTE_TOO_LARGE));
     }
     let not_image = || {
         ApiError(
@@ -92,10 +93,7 @@ fn validate_emote_image(bytes: &[u8]) -> Result<(Vec<u8>, String), ApiError> {
         .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|_| ApiError::INTERNAL)?;
     if png.len() > MAX_EMOTE_BYTES {
-        return Err(ApiError(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "That emote image is too large (256 KiB limit).",
-        ));
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, EMOTE_TOO_LARGE));
     }
     let mut hasher = Sha256::new();
     hasher.update(&png);
@@ -105,6 +103,18 @@ fn validate_emote_image(bytes: &[u8]) -> Result<(Vec<u8>, String), ApiError> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     Ok((png, hash))
+}
+
+async fn validate_emote_upload(
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<(Vec<u8>, String), ApiError> {
+    reject_oversized_content_length(headers, MAX_EMOTE_BYTES as u64, EMOTE_TOO_LARGE)?;
+    let _slot = acquire_upload_slot().await?;
+    let bytes = read_limited_body(body, MAX_EMOTE_BYTES as u64, EMOTE_TOO_LARGE).await?;
+    tokio::task::spawn_blocking(move || validate_emote_image(&bytes))
+        .await
+        .map_err(|_| ApiError::INTERNAL)?
 }
 
 fn emote_response(png: Vec<u8>, hash: String) -> Response {
@@ -131,7 +141,7 @@ pub(crate) async fn add_emote(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<EmoteQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin(&state, &headers).await?;
     let name = query.name.unwrap_or_default();
@@ -141,7 +151,7 @@ pub(crate) async fn add_emote(
             "Emote names must match [a-z][a-z0-9_]{1,31} (2–32 characters).",
         ));
     }
-    let (png, hash) = validate_emote_image(&body)?;
+    let (png, hash) = validate_emote_upload(&headers, body).await?;
     match state
         .store
         .create_emote(&name, &png, &hash)
@@ -384,7 +394,7 @@ mod tests {
                     Query(EmoteQuery {
                         name: Some("Bad".into())
                     }),
-                    Bytes::from(png(2, 2)),
+                    axum::body::Body::from(png(2, 2)),
                 )
                 .await
             ),
@@ -398,7 +408,7 @@ mod tests {
                     Query(EmoteQuery {
                         name: Some("party".into())
                     }),
-                    Bytes::from_static(b"not an image"),
+                    axum::body::Body::from(b"not an image".to_vec()),
                 )
                 .await
             ),
@@ -424,7 +434,7 @@ mod tests {
                 Query(EmoteQuery {
                     name: Some(name.into()),
                 }),
-                Bytes::from(png(2, 2)),
+                axum::body::Body::from(png(2, 2)),
             )
             .await
             .unwrap()
@@ -450,7 +460,7 @@ mod tests {
                     Query(EmoteQuery {
                         name: Some("nope".into())
                     }),
-                    Bytes::from(png(2, 2)),
+                    axum::body::Body::from(png(2, 2)),
                 )
                 .await
             ),
@@ -464,7 +474,7 @@ mod tests {
                     Query(EmoteQuery {
                         name: Some("alpha".into())
                     }),
-                    Bytes::from(png(2, 2)),
+                    axum::body::Body::from(png(2, 2)),
                 )
                 .await
             ),
@@ -579,7 +589,7 @@ mod tests {
                     Query(EmoteQuery {
                         name: Some("alpha".into())
                     }),
-                    Bytes::from(png(2, 2)),
+                    axum::body::Body::from(png(2, 2)),
                 )
                 .await
             ),
@@ -591,7 +601,7 @@ mod tests {
             Query(EmoteQuery {
                 name: Some("beta".into()),
             }),
-            Bytes::from(png(2, 2)),
+            axum::body::Body::from(png(2, 2)),
         )
         .await
         .unwrap()
@@ -616,7 +626,7 @@ mod tests {
                 State(state.clone()),
                 headers(Some(&alice_token)),
                 Query(EmoteQuery { name: Some(name) }),
-                Bytes::from(png(2, 2)),
+                axum::body::Body::from(png(2, 2)),
             )
             .await
             .unwrap()
@@ -636,7 +646,7 @@ mod tests {
             Query(EmoteQuery {
                 name: Some(format!("{prefix}extra")),
             }),
-            Bytes::from(png(2, 2)),
+            axum::body::Body::from(png(2, 2)),
         )
         .await
         .unwrap()
@@ -677,7 +687,7 @@ mod tests {
             Query(EmoteQuery {
                 name: Some(format!("{prefix}d")),
             }),
-            Bytes::from(png(2, 2)),
+            axum::body::Body::from(png(2, 2)),
         )
         .await
         .unwrap()

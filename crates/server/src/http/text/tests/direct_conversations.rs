@@ -232,3 +232,91 @@ async fn direct_requests_route_through_text_session_with_privacy() {
     let removed = handle_request(&state, b, &mut selection, TextRequest::DirectList).await;
     assert!(matches!(removed, Err(SessionEnd::MembershipRemoved)));
 }
+
+#[tokio::test]
+async fn live_direct_send_event_carries_the_specific_message() {
+    use crate::{
+        http::{AppState, hash_password, text::TextState},
+        store::Store,
+    };
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let Ok(store) = Store::connect(&url).await else {
+        return;
+    };
+    let state = Arc::new(AppState {
+        store,
+        server_name: "test".to_owned(),
+        text: TextState::new(None, broadcast::channel(64).0),
+        voice: None,
+        attachments: std::sync::RwLock::new(crate::http::AttachmentLimits::default()),
+        previews: crate::previews::PreviewConfig::network(false),
+        hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        dummy_hash: hash_password("voice-dummy-password-for-timing")
+            .map(|_| String::new())
+            .unwrap_or_default(),
+    });
+    let a = member(&state, "dsa").await;
+    let b = member(&state, "dsb").await;
+    let conversation = state
+        .store
+        .open_direct_conversation(a, &b.to_string(), None)
+        .await
+        .unwrap();
+    let first = state
+        .store
+        .send_direct(
+            a,
+            &conversation.id,
+            &Uuid::new_v4().to_string(),
+            "first".into(),
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .store
+        .send_direct(
+            a,
+            &conversation.id,
+            &Uuid::new_v4().to_string(),
+            "second".into(),
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let conversation_id = Uuid::parse_str(&conversation.id).unwrap();
+    let event = direct_send_event(&state, b, conversation_id, first.id, [a, b])
+        .await
+        .ok()
+        .expect("event")
+        .expect("some");
+    match event {
+        TextEvent::DirectConversationUpdated { conversation } => {
+            let last = conversation.last_message.expect("last message");
+            assert_eq!(last.id, first.id);
+            assert_eq!(last.body, "first");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let parsed = parse_mutation(&format!(
+        "direct_send:{}:{}:{}:{}",
+        conversation.id, first.id, a, b
+    ))
+    .expect("mutation");
+    assert!(matches!(
+        parsed,
+        LiveEvent::DirectSend {
+            conversation_id: id,
+            message_id,
+            participants,
+        } if id == conversation_id && message_id == first.id && participants == [a, b]
+    ));
+}

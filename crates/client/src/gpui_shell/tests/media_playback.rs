@@ -141,18 +141,38 @@ fn async_error_audio_start(
     Ok(Box::new(AsyncErrorAudio))
 }
 
-fn fake_video_open(_path: &std::path::Path) -> Result<media::OpenVideo, String> {
+fn fake_video_open(
+    _path: &std::path::Path,
+    _keep: Arc<media::TempVideoFile>,
+) -> Result<media::OpenVideo, String> {
     Ok(media::OpenVideo::default())
 }
 
-fn failing_video_open(_path: &std::path::Path) -> Result<media::OpenVideo, String> {
+fn failing_video_open(
+    _path: &std::path::Path,
+    _keep: Arc<media::TempVideoFile>,
+) -> Result<media::OpenVideo, String> {
     Err("No video player".to_owned())
 }
 
-fn exiting_video_open(_path: &std::path::Path) -> Result<media::OpenVideo, String> {
+fn exiting_video_open(
+    _path: &std::path::Path,
+    _keep: Arc<media::TempVideoFile>,
+) -> Result<media::OpenVideo, String> {
     Ok(media::OpenVideo::errored(
         "The default video player failed.",
     ))
+}
+
+static HELD_VIDEO: std::sync::Mutex<Option<Arc<media::TempVideoFile>>> =
+    std::sync::Mutex::new(None);
+
+fn holding_video_open(
+    _path: &std::path::Path,
+    keep: Arc<media::TempVideoFile>,
+) -> Result<media::OpenVideo, String> {
+    *HELD_VIDEO.lock().unwrap() = Some(keep);
+    Ok(media::OpenVideo::default())
 }
 
 fn test_webm() -> Vec<u8> {
@@ -349,7 +369,7 @@ fn rendered_mp4_plays_and_replays_inline_without_opening_another_window(
     };
     let audio = test_attachment("dm-audio", AttachmentKind::Audio);
     let origin = state.update(cx, |state, cx| {
-        state.video_opener = |_| panic!("MP4 must not use the system player");
+        state.video_opener = |_, _| panic!("MP4 must not use the system player");
         state.servers[0].theme = Some(ServerTheme {
             accent: "#000000".into(),
             background: "#ffffff".into(),
@@ -1016,6 +1036,63 @@ fn media_expiry_drops_cards_audio_and_video_temp_files_in_both_views(
         );
         assert!(!state.video_playbacks.contains_key(&key));
     });
+}
+
+#[gpui::test]
+fn launched_video_temp_file_keeps_living_until_player_releases_it(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let video = test_attachment("looped", AttachmentKind::Video);
+    state.update(cx, |state, _cx| {
+        state.video_opener = holding_video_open;
+        state.servers[0].channels = vec![text_channel("general", "General", false)];
+        state.servers[0].chat.conversation = Some(Conversation {
+            channel_id: "general".into(),
+            messages: BTreeMap::from([(
+                1,
+                attached_text_message(1, "general", "", vec![video.clone()], None),
+            )]),
+            loaded: true,
+            ..Conversation::default()
+        });
+        flush_commands(&mut receiver);
+    });
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::AttachmentFetched {
+                origin: origin.clone(),
+                attachment_id: "looped".into(),
+                kind: AttachmentKind::Video,
+                result: Ok(test_webm()),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let path = state.read_with(cx, |state, _| {
+        let key = attachment_media_key(&origin, "looped");
+        assert!(state.video_playbacks.contains_key(&key));
+        state.video_playbacks[&key].temp.path().to_path_buf()
+    });
+    assert!(path.exists());
+    state.update(cx, |state, _cx| {
+        state.servers[0]
+            .chat
+            .conversation
+            .as_mut()
+            .unwrap()
+            .messages
+            .clear();
+        state.prune_media_state();
+        assert!(state.video_playbacks.is_empty());
+    });
+    assert!(
+        path.exists(),
+        "the launched player keeps the temp file alive after leaving the conversation"
+    );
+    HELD_VIDEO.lock().unwrap().take();
+    assert!(!path.exists());
 }
 
 #[gpui::test]

@@ -608,12 +608,14 @@ impl Store {
             .bind(token_digest.as_slice())
             .execute(&mut *transaction)
             .await?;
-        let session_bound: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE token_digest = $1)")
-                .bind(token_digest.as_slice())
-                .fetch_one(&mut *transaction)
-                .await?;
-        if session_bound {
+        let token_bound: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_digest = $1)
+                 OR EXISTS(SELECT 1 FROM memberships WHERE token_digest = $1)",
+        )
+        .bind(token_digest.as_slice())
+        .fetch_one(&mut *transaction)
+        .await?;
+        if token_bound {
             return Err(SignupError::TokenInUse);
         }
         let invite_id = sqlx::query_scalar::<_, Uuid>(
@@ -665,14 +667,27 @@ impl Store {
         {
             Ok(id) => id,
             Err(sqlx::Error::Database(error))
-                if error.constraint() == Some("memberships_active_username") =>
+                if matches!(
+                    error.constraint(),
+                    Some("memberships_username" | "memberships_active_username")
+                ) =>
             {
                 return Err(SignupError::UsernameTaken);
+            }
+            Err(sqlx::Error::Database(error))
+                if error.constraint() == Some("memberships_token_digest_key") =>
+            {
+                return Err(SignupError::TokenInUse);
             }
             Err(sqlx::Error::Database(error))
                 if error.constraint() == Some("memberships_active_display_name") =>
             {
                 return Err(SignupError::NameTaken);
+            }
+            Err(sqlx::Error::Database(error))
+                if error.constraint() == Some("memberships_invite_id_key") =>
+            {
+                return Err(SignupError::InviteUnusable);
             }
             Err(error) => return Err(error.into()),
         };

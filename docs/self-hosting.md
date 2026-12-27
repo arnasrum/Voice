@@ -18,9 +18,13 @@ On a fresh Linux VPS with the repository checked out, run:
 sudo ./scripts/setup-server --hostname voice.example.com
 ```
 
-The script installs Docker and the Compose plugin if needed, creates `.env` and a `compose.override.yaml` with a local PostgreSQL container (`postgres-data` volume), allows TCP 80/443 and UDP 8444 in `ufw` or `firewalld` when present, starts the stack, waits for `/healthz` and HTTPS, creates a `General` text channel when none exists, and prints the first invite code. It accepts `--server-name` (default `Voice`), `--media-ip` (default detected public IPv4), and `--media-port` (default 8444). Rerunning preserves existing `.env` values and does not issue another invite once a member exists.
+The script installs Docker and the Compose plugin if needed, creates `.env` and a `compose.override.yaml` with a local PostgreSQL container (`postgres-data` volume), allows TCP 80/443 and UDP 8444 in `ufw` or `firewalld` when present, starts the stack, waits for `/healthz` and HTTPS, creates a `General` text channel when none exists, and prints the first invite code. It accepts `--server-name` (default `Voice`), `--media-ip` (default detected public IPv4), and `--media-port` (default 8444). Rerunning preserves existing `.env` values and does not issue another invite once a member exists. Generated `.env` and `compose.override.yaml` are mode `600`; when run with `sudo`, ownership is transferred to `SUDO_USER` so later non-root `scripts/update-server` and `docker compose` commands can read them.
 
 Point the hostname's DNS record at the VPS before running. If DNS is not ready the script warns and finishes; Caddy obtains the certificate later once DNS resolves. Use `--database-url` (or a pre-set `DATABASE_URL` in `.env`) for an external PostgreSQL database, and `--no-firewall` when the firewall is managed outside the host. With the local database, the script sets `VOICE_BACKUP_COMMAND='scripts/backup-postgres "$1"'` so `scripts/update-server` can dump it without a host `pg_dump`. Enable daily scheduled backups with `sudo ./scripts/backup-voice --install`.
+
+Switching an existing local-PostgreSQL deployment to an external database with `--database-url` is refused before any files change. Back up and restore the local data first, then remove the `postgres` service and `postgres-data` volume from `compose.override.yaml` and remove the local `VOICE_BACKUP_COMMAND` from `.env` (the error message repeats the steps), then rerun the script.
+
+The stack uses the fixed Compose project name `voice` (`name: voice` in `compose.yaml`), so moving or renaming the deployment directory keeps the same volumes (`voice_postgres-data`, `voice_caddy-data`, `voice_caddy-config`). Existing deployments whose old project name was not `voice` must check `docker compose ls` before starting the updated file so Compose does not silently create empty volumes. Before running `scripts/backup-voice`, `scripts/backup-postgres`, or any `docker compose` command, set `COMPOSE_PROJECT_NAME=<old name>` in `.env` so the existing `<old name>_postgres-1` container and volumes stay reachable. Then either copy the old `*_postgres-data` (and Caddy) volume contents into the `voice_*` volumes, or continue running with that override until you migrate them; remove the override after migration.
 
 ### Manual setup
 
@@ -70,7 +74,7 @@ The updater records the running image, dumps PostgreSQL (`pg_dump --format=custo
 - `--to TAG` updates within the same image repository (`0.7.1`); `--to IMAGE` uses a full image reference.
 - `--backup-dir DIR` changes the backup location; `--timeout SEC` changes the health wait (default 90).
 - `--no-backup` skips the dump (not recommended).
-- If `pg_dump` is unavailable on the host, set `VOICE_BACKUP_COMMAND` in `.env` to a command that receives the backup file path as `$1` (for example `scripts/backup-postgres "$1"`).
+- If `pg_dump` is unavailable on the host, set `VOICE_BACKUP_COMMAND` in `.env` to a command that receives the backup file path once as `$1` (for example `scripts/backup-postgres "$1"`). The dump is created with mode `600`; a failing or empty dump is removed and aborts before the image pull or restart.
 
 Rollback restores the previous container image only. Database migrations are forward-only, so if a new release migrated the schema and the old image is incompatible, stop the server and restore the pre-update dump with the existing `pg_restore` procedure before restarting. Read release notes for migration warnings before updating production servers. Health status from Docker is visible with `docker compose ps` and `/healthz` is served by the server.
 

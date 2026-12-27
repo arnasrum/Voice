@@ -16,9 +16,11 @@ rolling back the image if the new container does not become healthy.
   --timeout SEC    Seconds to wait for the new container to become healthy
                    (default: 90).
 
-Backup uses VOICE_BACKUP_COMMAND <file> when set; otherwise pg_dump with
-DATABASE_URL from the environment or .env. Set VOICE_SERVER_IMAGE in .env to
-your published image, for example ghcr.io/owner/voice-server:stable.
+Backup uses VOICE_BACKUP_COMMAND when set, passing the backup path once as
+$1 (for example VOICE_BACKUP_COMMAND='scripts/backup-postgres "$1"');
+otherwise pg_dump runs with DATABASE_URL from the environment or .env. Set
+VOICE_SERVER_IMAGE in .env to your published image, for example
+ghcr.io/owner/voice-server:stable.
 EOF
 }
 
@@ -74,14 +76,11 @@ if [ ! -f compose.yaml ]; then
     exit 1
 fi
 
-if docker compose version >/dev/null 2>&1; then
-    compose() { docker compose "$@"; }
-elif command -v docker-compose >/dev/null 2>&1; then
-    compose() { docker-compose "$@"; }
-else
-    printf 'Docker Compose is required (docker compose or docker-compose).\n' >&2
+if ! docker compose version >/dev/null 2>&1; then
+    printf 'Docker Compose plugin is required (docker compose).\n' >&2
     exit 1
 fi
+compose() { docker compose "$@"; }
 
 dotenv_get() {
     key=$1
@@ -136,13 +135,15 @@ fi
 
 backup_file=
 if [ "$backup" -eq 1 ]; then
+    umask 077
     mkdir -p "$backup_dir"
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     backup_file="$backup_dir/voice-$stamp.dump"
     backup_command=$(dotenv_get VOICE_BACKUP_COMMAND)
     if [ -n "$backup_command" ]; then
         printf 'Backing up PostgreSQL to %s...\n' "$backup_file"
-        if ! sh -c "$backup_command \"\$1\"" sh "$backup_file"; then
+        if ! sh -c "$backup_command" sh "$backup_file"; then
+            rm -f "$backup_file"
             printf 'Backup failed; the server was not changed.\n' >&2
             exit 1
         fi
@@ -157,10 +158,16 @@ if [ "$backup" -eq 1 ]; then
             exit 1
         fi
         printf 'Backing up PostgreSQL to %s...\n' "$backup_file"
-        if ! (umask 077 && pg_dump --format=custom --dbname="$database_url" --file="$backup_file"); then
+        if ! pg_dump --format=custom --dbname="$database_url" --file="$backup_file"; then
+            rm -f "$backup_file"
             printf 'Backup failed; the server was not changed.\n' >&2
             exit 1
         fi
+    fi
+    if [ ! -s "$backup_file" ]; then
+        rm -f "$backup_file"
+        printf 'Backup failed: %s was not created or is empty; the server was not changed.\n' "$backup_file" >&2
+        exit 1
     fi
 fi
 

@@ -81,21 +81,17 @@ impl PreviewConfig {
     }
 }
 
+const MAX_URL_CANDIDATES: usize = 64;
+const MAX_TITLE_SCAN_BYTES: usize = MAX_PREVIEW_BODY_BYTES;
+const MAX_TITLE_TAGS: usize = 64;
+
 pub(crate) fn extract_first_url(body: &str) -> Option<String> {
     let bytes = body.as_bytes();
     let mut search = 0;
+    let mut cached_delimiter = 0;
+    let mut candidates = 0;
     while search < body.len() {
-        let http = find_bytes(bytes, b"http://", search);
-        let https = find_bytes(bytes, b"https://", search);
-        let Some(relative) = (match (http, https) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }) else {
-            return None;
-        };
-        let start = relative;
+        let start = find_next_scheme(bytes, search)?;
         if start > 0 {
             let previous = body[..start].chars().next_back()?;
             if previous.is_ascii_alphanumeric() || previous == '_' {
@@ -103,34 +99,25 @@ pub(crate) fn extract_first_url(body: &str) -> Option<String> {
                 continue;
             }
         }
-        let mut end = start;
-        for (offset, character) in body[start..].char_indices() {
-            if character.is_whitespace()
-                || character.is_control()
-                || matches!(character, '<' | '>' | '"' | '`')
-            {
-                break;
-            }
-            end = start + offset + character.len_utf8();
+        if candidates >= MAX_URL_CANDIDATES {
+            return None;
         }
-        if end > start {
-            let mut candidate = &body[start..end];
-            loop {
-                let Some(last) = candidate.chars().next_back() else {
-                    break;
-                };
-                let trim = match last {
-                    '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '`' => true,
-                    ')' => candidate.matches(')').count() > candidate.matches('(').count(),
-                    ']' => candidate.matches(']').count() > candidate.matches('[').count(),
-                    '}' => candidate.matches('}').count() > candidate.matches('{').count(),
-                    _ => false,
-                };
-                if !trim {
+        candidates += 1;
+        let end = if start < cached_delimiter {
+            cached_delimiter
+        } else {
+            let mut end = start;
+            for (offset, character) in body[start..].char_indices() {
+                if is_url_delimiter(character) {
                     break;
                 }
-                candidate = &candidate[..candidate.len() - last.len_utf8()];
+                end = start + offset + character.len_utf8();
             }
+            cached_delimiter = end;
+            end
+        };
+        if end > start {
+            let candidate = trim_url_punctuation(&body[start..end]);
             if let Ok(url) = Url::parse(candidate)
                 && matches!(url.scheme(), "http" | "https")
                 && url.host_str().is_some()
@@ -141,6 +128,68 @@ pub(crate) fn extract_first_url(body: &str) -> Option<String> {
         search = start + 1;
     }
     None
+}
+
+fn find_next_scheme(bytes: &[u8], start: usize) -> Option<usize> {
+    let last = bytes.len().checked_sub(7)?;
+    let mut index = start;
+    while index <= last {
+        let rest = &bytes[index..];
+        if rest[..7].eq_ignore_ascii_case(b"http://")
+            || (rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"https://"))
+        {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn is_url_delimiter(character: char) -> bool {
+    character.is_whitespace()
+        || character.is_control()
+        || matches!(character, '<' | '>' | '"' | '`')
+}
+
+fn trim_url_punctuation(candidate: &str) -> &str {
+    let mut parens = (0usize, 0usize);
+    let mut brackets = (0usize, 0usize);
+    let mut braces = (0usize, 0usize);
+    for character in candidate.chars() {
+        match character {
+            '(' => parens.0 += 1,
+            ')' => parens.1 += 1,
+            '[' => brackets.0 += 1,
+            ']' => brackets.1 += 1,
+            '{' => braces.0 += 1,
+            '}' => braces.1 += 1,
+            _ => {}
+        }
+    }
+    let mut end = candidate.len();
+    while let Some(last) = candidate[..end].chars().next_back() {
+        let trim = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '`' => true,
+            ')' if parens.1 > parens.0 => {
+                parens.1 -= 1;
+                true
+            }
+            ']' if brackets.1 > brackets.0 => {
+                brackets.1 -= 1;
+                true
+            }
+            '}' if braces.1 > braces.0 => {
+                braces.1 -= 1;
+                true
+            }
+            _ => false,
+        };
+        if !trim {
+            break;
+        }
+        end -= last.len_utf8();
+    }
+    &candidate[..end]
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
@@ -234,24 +283,41 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 }
 
 pub(crate) fn extract_title(html: &str) -> Option<String> {
-    let bytes = html.as_bytes();
+    let bytes = &html.as_bytes()[..html.len().min(MAX_TITLE_SCAN_BYTES)];
     let mut search = 0;
+    let mut open_end_cache = None;
+    let mut close_cache = None;
+    let mut tags = 0;
     loop {
+        if tags >= MAX_TITLE_TAGS {
+            return None;
+        }
         let title_start = find_bytes(bytes, b"<title", search)?;
+        tags += 1;
         let after_name = title_start + 6;
         let boundary = bytes
             .get(after_name)
             .copied()
             .is_some_and(|byte| byte == b'>' || byte.is_ascii_whitespace() || byte == b'/');
-        let open_end = find_bytes(bytes, b">", after_name)?;
+        let open_end = match open_end_cache {
+            Some(cached) if after_name <= cached => cached,
+            _ => {
+                let found = find_bytes(bytes, b">", after_name)?;
+                open_end_cache = Some(found);
+                found
+            }
+        };
         if !boundary {
             search = title_start + 1;
             continue;
         }
-        let close = find_bytes(bytes, b"</title", open_end + 1);
-        let Some(close) = close else {
-            search = title_start + 1;
-            continue;
+        let close = match close_cache {
+            Some(cached) if open_end + 1 <= cached => cached,
+            _ => {
+                let found = find_bytes(bytes, b"</title", open_end + 1)?;
+                close_cache = Some(found);
+                found
+            }
         };
         let raw = String::from_utf8_lossy(&bytes[open_end + 1..close]);
         let title = normalize_title(&raw);
@@ -641,6 +707,19 @@ mod tests {
         assert_eq!(extract_title(&long).unwrap().chars().count(), 200);
         assert_eq!(extract_title("<html><body>no title</body></html>"), None);
         assert_eq!(extract_title("<title>   </title>"), None);
+    }
+
+    #[test]
+    fn pathological_punctuation_and_unclosed_titles_stay_capped() {
+        let punctuation = format!("https://example.com/{}", ")".repeat(20_000));
+        assert_eq!(
+            extract_first_url(&punctuation).as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(extract_first_url(&"http:// ".repeat(20_000)), None);
+        assert_eq!(extract_title(&"<title".repeat(20_000)), None);
+        assert_eq!(extract_title(&"<titlex>".repeat(20_000)), None);
+        assert_eq!(extract_title(&"<title>".repeat(20_000)), None);
     }
 
     #[tokio::test]

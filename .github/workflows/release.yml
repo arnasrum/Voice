@@ -496,6 +496,7 @@ jobs:
           digest=$(sed -n 's/^digest=//p' server-artifact/server-image.txt)
           python3 scripts/release_metadata.py \
             --version "$VERSION" \
+            --build-number "${{ github.run_number }}" \
             --repo "$GITHUB_REPOSITORY" \
             --client-asset "dist/voice-client-aarch64-apple-darwin.app.tar.gz" \
             --client-dmg "dist/Voice-$VERSION.dmg" \

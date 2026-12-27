@@ -351,9 +351,12 @@ mod tests {
 
     #[test]
     fn mp4_seeks_and_changes_volume_while_paused() {
-        let file =
-            TempVideoFile::create(include_bytes!("../tests/fixtures/inline.mp4"), "video/mp4")
-                .unwrap();
+        let file = TempVideoFile::create(
+            include_bytes!("../tests/fixtures/inline.mp4"),
+            "video/mp4",
+            &std::env::temp_dir(),
+        )
+        .unwrap();
         let Playback {
             commands,
             mut updates,
@@ -423,7 +426,8 @@ mod tests {
 
     #[test]
     fn corrupt_mp4_reports_a_playback_error() {
-        let file = TempVideoFile::create(b"\0\0\0\x18ftypisom", "video/mp4").unwrap();
+        let file = TempVideoFile::create(b"\0\0\0\x18ftypisom", "video/mp4", &std::env::temp_dir())
+            .unwrap();
         let Playback {
             commands: _commands,
             mut updates,

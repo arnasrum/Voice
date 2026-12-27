@@ -58,6 +58,30 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run deployment and release script tests
+        run: |
+          for test in scripts/tests/*; do
+            printf '\n== %s ==\n' "$test"
+            "$test"
+          done
+
+      - name: Validate Compose configuration
+        env:
+          DATABASE_URL: postgresql://voice:voice@db.example.com/voice?sslmode=disable
+          VOICE_HOSTNAME: voice.example.com
+          VOICE_MEDIA_IP: 203.0.113.5
+        run: |
+          docker compose config --format json |
+            python3 -c 'import json, sys; config = json.load(sys.stdin); assert config["name"] == "voice", config.get("name")'
+          docker compose -f compose.yaml -f compose.auto-update.yaml config >/dev/null
+
   windows-check:
     runs-on: windows-latest
     timeout-minutes: 30

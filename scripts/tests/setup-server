@@ -2,7 +2,7 @@
 set -eu
 
 unset DATABASE_URL VOICE_HOSTNAME VOICE_SERVER_NAME VOICE_MEDIA_IP VOICE_MEDIA_PORT
-unset VOICE_DB_PASSWORD VOICE_BACKUP_COMMAND VOICE_SERVER_IMAGE VOICE_AUTO_UPDATE_INTERVAL
+unset VOICE_DB_PASSWORD VOICE_BACKUP_COMMAND VOICE_SERVER_IMAGE VOICE_AUTO_UPDATE_INTERVAL SUDO_USER
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 script="$root/scripts/setup-server"
 work=$(mktemp -d "${TMPDIR:-/tmp}/voice-setup-test.XXXXXX")
@@ -23,7 +23,20 @@ make_stubs() {
     mkdir -p "$dir"
     cat > "$dir/id" <<'EOF'
 #!/bin/sh
-printf '0\n'
+if [ "$1" = "-u" ] && [ -n "${2-}" ]; then
+    case "$2" in
+        -*) printf '0\n' ;;
+        *) printf '1000\n' ;;
+    esac
+elif [ "$1" = "-gn" ]; then
+    printf 'deploygroup\n'
+else
+    printf '0\n'
+fi
+EOF
+    cat > "$dir/chown" <<'EOF'
+#!/bin/sh
+printf 'chown %s\n' "$*" >> "$STUB_LOG"
 EOF
     cat > "$dir/curl" <<'EOF'
 #!/bin/sh
@@ -86,7 +99,7 @@ case "$cmd" in
         ;;
 esac
 EOF
-    chmod +x "$dir/id" "$dir/curl" "$dir/getent" "$dir/ufw" "$dir/docker"
+    chmod +x "$dir/id" "$dir/chown" "$dir/curl" "$dir/getent" "$dir/ufw" "$dir/docker"
 }
 
 reset_case() {
@@ -175,6 +188,49 @@ if run_setup "$case_dir" --hostname voice.example.com --media-ip 198.51.100.7 \
     fi
 else
     fail 'external database setup exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+# Rerun under sudo hands generated files to the invoking user with private modes.
+reset_case sudoowner
+if (cd "$case_dir" && SUDO_USER=deployuser "$case_dir/scripts/setup-server" --hostname voice.example.com) \
+    > "$case_dir/out" 2> "$case_dir/err"; then
+    if grep -q '^chown deployuser:deploygroup \.env$' "$case_dir/log" &&
+        grep -q '^chown deployuser:deploygroup compose\.override\.yaml$' "$case_dir/log" &&
+        [ "$(ls -l "$case_dir/.env" | cut -c1-10)" = "-rw-------" ] &&
+        [ "$(ls -l "$case_dir/compose.override.yaml" | cut -c1-10)" = "-rw-------" ]; then
+        pass 'sudo setup gives generated files to SUDO_USER with 600 permissions'
+    else
+        fail 'sudo setup did not transfer generated file ownership'
+        cat "$case_dir/log" "$case_dir/err" >&2
+        ls -l "$case_dir/.env" "$case_dir/compose.override.yaml" >&2
+    fi
+else
+    fail 'sudo setup exited nonzero'
+    cat "$case_dir/err" >&2
+fi
+
+# Switching a local deployment to --database-url fails before changing files.
+reset_case switchdb
+if run_setup "$case_dir" --hostname voice.example.com; then
+    cp "$case_dir/.env" "$case_dir/env.before"
+    cp "$case_dir/compose.override.yaml" "$case_dir/override.before"
+    : > "$case_dir/log"
+    if run_setup "$case_dir" --database-url 'postgresql://voice:pw@db.example.com/voice'; then
+        fail 'switching a local deployment to --database-url should fail'
+    else
+        if cmp -s "$case_dir/.env" "$case_dir/env.before" &&
+            cmp -s "$case_dir/compose.override.yaml" "$case_dir/override.before" &&
+            ! grep -q 'docker ' "$case_dir/log" &&
+            grep -q 'Switching to --database-url needs manual cleanup' "$case_dir/err"; then
+            pass 'switching to --database-url requires manual cleanup and changes nothing'
+        else
+            fail 'switching to --database-url did not fail cleanly'
+            cat "$case_dir/log" "$case_dir/err" >&2
+        fi
+    fi
+else
+    fail 'local setup before switch test exited nonzero'
     cat "$case_dir/err" >&2
 fi
 

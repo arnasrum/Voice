@@ -57,10 +57,10 @@ fi
 previous=
 for arg in "$@"; do
     case "$arg" in
-        --file=*) : > "${arg#--file=}"; break ;;
+        --file=*) printf 'PGDMP' > "${arg#--file=}"; break ;;
     esac
     if [ "$previous" = --file ]; then
-        : > "$arg"
+        printf 'PGDMP' > "$arg"
         break
     fi
     previous=$arg
@@ -106,21 +106,23 @@ else
     cat "$case_dir/err" >&2
 fi
 
-# Custom backup command receives the backup file path.
+# Custom backup command receives the backup file path exactly once.
 reset_case backupcommand
 cat > "$case_dir/custom-backup" <<'EOF'
 #!/bin/sh
-printf 'custom-backup %s\n' "$1" >> "$STUB_LOG"
-: > "$1"
+printf 'custom-backup args=%s path=%s\n' "$#" "$1" >> "$STUB_LOG"
+printf 'PGDMP' > "$1"
 EOF
 chmod +x "$case_dir/custom-backup"
-printf "VOICE_BACKUP_COMMAND='%s'\n" "$case_dir/custom-backup" >> "$case_dir/.env"
+printf "VOICE_BACKUP_COMMAND='%s \"\$1\"'\n" "$case_dir/custom-backup" >> "$case_dir/.env"
 if run_update "$case_dir"; then
-    if grep -q '^custom-backup backups/voice-.*\.dump$' "$case_dir/log" &&
-        ls "$case_dir"/backups/voice-*.dump >/dev/null 2>&1; then
-        pass 'VOICE_BACKUP_COMMAND receives the backup file path'
+    dump=$(ls "$case_dir"/backups/voice-*.dump 2>/dev/null || true)
+    if grep -q '^custom-backup args=1 path=backups/voice-.*\.dump$' "$case_dir/log" &&
+        [ -n "$dump" ] && [ -s "$dump" ] &&
+        [ "$(ls -l "$dump" | cut -c1-10)" = "-rw-------" ]; then
+        pass 'VOICE_BACKUP_COMMAND receives the backup file path once with private permissions'
     else
-        fail 'custom backup command did not receive the backup file path'
+        fail 'custom backup command did not receive the backup file path once'
         cat "$case_dir/log" "$case_dir/out" "$case_dir/err" >&2
     fi
 else
@@ -161,7 +163,7 @@ else
 fi
 unset STUB_HEALTH
 
-# Backup failure aborts before touching the server.
+# Backup failure aborts before touching the server and removes partial dumps.
 reset_case backupfail
 STUB_BACKUP_FAIL=1
 export STUB_BACKUP_FAIL
@@ -170,15 +172,63 @@ if run_update "$case_dir"; then
 else
     if ! grep -q 'compose pull server' "$case_dir/log" &&
         ! grep -q 'UP ' "$case_dir/log" &&
-        grep -q 'Backup failed' "$case_dir/err"
+        grep -q 'Backup failed' "$case_dir/err" &&
+        ! ls "$case_dir"/backups/voice-*.dump >/dev/null 2>&1
     then
-        pass 'backup failure leaves the server untouched'
+        pass 'backup failure leaves the server untouched and removes the dump'
     else
-        fail 'backup failure still changed the server'
+        fail 'backup failure still changed the server or left a dump'
         cat "$case_dir/log" "$case_dir/err" >&2
     fi
 fi
 unset STUB_BACKUP_FAIL
+
+# Custom backup failure aborts before pull/restart and removes the partial dump.
+reset_case customfail
+cat > "$case_dir/custom-fail" <<'EOF'
+#!/bin/sh
+printf 'partial' > "$1"
+exit 1
+EOF
+chmod +x "$case_dir/custom-fail"
+printf "VOICE_BACKUP_COMMAND='%s \"\$1\"'\n" "$case_dir/custom-fail" >> "$case_dir/.env"
+if run_update "$case_dir"; then
+    fail 'custom backup failure should abort'
+else
+    if ! grep -q 'compose pull server' "$case_dir/log" &&
+        ! grep -q 'UP ' "$case_dir/log" &&
+        grep -q 'Backup failed' "$case_dir/err" &&
+        ! ls "$case_dir"/backups/voice-*.dump >/dev/null 2>&1
+    then
+        pass 'custom backup failure aborts and removes the partial dump'
+    else
+        fail 'custom backup failure still changed the server or left a dump'
+        cat "$case_dir/log" "$case_dir/err" >&2
+    fi
+fi
+
+# Backup command that produces no dump aborts before pull/restart.
+reset_case emptydump
+cat > "$case_dir/empty-backup" <<'EOF'
+#!/bin/sh
+: > "$1"
+EOF
+chmod +x "$case_dir/empty-backup"
+printf "VOICE_BACKUP_COMMAND='%s \"\$1\"'\n" "$case_dir/empty-backup" >> "$case_dir/.env"
+if run_update "$case_dir"; then
+    fail 'empty backup should abort'
+else
+    if ! grep -q 'compose pull server' "$case_dir/log" &&
+        ! grep -q 'UP ' "$case_dir/log" &&
+        grep -q 'Backup failed' "$case_dir/err" &&
+        ! ls "$case_dir"/backups/voice-*.dump >/dev/null 2>&1
+    then
+        pass 'empty backup aborts before pull and removes the dump'
+    else
+        fail 'empty backup still changed the server or left a dump'
+        cat "$case_dir/log" "$case_dir/err" >&2
+    fi
+fi
 
 # --no-backup skips PostgreSQL and still updates.
 reset_case nobackup

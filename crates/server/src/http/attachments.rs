@@ -6,7 +6,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use bytes::Bytes;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::time::{self, Instant, MissedTickBehavior};
@@ -15,8 +14,8 @@ use voice_protocol::{AttachmentKind, AttachmentSettings};
 
 use super::{
     ApiError, AppState, AttachmentLimits, MAX_MESSAGE_MAX_BYTES, MAX_STORAGE_MAX_BYTES,
-    MAX_UPLOAD_MAX_BYTES, MIN_MESSAGE_MAX_BYTES, MIN_UPLOAD_MAX_BYTES, bearer_digest,
-    require_admin,
+    MAX_UPLOAD_MAX_BYTES, MIN_MESSAGE_MAX_BYTES, MIN_UPLOAD_MAX_BYTES, acquire_upload_slot,
+    bearer_digest, read_limited_body, reject_oversized_content_length, require_admin,
 };
 use crate::store::{AttachmentFile, AttachmentTarget, UploadError};
 
@@ -266,6 +265,12 @@ fn normalize_image(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), ApiError> {
     Ok((png, width, height))
 }
 
+const UPLOAD_TOO_LARGE: &str = "That file exceeds the server's upload size limit.";
+
+fn upload_too_large() -> ApiError {
+    ApiError(StatusCode::PAYLOAD_TOO_LARGE, UPLOAD_TOO_LARGE)
+}
+
 fn validate_upload(
     bytes: &[u8],
     declared: Option<&str>,
@@ -275,10 +280,7 @@ fn validate_upload(
         return Err(ApiError(StatusCode::BAD_REQUEST, "The file is empty."));
     }
     if bytes.len() as u64 > max_bytes {
-        return Err(ApiError(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "That file exceeds the server's upload size limit.",
-        ));
+        return Err(upload_too_large());
     }
     let Some((kind, detected_media_type)) = detect_media(bytes) else {
         return Err(ApiError(
@@ -302,10 +304,7 @@ fn validate_upload(
         AttachmentKind::Image => {
             let (png, width, height) = normalize_image(bytes)?;
             if png.len() as u64 > max_bytes {
-                return Err(ApiError(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "That file exceeds the server's upload size limit.",
-                ));
+                return Err(upload_too_large());
             }
             let content_hash = sha256_hex(&png);
             Ok(ValidatedUpload {
@@ -376,30 +375,6 @@ fn upload_error(error: UploadError) -> ApiError {
     }
 }
 
-async fn read_upload_body(body: axum::body::Body, max_bytes: u64) -> Result<Bytes, ApiError> {
-    use futures_util::StreamExt as _;
-
-    let mut stream = body.into_data_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| {
-            ApiError(
-                StatusCode::BAD_REQUEST,
-                "Could not read the upload request body.",
-            )
-        })?;
-        let next_len = (bytes.len() as u64).saturating_add(chunk.len() as u64);
-        if next_len > max_bytes {
-            return Err(ApiError(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "That file exceeds the server's upload size limit.",
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(bytes))
-}
-
 async fn upload(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -410,10 +385,17 @@ async fn upload(
     let member_id = authenticate(&state, &headers).await?;
     let declared = headers
         .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok());
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let limits = *state.attachments.read().unwrap();
-    let body = read_upload_body(body, limits.upload_max_bytes).await?;
-    let validated = validate_upload(&body, declared, limits.upload_max_bytes)?;
+    reject_oversized_content_length(&headers, limits.upload_max_bytes, UPLOAD_TOO_LARGE)?;
+    let _slot = acquire_upload_slot().await?;
+    let body = read_limited_body(body, limits.upload_max_bytes, UPLOAD_TOO_LARGE).await?;
+    let max_bytes = limits.upload_max_bytes;
+    let validated =
+        tokio::task::spawn_blocking(move || validate_upload(&body, declared.as_deref(), max_bytes))
+            .await
+            .map_err(|_| ApiError::INTERNAL)??;
     let draft = state
         .store
         .create_attachment_draft(
@@ -742,14 +724,43 @@ mod tests {
 
     #[tokio::test]
     async fn live_upload_body_limit_stops_oversized_chunks() {
-        let accepted = read_upload_body(axum::body::Body::from(vec![1_u8; 1024]), 1024)
-            .await
-            .unwrap();
+        let accepted = read_limited_body(
+            axum::body::Body::from(vec![1_u8; 1024]),
+            1024,
+            UPLOAD_TOO_LARGE,
+        )
+        .await
+        .unwrap();
         assert_eq!(accepted.len(), 1024);
         assert_eq!(
-            error_status(read_upload_body(axum::body::Body::from(vec![1_u8; 1025]), 1024).await),
+            error_status(
+                read_limited_body(
+                    axum::body::Body::from(vec![1_u8; 1025]),
+                    1024,
+                    UPLOAD_TOO_LARGE,
+                )
+                .await
+            ),
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    #[test]
+    fn rejects_oversized_declared_content_length() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("1025"));
+        assert_eq!(
+            error_status(reject_oversized_content_length(
+                &headers,
+                1024,
+                UPLOAD_TOO_LARGE
+            )),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("1024"));
+        assert!(reject_oversized_content_length(&headers, 1024, UPLOAD_TOO_LARGE).is_ok());
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("invalid"));
+        assert!(reject_oversized_content_length(&headers, 1024, UPLOAD_TOO_LARGE).is_ok());
     }
 
     #[test]

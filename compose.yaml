@@ -1,3 +1,5 @@
+name: voice
+
 services:
   server:
     # Local development builds and tags this image; production deployments set

@@ -544,7 +544,7 @@ struct ActiveAudio {
 }
 
 struct VideoPlayback {
-    temp: media::TempVideoFile,
+    temp: Arc<media::TempVideoFile>,
     launch: media::OpenVideo,
 }
 
@@ -1602,7 +1602,8 @@ struct ShellState {
     inline_video: Option<(String, Entity<InlineVideo>)>,
     video_requested: Option<String>,
     audio_starter: fn(Vec<u8>, f32) -> Result<Box<dyn media::AudioControl>, String>,
-    video_opener: fn(&std::path::Path) -> Result<media::OpenVideo, String>,
+    video_opener:
+        fn(&std::path::Path, Arc<media::TempVideoFile>) -> Result<media::OpenVideo, String>,
     highlight_message: Option<i64>,
     highlight_since: Instant,
     dm_filter: Option<Origin>,
@@ -2294,13 +2295,22 @@ impl ShellState {
         .detach();
     }
 
+    fn begin_update_restart(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.voice.target().is_some() || !matches!(self.update_status, UpdateUi::Ready { .. }) {
+            return false;
+        }
+        self.update_status = UpdateUi::Restarting;
+        cx.notify();
+        true
+    }
+
     fn apply_update_and_restart(
         &mut self,
         available: update::AvailableUpdate,
         staged: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        if self.voice.target().is_some() {
+        if !self.begin_update_restart(cx) {
             return;
         }
         let Ok(executable) = std::env::current_exe() else {
@@ -3707,7 +3717,8 @@ impl ShellState {
         self.video_requested = (attachment.media_type == "video/mp4").then(|| key.clone());
         if let Some(playback) = self.video_playbacks.get(&key) {
             let path = playback.temp.path().to_path_buf();
-            match (self.video_opener)(&path) {
+            let temp = Arc::clone(&playback.temp);
+            match (self.video_opener)(&path, temp) {
                 Ok(launch) => {
                     if let Some(playback) = self.video_playbacks.get_mut(&key) {
                         playback.launch = launch;
@@ -4708,7 +4719,23 @@ impl ShellState {
     fn upsert_direct_conversation(&mut self, index: usize, conversation: DirectConversation) {
         let list = &mut self.servers[index].chat.direct.conversations;
         if let Some(existing) = list.iter_mut().find(|item| item.id == conversation.id) {
+            let existing_last = existing
+                .last_message
+                .as_ref()
+                .map(|message| message.id)
+                .unwrap_or(0);
+            let incoming_last = conversation
+                .last_message
+                .as_ref()
+                .map(|message| message.id)
+                .unwrap_or(0);
+            let preserved_last = (existing_last > incoming_last)
+                .then(|| existing.last_message.clone())
+                .flatten();
             *existing = conversation;
+            if let Some(last) = preserved_last {
+                existing.last_message = Some(last);
+            }
         } else {
             list.push(conversation);
         }
@@ -5680,6 +5707,7 @@ impl ShellState {
                 };
                 let media_type = attachment.media_type;
                 let inline = media_type == "video/mp4";
+                let temp_dir = media::video_temp_dir(&self.profile_dir);
                 if inline && self.video_requested.as_deref() != Some(key.as_str()) {
                     self.media_pending.remove(&key);
                     cx.notify();
@@ -5693,7 +5721,7 @@ impl ShellState {
                         .background_executor()
                         .spawn(async move {
                             media::validate_video_bytes(&media_type, &bytes)?;
-                            media::TempVideoFile::create(&bytes, &media_type)
+                            media::TempVideoFile::create(&bytes, &media_type, &temp_dir)
                         })
                         .await;
                     let _ = this.update(cx, |state, cx| {
@@ -5718,17 +5746,21 @@ impl ShellState {
                             return;
                         }
                         match created {
-                            Ok(temp) => match (state.video_opener)(temp.path()) {
-                                Ok(launch) => {
-                                    state
-                                        .video_playbacks
-                                        .insert(task_key.clone(), VideoPlayback { temp, launch });
-                                    state.media_errors.remove(&task_key);
+                            Ok(temp) => {
+                                let temp = Arc::new(temp);
+                                match (state.video_opener)(temp.path(), Arc::clone(&temp)) {
+                                    Ok(launch) => {
+                                        state.video_playbacks.insert(
+                                            task_key.clone(),
+                                            VideoPlayback { temp, launch },
+                                        );
+                                        state.media_errors.remove(&task_key);
+                                    }
+                                    Err(message) => {
+                                        state.media_errors.insert(task_key.clone(), message);
+                                    }
                                 }
-                                Err(message) => {
-                                    state.media_errors.insert(task_key.clone(), message);
-                                }
-                            },
+                            }
                             Err(message) => {
                                 state.media_errors.insert(task_key.clone(), message);
                             }
@@ -6523,19 +6555,22 @@ impl ShellState {
                         .filter(|open| open.conversation_id == conversation_id)
                     {
                         let latest = open.messages.keys().next_back().copied().unwrap_or(0);
-                        if message_id > latest {
+                        let is_latest = message_id > latest;
+                        let mut newly_latest = false;
+                        if !open.messages.contains_key(&message_id) {
                             let was_bottom =
                                 open.scroll.offset().y <= -open.scroll.max_offset().y + px(2.0);
                             open.messages
                                 .insert(message_id, DirectVisible::from(message));
-                            if own || was_bottom {
-                                open.scroll.scroll_to_bottom();
+                            if is_latest {
+                                if own || was_bottom {
+                                    open.scroll.scroll_to_bottom();
+                                }
+                                open.visit.note_live_message(own || was_bottom, visible);
+                                newly_latest = true;
                             }
-                            open.visit.note_live_message(own || was_bottom, visible);
-                            true
-                        } else {
-                            false
                         }
+                        newly_latest
                     } else {
                         false
                     };
@@ -8601,6 +8636,7 @@ impl ShellState {
             &self.admin_channel_create_name,
             &self.admin_channel_rename_input,
             &self.composer,
+            self.composer_input(),
             &self.quick_switcher.input,
             &self.theme_accent,
             &self.theme_background,
@@ -13073,7 +13109,8 @@ fn render_window_titlebar(
     #[cfg(target_os = "windows")]
     let button = button.window_control_area(gpui::WindowControlArea::Close);
     #[cfg(not(target_os = "windows"))]
-    let button = button.on_click(cx.listener(|this, _, window, _| {
+    let button = button.on_click(cx.listener(|this, _, window, cx| {
+        this.flush_drafts(cx);
         save_window_bounds(&this.profile_dir, window);
         window.remove_window();
     }));
@@ -15610,6 +15647,19 @@ fn save_window_bounds(directory: &std::path::Path, window: &Window) {
     }
 }
 
+fn install_close_handler(
+    window: &Window,
+    state: Entity<ShellState>,
+    profile_dir: PathBuf,
+    cx: &mut App,
+) {
+    window.on_window_should_close(cx, move |window, cx| {
+        let _ = state.update(cx, |state, cx| state.flush_drafts(cx));
+        save_window_bounds(&profile_dir, window);
+        true
+    });
+}
+
 pub fn run(profile: Profile) -> Result<(), String> {
     // Tungstenite traces the serialized upgrade request, including
     // sensitive headers; keep trace logging off if a logger is connected.
@@ -15618,6 +15668,7 @@ pub fn run(profile: Profile) -> Result<(), String> {
     if let Ok(executable) = std::env::current_exe() {
         update::cleanup_stale_artifacts(&executable);
     }
+    media::cleanup_stale_video_files(&media::video_temp_dir(&profile_dir));
     let dm_reads = load_dm_reads(&profile_dir);
     let saved_window_bounds = load_window_bounds(&profile_dir);
     let (audio_settings, audio_load_failed) = match profile.load_audio_settings() {
@@ -15659,11 +15710,7 @@ pub fn run(profile: Profile) -> Result<(), String> {
             },
             move |window, cx| {
                 let window_profile_dir = profile_dir.clone();
-                window.on_window_should_close(cx, move |window, _cx| {
-                    save_window_bounds(&window_profile_dir, window);
-                    true
-                });
-                cx.new(|cx| {
+                let state = cx.new(|cx| {
                     let state = ShellState::new(
                         commands.clone(),
                         audio_settings.clone(),
@@ -15672,6 +15719,11 @@ pub fn run(profile: Profile) -> Result<(), String> {
                         dm_reads.clone(),
                         cx,
                     );
+                    cx.on_app_quit(|state, cx| {
+                        state.flush_drafts(cx);
+                        async {}
+                    })
+                    .detach();
                     // Event-driven bridge: a std thread forwards the
                     // worker's blocking mpsc replies into a futures
                     // channel the GPUI task awaits (no polling).
@@ -15747,7 +15799,9 @@ pub fn run(profile: Profile) -> Result<(), String> {
                     })
                     .detach();
                     state
-                })
+                });
+                install_close_handler(window, state.clone(), window_profile_dir, cx);
+                state
             },
         )
         .detach_and_log_err(cx);

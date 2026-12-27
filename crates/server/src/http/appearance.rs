@@ -2,7 +2,7 @@ use std::{io::Cursor, sync::Arc};
 
 use axum::{
     Json,
-    body::Bytes,
+    body::Body,
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -11,11 +11,15 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use voice_protocol::ServerTheme;
 
-use super::{ApiError, AppState, bearer_digest, require_admin};
+use super::{
+    ApiError, AppState, acquire_upload_slot, bearer_digest, read_limited_body,
+    reject_oversized_content_length, require_admin,
+};
 use crate::store::DatabaseError;
 
 pub(crate) const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 1024;
+const IMAGE_TOO_LARGE: &str = "That image is too large (2 MiB limit).";
 
 async fn authenticated_member(state: &AppState, headers: &HeaderMap) -> Result<Uuid, ApiError> {
     let digest = bearer_digest(headers).ok_or(ApiError::UNAUTHORIZED)?;
@@ -34,10 +38,7 @@ async fn authenticated_member(state: &AppState, headers: &HeaderMap) -> Result<U
 /// SHA-256 hex hash of those bytes.
 fn validate_image(bytes: &[u8]) -> Result<(Vec<u8>, String), ApiError> {
     if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(ApiError(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "That image is too large (2 MiB limit).",
-        ));
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, IMAGE_TOO_LARGE));
     }
     let not_image = || {
         ApiError(
@@ -79,6 +80,18 @@ fn validate_image(bytes: &[u8]) -> Result<(Vec<u8>, String), ApiError> {
     Ok((png, hash))
 }
 
+async fn validate_image_upload(
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<(Vec<u8>, String), ApiError> {
+    reject_oversized_content_length(headers, MAX_IMAGE_BYTES as u64, IMAGE_TOO_LARGE)?;
+    let _slot = acquire_upload_slot().await?;
+    let bytes = read_limited_body(body, MAX_IMAGE_BYTES as u64, IMAGE_TOO_LARGE).await?;
+    tokio::task::spawn_blocking(move || validate_image(&bytes))
+        .await
+        .map_err(|_| ApiError::INTERNAL)?
+}
+
 fn image_response(png: Vec<u8>, hash: String) -> Response {
     let mut response = png.into_response();
     let headers = response.headers_mut();
@@ -98,10 +111,10 @@ fn image_response(png: Vec<u8>, hash: String) -> Response {
 pub(crate) async fn put_avatar(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<StatusCode, ApiError> {
     let membership_id = authenticated_member(&state, &headers).await?;
-    let (png, hash) = validate_image(&body)?;
+    let (png, hash) = validate_image_upload(&headers, body).await?;
     let stored = state
         .store
         .set_avatar(membership_id, &png, &hash)
@@ -152,10 +165,10 @@ pub(crate) async fn get_avatar(
 pub(crate) async fn put_server_icon(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &headers).await?;
-    let (png, hash) = validate_image(&body)?;
+    let (png, hash) = validate_image_upload(&headers, body).await?;
     state
         .store
         .set_server_icon(&png, &hash)
@@ -424,19 +437,31 @@ mod tests {
             put_avatar(
                 State(state.clone()),
                 HeaderMap::new(),
-                Bytes::from_static(b"x"),
+                Body::from(b"x".to_vec()),
             )
             .await
             .unwrap_err()
             .0,
             StatusCode::UNAUTHORIZED
         );
+        let mut oversized = bearer(&bob_token);
+        oversized.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&(MAX_IMAGE_BYTES + 1).to_string()).unwrap(),
+        );
+        assert_eq!(
+            put_avatar(State(state.clone()), oversized, Body::from(Vec::new()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
         let png = png(4, 4);
         assert_eq!(
             put_avatar(
                 State(state.clone()),
                 bearer(&bob_token),
-                Bytes::from(png.clone()),
+                Body::from(png.clone()),
             )
             .await
             .unwrap(),
@@ -447,7 +472,7 @@ mod tests {
             put_avatar(
                 State(state.clone()),
                 bearer(&bob_token),
-                Bytes::from_static(b"junk"),
+                Body::from(b"junk".to_vec()),
             )
             .await
             .unwrap_err()
@@ -498,7 +523,7 @@ mod tests {
             put_server_icon(
                 State(state.clone()),
                 bearer(&bob_token),
-                Bytes::from(png.clone()),
+                Body::from(png.clone()),
             )
             .await
             .unwrap_err()
@@ -506,7 +531,7 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            put_server_icon(State(state.clone()), bearer(&alice_token), Bytes::from(png),)
+            put_server_icon(State(state.clone()), bearer(&alice_token), Body::from(png),)
                 .await
                 .unwrap(),
             StatusCode::NO_CONTENT

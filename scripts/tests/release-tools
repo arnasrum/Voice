@@ -67,6 +67,22 @@ if python3 "$root/scripts/release_metadata.py" \
     --repo owner/voice \
     --client-asset "$work/voice-client-aarch64-apple-darwin.app.tar.gz" \
     --client-dmg "$work/Voice-$version.dmg" \
+    --notes-file "$work/notes.md" \
+    --signing-key "$work/key.pem" \
+    --date 2026-12-23T12:00:00Z \
+    --output "$work/default-dist" >/dev/null &&
+    grep -q "<sparkle:version>$version</sparkle:version>" "$work/default-dist/appcast.xml"; then
+    pass 'appcast defaults the build number to the release version'
+else
+    fail 'appcast default build number did not match the release version'
+fi
+
+if python3 "$root/scripts/release_metadata.py" \
+    --version "$version" \
+    --build-number 42 \
+    --repo owner/voice \
+    --client-asset "$work/voice-client-aarch64-apple-darwin.app.tar.gz" \
+    --client-dmg "$work/Voice-$version.dmg" \
     --windows-asset "$work/voice-client-x86_64-pc-windows-msvc.exe" \
     --windows-zip "$work/Voice-$version-windows-x64.zip" \
     --windows-installer "$work/Voice-$version-windows-x64-setup.exe" \
@@ -159,22 +175,24 @@ else
     fail 'voice-update.json signature did not verify'
 fi
 
-python3 - "$work/dist/appcast.xml" "$work/appcast-signature" "$version" <<'PY'
+python3 - "$work/dist/appcast.xml" "$work/appcast-signature" "$version" 42 <<'PY'
 import pathlib
 import sys
 import xml.etree.ElementTree as ET
 
-path, signature_path, version = sys.argv[1:]
+path, signature_path, version, build_number = sys.argv[1:]
 root = ET.parse(path).getroot()
 assert root.tag == "rss"
 item = root.find("./channel/item")
 assert item is not None
 sparkle = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 assert item.findtext("title") == f"Voice {version}"
+assert item.findtext(f"{sparkle}version") == build_number
 assert item.findtext(f"{sparkle}shortVersionString") == version
 assert item.findtext(f"{sparkle}minimumSystemVersion") == "13.0"
 enclosure = item.find("enclosure")
 assert enclosure is not None
+assert enclosure.attrib[f"{sparkle}version"] == build_number
 assert enclosure.attrib["url"].endswith(f"/Voice-{version}.dmg")
 assert enclosure.attrib[f"{sparkle}edSignature"]
 pathlib.Path(signature_path).write_text(enclosure.attrib[f"{sparkle}edSignature"])

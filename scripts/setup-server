@@ -20,7 +20,8 @@ issuance waits for DNS, and the script warns if DNS is not ready yet.
   --media-ip IP        Public IP that receives voice UDP (default: detected)
   --media-port PORT    Public UDP port for voice (default: 8444)
   --database-url URL   Use an existing PostgreSQL database instead of a local
-                       container
+                       container (switching an existing local setup requires
+                       manual backup/cleanup; the script explains the steps)
   --no-firewall        Do not configure ufw or firewalld
   -h, --help           Show this help
 EOF
@@ -141,6 +142,57 @@ ensure_env() {
     fi
 }
 
+fix_ownership() {
+    user=${SUDO_USER-}
+    [ -n "$user" ] || return 0
+    case "$user" in
+        root) return 0 ;;
+    esac
+    id -u "$user" >/dev/null 2>&1 || return 0
+    group=$(id -gn "$user" 2>/dev/null || printf '%s' "$user")
+    for file in "$@"; do
+        [ -e "$file" ] || continue
+        chown "$user:$group" "$file" ||
+            printf 'Warning: could not change ownership of %s to %s:%s.\n' "$file" "$user" "$group" >&2
+    done
+}
+
+local_override=0
+if [ -f compose.override.yaml ] && grep -q '^  postgres:' compose.override.yaml; then
+    local_override=1
+fi
+local_backup=0
+if [ "$(dotenv_get VOICE_BACKUP_COMMAND)" = 'scripts/backup-postgres "$1"' ]; then
+    local_backup=1
+fi
+if [ -n "$database_url_flag" ] || [ -n "${DATABASE_URL-}" ]; then
+    if [ "$local_override" -eq 1 ] || [ "$local_backup" -eq 1 ]; then
+        cat >&2 <<'EOF'
+This deployment still has the local PostgreSQL configuration (a postgres service
+in compose.override.yaml and/or VOICE_BACKUP_COMMAND=scripts/backup-postgres).
+Switching to --database-url needs manual cleanup so local data is not left
+behind:
+
+  1. If 'docker compose ls' shows this deployment under an old project name
+     other than voice, add COMPOSE_PROJECT_NAME=<old name> to .env so the
+     backup can reach the existing containers.
+  2. Back up local data: sudo ./scripts/backup-voice and use
+     backups/scheduled/voice-*.dump (or sudo mkdir -p backups && sudo
+     ./scripts/backup-postgres backups/voice-manual.dump)
+  3. Restore that dump into the external database with pg_restore.
+  4. Remove the postgres service and postgres-data volume from
+     compose.override.yaml (delete the file if setup-server generated it).
+  5. Remove VOICE_BACKUP_COMMAND from .env, or set it to your external backup
+     command. Remove the temporary COMPOSE_PROJECT_NAME override after
+     migrating any old-name deployment to the voice project.
+  6. Rerun scripts/setup-server with --database-url.
+
+No files were changed.
+EOF
+        exit 1
+    fi
+fi
+
 if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
     if ! command -v curl >/dev/null 2>&1; then
         if command -v apt-get >/dev/null 2>&1; then
@@ -160,14 +212,11 @@ if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>
 fi
 systemctl enable --now docker >/dev/null 2>&1 || true
 
-if docker compose version >/dev/null 2>&1; then
-    compose() { docker compose "$@"; }
-elif command -v docker-compose >/dev/null 2>&1; then
-    compose() { docker-compose "$@"; }
-else
-    printf 'Docker Compose is required (docker compose or docker-compose).\n' >&2
+if ! docker compose version >/dev/null 2>&1; then
+    printf 'Docker Compose plugin is required (docker compose).\n' >&2
     exit 1
 fi
+compose() { docker compose "$@"; }
 
 if [ ! -f .env ]; then
     (umask 077; : > .env)
@@ -272,6 +321,10 @@ EOF
     fi
 fi
 chmod 600 .env
+if [ -f compose.override.yaml ]; then
+    chmod 600 compose.override.yaml
+fi
+fix_ownership .env compose.override.yaml
 
 if command -v getent >/dev/null 2>&1; then
     resolved=$(getent ahostsv4 "$hostname" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)

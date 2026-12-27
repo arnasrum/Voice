@@ -424,6 +424,11 @@ impl Store {
             return Err(TextError::MembershipRemoved);
         }
         let send_id = parse_send_id(send_id)?;
+        // Serialize retries for the same member/send_id before checking receipts.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("direct-send:{member_id}:{send_id}"))
+            .execute(&mut *transaction)
+            .await?;
         if let Some(id) = sqlx::query_scalar::<_, i64>(
             "SELECT message_id FROM direct_send_receipts
              WHERE membership_id = $1 AND send_id = $2",

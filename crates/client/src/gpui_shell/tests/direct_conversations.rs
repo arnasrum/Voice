@@ -820,6 +820,64 @@ fn opening_member_from_server_enters_dm_view(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn late_direct_burst_message_fills_history_without_regressing_summary(
+    cx: &mut gpui::TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+    let first = message(1, "c-bob", "bob", "Bob", "first", 1_700_000_001_000);
+    let second = message(2, "c-bob", "bob", "Bob", "second", 1_700_000_002_000);
+    state.update(cx, |state, cx| {
+        state.apply_text_event(
+            0,
+            TextEvent::DirectConversations {
+                conversations: vec![conversation(
+                    "c-bob",
+                    member("bob", "Bob"),
+                    true,
+                    Some(second.clone()),
+                )],
+            },
+            cx,
+        );
+        state.select_dm(0, "c-bob".into(), cx);
+        state.apply_text_event(
+            0,
+            TextEvent::DirectHistory {
+                conversation_id: "c-bob".into(),
+                before: None,
+                messages: vec![second],
+                has_more: false,
+            },
+            cx,
+        );
+        state.apply_text_event(
+            0,
+            TextEvent::DirectConversationUpdated {
+                conversation: conversation(
+                    "c-bob",
+                    member("bob", "Bob"),
+                    true,
+                    Some(first.clone()),
+                ),
+            },
+            cx,
+        );
+        let listed = &state.servers[0].chat.direct.conversations[0];
+        assert_eq!(
+            listed.last_message.as_ref().map(|message| message.id),
+            Some(2)
+        );
+        let open = state.servers[0].chat.direct.open.as_ref().unwrap();
+        assert_eq!(
+            open.messages.keys().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(open.messages[&1].message.body, first.body);
+    });
+}
+
+#[gpui::test]
 fn direct_live_message_survives_initial_history_loading(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());

@@ -655,6 +655,33 @@ struct HomeTask {
     wake: Option<oneshot::Sender<()>>,
 }
 
+async fn settle_auth_result(
+    api: &Api,
+    origin: &Origin,
+    token: &str,
+    result: Result<Home, ApiError>,
+) -> Result<Home, ApiError> {
+    let error = match result {
+        Ok(home) => return Ok(home),
+        Err(error) => error,
+    };
+    if !matches!(
+        error,
+        ApiError::MembershipUnknown | ApiError::MembershipLost | ApiError::InvalidPasswordReset
+    ) {
+        return Err(error);
+    }
+    settle_probe(error, api.home(origin, token).await)
+}
+
+fn settle_probe(original: ApiError, probe: Result<Home, ApiError>) -> Result<Home, ApiError> {
+    match probe {
+        Ok(home) => Ok(home),
+        Err(ApiError::MembershipUnknown | ApiError::MembershipLost) => Err(original),
+        Err(_) => Err(ApiError::UnexpectedResponse),
+    }
+}
+
 enum NetworkReply {
     Home {
         origin: Origin,
@@ -1037,12 +1064,20 @@ impl State {
     }
 
     fn clear_minted(&mut self, origin: &Origin) {
-        if self.minted_credentials.remove(origin)
-            && let Some(saved) = self.memberships.iter_mut().find(|s| &s.origin == origin)
-        {
-            saved.token = None;
-            let _ = self.persist();
+        let pending = self.minted_credentials.remove(origin)
+            || self
+                .membership(origin)
+                .is_some_and(|saved| !saved.joined && saved.token.is_some());
+        if !pending {
+            return;
         }
+        self.stored_credentials.remove(origin);
+        self.store
+            .delete(&crate::creds::account(self.profile.directory(), origin));
+        if let Some(saved) = self.memberships.iter_mut().find(|s| &s.origin == origin) {
+            saved.token = None;
+        }
+        let _ = self.persist();
     }
 
     fn membership(&self, origin: &Origin) -> Option<&SavedMembership> {
@@ -1622,6 +1657,7 @@ impl State {
         let token = saved.token.clone().expect("prepared credential");
         self.network.spawn(async move {
             let result = api.signup(&saved.origin, &token, &request).await;
+            let result = settle_auth_result(&api, &saved.origin, &token, result).await;
             NetworkReply::Join {
                 origin: saved.origin,
                 request,
@@ -1711,6 +1747,7 @@ impl State {
         let token = saved.token.clone().expect("prepared credential");
         self.network.spawn(async move {
             let result = api.signin(&saved.origin, &token, &request).await;
+            let result = settle_auth_result(&api, &saved.origin, &token, result).await;
             NetworkReply::SignIn {
                 origin: saved.origin,
                 username: request.username,
@@ -2050,6 +2087,7 @@ impl State {
         let token = saved.token.clone().expect("prepared credential");
         self.network.spawn(async move {
             let result = api.reset_password(&saved.origin, &token, &request).await;
+            let result = settle_auth_result(&api, &saved.origin, &token, result).await;
             NetworkReply::PasswordReset {
                 origin: saved.origin,
                 username: request.username,
@@ -2074,7 +2112,9 @@ impl State {
                 self.reply(Reply::Joined { origin, server });
             }
             Err(error) => {
-                self.clear_minted(&origin);
+                if error.is_definitive_rejection() {
+                    self.clear_minted(&origin);
+                }
                 self.reply(Reply::ResetPasswordFailed {
                     username,
                     reset_token,
@@ -2098,7 +2138,9 @@ impl State {
                 self.reply(Reply::Joined { origin, server });
             }
             Err(error) => {
-                self.clear_minted(&origin);
+                if error.is_definitive_rejection() {
+                    self.clear_minted(&origin);
+                }
                 self.reply(Reply::SignInFailed {
                     username,
                     password,
@@ -2120,7 +2162,9 @@ impl State {
                 self.reply(Reply::Joined { origin, server });
             }
             Err(error) => {
-                self.clear_minted(&origin);
+                if error.is_definitive_rejection() {
+                    self.clear_minted(&origin);
+                }
                 self.reply(Reply::JoinFailed {
                     request,
                     error: error.into(),
@@ -3099,6 +3143,213 @@ mod tests {
             }
             _ => panic!("expected attachment download reply"),
         }
+    }
+
+    fn minted_credential_state(
+        dir: &std::path::Path,
+    ) -> (
+        State,
+        Origin,
+        Arc<Mutex<HashMap<String, String>>>,
+        Arc<Mutex<Vec<String>>>,
+        mpsc::Receiver<Reply>,
+    ) {
+        let mut profile = Profile::new(dir.to_path_buf());
+        if profile.load().is_err() {
+            panic!("profile should load");
+        }
+        let origin = Origin::parse("https://minted.example").unwrap();
+        profile
+            .save(
+                &[SavedMembership {
+                    origin: origin.clone(),
+                    token: None,
+                    joined: false,
+                }],
+                true,
+            )
+            .unwrap();
+        let account = crate::creds::account(dir, &origin);
+        let values = Arc::new(Mutex::new(HashMap::from([(
+            account,
+            "minted-token".to_owned(),
+        )])));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let (text_events, _text_updates) = tokio::sync::mpsc::unbounded_channel();
+        let (responses, replies) = mpsc::channel();
+        let state = State {
+            profile,
+            store: Box::new(TestStore {
+                values: Arc::clone(&values),
+                deleted: Arc::clone(&deleted),
+            }),
+            remember_me: true,
+            plaintext_credentials: Vec::new(),
+            stored_credentials: HashSet::from([origin.clone()]),
+            minted_credentials: HashSet::from([origin.clone()]),
+            noise_suppression: Arc::new(AtomicU8::new(0)),
+            audio: AudioSettings::default(),
+            member_gains: Arc::new(Mutex::new(HashMap::new())),
+            api: None,
+            memberships: vec![SavedMembership {
+                origin: origin.clone(),
+                token: Some("minted-token".to_owned()),
+                joined: false,
+            }],
+            network: JoinSet::new(),
+            homes: HashMap::new(),
+            join: None,
+            text: HashMap::new(),
+            text_events,
+            text_generation: 0,
+            voice: None,
+            responses,
+        };
+        (state, origin, values, deleted, replies)
+    }
+
+    #[test]
+    fn ambiguous_auth_failures_keep_minted_credential_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, origin, values, deleted, replies) = minted_credential_state(dir.path());
+        let account = crate::creds::account(dir.path(), &origin);
+        state.join_result(
+            origin.clone(),
+            JoinRequest {
+                invite: "invite".into(),
+                username: "user".into(),
+                password: "password".into(),
+                display_name: "User".into(),
+            },
+            Err(ApiError::TimedOut),
+        );
+        assert!(matches!(replies.try_recv(), Ok(Reply::JoinFailed { .. })));
+        state.signin_result(
+            origin.clone(),
+            "user".into(),
+            "password".into(),
+            Err(ApiError::ConnectionFailed),
+        );
+        assert!(matches!(replies.try_recv(), Ok(Reply::SignInFailed { .. })));
+        state.reset_result(
+            origin.clone(),
+            "user".into(),
+            "reset-token".into(),
+            "password".into(),
+            Err(ApiError::UnexpectedResponse),
+        );
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::ResetPasswordFailed { .. })
+        ));
+        assert!(state.minted_credentials.contains(&origin));
+        assert_eq!(
+            state
+                .membership(&origin)
+                .and_then(|saved| saved.token.as_deref()),
+            Some("minted-token")
+        );
+        assert!(state.stored_credentials.contains(&origin));
+        assert_eq!(
+            values.lock().unwrap().get(&account).map(String::as_str),
+            Some("minted-token")
+        );
+        assert!(deleted.lock().unwrap().is_empty());
+        let loaded = match state.profile.load() {
+            Ok(loaded) => loaded,
+            Err(_) => panic!("profile should reload"),
+        };
+        assert_eq!(loaded.memberships[0].token, None);
+    }
+
+    #[test]
+    fn definitive_signin_rejection_clears_minted_credential_and_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, origin, values, deleted, replies) = minted_credential_state(dir.path());
+        let account = crate::creds::account(dir.path(), &origin);
+        state.signin_result(
+            origin.clone(),
+            "user".into(),
+            "password".into(),
+            Err(ApiError::InvalidUsername),
+        );
+        let mut saw_credential_storage = false;
+        let mut saw_signin_failed = false;
+        while let Ok(reply) = replies.try_recv() {
+            match reply {
+                Reply::CredentialStorage { plaintext, .. } => {
+                    assert!(plaintext.is_empty());
+                    saw_credential_storage = true;
+                }
+                Reply::SignInFailed { .. } => saw_signin_failed = true,
+                _ => panic!("unexpected reply"),
+            }
+        }
+        assert!(saw_credential_storage);
+        assert!(saw_signin_failed);
+        assert!(!state.minted_credentials.contains(&origin));
+        assert!(
+            state
+                .membership(&origin)
+                .and_then(|saved| saved.token.as_ref())
+                .is_none()
+        );
+        assert!(!state.stored_credentials.contains(&origin));
+        assert!(!values.lock().unwrap().contains_key(&account));
+        assert_eq!(deleted.lock().unwrap().as_slice(), [account]);
+        let loaded = match state.profile.load() {
+            Ok(loaded) => loaded,
+            Err(_) => panic!("profile should reload"),
+        };
+        assert_eq!(loaded.memberships[0].token, None);
+        assert!(!ApiError::TimedOut.is_definitive_rejection());
+        assert!(ApiError::InvalidUsername.is_definitive_rejection());
+        assert!(
+            ApiError::Compatibility {
+                message: "update".into(),
+                action: voice_protocol::CompatibilityAction::UpdateClient,
+            }
+            .is_definitive_rejection()
+        );
+    }
+
+    #[test]
+    fn token_ambiguous_errors_recover_only_when_home_confirms_rejection() {
+        assert_eq!(
+            settle_probe(
+                ApiError::InvalidPasswordReset,
+                Err(ApiError::MembershipUnknown)
+            )
+            .err(),
+            Some(ApiError::InvalidPasswordReset)
+        );
+        assert_eq!(
+            settle_probe(ApiError::MembershipUnknown, Err(ApiError::TimedOut)).err(),
+            Some(ApiError::UnexpectedResponse)
+        );
+    }
+
+    #[test]
+    fn pending_unjoined_membership_clears_on_definitive_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, origin, values, deleted, _replies) = minted_credential_state(dir.path());
+        let account = crate::creds::account(dir.path(), &origin);
+        state.minted_credentials.clear();
+        state.signin_result(
+            origin.clone(),
+            "user".into(),
+            "password".into(),
+            Err(ApiError::InvalidPassword),
+        );
+        assert!(
+            state
+                .membership(&origin)
+                .and_then(|saved| saved.token.as_ref())
+                .is_none()
+        );
+        assert!(!state.stored_credentials.contains(&origin));
+        assert!(!values.lock().unwrap().contains_key(&account));
+        assert_eq!(deleted.lock().unwrap().as_slice(), [account]);
     }
 
     #[test]

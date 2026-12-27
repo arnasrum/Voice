@@ -62,6 +62,9 @@ cargo check --workspace --all-targets --locked
 cargo test --workspace --locked
 ```
 
+A `scripts` job runs every `scripts/tests/*` suite (deployment, backup, update,
+release metadata, and packaging helpers) and validates `docker compose config`
+with dummy environment values, including the fixed Compose project name.
 A separate `windows-check` job fetches the pinned libmpv development package,
 prepares its import library, installs static libvpx with vcpkg, and links the
 Windows client on `windows-latest`.
@@ -172,7 +175,10 @@ creates `dist/Voice.app` with `Contents/MacOS/voice-client`,
 and the generated update archive `voice-client-aarch64-apple-darwin.app.tar.gz`,
 `Voice-<version>.zip`, and `Voice-<version>.dmg`. The generated `Info.plist`
 sets bundle id, short version, build number, minimum system version, icon, and
-`SUFeedURL`/`SUPublicEDKey` update-feed keys.
+`SUFeedURL`/`SUPublicEDKey` update-feed keys. `--build-number` defaults to the
+release version locally; pass the same value to `release_metadata.py
+--build-number` when generating an appcast for that build (release CI uses the
+GitHub run number for both).
 
 To package an existing Linux build (or build one on Linux):
 
@@ -207,6 +213,7 @@ openssl genpkey -algorithm ED25519 -out /tmp/voice-update-test.pem
 printf -- '- Local test release\n' > /tmp/voice-release-notes.md
 python3 scripts/release_metadata.py \
   --version "$(./scripts/verify-release-tag --print-version)" \
+  --build-number 1 \
   --repo owner/voice \
   --client-asset dist/voice-client-aarch64-apple-darwin.app.tar.gz \
   --client-dmg "dist/Voice-$(./scripts/verify-release-tag --print-version).dmg" \
@@ -225,7 +232,8 @@ python3 scripts/release_metadata.py \
 - `voice-update.json` — base64 payload + Ed25519 signature envelope consumed by
   the client updater (see [release updates](release-updates.md)).
 - `appcast.xml` — Sparkle RSS feed with an EdDSA signature over the DMG
-  enclosure and minimum system version `13.0`.
+  enclosure, build number (`sparkle:version`, defaulting to the release version
+  or `--build-number`), and minimum system version `13.0`.
 - `releases.json` — latest client/server versions, immutable server image tag
   and digest, artifact URLs and SHA-256 checksums, minimum compatibility
   values, and release timestamp.

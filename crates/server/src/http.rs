@@ -79,6 +79,57 @@ impl Default for AttachmentLimits {
     }
 }
 
+const UPLOAD_CONCURRENCY: usize = 4;
+static UPLOAD_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(UPLOAD_CONCURRENCY));
+
+/// Bounds concurrent upload buffering and image decoding across handlers.
+async fn acquire_upload_slot() -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
+    UPLOAD_SLOTS.acquire().await.map_err(|_| ApiError::INTERNAL)
+}
+
+fn reject_oversized_content_length(
+    headers: &HeaderMap,
+    max_bytes: u64,
+    message: &'static str,
+) -> Result<(), ApiError> {
+    let exceeds = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .is_some_and(|length| length > max_bytes);
+    if exceeds {
+        Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, message))
+    } else {
+        Ok(())
+    }
+}
+
+async fn read_limited_body(
+    body: axum::body::Body,
+    max_bytes: u64,
+    message: &'static str,
+) -> Result<axum::body::Bytes, ApiError> {
+    use futures_util::StreamExt as _;
+
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "Could not read the upload request body.",
+            )
+        })?;
+        let next_len = (bytes.len() as u64).saturating_add(chunk.len() as u64);
+        if next_len > max_bytes {
+            return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, message));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes.into())
+}
+
 pub(crate) struct MediaSettings {
     pub(crate) listen: SocketAddr,
     pub(crate) advertise: Option<IpAddr>,

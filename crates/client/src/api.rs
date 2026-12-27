@@ -290,6 +290,28 @@ impl ApiError {
         }
     }
 
+    /// Whether the server definitely answered and rejected the request, so a
+    /// minted credential cannot have been admitted and is safe to discard.
+    pub(crate) fn is_definitive_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidInput
+                | Self::InvalidDisplayName
+                | Self::InvalidUsername
+                | Self::InvalidPassword
+                | Self::InviteUnusable
+                | Self::NameTaken
+                | Self::UsernameTaken
+                | Self::MembershipUnknown
+                | Self::MembershipLost
+                | Self::AccountAlreadyUpgraded
+                | Self::InvalidPasswordReset
+                | Self::AdminRequired
+                | Self::RateLimited
+                | Self::Compatibility { .. }
+        )
+    }
+
     fn transport(error: reqwest::Error) -> Self {
         if error.is_timeout() {
             Self::TimedOut

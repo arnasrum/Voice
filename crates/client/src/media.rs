@@ -1,6 +1,6 @@
 use std::{
     io::{Cursor, Read as _, Write as _},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -174,16 +174,18 @@ pub(crate) struct TempVideoFile {
 }
 
 impl TempVideoFile {
-    pub(crate) fn create(bytes: &[u8], media_type: &str) -> Result<Self, String> {
+    pub(crate) fn create(bytes: &[u8], media_type: &str, directory: &Path) -> Result<Self, String> {
         let extension = match media_type {
             "video/mp4" => "mp4",
             "video/webm" => "webm",
             _ => return Err("That video type is not supported.".to_owned()),
         };
+        crate::private_fs::create_private_dir(directory)
+            .map_err(|error| format!("Could not create a temporary video file: {error}"))?;
         let mut file = tempfile::Builder::new()
             .prefix("voice-video-")
             .suffix(&format!(".{extension}"))
-            .tempfile()
+            .tempfile_in(directory)
             .map_err(|error| format!("Could not create a temporary video file: {error}"))?;
         file.write_all(bytes)
             .and_then(|()| file.flush())
@@ -193,6 +195,34 @@ impl TempVideoFile {
 
     pub(crate) fn path(&self) -> &Path {
         self.file.path()
+    }
+}
+
+/// Per-profile directory for temporary video files. The profile lock ensures
+/// cleanup only touches files owned by this profile.
+pub(crate) fn video_temp_dir(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("video-temp")
+}
+
+/// Remove video temp files left behind by a previous process. This runs at
+/// startup before any playback creates a new file.
+pub(crate) fn cleanup_stale_video_files(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("voice-video-")
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -262,8 +292,21 @@ impl OpenVideo {
     }
 }
 
+// `open` and `xdg-open` can return before the external player reads the file,
+// so launched videos stay alive until this process exits and are removed by
+// `cleanup_stale_video_files` on the next launch.
+static LAUNCHED_VIDEOS: Mutex<Vec<Arc<TempVideoFile>>> = Mutex::new(Vec::new());
+
+fn retain_launched_video(keep: Arc<TempVideoFile>) {
+    if let Ok(mut launched) = LAUNCHED_VIDEOS.lock()
+        && !launched.iter().any(|held| Arc::ptr_eq(held, &keep))
+    {
+        launched.push(keep);
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn open_video_file(path: &Path) -> Result<OpenVideo, String> {
+pub(crate) fn open_video_file(path: &Path, keep: Arc<TempVideoFile>) -> Result<OpenVideo, String> {
     let mut command = if cfg!(target_os = "macos") {
         let mut command = std::process::Command::new("open");
         command.arg(path);
@@ -276,30 +319,38 @@ pub(crate) fn open_video_file(path: &Path) -> Result<OpenVideo, String> {
     let mut child = command
         .spawn()
         .map_err(|error| format!("Could not open the default video player: {error}"))?;
+    retain_launched_video(Arc::clone(&keep));
     let error = Arc::new(Mutex::new(None));
     let watcher_error = Arc::clone(&error);
     thread::Builder::new()
         .name("voice-video-player".into())
-        .spawn(move || match child.wait() {
-            Ok(status) if !status.success() => {
-                *watcher_error.lock().unwrap() =
-                    Some(format!("The default video player failed: {status}."));
+        .spawn(move || {
+            let result = child.wait();
+            drop(keep);
+            match result {
+                Ok(status) if !status.success() => {
+                    *watcher_error.lock().unwrap() =
+                        Some(format!("The default video player failed: {status}."));
+                }
+                Err(error) => {
+                    *watcher_error.lock().unwrap() = Some(format!(
+                        "Could not monitor the default video player: {error}."
+                    ));
+                }
+                _ => {}
             }
-            Err(error) => {
-                *watcher_error.lock().unwrap() = Some(format!(
-                    "Could not monitor the default video player: {error}."
-                ));
-            }
-            _ => {}
         })
         .map_err(|error| format!("Could not monitor the default video player: {error}"))?;
     Ok(OpenVideo { error })
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn open_video_file(path: &Path) -> Result<OpenVideo, String> {
+pub(crate) fn open_video_file(path: &Path, keep: Arc<TempVideoFile>) -> Result<OpenVideo, String> {
     open::that_detached(path)
         .map_err(|error| format!("Could not open the default video player: {error}"))?;
+    // shortcut: ShellExecuteExW gives no process handle, so Windows retains
+    // launched video temps until exit; startup cleanup removes them next run.
+    retain_launched_video(keep);
     Ok(OpenVideo::default())
 }
 
@@ -549,18 +600,54 @@ mod tests {
 
     #[test]
     fn temporary_video_files_are_removed_on_drop() {
-        let temp = TempVideoFile::create(b"video-bytes", "video/mp4").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let temp = TempVideoFile::create(b"video-bytes", "video/mp4", dir.path()).unwrap();
         let path = temp.path().to_path_buf();
         assert_eq!(std::fs::read(&path).unwrap(), b"video-bytes");
         assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("mp4"));
         drop(temp);
         assert!(!path.exists());
-        let webm = TempVideoFile::create(b"webm-bytes", "video/webm").unwrap();
+        let shared =
+            Arc::new(TempVideoFile::create(b"shared-bytes", "video/mp4", dir.path()).unwrap());
+        let shared_path = shared.path().to_path_buf();
+        let keeper = Arc::clone(&shared);
+        drop(shared);
+        assert!(shared_path.exists(), "keeper must keep the temp file alive");
+        drop(keeper);
+        assert!(!shared_path.exists());
+        let webm = TempVideoFile::create(b"webm-bytes", "video/webm", dir.path()).unwrap();
         assert_eq!(
             webm.path().extension().and_then(|ext| ext.to_str()),
             Some("webm")
         );
-        assert!(TempVideoFile::create(b"x", "video/quicktime").is_err());
+        assert!(TempVideoFile::create(b"x", "video/quicktime", dir.path()).is_err());
+    }
+
+    #[test]
+    fn launched_video_temp_files_are_retained_until_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = Arc::new(TempVideoFile::create(b"video", "video/mp4", dir.path()).unwrap());
+        let path = temp.path().to_path_buf();
+        retain_launched_video(Arc::clone(&temp));
+        drop(temp);
+        assert!(
+            path.exists(),
+            "the launched player must keep the file alive"
+        );
+        LAUNCHED_VIDEOS.lock().unwrap().clear();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn stale_video_temp_files_are_cleaned_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("voice-video-old.mp4");
+        let other = dir.path().join("keep-me.txt");
+        std::fs::write(&stale, b"old").unwrap();
+        std::fs::write(&other, b"keep").unwrap();
+        cleanup_stale_video_files(dir.path());
+        assert!(!stale.exists());
+        assert!(other.exists());
     }
 
     #[test]

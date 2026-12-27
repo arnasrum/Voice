@@ -68,6 +68,7 @@ def parse_args() -> argparse.Namespace:
     root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", default="")
+    parser.add_argument("--build-number", default="")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--tag", default="")
     parser.add_argument("--output", default="dist")
@@ -102,6 +103,11 @@ def parse_args() -> argparse.Namespace:
     parts = args.version.split(".")
     if len(parts) != 3 or any(not part.isdigit() for part in parts):
         raise SystemExit(f"Version {args.version} is not stable X.Y.Z format.")
+    args.build_number = args.build_number or args.version
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", args.build_number):
+        raise SystemExit(
+            f"Build number {args.build_number} must contain only digits and dots."
+        )
     if not args.repo or "/" not in args.repo:
         raise SystemExit("Pass --repo owner/name or set GITHUB_REPOSITORY.")
     args.tag = args.tag or f"v{args.version}"
@@ -356,11 +362,11 @@ def main() -> None:
     <item>
       <title>Voice {escape(args.version)}</title>
       <pubDate>{pub_date}</pubDate>
-      <sparkle:version>{escape(args.version)}</sparkle:version>
+      <sparkle:version>{escape(args.build_number)}</sparkle:version>
       <sparkle:shortVersionString>{escape(args.version)}</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>{escape(args.appcast_minimum_system_version)}</sparkle:minimumSystemVersion>
       <description>{description}</description>
-      <enclosure url="{escape(dmg_url)}" sparkle:version="{escape(args.version)}" sparkle:shortVersionString="{escape(args.version)}" sparkle:minimumSystemVersion="{escape(args.appcast_minimum_system_version)}" sparkle:edSignature="{dmg_signature}" length="{dmg_size}" type="application/octet-stream"/>
+      <enclosure url="{escape(dmg_url)}" sparkle:version="{escape(args.build_number)}" sparkle:shortVersionString="{escape(args.version)}" sparkle:minimumSystemVersion="{escape(args.appcast_minimum_system_version)}" sparkle:edSignature="{dmg_signature}" length="{dmg_size}" type="application/octet-stream"/>
     </item>
   </channel>
 </rss>

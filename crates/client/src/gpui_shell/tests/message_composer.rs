@@ -1,6 +1,90 @@
 use super::*;
 
 #[gpui::test]
+fn closing_window_flushes_pending_draft_synchronously(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+    let origin = state.read_with(cx, |state, _| state.servers[0].origin.clone());
+    let key = ShellState::draft_key(&origin, "general");
+    state.update(cx, |state, cx| {
+        state.servers[0].channels = vec![text_channel("general", "General", false)];
+        state.servers[0].chat.conversation = Some(Conversation {
+            channel_id: "general".into(),
+            loaded: true,
+            ..Conversation::default()
+        });
+        state.composer.update(cx, |input, cx| {
+            input.set_content("unsaved draft".into(), "Message #General".into(), cx)
+        });
+        state.note_draft_content("unsaved draft".into());
+        assert!(!dir.path().join("drafts.json").exists());
+    });
+
+    struct View(Entity<ShellState>);
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clone()
+        }
+    }
+
+    let state_for_window = state.clone();
+    let profile_dir = dir.path().to_path_buf();
+    let window = cx.add_window(move |window, cx| {
+        install_close_handler(window, state_for_window.clone(), profile_dir.clone(), cx);
+        View(state_for_window.clone())
+    });
+    let mut view = gpui::VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    assert!(view.simulate_close());
+    let stored: HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("drafts.json")).unwrap()).unwrap();
+    assert_eq!(stored.get(&key).map(String::as_str), Some("unsaved draft"));
+}
+
+#[gpui::test]
+fn active_message_edit_input_counts_as_focused_for_shortcuts(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _receiver) = state_with_server(cx, dir.path(), HashMap::new());
+    state.update(cx, |state, cx| {
+        state.servers[0].channels = vec![text_channel("general", "General", false)];
+        state.servers[0].chat.conversation = Some(Conversation {
+            channel_id: "general".into(),
+            messages: BTreeMap::from([(
+                1,
+                channel_message(1, "general", "me", "Me", "hello", None),
+            )]),
+            loaded: true,
+            ..Conversation::default()
+        });
+        state.edit_last_message(cx);
+        assert!(state.editing.is_some());
+    });
+
+    struct View(Entity<ShellState>);
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clone()
+        }
+    }
+
+    let window = cx.add_window(|_, _| View(state.clone()));
+    let view = gpui::VisualTestContext::from_window(*window, cx);
+    view.run_until_parked();
+    let focus = state.read_with(cx, |state, cx| {
+        state.composer_input().read(cx).focus_handle(cx)
+    });
+    window
+        .update(cx, |_, window, cx| window.focus(&focus, cx))
+        .unwrap();
+    view.run_until_parked();
+    window
+        .update(cx, |_, window, cx| {
+            assert!(state.read_with(cx, |state, cx| state.text_input_focused(window, cx)));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn reply_composer_channel_and_dm_retries_and_clears_on_switch(cx: &mut gpui::TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, mut receiver) = state_with_server(cx, dir.path(), HashMap::new());

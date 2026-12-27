@@ -4,11 +4,11 @@
 set -eu
 
 output=${1:?usage: scripts/backup-postgres <file>}
-if docker compose version >/dev/null 2>&1; then
-    compose() { docker compose "$@"; }
-else
-    compose() { docker-compose "$@"; }
+if ! docker compose version >/dev/null 2>&1; then
+    printf 'Docker Compose plugin is required (docker compose).\n' >&2
+    exit 1
 fi
+compose() { docker compose "$@"; }
 umask 077
 compose exec -T postgres sh -c \
     'PGPASSWORD="$POSTGRES_PASSWORD" pg_dump -h 127.0.0.1 -U voice --format=custom voice' \

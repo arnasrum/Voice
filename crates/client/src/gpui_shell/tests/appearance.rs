@@ -313,6 +313,42 @@ fn upload_file_read_is_bounded_to_two_mib() {
 }
 
 #[gpui::test]
+fn restart_to_update_blocks_duplicate_starts_and_keeps_restarting_state(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let state = cx.new(|cx| {
+        let mut state = ShellState::new(
+            sender,
+            AudioSettings::default(),
+            false,
+            PathBuf::new(),
+            HashMap::new(),
+            cx,
+        );
+        state.update_status = UpdateUi::Ready {
+            update: update::AvailableUpdate {
+                version: "0.2.0".to_owned(),
+                notes: String::new(),
+                asset: update::UpdateAsset {
+                    url: "https://example.com/voice-client".to_owned(),
+                    sha256: "00".repeat(32),
+                    format: update::AssetFormat::Binary,
+                },
+            },
+            staged: PathBuf::from("/tmp/voice-client-update"),
+        };
+        state
+    });
+    state.update(cx, |state, cx| {
+        assert!(state.begin_update_restart(cx));
+        assert!(matches!(state.update_status, UpdateUi::Restarting));
+        assert!(!state.begin_update_restart(cx));
+        assert!(matches!(state.update_status, UpdateUi::Restarting));
+    });
+}
+
+#[gpui::test]
 fn rendered_settings_update_panel_offers_check_and_restart(cx: &mut gpui::TestAppContext) {
     struct View(Entity<ShellState>);
     impl Render for View {
