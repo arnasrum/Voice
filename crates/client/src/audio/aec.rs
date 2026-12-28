@@ -4,8 +4,8 @@
 //! Delay is acquired with a coarse normalized cross-correlation, then tracked
 //! locally against a cached estimate with a bounded periodic reacquire. A
 //! scalar NLMS filter covers ~40 ms of room tail after the estimated delay.
-//! Echo-dominant near speech is detected from prediction coherence/residual
-//! energy so adaptation slows and suppression backs off for double-talk.
+//! Prediction coherence and residual energy limit adaptation and suppression
+//! when both people speak.
 //!
 //! Limits: delays beyond 0.5 s are not searched, the scalar filter models
 //! ~40 ms of room tail, and residual echo beyond that relies on a conservative
@@ -23,6 +23,7 @@ const MIN_DELAY: usize = POST_TAPS;
 const MAX_DELAY: usize = OPUS_RATE as usize / 2;
 const DECIM: usize = 16;
 const COARSE_SAMPLES: usize = FRAME_SAMPLES / DECIM;
+const SEARCH_FRAMES: usize = 3;
 // Delay range (0.5 s) plus a frame and the filter span fit in the ring.
 const RING: usize = 32_768;
 const COARSE_RING: usize = RING / DECIM;
@@ -38,8 +39,6 @@ const SUSPECT_COOLDOWN: u64 = 4;
 const REACQUIRE_FRAMES: u64 = 25;
 const WARM_FRAMES: u32 = 8;
 const MAX_REF_SILENCE_FRAMES: u32 = 30;
-const NEAR_COHERENCE: f32 = 0.7;
-const NEAR_DOMINANCE: f32 = 0.45;
 const SUPPRESS_NEAR_COHERENCE: f32 = 0.98;
 const SUPPRESS_NEAR_RESIDUAL: f32 = 0.02;
 const SUPPRESS_NEAR_TARGET: f32 = 0.9;
@@ -54,10 +53,15 @@ const SUPPRESS_OPEN: f32 = 0.004;
 pub(super) struct EchoCanceller {
     ring: Vec<f32>,
     coarse: Vec<f32>,
+    mic_coarse: [[f32; COARSE_SAMPLES]; SEARCH_FRAMES],
+    mic_coarse_next: usize,
+    mic_coarse_len: usize,
     window: Vec<f32>,
     written: u64,
     last_push: Option<Instant>,
+    last_capture_reference_end: Option<u64>,
     delay: Option<usize>,
+    relock_candidate: Option<usize>,
     taps: Vec<f32>,
     frames: u64,
     last_full_search: u64,
@@ -73,10 +77,15 @@ impl EchoCanceller {
         Self {
             ring: vec![0.0; RING],
             coarse: vec![0.0; COARSE_RING],
+            mic_coarse: [[0.0; COARSE_SAMPLES]; SEARCH_FRAMES],
+            mic_coarse_next: 0,
+            mic_coarse_len: 0,
             window: vec![0.0; TAPS + FRAME_SAMPLES],
             written: 0,
             last_push: None,
+            last_capture_reference_end: None,
             delay: None,
+            relock_candidate: None,
             taps: vec![0.0; TAPS],
             frames: 0,
             last_full_search: 0,
@@ -89,13 +98,19 @@ impl EchoCanceller {
     }
 
     pub(super) fn push_reference(&mut self, frame: &[f32; FRAME_SAMPLES]) {
+        self.push_reference_at(frame, Instant::now());
+    }
+
+    fn push_reference_at(&mut self, frame: &[f32; FRAME_SAMPLES], now: Instant) {
         let mut clean = [0.0_f32; FRAME_SAMPLES];
         let mut energy = 0.0_f32;
         for (out, &raw) in clean.iter_mut().zip(frame.iter()) {
             *out = if raw.is_finite() { raw } else { 0.0 };
             energy += *out * *out;
         }
-        let resumed = self.last_push.is_none_or(|last| last.elapsed() > REF_AGE);
+        let resumed = self
+            .last_push
+            .is_some_and(|last| now.duration_since(last) > REF_AGE);
         let start = self.written as usize % RING;
         if start + FRAME_SAMPLES <= RING {
             self.ring[start..start + FRAME_SAMPLES].copy_from_slice(&clean);
@@ -110,7 +125,7 @@ impl EchoCanceller {
             self.coarse[(blocks as usize + index) % COARSE_RING] = average;
         }
         self.written += FRAME_SAMPLES as u64;
-        self.last_push = Some(Instant::now());
+        self.last_push = Some(now);
         if energy / FRAME_SAMPLES as f32 > 1e-10 {
             self.silent_ref_frames = 0;
         } else {
@@ -120,19 +135,21 @@ impl EchoCanceller {
             }
         }
         if resumed {
-            self.suppress_gain = 1.0;
+            self.clear_alignment();
+            self.clear_suppression();
         }
     }
 
     pub(super) fn suspend(&mut self) {
         self.written = 0;
         self.last_push = None;
+        self.last_capture_reference_end = None;
+        self.mic_coarse_len = 0;
         self.delay = None;
-        self.taps.fill(0.0);
+        self.reset_filter();
         self.frames = 0;
         self.last_full_search = 0;
         self.full_searches = 0;
-        self.frames_locked = 0;
         self.suppress_gain = 1.0;
         self.silent_ref_frames = 0;
     }
@@ -160,19 +177,34 @@ impl EchoCanceller {
         self.coarse[index as usize % COARSE_RING]
     }
 
+    fn record_coarse_mic(&mut self, frame: &[f32; FRAME_SAMPLES]) {
+        for (output, block) in self.mic_coarse[self.mic_coarse_next]
+            .iter_mut()
+            .zip(frame.chunks_exact(DECIM))
+        {
+            *output = block.iter().sum::<f32>() / DECIM as f32;
+        }
+        self.mic_coarse_next = (self.mic_coarse_next + 1) % SEARCH_FRAMES;
+        self.mic_coarse_len = (self.mic_coarse_len + 1).min(SEARCH_FRAMES);
+    }
+
     /// Full-range coarse search followed by a fine search around its peak.
     fn search_delay(
         &self,
         frame: &[f32; FRAME_SAMPLES],
-        coarse_mic: &[f32; COARSE_SAMPLES],
         mic_energy: f32,
         max_delay: usize,
     ) -> Option<(usize, f32)> {
         let written_blocks = self.written / DECIM as u64;
-        if written_blocks < COARSE_SAMPLES as u64 {
+        let span = SEARCH_FRAMES * COARSE_SAMPLES;
+        if written_blocks < span as u64 || self.mic_coarse_len < SEARCH_FRAMES {
             return None;
         }
-        let coarse_base = written_blocks as i64 - COARSE_SAMPLES as i64;
+        // Several consecutive mic frames disambiguate periodic vowel peaks
+        // that look like a different room delay in one short frame.
+        let coarse_base = written_blocks as i64 - span as i64;
+        let (newer, older) = self.mic_coarse.split_at(self.mic_coarse_next);
+        let mic = older.iter().chain(newer).flatten();
         let min_blocks = MIN_DELAY.div_ceil(DECIM);
         let max_blocks = max_delay / DECIM;
         if max_blocks < min_blocks {
@@ -184,7 +216,7 @@ impl EchoCanceller {
             let start = coarse_base - delay_blocks as i64;
             let mut dot = 0.0_f32;
             let mut reference_energy = 0.0_f32;
-            for (index, &sample) in coarse_mic.iter().enumerate() {
+            for (index, &sample) in mic.clone().enumerate() {
                 let reference = self.get_coarse(start + index as i64);
                 dot += sample * reference;
                 reference_energy += reference * reference;
@@ -321,12 +353,50 @@ impl EchoCanceller {
         (best / (residual_energy * DECIM as f32)).clamp(0.0, 1.0)
     }
 
+    fn clear_alignment(&mut self) {
+        self.last_capture_reference_end = None;
+        self.mic_coarse_len = 0;
+        if self.delay.take().is_some() {
+            self.reset_filter();
+        }
+    }
+
+    fn reset_filter(&mut self) {
+        self.taps.fill(0.0);
+        self.frames_locked = 0;
+        self.relock_candidate = None;
+    }
+
     fn set_delay(&mut self, new_delay: usize, reset: bool) {
         if self.delay != Some(new_delay) && (reset || self.delay.is_none()) {
-            self.taps.fill(0.0);
-            self.frames_locked = 0;
+            self.reset_filter();
         }
         self.delay = Some(new_delay);
+    }
+
+    fn adapt(&mut self, frame: &[f32; FRAME_SAMPLES], window: &[f32], mic_energy: f32, mu: f32) {
+        let mut norm: f64 = window[..TAPS].iter().map(|&x| f64::from(x).powi(2)).sum();
+        for (index, &mic) in frame.iter().enumerate() {
+            let reference = &window[index..index + TAPS];
+            if norm > 1e-7 {
+                // NLMS needs the current taps, not the frame's frozen prediction.
+                let predicted = self
+                    .taps
+                    .iter()
+                    .zip(reference.iter().rev())
+                    .map(|(tap, sample)| tap * sample)
+                    .sum::<f32>();
+                // A quiet render must not turn independent mic input into a
+                // huge coefficient update. Normal speech echo uses render power.
+                let step = mu * (mic - predicted) / (norm as f32).max(mic_energy).max(1e-6);
+                for (tap, sample) in self.taps.iter_mut().zip(reference.iter().rev()) {
+                    *tap += step * sample;
+                }
+            }
+            let add = f64::from(window[index + TAPS]);
+            let remove = f64::from(reference[0]);
+            norm += add * add - remove * remove;
+        }
     }
 
     fn clear_suppression(&mut self) {
@@ -342,6 +412,10 @@ impl EchoCanceller {
     }
 
     pub(super) fn process(&mut self, frame: &mut [f32; FRAME_SAMPLES]) {
+        self.process_at(frame, Instant::now());
+    }
+
+    fn process_at(&mut self, frame: &mut [f32; FRAME_SAMPLES], now: Instant) {
         self.frames = self.frames.wrapping_add(1);
         if frame.iter().any(|sample| !sample.is_finite()) {
             for sample in frame.iter_mut() {
@@ -353,10 +427,34 @@ impl EchoCanceller {
         let Some(last) = self.last_push else {
             return;
         };
-        if last.elapsed() > REF_AGE {
+        if now.duration_since(last) > REF_AGE {
+            self.clear_alignment();
             self.relax_suppression();
             return;
         }
+        if let Some(previous_end) = self.last_capture_reference_end {
+            let advance = self.written.saturating_sub(previous_end);
+            // Delay is relative to the newest render sample. Zero or two
+            // render frames can arrive between mic frames without the
+            // physical path moving; keep the tap window on the mic clock.
+            if advance > 2 * FRAME_SAMPLES as u64 {
+                self.clear_alignment();
+            } else if let Some(delay) = self.delay {
+                let shift = advance as isize - FRAME_SAMPLES as isize;
+                if let Some(aligned) = delay.checked_add_signed(shift)
+                    && (MIN_DELAY..=MAX_DELAY).contains(&aligned)
+                {
+                    self.delay = Some(aligned);
+                    self.relock_candidate = self
+                        .relock_candidate
+                        .and_then(|candidate| candidate.checked_add_signed(shift));
+                } else {
+                    self.clear_alignment();
+                }
+            }
+        }
+        self.last_capture_reference_end = Some(self.written);
+        self.record_coarse_mic(frame);
         let mic_energy: f32 = frame.iter().map(|sample| sample * sample).sum();
         if !mic_energy.is_finite() {
             return;
@@ -376,13 +474,8 @@ impl EchoCanceller {
             self.relax_suppression();
             return;
         }
-        let mut coarse_mic = [0.0_f32; COARSE_SAMPLES];
-        for (index, block) in frame.chunks_exact(DECIM).enumerate() {
-            coarse_mic[index] = block.iter().sum::<f32>() / DECIM as f32;
-        }
-
         let since_search = self.frames.saturating_sub(self.last_full_search);
-        let mut raw_corr2 = 0.0_f32;
+        let mut raw_corr2;
         let mut need_search = false;
         if self.delay.is_none() {
             if self.full_searches == 0 || since_search >= ACQUIRE_COOLDOWN {
@@ -394,8 +487,7 @@ impl EchoCanceller {
             }
             self.full_searches = self.full_searches.saturating_add(1);
             self.last_full_search = self.frames;
-            let Some((delay, rho2)) = self.search_delay(frame, &coarse_mic, mic_energy, max_delay)
-            else {
+            let Some((delay, rho2)) = self.search_delay(frame, mic_energy, max_delay) else {
                 self.relax_suppression();
                 return;
             };
@@ -404,13 +496,13 @@ impl EchoCanceller {
                 return;
             }
             self.set_delay(delay, true);
+            raw_corr2 = rho2;
             need_search = false;
         } else {
             let current = self.delay.unwrap();
             if current > max_delay {
                 self.delay = None;
-                self.taps.fill(0.0);
-                self.frames_locked = 0;
+                self.reset_filter();
                 return;
             }
             let (tracked_delay, tracked_rho, current_rho, edge) =
@@ -437,8 +529,8 @@ impl EchoCanceller {
         if need_search {
             self.full_searches = self.full_searches.saturating_add(1);
             self.last_full_search = self.frames;
-            if let Some((delay, rho2)) =
-                self.search_delay(frame, &coarse_mic, mic_energy, max_delay)
+            let previous_candidate = self.relock_candidate.take();
+            if let Some((delay, rho2)) = self.search_delay(frame, mic_energy, max_delay)
                 && rho2 >= ACQUIRE_CORR2
             {
                 let current = self.delay.unwrap_or(delay);
@@ -446,7 +538,18 @@ impl EchoCanceller {
                     let reset = self
                         .delay
                         .is_none_or(|old| old.abs_diff(delay) > TRACK_RADIUS);
-                    self.set_delay(delay, reset);
+                    // A voiced frame can correlate at several distant lags.
+                    // Don't discard a learned room path on a single such peak.
+                    if reset
+                        && self.frames_locked >= WARM_FRAMES
+                        && !previous_candidate
+                            .is_some_and(|candidate| candidate.abs_diff(delay) <= TRACK_RADIUS)
+                    {
+                        self.relock_candidate = Some(delay);
+                    } else {
+                        self.set_delay(delay, reset);
+                        raw_corr2 = rho2;
+                    }
                 }
             }
         }
@@ -481,8 +584,7 @@ impl EchoCanceller {
         }
         if !window_energy.is_finite() {
             self.window = window;
-            self.taps.fill(0.0);
-            self.frames_locked = 0;
+            self.reset_filter();
             self.relax_suppression();
             return;
         }
@@ -492,34 +594,29 @@ impl EchoCanceller {
             return;
         }
 
+        // Freeze the audible estimate for this frame so the filter cannot
+        // learn to subtract local speech from the very samples it is sending.
         let mut predicted_energy = 0.0_f32;
         let mut pred_mic_dot = 0.0_f32;
         let mut residual_energy = 0.0_f32;
-        for index in 0..FRAME_SAMPLES {
-            let base_index = TAPS - 1 + index;
+        let mut residual = [0.0; FRAME_SAMPLES];
+        for (index, (&mic, error)) in frame.iter().zip(&mut residual).enumerate() {
+            let reference = &window[index..index + TAPS];
             let mut predicted = 0.0_f32;
-            for (tap, reference) in self.taps.iter().zip(window[..=base_index].iter().rev()) {
-                predicted += tap * reference;
+            for (tap, sample) in self.taps.iter().zip(reference.iter().rev()) {
+                predicted += tap * sample;
             }
-            let mic = frame[index];
-            let residual = mic - predicted;
-            frame[index] = residual;
+            *error = mic - predicted;
             predicted_energy += predicted * predicted;
             pred_mic_dot += predicted * mic;
-            residual_energy += residual * residual;
+            residual_energy += *error * *error;
         }
         if !predicted_energy.is_finite()
             || !pred_mic_dot.is_finite()
             || !residual_energy.is_finite()
         {
-            for sample in frame.iter_mut() {
-                if !sample.is_finite() {
-                    *sample = 0.0;
-                }
-            }
             self.window = window;
-            self.taps.fill(0.0);
-            self.frames_locked = 0;
+            self.reset_filter();
             self.relax_suppression();
             return;
         }
@@ -535,46 +632,59 @@ impl EchoCanceller {
         } else {
             0.0
         };
-        let dominance = pred_corr2 * (predicted_energy / mic_energy).min(1.0);
+        let unreliable = residual_energy > 16.0 * mic_energy;
+        if unreliable {
+            // Don't keep a wildly overpredicting model through double-talk.
+            self.reset_filter();
+        }
+        // A level change can leave the predicted shape right but its gain
+        // wrong. Reduce the subtraction to the projection onto the mic; never
+        // boost a tentative estimate or subtract one with the wrong polarity.
+        let scale = if predicted_energy > 0.0 {
+            (pred_mic_dot / predicted_energy).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if scale < 1.0 {
+            residual_energy = 0.0;
+            for (&mic, error) in frame.iter().zip(&mut residual) {
+                *error = mic - scale * (mic - *error);
+                residual_energy += *error * *error;
+            }
+        }
+        let dominance = pred_corr2 * (scale * scale * predicted_energy / mic_energy).min(1.0);
         let residual_ratio = residual_energy / mic_energy;
         let warm = self.frames_locked < WARM_FRAMES;
         let residual_echo2 =
-            self.residual_echo_correlation(frame, residual_energy, delay, max_delay);
+            self.residual_echo_correlation(&residual, residual_energy, delay, max_delay);
         let echo_like = residual_echo2 >= ADAPT_ECHO_CORR2;
-        let near = !warm
-            && !echo_like
-            && pred_corr2 < NEAR_COHERENCE
-            && dominance < NEAR_DOMINANCE
-            && residual_ratio > 0.1;
+        // Decimation favors voiced signals: a large coarse match isn't proof
+        // that the residual is echo when the full-band prediction disagrees.
+        let mixed = residual_echo2 > 1.0 / DECIM as f32
+            && residual_ratio > 0.15
+            && pred_corr2 < 0.85
+            && raw_corr2 < 0.80;
         let near_speech = !warm
-            && !echo_like
+            && (!echo_like || mixed)
             && pred_corr2 < SUPPRESS_NEAR_COHERENCE
             && residual_ratio > SUPPRESS_NEAR_RESIDUAL;
-        let adapt_near = !warm && residual_ratio > SUPPRESS_NEAR_RESIDUAL && !echo_like;
-        let mu = if near || adapt_near { MU_NEAR } else { MU };
-
-        let mut norm: f32 = window[..TAPS].iter().map(|sample| sample * sample).sum();
-        for index in 0..FRAME_SAMPLES {
-            let base_index = TAPS - 1 + index;
-            if norm > 1e-7 && norm.is_finite() {
-                let step = mu * frame[index] / (norm + 1e-6);
-                for (tap, reference) in self.taps.iter_mut().zip(window[..=base_index].iter().rev())
-                {
-                    *tap += step * reference;
-                }
-            }
-            if index + 1 < FRAME_SAMPLES {
-                let add = window[base_index + 1];
-                let remove = window[base_index + 1 - TAPS];
-                norm += add * add - remove * remove;
+        if !near_speech && !unreliable && raw_corr2.max(pred_corr2) >= TRACK_CORR2 {
+            let mu = if !warm && !echo_like { MU_NEAR } else { MU };
+            self.adapt(frame, &window, mic_energy, mu);
+            if self.taps.iter().any(|tap| !tap.is_finite()) {
+                self.reset_filter();
             }
         }
+        self.window = window;
         self.frames_locked = self.frames_locked.saturating_add(1);
+        // A stale room estimate (for example after a volume change) must not
+        // send more energy than the microphone put in.
+        if residual_energy > mic_energy {
+            self.relax_suppression();
+            return;
+        }
 
         let mut target = (1.0 - RES_MAX * dominance).clamp(MIN_SUPPRESS, 1.0);
-        if near {
-            target = target.max(0.7);
-        }
         if near_speech {
             target = target.max(SUPPRESS_NEAR_TARGET);
         }
@@ -583,29 +693,46 @@ impl EchoCanceller {
         } else {
             1.0
         };
-        for sample in frame.iter_mut() {
+        for (sample, error) in frame.iter_mut().zip(residual) {
             let alpha = if target < gain {
                 SUPPRESS_CLOSE
             } else {
                 SUPPRESS_OPEN
             };
             gain += (target - gain) * alpha;
-            *sample *= gain;
+            *sample = error * gain;
         }
-        self.suppress_gain = if gain.is_finite() { gain } else { 1.0 };
-        self.window = window;
-        if self.taps.iter().any(|tap| !tap.is_finite()) {
-            self.taps.fill(0.0);
-            self.frames_locked = 0;
-        }
+        self.suppress_gain = gain;
     }
 }
 
-// Deterministic synthetic room/device checks only; real speaker-to-mic
-// loopback still needs a manual macOS and Linux check.
+// Deterministic room/device checks; speaker-to-mic results need native hardware.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Fixture {
+        canceller: EchoCanceller,
+        now: Instant,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                canceller: EchoCanceller::new(),
+                now: Instant::now(),
+            }
+        }
+
+        fn push_reference(&mut self, frame: &[f32; FRAME_SAMPLES]) {
+            self.canceller.push_reference_at(frame, self.now);
+        }
+
+        fn process(&mut self, frame: &mut [f32; FRAME_SAMPLES]) {
+            self.canceller.process_at(frame, self.now);
+            self.now += Duration::from_millis(20);
+        }
+    }
 
     // Direct path plus early reflections out to ~20 ms (some taps past 30 ms
     // would exercise the residual suppressor rather than the filter).
@@ -664,8 +791,153 @@ mod tests {
     }
 
     #[test]
+    fn render_resume_relearns_instead_of_using_pre_gap_mic_frames() {
+        let mut echo = Fixture::new();
+        let mut rng = 39;
+        let mut history = Vec::new();
+        let mut resume_input = 0.0;
+        let mut resume_residual = 0.0;
+        for index in 0..54 {
+            if index == 26 {
+                // No capture or render callbacks ran during the gap.
+                echo.now += REF_AGE;
+            }
+            let render = noise_frame(&mut rng, 0.8);
+            echo.push_reference(&render);
+            history.extend(render);
+            let mut mic = echo_frame(&history, index * FRAME_SAMPLES, 2500, 1.0);
+            let dry = mic;
+            echo.process(&mut mic);
+            if (26..28).contains(&index) {
+                assert_eq!(mic, dry, "used the old echo model on newly resumed audio");
+            }
+            if index >= 44 {
+                resume_input += energy(&dry);
+                resume_residual += energy(&mic);
+            }
+        }
+        assert!(
+            resume_residual < resume_input * 0.15,
+            "echo failed to settle after render resumed"
+        );
+    }
+
+    #[test]
+    fn cancels_echo_when_render_callbacks_arrive_in_pairs() {
+        let mut echo = Fixture::new();
+        let mut rng = 12;
+        let (mut input, mut residual) = (0.0, 0.0);
+        let mut history = Vec::new();
+        for index in 0..70 {
+            if index % 2 == 0 {
+                for _ in 0..2 {
+                    let reference = noise_frame(&mut rng, 1.0);
+                    echo.push_reference(&reference);
+                    history.extend(reference);
+                }
+            }
+            let mut mic = echo_frame_with(&history, index * FRAME_SAMPLES, 2400, 1.0, &[(0, 0.4)]);
+            let dry = energy(&mic);
+            echo.process(&mut mic);
+            if index >= 30 {
+                input += dry;
+                residual += energy(&mic);
+            }
+        }
+        assert!(
+            residual < input * 0.15,
+            "render scheduling left {residual} of {input} echo energy"
+        );
+    }
+
+    #[test]
+    fn cancels_correlated_voiced_echo_and_preserves_overlapping_speech() {
+        let mut echo = Fixture::new();
+        let mut phase = 0.0_f32;
+        let mut near_phase = 0.0_f32;
+        let mut history = Vec::new();
+        let (mut input_energy, mut residual_energy) = (0.0, 0.0);
+        let (mut near_energy, mut near_projection) = (0.0, 0.0);
+        let (mut recovery_input, mut recovery_residual) = (0.0, 0.0);
+        for index in 0..130 {
+            let position = index * FRAME_SAMPLES;
+            let reference = std::array::from_fn(|sample| {
+                let t = (position + sample) as f32 / OPUS_RATE as f32;
+                let pitch = 125.0 + 27.0 * (t * 9.1).sin() + 11.0 * (t * 16.7).sin();
+                let turn = std::f32::consts::TAU;
+                phase = (phase + turn * pitch / OPUS_RATE as f32) % turn;
+                let envelope = 0.20 + 0.11 * (t * 18.3).sin();
+                envelope
+                    * (phase.sin()
+                        + 0.47 * (2.0 * phase).sin()
+                        + 0.31 * (3.0 * phase).sin()
+                        + 0.13 * (5.0 * phase).sin())
+            });
+            history.extend(reference);
+            echo.push_reference(&reference);
+            let mut mic = echo_frame_with(
+                &history,
+                position,
+                1800,
+                1.0,
+                &[(0, 0.35), (80, -0.12), (490, 0.08)],
+            );
+            let overlap = (65..105).contains(&index);
+            let near: [f32; FRAME_SAMPLES] = if overlap {
+                std::array::from_fn(|sample| {
+                    let t = (position + sample) as f32 / OPUS_RATE as f32;
+                    let turn = std::f32::consts::TAU;
+                    let pitch = 179.0 + 31.0 * (t * 13.3).sin();
+                    near_phase = (near_phase + turn * pitch / OPUS_RATE as f32) % turn;
+                    let envelope = 0.06 + 0.03 * (t * 21.7).sin();
+                    envelope * (near_phase.sin() + 0.4 * (2.0 * near_phase).sin())
+                })
+            } else {
+                [0.0; FRAME_SAMPLES]
+            };
+            for (sample, near) in mic.iter_mut().zip(near) {
+                *sample += near;
+            }
+            let dry = energy(&mic);
+            echo.process(&mut mic);
+            assert!(
+                mic.iter().all(|x| x.abs() <= 1.0),
+                "echo made normal microphone PCM exceed full scale in frame {index}"
+            );
+            if overlap {
+                near_energy += energy(&near);
+                near_projection += mic
+                    .iter()
+                    .zip(near)
+                    .map(|(sample, near)| sample * near)
+                    .sum::<f32>();
+            } else if (35..65).contains(&index) {
+                input_energy += dry;
+                residual_energy += energy(&mic);
+            } else if index >= 120 {
+                // Give the filter 300 ms to reacquire after the overlap.
+                recovery_input += dry;
+                recovery_residual += energy(&mic);
+            }
+        }
+        assert!(
+            residual_energy < input_energy * 0.15,
+            "voiced echo residual {residual_energy} of {input_energy}"
+        );
+        assert!(
+            recovery_residual < recovery_input * 0.15,
+            "voiced echo did not settle after overlap: {recovery_residual} of {recovery_input}"
+        );
+        let near_gain = near_projection / near_energy;
+        assert!(
+            near_gain > 0.63,
+            "overlap attenuated voiced near speech: {near_gain}"
+        );
+    }
+
+    #[test]
     fn cancels_delayed_room_echo_with_bounded_reacquire() {
-        let mut echo = EchoCanceller::new();
+        let mut echo = Fixture::new();
         let mut state = 7_u32;
         let delay = 2_500;
         let mut history = Vec::new();
@@ -687,11 +959,11 @@ mod tests {
             "residual {residual_energy} did not drop below 10% of echo {echo_energy}"
         );
         assert!(
-            echo.full_searches <= 5,
+            echo.canceller.full_searches <= 5,
             "ran {} full searches in 36 frames",
-            echo.full_searches
+            echo.canceller.full_searches
         );
-        let tracked = echo.delay.expect("delay should stay locked");
+        let tracked = echo.canceller.delay.expect("delay should stay locked");
         assert!(
             (tracked as i64 - delay as i64).abs() <= TRACK_RADIUS as i64,
             "tracked delay {tracked} drifted from {delay}"
@@ -710,7 +982,7 @@ mod tests {
             (977, 0.025),
             (1_900, 0.06),
         ];
-        let mut echo = EchoCanceller::new();
+        let mut echo = Fixture::new();
         let mut state = 97_u32;
         let delay = 1_600;
         let mut history = Vec::new();
@@ -741,7 +1013,7 @@ mod tests {
 
     #[test]
     fn double_talk_preserves_echo_dominant_near_speech() {
-        let mut echo = EchoCanceller::new();
+        let mut echo = Fixture::new();
         let (mut ref_state, mut near_state) = (101_u32, 211_u32);
         let delay = 1_800;
         let mut history = Vec::new();
@@ -789,7 +1061,7 @@ mod tests {
 
     #[test]
     fn double_talk_preserves_near_speech_and_recovers() {
-        let mut echo = EchoCanceller::new();
+        let mut echo = Fixture::new();
         let (mut ref_state, mut near_state) = (13_u32, 29_u32);
         let delay = 1_800;
         let mut history = Vec::new();
@@ -841,7 +1113,7 @@ mod tests {
 
     #[test]
     fn tracks_delay_drift() {
-        let mut echo = EchoCanceller::new();
+        let mut echo = Fixture::new();
         let mut state = 31_u32;
         let base_delay = 1_800;
         let drift = 2;
@@ -865,7 +1137,7 @@ mod tests {
             "drifting echo residual {residual_energy} of {echo_energy}"
         );
         let final_delay = base_delay + 29 * drift;
-        let tracked = echo.delay.expect("delay should track drift");
+        let tracked = echo.canceller.delay.expect("delay should track drift");
         assert!(
             (tracked as i64 - final_delay as i64).abs() <= TRACK_RADIUS as i64,
             "tracked delay {tracked} did not follow drift to {final_delay}"
@@ -874,7 +1146,7 @@ mod tests {
 
     #[test]
     fn adapts_to_abrupt_volume_and_delay_changes() {
-        let mut echo = EchoCanceller::new();
+        let mut echo = Fixture::new();
         let mut state = 41_u32;
         let base_delay = 1_600;
         let mut history = Vec::new();
@@ -907,7 +1179,7 @@ mod tests {
             "abrupt volume changes left residual {residual_energy} of {echo_energy}"
         );
 
-        let mut echo = EchoCanceller::new();
+        let mut echo = Fixture::new();
         let mut history = Vec::new();
         let (mut echo_energy, mut residual_energy) = (0.0_f32, 0.0_f32);
         for frame_index in 0..36 {
@@ -931,7 +1203,7 @@ mod tests {
 
     #[test]
     fn silence_suspend_reuse_and_nonfinite_input_are_safe() {
-        let mut echo = EchoCanceller::new();
+        let mut echo = Fixture::new();
         let mut state = 53_u32;
         let delay = 1_400;
         let mut history = Vec::new();
@@ -949,7 +1221,7 @@ mod tests {
         let mut mic = near;
         echo.process(&mut mic);
         assert_eq!(mic, near, "far-end silence changed near speech");
-        echo.suspend();
+        echo.canceller.suspend();
         let mut mic = near;
         echo.process(&mut mic);
         assert_eq!(mic, near, "suspended AEC changed near speech");
@@ -991,7 +1263,7 @@ mod tests {
             (389, -0.09),
             (733, 0.05),
         ];
-        let mut echo = EchoCanceller::new();
+        let mut echo = Fixture::new();
         let mut state = 71_u32;
         let delay = 1_600;
         let mut history = Vec::new();
