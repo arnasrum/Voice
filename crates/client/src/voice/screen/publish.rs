@@ -9,12 +9,15 @@ use std::{
 use bytes::Bytes;
 use tokio::{
     sync::{Notify, mpsc, watch},
-    time::{Instant, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 use uuid::Uuid;
 use webrtc::{
-    rtcp::payload_feedbacks::{
-        full_intra_request::FullIntraRequest, picture_loss_indication::PictureLossIndication,
+    rtcp::{
+        payload_feedbacks::{
+            full_intra_request::FullIntraRequest, picture_loss_indication::PictureLossIndication,
+        },
+        receiver_report::ReceiverReport,
     },
     rtp::{
         codecs::vp8::Vp8Payloader,
@@ -30,15 +33,22 @@ use webrtc::{
         TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP,
         track_local_static_sample::TrackLocalStaticSample,
     },
+    util::MarshalSize,
 };
 
-use super::{PublisherControl, ShareTarget, encode::Vp8Encoder};
+use super::{
+    PublisherControl, ShareTarget,
+    encode::{CLOCK_RATE, Vp8Encoder},
+    rate::{CongestionControl, Pacer, Rate},
+};
 use crate::screen_capture::{
     self, BgraFrame, CaptureEvent, KEEPALIVE, SOURCE_CHECK, ScreenSource,
     frame_interval as frame_duration,
 };
 
-const MTU: usize = 1200;
+const MTU: usize = 1160;
+// IPv6 + UDP + SRTP authentication tag; RTP headers are counted separately.
+const WIRE_OVERHEAD: usize = 64;
 const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub(crate) struct PublishAudio {
@@ -160,7 +170,8 @@ async fn run(
     target: ShareTarget,
     mut stop: watch::Receiver<bool>,
 ) -> Option<String> {
-    let fps = target.quality.fps();
+    let mut congestion = CongestionControl::new(target.quality);
+    let (rates, mut rate) = watch::channel(congestion.rate());
     let source = target.source;
     tokio::select! {
         biased;
@@ -195,7 +206,7 @@ async fn run(
         _ => None,
     };
     let (width, height) = (capture.width, capture.height);
-    let encoder = match Vp8Encoder::new(width, height, fps) {
+    let encoder = match Vp8Encoder::new(width, height, congestion.rate().kbps) {
         Ok(encoder) => Arc::new(Mutex::new(encoder)),
         Err(error) => {
             if let Some(task) = audio_task {
@@ -208,14 +219,36 @@ async fn run(
     let rtcp = {
         let sender = Arc::clone(&media.sender);
         let pli = Arc::clone(&pli);
+        let updates = rates.clone();
         tokio::spawn(async move {
+            let ssrc = sender
+                .get_parameters()
+                .await
+                .encodings
+                .first()
+                .map(|encoding| encoding.ssrc);
             while let Ok((packets, _)) = sender.read_rtcp().await {
-                if packets.iter().any(|packet| {
-                    packet.as_any().is::<PictureLossIndication>()
-                        || packet.as_any().is::<FullIntraRequest>()
-                }) {
-                    pli.notify_one();
+                for packet in packets {
+                    let packet = packet.as_any();
+                    if packet.is::<PictureLossIndication>() || packet.is::<FullIntraRequest>() {
+                        pli.notify_one();
+                    }
+                    if let Some(ssrc) = ssrc
+                        && let Some(report) = packet.downcast_ref::<ReceiverReport>()
+                    {
+                        for block in &report.reports {
+                            congestion.observe(ssrc, block);
+                        }
+                    }
                 }
+                let next = congestion.rate();
+                updates.send_if_modified(|current| {
+                    if *current == next {
+                        return false;
+                    }
+                    *current = next;
+                    true
+                });
             }
         })
     };
@@ -227,10 +260,12 @@ async fn run(
         &mut capture.events,
         encoder,
         pli,
-        fps,
+        &mut rate,
         &mut stop,
     )
     .await;
+    // Keep the last rate available if the RTCP task stops before the publisher.
+    drop(rates);
     rtcp.abort();
     if let Some(task) = audio_task {
         task.abort();
@@ -247,19 +282,19 @@ async fn publish_loop(
     events: &mut mpsc::Receiver<CaptureEvent>,
     encoder: Arc<Mutex<Vp8Encoder>>,
     pli: Arc<Notify>,
-    fps: u32,
+    rates: &mut watch::Receiver<Rate>,
     stop: &mut watch::Receiver<bool>,
 ) -> Option<String> {
-    let frame_interval = frame_duration(fps);
+    let clock = Instant::now();
+    let mut pacer = Pacer::new(clock, rates.borrow().kbps);
     let mut payloader = Vp8Payloader::default();
-    let mut rtp = RtpState::new(share, format, fps);
+    let mut rtp = RtpState::new(share, format);
     let mut last_frame: Option<Arc<BgraFrame>> = None;
     let mut dirty = false;
     let mut force_keyframe = true;
-    let mut last_attempt = Instant::now() - frame_interval;
-    let mut last_sent = Instant::now();
-    let mut next_source_check = Instant::now() + SOURCE_CHECK;
-    let capture_open = true;
+    let mut last_attempt = None;
+    let mut last_sent = clock;
+    let mut next_source_check = clock + SOURCE_CHECK;
     loop {
         if *stop.borrow() {
             return None;
@@ -276,75 +311,76 @@ async fn publish_loop(
                 return Some("The shared window was closed.".into());
             }
         }
-        let keepalive_due = last_frame.is_some() && last_sent.elapsed() >= KEEPALIVE;
-        if last_frame.is_some()
-            && now.duration_since(last_attempt) >= frame_interval
-            && (dirty || force_keyframe || keepalive_due)
-        {
+        let rate = *rates.borrow_and_update();
+        let next_attempt = last_frame.as_ref().map(|_| {
+            let due = if dirty || force_keyframe {
+                now
+            } else {
+                last_sent + KEEPALIVE
+            };
+            last_attempt.map_or(due, |last| due.max(last + frame_duration(rate.fps)))
+        });
+        if next_attempt.is_some_and(|deadline| now >= deadline) {
             let frame = Arc::clone(last_frame.as_ref().unwrap());
             let force = force_keyframe;
+            let pts = ((now - clock).as_nanos() * u128::from(CLOCK_RATE) / 1_000_000_000) as i64;
             force_keyframe = false;
+            last_attempt = Some(now);
             let enc = Arc::clone(&encoder);
             let encode = tokio::task::spawn_blocking(move || {
                 let mut guard = enc
                     .lock()
                     .map_err(|_| "The screen encoder stopped.".to_owned())?;
-                let mut out = Vec::new();
-                let outcome = guard.encode(&frame, force, &mut out)?;
-                Ok::<_, String>((outcome, out))
+                guard.encode(&frame, rate, pts, force)
             });
             let result = tokio::select! {
                 biased;
                 _ = wait_stop(stop) => return None,
                 result = encode => result,
             };
-            last_attempt = Instant::now();
-            let (outcome, encoded) = match result {
+            let encoded = match result {
                 Ok(Ok(encoded)) => encoded,
                 Ok(Err(error)) => return Some(error),
                 Err(_) => return Some("Could not encode the screen share.".into()),
             };
             dirty = false;
-            match outcome {
-                Some(keyframe) => {
-                    let packets = rtp.packets(&mut payloader, &encoded);
-                    if packets.is_empty() {
-                        force_keyframe = true;
-                        continue;
+            if encoded.is_empty() {
+                // A skipped duplicate must not suppress PLI or a static share's keepalive.
+                force_keyframe = force || now >= last_sent + KEEPALIVE;
+                continue;
+            }
+            let packets = rtp.packets(&mut payloader, &encoded, pts as u32);
+            if packets.is_empty() {
+                force_keyframe = true;
+                continue;
+            }
+            for packet in packets {
+                let wire_bytes = packet.marshal_size() + WIRE_OVERHEAD;
+                loop {
+                    let kbps = rates.borrow_and_update().kbps;
+                    let Some(deadline) = pacer.reserve(wire_bytes, Instant::now(), kbps) else {
+                        break;
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = wait_stop(stop) => return None,
+                        _ = rates.changed() => {}
+                        _ = sleep_until(deadline) => {}
                     }
-                    let _ = keyframe;
-                    for packet in packets {
-                        if *stop.borrow() {
-                            return None;
-                        }
-                        let write = media.track.write_rtp(&packet);
-                        let sent = tokio::select! {
-                            biased;
-                            _ = wait_stop(stop) => return None,
-                            sent = timeout(WRITE_TIMEOUT, write) => sent,
-                        };
-                        if !matches!(sent, Ok(Ok(n)) if n > 0) {
-                            return Some(
-                                "The screen share media connection was interrupted.".into(),
-                            );
-                        }
-                    }
-                    last_sent = Instant::now();
                 }
-                None => {
-                    // Ask for a keyframe on the next attempt; a duplicate static frame was skipped.
-                    force_keyframe = true;
+                let write = media.track.write_rtp(&packet);
+                let sent = tokio::select! {
+                    biased;
+                    _ = wait_stop(stop) => return None,
+                    sent = timeout(WRITE_TIMEOUT, write) => sent,
+                };
+                if !matches!(sent, Ok(Ok(n)) if n > 0) {
+                    return Some("The screen share media connection was interrupted.".into());
                 }
             }
+            last_sent = Instant::now();
             continue;
         }
-        let next_attempt = if (dirty || force_keyframe) && last_frame.is_some() {
-            Some(last_attempt + frame_interval)
-        } else if last_frame.is_some() {
-            Some(last_sent + KEEPALIVE)
-        } else {
-            None
-        };
         let next_check = source.is_window().then_some(next_source_check);
         let deadline = match (next_attempt, next_check) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -353,7 +389,9 @@ async fn publish_loop(
         tokio::select! {
             biased;
             _ = wait_stop(stop) => return None,
-            event = events.recv(), if capture_open => match event {
+            _ = rates.changed() => {}
+            _ = pli.notified() => force_keyframe = true,
+            event = events.recv() => match event {
                 Some(CaptureEvent::Frame(frame)) => {
                     last_frame = Some(Arc::new(frame));
                     dirty = true;
@@ -368,10 +406,9 @@ async fn publish_loop(
                 Some(CaptureEvent::Stopped(reason)) => return reason,
                 None => return None,
             },
-            _ = pli.notified() => force_keyframe = true,
             _ = async {
                 match deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    Some(deadline) => sleep_until(deadline).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {}
@@ -380,32 +417,28 @@ async fn publish_loop(
 }
 
 struct RtpState {
-    share: Uuid,
+    share: Bytes,
     format: PublishFormat,
     sequence: u16,
     timestamp: u32,
-    ticks_per_frame: u32,
 }
 
 impl RtpState {
-    fn new(share: Uuid, format: PublishFormat, fps: u32) -> Self {
+    fn new(share: Uuid, format: PublishFormat) -> Self {
         let bytes = share.as_bytes();
         Self {
-            share,
+            share: Bytes::copy_from_slice(bytes),
             format,
             sequence: u16::from_le_bytes([bytes[0], bytes[1]]),
             timestamp: u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) & 0x7fff_ffff,
-            // 90 kHz RTP clock at the encoder frame rate.
-            ticks_per_frame: 90_000 / fps.max(1),
         }
     }
 
-    fn packets(&mut self, payloader: &mut Vp8Payloader, encoded: &[u8]) -> Vec<Packet> {
-        let Ok(payloads) = payloader.payload(MTU, &Bytes::copy_from_slice(encoded)) else {
+    fn packets(&mut self, payloader: &mut Vp8Payloader, encoded: &Bytes, pts: u32) -> Vec<Packet> {
+        let Ok(payloads) = payloader.payload(MTU, encoded) else {
             return Vec::new();
         };
-        let timestamp = self.timestamp;
-        self.timestamp = self.timestamp.wrapping_add(self.ticks_per_frame);
+        let timestamp = self.timestamp.wrapping_add(pts);
         let last = payloads.len();
         let mut packets = Vec::with_capacity(last);
         for (index, payload) in payloads.into_iter().enumerate() {
@@ -422,10 +455,7 @@ impl RtpState {
                 header.extension_profile = EXTENSION_PROFILE_TWO_BYTE;
             }
             if header
-                .set_extension(
-                    self.format.extension,
-                    Bytes::copy_from_slice(self.share.as_bytes()),
-                )
+                .set_extension(self.format.extension, self.share.clone())
                 .is_err()
             {
                 return Vec::new();
@@ -449,12 +479,12 @@ mod tests {
             payload_type: 96,
             extension: 3,
         };
-        let mut rtp = RtpState::new(share, format, 15);
+        let mut rtp = RtpState::new(share, format);
         let start_seq = rtp.sequence;
         let start_ts = rtp.timestamp;
         let mut payloader = Vp8Payloader::default();
-        let frame = vec![0x10u8; 2500];
-        let packets = rtp.packets(&mut payloader, &frame);
+        let frame = Bytes::from(vec![0x10u8; 2500]);
+        let packets = rtp.packets(&mut payloader, &frame, 0);
         assert_eq!(
             packets.len(),
             3,
@@ -478,18 +508,16 @@ mod tests {
                 Some(share.as_bytes().as_slice())
             );
         }
-        let next = rtp.packets(&mut payloader, &[0x10, 0x01, 0x02]);
-        assert_eq!(next[0].header.timestamp, start_ts.wrapping_add(6000));
+        let frame = Bytes::from_static(&[0x10, 0x01, 0x02]);
+        let next = rtp.packets(&mut payloader, &frame, 3000);
+        assert_eq!(next[0].header.timestamp, start_ts.wrapping_add(3000));
         assert_eq!(next[0].header.sequence_number, start_seq.wrapping_add(3));
 
-        let mut thirty = RtpState::new(share, format, 30);
-        let first = thirty.packets(&mut payloader, &[0x10, 1, 2])[0]
-            .header
-            .timestamp;
-        let second = thirty.packets(&mut payloader, &[0x10, 1, 2])[0]
-            .header
-            .timestamp;
-        assert_eq!(second, first.wrapping_add(3000));
+        let slowed = rtp.packets(&mut payloader, &frame, 9000);
+        assert_eq!(
+            slowed[0].header.timestamp,
+            next[0].header.timestamp.wrapping_add(6000)
+        );
 
         let mut two_byte = RtpState::new(
             share,
@@ -497,9 +525,8 @@ mod tests {
                 payload_type: 96,
                 extension: 20,
             },
-            15,
         );
-        let packet = &two_byte.packets(&mut payloader, &[0x10, 1, 2])[0];
+        let packet = &two_byte.packets(&mut payloader, &frame, 0)[0];
         assert!(packet.header.extension);
         assert_eq!(packet.header.extension_profile, EXTENSION_PROFILE_TWO_BYTE);
         assert_eq!(

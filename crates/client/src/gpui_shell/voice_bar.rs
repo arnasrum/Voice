@@ -46,13 +46,17 @@ impl ShellState {
                     .and_then(|index| self.servers.get(index))
                     .is_none_or(|s| s.origin != call.origin);
             let microphone = self.voice.microphone();
-            let mic_state = match microphone {
-                Microphone::Muted => "Mic muted".into(),
-                Microphone::Open => "Mic open".into(),
-                Microphone::PushToTalkLive => "Push to talk live".into(),
-                Microphone::PushToTalkIdle => {
-                    let key = self.audio_settings.push_to_talk_shortcut.label();
-                    format!("Hold {key} to talk")
+            let mic_state = if call.microphone_error.is_some() {
+                "Mic unavailable".into()
+            } else {
+                match microphone {
+                    Microphone::Muted => "Mic muted".into(),
+                    Microphone::Open => "Mic open".into(),
+                    Microphone::PushToTalkLive => "Push to talk live".into(),
+                    Microphone::PushToTalkIdle => {
+                        let key = self.audio_settings.push_to_talk_shortcut.label();
+                        format!("Hold {key} to talk")
+                    }
                 }
             };
             let (input_in_use, output_in_use) = self
@@ -752,6 +756,18 @@ impl ShellState {
                     ),
                 );
                 bar = bar.child(panel);
+            }
+            if let Some(error) = &call.microphone_error {
+                bar = bar.child(
+                    div()
+                        .id("voice-microphone-error")
+                        .debug_selector(|| "voice-microphone-error".into())
+                        .text_xs()
+                        .text_color(col(call_palette.warning()))
+                        .child(format!(
+                            "{error} You can still listen. Mute and unmute to retry."
+                        )),
+                );
             }
             if let Some(error) = &call.screen.error {
                 bar = bar.child(

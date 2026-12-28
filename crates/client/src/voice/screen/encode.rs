@@ -8,7 +8,12 @@
     allow(dead_code)
 )]
 
+use bytes::Bytes;
+
+use super::rate::Rate;
 use crate::screen_capture::BgraFrame;
+
+pub(super) const CLOCK_RATE: u32 = 90_000;
 
 // libvpx codec contexts have no thread affinity; access is serialized by the caller.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -22,16 +27,23 @@ mod ffi {
             width: c_int,
             height: c_int,
             bitrate_kbps: c_int,
-            fps: c_int,
+            clock_rate: c_int,
             err: *mut c_char,
             err_cap: usize,
         ) -> *mut c_void;
+        pub fn voice_vpx_set_bitrate(
+            ctx: *mut c_void,
+            bitrate_kbps: c_int,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int;
         pub fn voice_vpx_encode(
             ctx: *mut c_void,
             i420: *const u8,
             width: c_int,
             height: c_int,
             pts: i64,
+            duration: u32,
             force_keyframe: c_int,
             out_data: *mut *const u8,
             out_len: *mut usize,
@@ -50,16 +62,15 @@ pub(crate) struct Vp8Encoder {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     i420: Vec<u8>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    pts: i64,
+    bitrate_kbps: u32,
 }
 
 impl Vp8Encoder {
-    pub(crate) fn new(width: u32, height: u32, fps: u32) -> Result<Self, String> {
+    pub(super) fn new(width: u32, height: u32, bitrate_kbps: u32) -> Result<Self, String> {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
-            use crate::screen_capture::TARGET_BITRATE_KBPS;
             use std::ffi::c_char;
-            if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || fps == 0 {
+            if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
                 return Err("Unsupported screen share size.".into());
             }
             let mut err = [0 as c_char; 256];
@@ -67,8 +78,8 @@ impl Vp8Encoder {
                 ffi::voice_vpx_create(
                     width as i32,
                     height as i32,
-                    TARGET_BITRATE_KBPS as i32,
-                    fps as i32,
+                    bitrate_kbps as i32,
+                    CLOCK_RATE as i32,
                     err.as_mut_ptr(),
                     err.len(),
                 )
@@ -82,28 +93,42 @@ impl Vp8Encoder {
                 width,
                 height,
                 i420: vec![0; pixels + 2 * uv],
-                pts: 0,
+                bitrate_kbps,
             })
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
-            let _ = (width, height, fps);
+            let _ = (width, height, bitrate_kbps);
             Err("Screen sharing is not available on this platform yet.".into())
         }
     }
 
-    /// Encodes one frame. `Some(keyframe)` when a packet was produced.
-    pub(crate) fn encode(
+    pub(super) fn encode(
         &mut self,
         frame: &BgraFrame,
+        rate: Rate,
+        pts: i64,
         force_keyframe: bool,
-        out: &mut Vec<u8>,
-    ) -> Result<Option<bool>, String> {
+    ) -> Result<Bytes, String> {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             use std::ffi::c_char;
-            convert_bgra_to_i420(frame, self.width, self.height, &mut self.i420)?;
             let mut err = [0 as c_char; 256];
+            if rate.kbps != self.bitrate_kbps {
+                let code = unsafe {
+                    ffi::voice_vpx_set_bitrate(
+                        self.raw.as_ptr(),
+                        rate.kbps as i32,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                if code != 0 {
+                    return Err(encoder_error(&err, "Could not adjust the screen encoder."));
+                }
+                self.bitrate_kbps = rate.kbps;
+            }
+            convert_bgra_to_i420(frame, self.width, self.height, &mut self.i420)?;
             let mut data: *const u8 = std::ptr::null();
             let mut len = 0usize;
             let code = unsafe {
@@ -112,7 +137,8 @@ impl Vp8Encoder {
                     self.i420.as_ptr(),
                     self.width as i32,
                     self.height as i32,
-                    self.pts,
+                    pts,
+                    CLOCK_RATE / rate.fps,
                     i32::from(force_keyframe),
                     &mut data,
                     &mut len,
@@ -120,20 +146,19 @@ impl Vp8Encoder {
                     err.len(),
                 )
             };
-            self.pts += 1;
             if code != 0 {
                 return Err(encoder_error(&err, "Could not encode the screen share."));
             }
-            out.clear();
             if data.is_null() || len == 0 {
-                return Ok(None);
+                return Ok(Bytes::new());
             }
-            out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
-            Ok(Some(out.first().is_some_and(|byte| byte & 1 == 0)))
+            Ok(Bytes::copy_from_slice(unsafe {
+                std::slice::from_raw_parts(data, len)
+            }))
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
-            let _ = (frame, force_keyframe, out);
+            let _ = (frame, rate, pts, force_keyframe);
             Err("Screen sharing is not available on this platform yet.".into())
         }
     }
@@ -241,16 +266,21 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
     fn encodes_and_decodes_a_solid_frame() {
-        let mut encoder = Vp8Encoder::new(32, 48, 15).expect("libvpx VP8 encoder");
-        let mut packet = Vec::new();
-        let keyframe = encoder
-            .encode(&frame(32, 48, [220, 30, 30]), true, &mut packet)
-            .expect("encode")
-            .expect("packet");
-        assert!(keyframe);
+        let mut encoder = Vp8Encoder::new(32, 48, 500).expect("libvpx VP8 encoder");
+        let red = frame(32, 48, [220, 30, 30]);
+        let rate = Rate { kbps: 500, fps: 15 };
+        let packet = encoder.encode(&red, rate, 0, true).expect("encode");
         assert_eq!(packet.first().map(|b| b & 1), Some(0));
         let mut playback = crate::video::decode_screen(32, 48).expect("decoder");
-        playback.frames.try_send(packet).unwrap();
+        playback.frames.try_send(packet.to_vec()).unwrap();
+        let retuned = Rate { kbps: 200, fps: 6 };
+        let next = frame(32, 48, [210, 40, 30]);
+        let packet = encoder.encode(&next, retuned, 6000, false).unwrap();
+        assert_eq!(
+            packet.first().map(|b| b & 1),
+            Some(1),
+            "lowering the rate should preserve the frame references"
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()

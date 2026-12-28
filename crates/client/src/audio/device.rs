@@ -46,9 +46,44 @@ fn find_named(
         })
 }
 
+#[derive(Default)]
+struct InputGate {
+    requested: AtomicU64,
+    ready: AtomicU64,
+    boundary: AtomicUsize,
+}
+
+struct InputPeriod<T> {
+    revision: u64,
+    not_before: Option<T>,
+}
+
+impl<T: Copy + Ord> InputPeriod<T> {
+    fn new() -> Self {
+        Self {
+            revision: 0,
+            not_before: None,
+        }
+    }
+
+    fn accepts(&mut self, gate: &InputGate, writer: &Producer, callback: T, capture: T) -> bool {
+        let revision = gate.requested.load(Ordering::Acquire);
+        if revision != self.revision {
+            self.revision = revision;
+            // Use the device's own clock, not when the worker pulled the samples.
+            self.not_before = (revision != 0).then_some(callback);
+            gate.boundary
+                .store(writer.capture_boundary(), Ordering::Relaxed);
+            gate.ready.store(revision, Ordering::Release);
+        }
+        self.not_before.is_some_and(|start| capture >= start)
+    }
+}
+
 pub(super) struct Input {
     stream: Stream,
     failure: Failure,
+    gate: Option<Arc<InputGate>>,
     pub(super) samples: Consumer,
     pub(super) rate: u32,
     label: String,
@@ -56,6 +91,18 @@ pub(super) struct Input {
 
 impl Input {
     pub(super) fn open(host: &Host, choice: &DeviceChoice) -> Result<Self, String> {
+        Self::open_stream(host, choice, None)
+    }
+
+    pub(super) fn open_gated(host: &Host, choice: &DeviceChoice) -> Result<Self, String> {
+        Self::open_stream(host, choice, Some(Arc::new(InputGate::default())))
+    }
+
+    fn open_stream(
+        host: &Host,
+        choice: &DeviceChoice,
+        gate: Option<Arc<InputGate>>,
+    ) -> Result<Self, String> {
         let (device, label) = match choice {
             DeviceChoice::SystemDefault => (
                 host.default_input_device()
@@ -86,16 +133,35 @@ impl Input {
         let failure = Failure::default();
         let stream = build_stream!(
             default.sample_format(),
-            input_stream(&device, &config, writer, failure.clone())
+            input_stream(&device, &config, writer, failure.clone(), gate.clone())
         )
         .map_err(|error| hint(format!("Could not open {label}: {error}")))?;
         Ok(Self {
             stream,
             failure,
+            gate,
             samples,
             rate,
             label,
         })
+    }
+
+    pub(super) fn request_period(&self, revision: u64) {
+        self.gate
+            .as_ref()
+            .unwrap()
+            .requested
+            .store(revision, Ordering::Release);
+    }
+
+    pub(super) fn begin_period(&mut self, revision: u64) -> bool {
+        let gate = self.gate.as_ref().unwrap();
+        if gate.ready.load(Ordering::Acquire) != revision {
+            return false;
+        }
+        self.samples
+            .discard_before(gate.boundary.load(Ordering::Relaxed));
+        true
     }
 
     pub(super) fn start(&self) -> Result<(), String> {
@@ -119,6 +185,7 @@ fn input_stream<T>(
     config: &StreamConfig,
     mut writer: Producer,
     failure: Failure,
+    gate: Option<Arc<InputGate>>,
 ) -> Result<Stream, cpal::BuildStreamError>
 where
     T: SizedSample,
@@ -126,9 +193,16 @@ where
 {
     let channels = usize::from(config.channels);
     let scale = 1.0 / channels as f32;
+    let mut period = InputPeriod::new();
     device.build_input_stream::<T, _, _>(
         config,
-        move |data, _| {
+        move |data, info| {
+            if let Some(gate) = &gate {
+                let timestamp = info.timestamp();
+                if !period.accepts(gate, &writer, timestamp.callback, timestamp.capture) {
+                    return;
+                }
+            }
             writer.write(|batch| {
                 for frame in data.chunks_exact(channels) {
                     let mono = frame
@@ -326,9 +400,31 @@ pub(super) fn test_feeder(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    use super::{OUTPUT_CUSHION_MS, OutputFeeder, fill_output, pcm};
+    use super::{InputGate, InputPeriod, OUTPUT_CUSHION_MS, OutputFeeder, fill_output, pcm};
+
+    #[test]
+    fn warm_input_rejects_device_samples_from_before_each_press() {
+        let mut period = InputPeriod::new();
+        let gate = InputGate::default();
+        let (writer, _reader) = pcm::ring(4);
+        assert!(!period.accepts(&gate, &writer, 10, 5));
+
+        gate.requested.store(1, Ordering::Release);
+        assert!(!period.accepts(&gate, &writer, 20, 15));
+        assert!(!period.accepts(&gate, &writer, 30, 19));
+        assert!(period.accepts(&gate, &writer, 40, 20));
+
+        // The worker can observe a release and re-press even if the callback
+        // only sees the newest revision. The previous period cannot carry over.
+        gate.requested.store(3, Ordering::Release);
+        assert!(!period.accepts(&gate, &writer, 50, 44));
+        assert!(period.accepts(&gate, &writer, 60, 51));
+
+        gate.requested.store(0, Ordering::Release);
+        assert!(!period.accepts(&gate, &writer, 70, 69));
+    }
 
     #[test]
     fn output_underruns_count_missing_frames() {

@@ -360,7 +360,16 @@ pub(crate) fn list_devices() -> DeviceLists {
 
 pub(crate) struct Packet {
     pub(crate) encoded: Vec<u8>,
-    pub(crate) captured_at: Instant,
+    pub(crate) encoded_at: Instant,
+    pub(crate) revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureMode {
+    #[default]
+    Off,
+    Armed,
+    Sending,
 }
 
 pub(crate) struct Session {
@@ -383,26 +392,24 @@ struct Shared {
     uplink_jitter: AtomicU32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CaptureSetting {
-    muted: bool,
-    revision: u64,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CaptureSetting {
+    pub(crate) mode: CaptureMode,
+    pub(crate) revision: u64,
 }
 
 impl Session {
     pub(crate) fn start(
         outgoing: Sender<Packet>,
         errors: UnboundedSender<String>,
+        input_error: watch::Sender<Option<String>>,
         speaking: watch::Sender<bool>,
         devices: AudioSettings,
         noise_suppression: Arc<AtomicU8>,
         gains: GainTable,
         gain_origin: String,
     ) -> Result<Self, String> {
-        let setting = CaptureSetting {
-            muted: true,
-            revision: 0,
-        };
+        let setting = CaptureSetting::default();
         let shared = Arc::new(Shared {
             stopped: Arc::new(AtomicBool::new(false)),
             deafened: AtomicBool::new(false),
@@ -446,6 +453,7 @@ impl Session {
                     &owned,
                     setting,
                     &outgoing,
+                    &input_error,
                     &speaking,
                     &devices.input,
                     &noise_suppression,
@@ -489,17 +497,9 @@ impl Session {
         self.shared.uplink_jitter.store(jitter, Ordering::Release);
     }
 
-    pub(crate) fn set_muted(&self, muted: bool) {
-        {
-            // Fence outgoing packets before returning; opening/closing the
-            // device is asynchronous and never done under this lock.
-            let mut setting = self.shared.capture.lock().unwrap();
-            if setting.muted == muted {
-                return;
-            }
-            setting.muted = muted;
-            setting.revision = setting.revision.wrapping_add(1);
-        }
+    pub(crate) fn set_capture(&self, setting: CaptureSetting) {
+        // Fence outgoing packets; opening/closing the device stays asynchronous.
+        *self.shared.capture.lock().unwrap() = setting;
         if let Some(owner) = &self.owner {
             owner.thread().unpark();
         }
@@ -581,6 +581,7 @@ fn run(
     shared: &Arc<Shared>,
     mut setting: CaptureSetting,
     outgoing: &Sender<Packet>,
+    input_error: &watch::Sender<Option<String>>,
     speaking: &watch::Sender<bool>,
     input_choice: &DeviceChoice,
     noise_suppression: &AtomicU8,
@@ -603,6 +604,7 @@ fn run(
             })
             .map_err(|error| format!("Could not start the playback worker: {error}"))?
     };
+    let mut input = None;
     let mut capture = None;
     let mut echo = EchoCanceller::new();
     let result = (|| -> Result<(), String> {
@@ -617,48 +619,78 @@ fn run(
                 return Err(error);
             }
             let current = *shared.capture.lock().unwrap();
-            if current != setting {
+            let input_result = (|| -> Result<(), String> {
+                if current != setting {
+                    setting = current;
+                    capture = None;
+                    speaking.send_replace(false);
+                    if setting.mode == CaptureMode::Off {
+                        input = None;
+                    } else {
+                        if input.is_none() {
+                            let opened = Input::open_gated(host, input_choice);
+                            if shared.stopped.load(Ordering::Acquire)
+                                || *shared.capture.lock().unwrap() != setting
+                            {
+                                return Ok(());
+                            }
+                            let opened = opened?;
+                            let started = opened.start();
+                            if shared.stopped.load(Ordering::Acquire)
+                                || *shared.capture.lock().unwrap() != setting
+                            {
+                                return Ok(());
+                            }
+                            started?;
+                            input = Some(opened);
+                            input_error.send_if_modified(|error| error.take().is_some());
+                        }
+                        let input = input.as_ref().expect("microphone was opened");
+                        if setting.mode == CaptureMode::Sending {
+                            input.request_period(setting.revision);
+                            capture = Some(Capture::new(input.rate, speaking.clone())?);
+                        } else {
+                            input.request_period(0);
+                        }
+                    }
+                }
+                if output_is_deafened(shared)
+                    || reference_dropped.swap(false, Ordering::AcqRel)
+                    || input.is_none()
+                {
+                    echo.suspend();
+                    while reference_rx.try_recv().is_ok() {}
+                } else {
+                    while let Ok(reference) = reference_rx.try_recv() {
+                        echo.push_reference(&reference);
+                    }
+                }
+                if let Some(input) = &mut input {
+                    if let Some(error) = input.error() {
+                        return Err(error);
+                    }
+                    if let Some(capture) = &mut capture {
+                        capture.send(
+                            input,
+                            shared,
+                            setting,
+                            outgoing,
+                            SuppressionMode::from_u8(noise_suppression.load(Ordering::Relaxed)),
+                            &mut echo,
+                        )?;
+                        shared
+                            .input_overflows
+                            .store(input.samples.overflow_total(), Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = input_result {
+                input = None;
                 capture = None;
-                setting = current;
-                if !setting.muted {
-                    let opened = Capture::open(host, speaking.clone(), input_choice);
-                    if shared.stopped.load(Ordering::Acquire)
-                        || *shared.capture.lock().unwrap() != setting
-                    {
-                        continue;
-                    }
-                    let opened = opened?;
-                    opened.input.start()?;
-                    if shared.stopped.load(Ordering::Acquire)
-                        || *shared.capture.lock().unwrap() != setting
-                    {
-                        continue;
-                    }
-                    capture = Some(opened);
-                }
-            }
-            if output_is_deafened(shared) || reference_dropped.swap(false, Ordering::AcqRel) {
+                speaking.send_replace(false);
+                input_error.send_replace(Some(error));
                 echo.suspend();
-                while reference_rx.try_recv().is_ok() {}
-            } else if capture.is_some() {
-                while let Ok(reference) = reference_rx.try_recv() {
-                    echo.push_reference(&reference);
-                }
-            } else {
-                echo.suspend();
-                while reference_rx.try_recv().is_ok() {}
-            }
-            if let Some(capture) = &mut capture {
-                capture.send(
-                    shared,
-                    setting,
-                    outgoing,
-                    SuppressionMode::from_u8(noise_suppression.load(Ordering::Relaxed)),
-                    &mut echo,
-                )?;
-                shared
-                    .input_overflows
-                    .store(capture.input.samples.overflow_total(), Ordering::Relaxed);
             }
             thread::park_timeout(OWNER_INTERVAL);
         }
@@ -954,10 +986,7 @@ mod tests {
         let shared = Arc::new(Shared {
             stopped: Arc::new(AtomicBool::new(false)),
             deafened: AtomicBool::new(false),
-            capture: Mutex::new(CaptureSetting {
-                muted: true,
-                revision: 0,
-            }),
+            capture: Mutex::new(CaptureSetting::default()),
             inbox: Mutex::new(Inbox::default()),
             gains: Arc::new(Mutex::new(HashMap::new())),
             gain_origin: String::new(),
@@ -1013,10 +1042,7 @@ mod tests {
         let shared = Arc::new(Shared {
             stopped: Arc::new(AtomicBool::new(false)),
             deafened: AtomicBool::new(false),
-            capture: Mutex::new(CaptureSetting {
-                muted: true,
-                revision: 0,
-            }),
+            capture: Mutex::new(CaptureSetting::default()),
             inbox: Mutex::new(Inbox::default()),
             gains: Arc::new(Mutex::new(HashMap::new())),
             gain_origin: String::new(),
@@ -1066,10 +1092,7 @@ mod tests {
         let shared = Arc::new(Shared {
             stopped: Arc::new(AtomicBool::new(false)),
             deafened: AtomicBool::new(false),
-            capture: Mutex::new(CaptureSetting {
-                muted: true,
-                revision: 0,
-            }),
+            capture: Mutex::new(CaptureSetting::default()),
             inbox: Mutex::new(Inbox::default()),
             gains: Arc::new(Mutex::new(HashMap::new())),
             gain_origin: String::new(),
@@ -1156,10 +1179,7 @@ mod tests {
         let shared = Arc::new(Shared {
             stopped: Arc::new(AtomicBool::new(false)),
             deafened: AtomicBool::new(false),
-            capture: Mutex::new(CaptureSetting {
-                muted: true,
-                revision: 0,
-            }),
+            capture: Mutex::new(CaptureSetting::default()),
             inbox: Mutex::new(Inbox::default()),
             gains: Arc::new(Mutex::new(HashMap::new())),
             gain_origin: String::new(),
@@ -1186,10 +1206,7 @@ mod tests {
         let shared = Shared {
             stopped: Arc::new(AtomicBool::new(false)),
             deafened: AtomicBool::new(false),
-            capture: Mutex::new(CaptureSetting {
-                muted: true,
-                revision: 0,
-            }),
+            capture: Mutex::new(CaptureSetting::default()),
             inbox: Mutex::new(Inbox::default()),
             gains: Arc::new(Mutex::new(HashMap::new())),
             gain_origin: String::new(),
@@ -1355,7 +1372,7 @@ fn voice_encoder() -> Result<Encoder, String> {
 }
 
 struct Capture {
-    input: Input,
+    started: bool,
     resampler: Resampler,
     encoder: Encoder,
     suppression: LiveSuppression,
@@ -1369,18 +1386,11 @@ struct Capture {
 }
 
 impl Capture {
-    fn open(
-        host: &cpal::Host,
-        speaking: watch::Sender<bool>,
-        input_choice: &DeviceChoice,
-    ) -> Result<Self, String> {
-        let input = Input::open(host, input_choice)?;
-        let resampler = Resampler::new(input.rate, OPUS_RATE);
-        let encoder = voice_encoder()?;
-        let capture = Self {
-            input,
-            resampler,
-            encoder,
+    fn new(rate: u32, speaking: watch::Sender<bool>) -> Result<Self, String> {
+        Ok(Self {
+            started: false,
+            resampler: Resampler::new(rate, OPUS_RATE),
+            encoder: voice_encoder()?,
             suppression: LiveSuppression::default(),
             frame: [0.0; FRAME_SAMPLES],
             filled: 0,
@@ -1389,28 +1399,30 @@ impl Capture {
             quality_frames: 0,
             detector: SpeakingDetector::default(),
             speaking,
-        };
-        capture.speaking.send_replace(false);
-        Ok(capture)
+        })
     }
 
     fn send(
         &mut self,
+        input: &mut Input,
         shared: &Shared,
         setting: CaptureSetting,
         outgoing: &Sender<Packet>,
         suppress: SuppressionMode,
         echo: &mut EchoCanceller,
     ) -> Result<(), String> {
-        if let Some(error) = self.input.error() {
-            return Err(error);
+        if !self.started {
+            if !input.begin_period(setting.revision) {
+                return Ok(());
+            }
+            self.started = true;
         }
-        if self.input.samples.take_overflow() {
+        if input.samples.take_overflow() {
             // Drop the stale backlog and keep resampler/filter state running.
-            self.input.samples.read(|reader| reader.discard());
+            input.samples.read(|reader| reader.discard());
         }
         let mut result = Ok(());
-        self.input.samples.read(|batch| {
+        input.samples.read(|batch| {
             while result.is_ok() {
                 let Some(sample) = batch.pop() else { break };
                 self.resampler.push(sample, |sample| {
@@ -1454,7 +1466,8 @@ impl Capture {
                                 if *current == setting && !shared.stopped.load(Ordering::Acquire) {
                                     permit.send(Packet {
                                         encoded: packet[..size].to_vec(),
-                                        captured_at: Instant::now(),
+                                        encoded_at: Instant::now(),
+                                        revision: setting.revision,
                                     });
                                 }
                             }

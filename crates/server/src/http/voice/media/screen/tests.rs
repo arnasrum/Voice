@@ -45,6 +45,57 @@ fn late_watch_and_packet_loss_wait_for_keyframe() {
 }
 
 #[test]
+fn congested_video_feedback_pauses_only_that_viewer() {
+    let rooms = Rooms::new(broadcast::channel(1).0);
+    let publisher = rooms.join(
+        uuid::Uuid::new_v4(),
+        "Publisher".into(),
+        (uuid::Uuid::new_v4(), 1),
+    );
+    publisher.activate();
+    publisher.start_share().unwrap();
+    let share = publisher.source.screen.borrow().clone().unwrap();
+    let slow = Watch::new(Arc::clone(&share), 1);
+    let healthy = Watch::new(share, 1);
+    let now = Instant::now();
+    let mut feedback = ViewerFeedback::default();
+    let report = |ssrc, sequence| -> [Box<dyn RtcpPacket + Send + Sync>; 1] {
+        [Box::new(ReceiverReport {
+            reports: vec![ReceptionReport {
+                ssrc,
+                last_sequence_number: sequence,
+                fraction_lost: 20,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })]
+    };
+
+    for (ssrc, sequence) in [(8, 10), (9, 11), (9, 11)] {
+        feedback.observe(&slow, Some(9), &report(ssrc, sequence), now);
+        assert_eq!(*slow.pause_video.borrow(), None);
+    }
+    feedback.observe(&slow, Some(9), &report(9, 12), now);
+    assert_eq!(*slow.pause_video.borrow(), Some(now + VIEWER_PAUSE));
+    assert_eq!(*healthy.pause_video.borrow(), None);
+
+    let during_pause = now + Duration::from_secs(1);
+    feedback.observe(&slow, Some(9), &report(9, 13), during_pause);
+    let resume = now + VIEWER_PAUSE;
+    feedback.observe(&slow, Some(9), &report(9, 13), resume);
+    feedback.observe(&slow, Some(9), &report(9, 14), resume);
+    assert_eq!(*slow.pause_video.borrow(), Some(resume));
+
+    publisher.stop_share(slow.share.id).unwrap();
+    publisher.start_share().unwrap();
+    let next = Watch::new(publisher.source.screen.borrow().clone().unwrap(), 1);
+    feedback.observe(&next, Some(9), &report(9, 15), resume);
+    assert_eq!(*next.pause_video.borrow(), None);
+    feedback.observe(&next, Some(9), &report(9, 16), resume);
+    assert_eq!(*next.pause_video.borrow(), Some(resume + VIEWER_PAUSE));
+}
+
+#[test]
 fn a_lagged_watcher_recovers_after_half_the_sequence_space() {
     let mut gate = FrameGate::default();
     assert_eq!(gate.accept(&packet(1, &[0x10, 0x00])), (true, false));

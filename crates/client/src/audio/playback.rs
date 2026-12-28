@@ -15,6 +15,9 @@ const MIN_TARGET_DELAY: Duration = Duration::from_millis(40);
 const MAX_TARGET_DELAY: Duration = Duration::from_millis(200);
 const TARGET_DECREASE_STEP: Duration = Duration::from_millis(2);
 const JITTER_MULTIPLIER: u32 = 4;
+const MAX_JITTER_SAMPLE: Duration = Duration::from_millis(40);
+const JITTER_GROWTH_MIN_SPEED: f32 = 0.90;
+const JITTER_GROWTH_GAIN: f32 = 3.0;
 const PAUSE_DELAY: Duration = Duration::from_millis(240);
 const MAX_PACKET_AGE: Duration = Duration::from_millis(500);
 const MAX_PAYLOAD_BYTES: usize = 1500;
@@ -348,21 +351,25 @@ impl Source {
     fn observe_arrival(&mut self, sequence: u16, received: Instant) {
         if let Some((last_sequence, last_received)) = self.last_arrival {
             let delta = distance(sequence, last_sequence);
-            if delta > 0 && delta <= QUEUE_PACKETS as i16 {
-                let expected = FRAME_DURATION * delta as u32;
+            let steps = delta.unsigned_abs();
+            if steps > 0 && steps <= QUEUE_PACKETS as u16 {
+                let expected = FRAME_DURATION * u32::from(steps);
                 let actual = received.saturating_duration_since(last_received);
-                let deviation = actual.abs_diff(expected);
-                let current = self.jitter.as_nanos();
-                let delta_nanos = i128::from(deviation.as_nanos() as i64) - current as i128;
-                let updated = (current as i128 + delta_nanos / 16).max(0) as u128;
-                self.jitter = Duration::from_nanos(updated.min(u64::MAX as u128) as u64);
-                self.last_arrival = Some((sequence, received));
-            } else if delta > 0 {
-                self.last_arrival = Some((sequence, received));
+                // An isolated delayed arrival can disturb two samples, not warrant a new cushion.
+                let deviation = if delta > 0 {
+                    actual.abs_diff(expected)
+                } else {
+                    actual.saturating_add(expected)
+                }
+                .min(MAX_JITTER_SAMPLE);
+                if deviation > self.jitter {
+                    self.jitter += (deviation - self.jitter) / 16;
+                } else {
+                    self.jitter -= (self.jitter - deviation) / 32;
+                }
             }
-        } else {
-            self.last_arrival = Some((sequence, received));
         }
+        self.last_arrival = Some((sequence, received));
     }
 
     fn refresh_target(&mut self) {
@@ -387,6 +394,8 @@ impl Source {
         self.phase = 0.0;
         self.drift_speed = 1.0;
         self.playout_frames = 0;
+        self.jitter = Duration::ZERO;
+        self.target_delay = MIN_TARGET_DELAY;
         self.last_arrival = None;
         self.last_received = None;
         self.empty_concealed = None;
@@ -397,12 +406,10 @@ impl Source {
         if self.playout_frames < DRIFT_WARMUP_FRAMES {
             return;
         }
-        // PCM carry is the resampler lookahead, not arrival cushion; measuring
-        // it would hide a draining packet queue and keep the clock unlocked.
-        let buffered =
-            Duration::from_millis(self.packets.len() as u64 * FRAME_DURATION.as_millis() as u64);
+        // Counting resampler lookahead for clock drift would hide a draining packet queue.
+        let buffered = FRAME_DURATION * self.packets.len() as u32;
         let error = buffered.abs_diff(self.target_delay);
-        let desired = if error <= DRIFT_DEADBAND {
+        let mut desired = if error <= DRIFT_DEADBAND {
             1.0
         } else {
             let correction = ((error - DRIFT_DEADBAND).as_secs_f32() * DRIFT_GAIN)
@@ -413,15 +420,23 @@ impl Source {
                 1.0 - correction
             }
         };
+        if self.target_delay > MIN_TARGET_DELAY + FRAME_DURATION {
+            // Build cushion without replaying speech or advancing the decoder through a hold.
+            let staged = FRAME_DURATION.mul_f32(self.pcm.len() as f32 / FRAME_SAMPLES as f32);
+            let deficit = self
+                .target_delay
+                .saturating_sub(buffered + staged + FRAME_DURATION);
+            let speed =
+                (1.0 - deficit.as_secs_f32() * JITTER_GROWTH_GAIN).max(JITTER_GROWTH_MIN_SPEED);
+            desired = desired.min(speed);
+        }
         self.drift_speed += (desired - self.drift_speed) * DRIFT_SMOOTHING;
-        self.drift_speed = self.drift_speed.clamp(DRIFT_MIN_SPEED, DRIFT_MAX_SPEED);
         if (self.drift_speed - 1.0).abs() < 0.0001 {
             self.drift_speed = 1.0;
         }
     }
 
     fn decode(&mut self, now: Instant, output: &mut [f32; FRAME_SAMPLES]) -> Result<bool, String> {
-        self.refresh_target();
         // A delayed worker must not catch up by playing old speech.
         let before = self.packets.len();
         self.packets

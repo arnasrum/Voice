@@ -101,7 +101,16 @@ fn tone_energy_ratio(frames: &[[f32; FRAME_SAMPLES]], frequency: f32) -> f32 {
 }
 
 fn simulate(payloads: &[Vec<u8>], profile: ImpairmentProfile, extra_ticks: usize) -> Simulation {
-    let arrivals: Vec<Arrival> = Impairment::new(profile).run(&wire_packets(payloads));
+    let arrivals = Impairment::new(profile).run(&wire_packets(payloads));
+    simulate_arrivals(payloads.len(), arrivals, extra_ticks, |_, _, _| {})
+}
+
+fn simulate_arrivals(
+    packet_count: usize,
+    arrivals: Vec<Arrival>,
+    extra_ticks: usize,
+    mut observe: impl FnMut(usize, f32, &super::Source),
+) -> Simulation {
     let arrival_first = arrivals.first().map_or(Duration::ZERO, |a| a.at);
     let arrival_last = arrivals.last().map_or(Duration::ZERO, |a| a.at);
     let max_network_delay = arrivals
@@ -114,12 +123,12 @@ fn simulate(payloads: &[Vec<u8>], profile: ImpairmentProfile, extra_ticks: usize
         .unwrap_or(Duration::ZERO);
     let max_ticks =
         ((arrival_last.as_nanos() + TICK.as_nanos() - 1) / TICK.as_nanos()) as usize + extra_ticks;
-    let expected_end = (payloads.len() as u16).wrapping_add(1);
+    let expected_end = (packet_count as u16).wrapping_add(1);
     let base = Instant::now();
     let gains: super::GainTable = Arc::new(Mutex::new(HashMap::new()));
     let mut inbox = Inbox::default();
     let mut mixer = Mixer::default();
-    let mut frames = Vec::with_capacity(payloads.len() + 4);
+    let mut frames = Vec::with_capacity(packet_count + 4);
     let mut first_audio_tick = None;
     let mut last_audio_tick = None;
     let mut audible_ticks = 0;
@@ -172,6 +181,7 @@ fn simulate(payloads: &[Vec<u8>], profile: ImpairmentProfile, extra_ticks: usize
             }
         }
         if let Some(source) = mixer.sources.get(&1) {
+            observe(tick, rms, source);
             peak_queue = peak_queue.max(source.packets.len());
             max_target_delay = max_target_delay.max(source.target_delay);
             peak_buffer_delay = peak_buffer_delay.max(source.stats.buffer_delay);
@@ -263,6 +273,53 @@ fn jitter_reorder_and_duplicates_stay_continuous_and_adaptive() {
         sim.first_audio_latency
             .is_some_and(|latency| latency <= Duration::from_millis(140)),
         "{sim:?}"
+    );
+}
+
+#[test]
+fn mid_call_jitter_builds_real_cushion_and_releases_it_slowly() {
+    let payloads = encode_tone(500);
+    let mut arrivals = Impairment::new(profile()).run(&wire_packets(&payloads));
+    for arrival in &mut arrivals[40..120] {
+        if arrival.packet.sequence % 2 == 1 {
+            arrival.at += Duration::from_millis(18);
+        }
+    }
+    // This step changes arrival spacing without dropping or reordering any packets.
+    let windows = [20..35, 85..105, 135..155, 465..485];
+    let mut buffered = [Duration::ZERO; 4];
+    let sim = simulate_arrivals(payloads.len(), arrivals, 25, |tick, rms, source| {
+        for (window, delay) in windows.iter().zip(&mut buffered) {
+            if window.contains(&tick) {
+                assert!(rms >= AUDIBLE_RMS, "inaudible at tick {tick}: {rms}");
+                *delay += source.stats.buffer_delay;
+            }
+        }
+    });
+    let [clean, raised, recovering, settled] =
+        std::array::from_fn(|i| buffered[i] / windows[i].len() as u32);
+    assert!(sim.stopped_at_end, "{sim:?}");
+    assert_eq!(sim.source.resets, 0, "{sim:?}");
+    assert_eq!(
+        sim.source.plc_concealments + sim.source.fec_recoveries,
+        0,
+        "{sim:?}"
+    );
+    assert_eq!(sim.audible_ticks, sim.audible_span(), "{sim:?}");
+    assert!(sim.non_silent_ticks + 1 >= sim.audible_ticks, "{sim:?}");
+    assert!(sim.tone_ratio > 0.7, "{sim:?}");
+    assert_eq!(clean, Duration::from_millis(28), "{sim:?}");
+    assert!(
+        raised >= clean + TICK,
+        "cushion did not grow promptly: {raised:?}; {sim:?}"
+    );
+    assert!(
+        recovering >= clean + TICK,
+        "cushion vanished too soon: {recovering:?}; {sim:?}"
+    );
+    assert!(
+        settled <= clean + TICK && settled + TICK <= recovering,
+        "cushion did not recover toward {clean:?}: {recovering:?} -> {settled:?}; {sim:?}"
     );
 }
 

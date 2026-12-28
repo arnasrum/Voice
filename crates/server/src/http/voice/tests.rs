@@ -53,8 +53,8 @@ use webrtc::{
 };
 
 use super::{
-    AppState, ConnectionState, RTCSessionDescription, Store, Uuid, VoiceEvent, VoiceRequest,
-    broadcast, mpsc, test_voice_state, time, upgrade,
+    AppState, ConnectionState, End, LOST_MEDIA, MediaConnection, RTCSessionDescription, Store,
+    Uplink, Uuid, VoiceEvent, VoiceRequest, broadcast, mpsc, test_voice_state, time, upgrade,
 };
 use crate::{
     http::{AttachmentLimits, admin_remove, channels, text::TextState},
@@ -87,6 +87,77 @@ const KEYFRAME: &[u8] = &[
 ];
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[tokio::test]
+async fn queued_reconnect_wins_when_recovery_deadline_is_also_ready() {
+    let (state_tx, state) = watch::channel(ConnectionState::Disconnected);
+    let mut uplink = Uplink {
+        state,
+        lost: tokio_util::sync::CancellationToken::new(),
+    };
+    let now = time::Instant::now();
+    let mut connection = MediaConnection::Recovering(now - Duration::from_millis(10));
+
+    state_tx.send_replace(ConnectionState::Connected);
+    assert!(connection.wait_for_change(&mut uplink).await.is_ok());
+    assert!(matches!(
+        connection.observe(*uplink.state.borrow(), now),
+        Ok(false)
+    ));
+    assert_eq!(connection.deadline(), None);
+
+    let expired = MediaConnection::Recovering(now - Duration::from_millis(10));
+    assert!(matches!(
+        expired.wait_for_change(&mut uplink).await,
+        Err(End::Message(LOST_MEDIA))
+    ));
+}
+
+#[test]
+fn active_media_disconnect_recovers_or_expires_without_extending_grace() {
+    let now = time::Instant::now();
+    let grace = Duration::from_secs(5);
+    let mut connection = MediaConnection::Starting(now + Duration::from_secs(20));
+
+    assert!(matches!(
+        connection.observe(ConnectionState::Connected, now),
+        Ok(true)
+    ));
+    assert!(matches!(
+        connection.observe(ConnectionState::Disconnected, now),
+        Ok(false)
+    ));
+    assert_eq!(connection.deadline(), Some(now + grace));
+
+    let recovered = now + Duration::from_secs(4);
+    assert!(matches!(
+        connection.observe(ConnectionState::Connected, recovered),
+        Ok(false)
+    ));
+    assert_eq!(connection.deadline(), None);
+
+    let disconnected = now + Duration::from_secs(10);
+    assert!(matches!(
+        connection.observe(ConnectionState::Disconnected, disconnected),
+        Ok(false)
+    ));
+    assert!(matches!(
+        connection.observe(
+            ConnectionState::Disconnected,
+            disconnected + Duration::from_secs(4)
+        ),
+        Ok(false)
+    ));
+    assert_eq!(connection.deadline(), Some(disconnected + grace));
+    assert!(matches!(connection.failure(), End::Message(LOST_MEDIA)));
+
+    for state in [ConnectionState::Failed, ConnectionState::Closed] {
+        assert!(matches!(
+            connection.observe(state, disconnected),
+            Err(End::Message(LOST_MEDIA))
+        ));
+    }
+}
 
 #[test]
 fn screen_opt_in_is_additive_to_the_legacy_join() {

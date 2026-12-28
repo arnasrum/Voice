@@ -45,6 +45,7 @@ use screen::{ScreenSession, ScreenState};
 const MAX_SIGNAL_BYTES: usize = 1024 * 1024;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const DISCONNECT_GRACE: Duration = Duration::from_secs(5);
 const SDP_TIMEOUT: Duration = Duration::from_secs(8);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 const ACCESS_RECHECK: Duration = Duration::from_secs(30);
@@ -421,34 +422,72 @@ async fn monitor_access(
     }
 }
 
-async fn monitor_media(mut uplink: Uplink, participation: &Participation<'_>) -> Result<()> {
-    let mut connected = false;
-    let deadline = time::sleep(CONNECT_TIMEOUT);
-    tokio::pin!(deadline);
-    loop {
-        match *uplink.state.borrow_and_update() {
-            ConnectionState::Connected if !connected => {
-                participation.activate();
-                connected = true;
+enum MediaConnection {
+    Starting(Instant),
+    Active,
+    Recovering(Instant),
+}
+
+impl MediaConnection {
+    // Only the first connection activates participation.
+    fn observe(&mut self, state: ConnectionState, now: Instant) -> Result<bool> {
+        match state {
+            ConnectionState::Connected => {
+                let activate = matches!(self, Self::Starting(_));
+                *self = Self::Active;
+                Ok(activate)
             }
-            ConnectionState::Disconnected | ConnectionState::Failed | ConnectionState::Closed => {
-                return Err(End::Message(if connected {
-                    LOST_MEDIA
-                } else {
-                    UNAVAILABLE
-                }));
-            }
-            _ => {}
-        }
-        tokio::select! {
-            _ = &mut deadline, if !connected => return Err(End::Message(UNAVAILABLE)),
-            _ = uplink.lost.cancelled() => return Err(End::Message(LOST_MEDIA)),
-            changed = uplink.state.changed() => {
-                if changed.is_err() {
-                    return Err(End::Message(LOST_MEDIA));
+            ConnectionState::Disconnected => match self {
+                Self::Starting(_) => Err(self.failure()),
+                Self::Active => {
+                    *self = Self::Recovering(now + DISCONNECT_GRACE);
+                    Ok(false)
                 }
-            }
+                Self::Recovering(_) => Ok(false),
+            },
+            ConnectionState::Failed | ConnectionState::Closed => Err(self.failure()),
+            _ => Ok(false),
         }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match *self {
+            Self::Starting(deadline) | Self::Recovering(deadline) => Some(deadline),
+            Self::Active => None,
+        }
+    }
+
+    fn failure(&self) -> End {
+        End::Message(if matches!(self, Self::Starting(_)) {
+            UNAVAILABLE
+        } else {
+            LOST_MEDIA
+        })
+    }
+
+    async fn wait_for_change(&self, uplink: &mut Uplink) -> Result<()> {
+        let deadline = self.deadline();
+        tokio::select! {
+            biased;
+            _ = uplink.lost.cancelled() => Err(End::Message(LOST_MEDIA)),
+            changed = uplink.state.changed() => changed.map_err(|_| End::Message(LOST_MEDIA)),
+            _ = async {
+                match deadline {
+                    Some(at) => time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => Err(self.failure()),
+        }
+    }
+}
+
+async fn monitor_media(mut uplink: Uplink, participation: &Participation<'_>) -> Result<()> {
+    let mut connection = MediaConnection::Starting(Instant::now() + CONNECT_TIMEOUT);
+    loop {
+        if connection.observe(*uplink.state.borrow_and_update(), Instant::now())? {
+            participation.activate();
+        }
+        connection.wait_for_change(&mut uplink).await?;
     }
 }
 

@@ -138,7 +138,14 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
 
     click(&mut view, "voice-mute-btn");
     match commands.try_recv() {
-        Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: false, .. })) => {}
+        Ok(Command::Voice(
+            _,
+            _,
+            voice::Command::SetCapture {
+                mode: audio::CaptureMode::Sending,
+                ..
+            },
+        )) => {}
         _ => panic!("expected effective unmute command"),
     }
     state.read_with(cx, |state, _| {
@@ -160,6 +167,29 @@ fn rendered_voice_bar_deafen_mute_join_and_rejoin_states(cx: &mut gpui::TestAppC
         assert!(!state.voice.active().unwrap().deafened);
         assert_eq!(state.voice.microphone(), Microphone::Open);
     });
+
+    for error in [Some("Microphone disconnected".to_owned()), None] {
+        let has_error = error.is_some();
+        state.update(cx, |state, cx| {
+            state.apply(
+                Reply::Voice {
+                    id: call_id,
+                    update: voice::Update::MicrophoneError(error),
+                },
+                cx,
+            );
+        });
+        view.run_until_parked();
+        assert_eq!(
+            view.debug_bounds("voice-microphone-error").is_some(),
+            has_error
+        );
+        expect_controls(
+            &mut view,
+            &["voice-status-connected", "voice-deafen-btn"],
+            &["voice-rejoin-btn"],
+        );
+    }
 
     state.update(cx, |state, cx| {
         state.apply(
@@ -243,7 +273,14 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
         assert_eq!(state.voice.microphone(), Microphone::PushToTalkLive);
     });
     match commands.try_recv() {
-        Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: false, .. })) => {}
+        Ok(Command::Voice(
+            _,
+            _,
+            voice::Command::SetCapture {
+                mode: audio::CaptureMode::Sending,
+                ..
+            },
+        )) => {}
         _ => panic!("expected PTT transmit command"),
     }
     let up = KeyUpEvent {
@@ -258,7 +295,14 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
         assert_eq!(state.voice.microphone(), Microphone::PushToTalkIdle);
     });
     match commands.try_recv() {
-        Ok(Command::Voice(_, _, voice::Command::SetMuted { muted: true, .. })) => {}
+        Ok(Command::Voice(
+            _,
+            _,
+            voice::Command::SetCapture {
+                mode: audio::CaptureMode::Armed,
+                ..
+            },
+        )) => {}
         _ => panic!("expected PTT release-to-mute command"),
     }
 
@@ -269,7 +313,10 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
             Ok(Command::Voice(
                 _,
                 _,
-                voice::Command::SetMuted { muted: false, .. }
+                voice::Command::SetCapture {
+                    mode: audio::CaptureMode::Sending,
+                    ..
+                }
             ))
         ));
         state.periodic_tick(cx);
@@ -279,7 +326,10 @@ fn voice_push_to_talk_transmits_only_while_held_and_captures_key(cx: &mut gpui::
             Ok(Command::Voice(
                 _,
                 _,
-                voice::Command::SetMuted { muted: true, .. }
+                voice::Command::SetCapture {
+                    mode: audio::CaptureMode::Armed,
+                    ..
+                }
             ))
         ));
         assert!(!state.handle_voice_shortcut_key_up(&up, cx));
@@ -626,7 +676,10 @@ fn rendered_voice_shortcuts_toggle_voice_and_handle_capture_conflicts(
             Ok(Command::Voice(
                 _,
                 _,
-                voice::Command::SetMuted { muted: false, .. }
+                voice::Command::SetCapture {
+                    mode: audio::CaptureMode::Sending,
+                    ..
+                }
             ))
         ));
         assert!(state.handle_voice_shortcut_key_down(&event("d", true, false), cx));

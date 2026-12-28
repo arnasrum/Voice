@@ -37,6 +37,12 @@ pub(super) struct Producer {
 }
 
 impl Producer {
+    pub(super) fn capture_boundary(&self) -> usize {
+        // Only overflows after this cursor belong to the new capture period.
+        self.ring.overflow.store(false, Ordering::Relaxed);
+        self.position
+    }
+
     pub(super) fn queued(&self) -> usize {
         self.position
             .wrapping_sub(self.ring.read.load(Ordering::Acquire))
@@ -92,6 +98,12 @@ pub(super) struct Consumer {
 }
 
 impl Consumer {
+    // The producer publishes this cursor as the start of a new capture period.
+    pub(super) fn discard_before(&mut self, cursor: usize) {
+        self.position = cursor;
+        self.ring.read.store(cursor, Ordering::Release);
+    }
+
     pub(super) fn take_overflow(&self) -> bool {
         self.ring.overflow.swap(false, Ordering::AcqRel)
     }
@@ -330,6 +342,28 @@ mod tests {
         });
         assert_eq!(written, 2);
         assert_eq!(consumer.overflow_total(), 2);
+    }
+
+    #[test]
+    fn capture_boundary_discards_old_samples_and_overflow_but_keeps_new_audio() {
+        let (mut producer, mut consumer) = super::ring(4);
+        producer.write(|batch| {
+            for _ in 0..5 {
+                batch.push(0.2);
+            }
+        });
+        assert_eq!(producer.overflow_total(), 1);
+        consumer.read(|batch| assert_eq!(batch.pop(), Some(0.2)));
+        let boundary = producer.capture_boundary();
+        producer.write(|batch| {
+            batch.push(0.7);
+        });
+        consumer.discard_before(boundary);
+        assert!(!consumer.take_overflow());
+        consumer.read(|batch| {
+            assert_eq!(batch.pop(), Some(0.7));
+            assert_eq!(batch.pop(), None);
+        });
     }
 
     fn sine(rate: u32, samples: usize, frequency: f64, amplitude: f32) -> Vec<f32> {

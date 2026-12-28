@@ -63,18 +63,19 @@ use webrtc::{
 };
 
 use crate::{
-    audio::{self, AudioSettings},
+    audio::{self, AudioSettings, CaptureMode, CaptureSetting},
     profile::SavedMembership,
     screen_capture::{ScreenQuality, ScreenSource},
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_TIMEOUT: Duration = Duration::from_secs(12);
+const DISCONNECT_GRACE: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const PING_INTERVAL: Duration = Duration::from_secs(8);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const PACKET_DURATION: Duration = Duration::from_millis(20);
-const MAX_CAPTURE_AGE: Duration = Duration::from_millis(100);
+const MAX_ENCODED_AGE: Duration = Duration::from_millis(100);
 const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const QUALITY_INTERVAL: Duration = Duration::from_millis(200);
@@ -110,9 +111,11 @@ fn handle_write_outcome(
     outcome: WriteOutcome,
     write_timeout: Duration,
     timed_out_writes: &mut u64,
-) -> Option<End> {
+    connection: &mut ConnectionHealth,
+    now: Instant,
+) {
     match outcome {
-        WriteOutcome::Written => None,
+        WriteOutcome::Written => connection.clear_write_failure(),
         WriteOutcome::TimedOut => {
             *timed_out_writes = timed_out_writes.saturating_add(1);
             if *timed_out_writes == 1 || *timed_out_writes % 50 == 0 {
@@ -121,14 +124,18 @@ fn handle_write_outcome(
                     *timed_out_writes
                 );
             }
-            None
         }
-        WriteOutcome::Failed => Some(End::unavailable(UDP_LOST)),
+        WriteOutcome::Failed => {
+            // A UDP write can fail before ICE reports the interruption.
+            if let ConnectionHealth::Connected(retry_until) = connection {
+                retry_until.get_or_insert(now + DISCONNECT_GRACE);
+            }
+        }
     }
 }
 
-fn capture_is_fresh(muted: bool, age: Duration) -> bool {
-    !muted && age <= MAX_CAPTURE_AGE
+fn can_send_capture(setting: CaptureSetting, revision: u64, age: Duration) -> bool {
+    setting.mode == CaptureMode::Sending && setting.revision == revision && age <= MAX_ENCODED_AGE
 }
 
 pub enum Command {
@@ -137,9 +144,9 @@ pub enum Command {
         channel_id: String,
         member_id: Option<Uuid>,
     },
-    SetMuted {
+    SetCapture {
         id: Uuid,
-        muted: bool,
+        mode: CaptureMode,
     },
     SetDeafened {
         id: Uuid,
@@ -167,6 +174,7 @@ pub enum Command {
 
 pub enum Update {
     Connected,
+    MicrophoneError(Option<String>),
     Screen(watch::Receiver<ScreenView>),
     Ended(End),
 }
@@ -187,7 +195,7 @@ impl End {
 
 pub struct Session {
     pub id: Uuid,
-    muted: watch::Sender<bool>,
+    capture: watch::Sender<CaptureSetting>,
     deafened: watch::Sender<bool>,
     watching: watch::Sender<Option<Uuid>>,
     share_commands: mpsc::UnboundedSender<screen::ShareCommand>,
@@ -222,7 +230,7 @@ impl Session {
                     header.set_sensitive(true);
                     header
                 });
-        let (muted, mute_changes) = watch::channel(true);
+        let (capture, capture_changes) = watch::channel(CaptureSetting::default());
         let (deafened, deafen_changes) = watch::channel(false);
         let (speaking, speaking_changes) = watch::channel(false);
         let (watching, watch_requests) = watch::channel(None);
@@ -240,7 +248,7 @@ impl Session {
                 authorization,
                 channel_id,
                 member_id,
-                mute_changes,
+                capture_changes,
                 deafen_changes,
                 speaking,
                 speaking_changes,
@@ -258,7 +266,7 @@ impl Session {
         });
         Self {
             id,
-            muted,
+            capture,
             deafened,
             watching,
             share_commands,
@@ -268,8 +276,15 @@ impl Session {
         }
     }
 
-    pub fn set_muted(&self, muted: bool) {
-        self.muted.send_replace(muted);
+    pub fn set_capture(&self, mode: CaptureMode) {
+        self.capture.send_if_modified(|setting| {
+            if setting.mode == mode {
+                return false;
+            }
+            setting.mode = mode;
+            setting.revision = setting.revision.wrapping_add(1);
+            true
+        });
     }
 
     pub fn set_deafened(&self, deafened: bool) {
@@ -311,7 +326,7 @@ async fn run(
     authorization: Option<HeaderValue>,
     channel_id: String,
     member_id: Option<Uuid>,
-    muted: watch::Receiver<bool>,
+    capture: watch::Receiver<CaptureSetting>,
     deafened: watch::Receiver<bool>,
     speaking: watch::Sender<bool>,
     speaking_changes: watch::Receiver<bool>,
@@ -468,16 +483,19 @@ async fn run(
         publish_media,
         video_tracks,
     );
+    let (input_error_tx, input_error) = watch::channel(None);
     let end = {
-        let signaling_muted = muted.clone();
+        let signaling_capture = capture.clone();
         let media = Media {
             track,
             sender,
             states,
             tracks,
-            muted,
+            capture,
             deafened,
             speaking,
+            input_error_tx: input_error_tx.clone(),
+            input_error: input_error.clone(),
             devices,
             noise_suppression,
             gains,
@@ -494,7 +512,8 @@ async fn run(
                 advertise_publish,
                 advertise_audio,
                 channel_id,
-                signaling_muted,
+                signaling_capture,
+                input_error,
                 speaking_changes,
                 &mut screen,
                 updates,
@@ -615,7 +634,8 @@ async fn signaling(
     advertise_publish: bool,
     advertise_audio: bool,
     channel_id: String,
-    mut muted: watch::Receiver<bool>,
+    mut capture: watch::Receiver<CaptureSetting>,
+    mut input_error: watch::Receiver<Option<String>>,
     mut speaking: watch::Receiver<bool>,
     screen: &mut screen::Signaling,
     updates: &mpsc::UnboundedSender<Update>,
@@ -635,18 +655,11 @@ async fn signaling(
     {
         return end;
     }
-    let initial_muted = *muted.borrow();
-    if let Err(end) = send(
-        socket,
-        VoiceRequest::SetMuted {
-            muted: initial_muted,
-        },
-    )
-    .await
-    {
+    let mut muted = capture.borrow().mode != CaptureMode::Sending || input_error.borrow().is_some();
+    if let Err(end) = send(socket, VoiceRequest::SetMuted { muted }).await {
         return end;
     }
-    let initial_speaking = *speaking.borrow();
+    let initial_speaking = !muted && *speaking.borrow();
     if let Err(end) = send(
         socket,
         VoiceRequest::Speaking {
@@ -674,18 +687,27 @@ async fn signaling(
                     return end;
                 }
             }
-            changed = muted.changed() => {
+            changed = async {
+                tokio::select! {
+                    result = capture.changed() => result,
+                    result = input_error.changed() => result,
+                }
+            } => {
                 if changed.is_err() {
                     return End::unavailable(SIGNAL_CLOSED);
                 }
-                let muted_now = *muted.borrow();
-                if let Err(end) = send(socket, VoiceRequest::SetMuted { muted: muted_now }).await {
-                    return end;
-                }
-                if muted_now
-                    && let Err(end) = send(socket, VoiceRequest::Speaking { active: false }).await
-                {
-                    return end;
+                let muted_now =
+                    capture.borrow().mode != CaptureMode::Sending || input_error.borrow().is_some();
+                if muted_now != muted {
+                    muted = muted_now;
+                    if let Err(end) = send(socket, VoiceRequest::SetMuted { muted }).await {
+                        return end;
+                    }
+                    if muted
+                        && let Err(end) = send(socket, VoiceRequest::Speaking { active: false }).await
+                    {
+                        return end;
+                    }
                 }
             }
             changed = speaking.changed(), if speaking_open => {
@@ -694,7 +716,8 @@ async fn signaling(
                     // through Media errors, not as a signaling failure.
                     speaking_open = false;
                 } else {
-                    let active = *speaking.borrow();
+                    let active = capture.borrow().mode == CaptureMode::Sending
+                        && input_error.borrow().is_none() && *speaking.borrow();
                     if let Err(end) = send(socket, VoiceRequest::Speaking { active }).await {
                         return end;
                     }
@@ -797,9 +820,11 @@ struct Media {
     sender: Arc<RTCRtpSender>,
     states: mpsc::UnboundedReceiver<RTCPeerConnectionState>,
     tracks: mpsc::UnboundedReceiver<Arc<TrackRemote>>,
-    muted: watch::Receiver<bool>,
+    capture: watch::Receiver<CaptureSetting>,
     deafened: watch::Receiver<bool>,
     speaking: watch::Sender<bool>,
+    input_error_tx: watch::Sender<Option<String>>,
+    input_error: watch::Receiver<Option<String>>,
     devices: AudioSettings,
     noise_suppression: Arc<AtomicU8>,
     gains: audio::GainTable,
@@ -818,9 +843,11 @@ impl Media {
             sender,
             mut states,
             mut tracks,
-            mut muted,
+            mut capture,
             mut deafened,
             speaking,
+            input_error_tx,
+            mut input_error,
             devices,
             noise_suppression,
             gains,
@@ -839,6 +866,7 @@ impl Media {
                 audio::Session::start(
                     outgoing,
                     report_error,
+                    input_error_tx,
                     speaking,
                     devices,
                     noise_suppression,
@@ -854,6 +882,7 @@ impl Media {
             Err(_) => return End::unavailable("Could not initialize the audio devices."),
         };
         let audio = active_audio.insert(audio);
+        audio.set_capture(*capture.borrow_and_update());
         audio.set_deafened(*deafened.borrow());
         if updates.send(Update::Connected).is_err() {
             return End::Left;
@@ -863,6 +892,8 @@ impl Media {
         let uplink_stats = Arc::new(Mutex::new(LegStats::default()));
         let rtcp = drain_rtcp(sender, uplink_stats.clone());
         tokio::pin!(rtcp);
+        let mut rtcp_open = true;
+        let mut connection = ConnectionHealth::Connected(None);
         let mut timed_out_writes = 0_u64;
         let stats_logging = audio_stats_enabled();
         let mut stats_log = time::interval(STATS_LOG_INTERVAL);
@@ -885,18 +916,30 @@ impl Media {
                     eprintln!("voice audio stats uplink={uplink:?} playback={playback:?}");
                 }
                 state = states.recv() => {
-                    if connection_lost(state) {
+                    connection.observe(state, Instant::now());
+                    if connection == ConnectionHealth::Lost {
                         return End::unavailable(UDP_LOST);
                     }
                 }
+                _ = wait_for_deadline(connection.deadline()) => return End::unavailable(UDP_LOST),
                 error = errors.recv() => {
                     return End::Unavailable(error.unwrap_or_else(|| "The audio devices disconnected.".to_owned()));
                 }
-                change = muted.changed() => {
+                Ok(()) = input_error.changed() => {
+                    let error = input_error.borrow_and_update().clone();
+                    if error.is_some() {
+                        connection.clear_write_failure();
+                    }
+                    if updates.send(Update::MicrophoneError(error)).is_err() {
+                        return End::Left;
+                    }
+                }
+                change = capture.changed() => {
                     if change.is_err() {
                         return End::Left;
                     }
-                    apply_mute(audio, &mut muted, &mut packets);
+                    audio.set_capture(*capture.borrow_and_update());
+                    connection.clear_write_failure();
                 }
                 change = deafened.changed() => {
                     if change.is_err() {
@@ -904,7 +947,7 @@ impl Media {
                     }
                     audio.set_deafened(*deafened.borrow_and_update());
                 }
-                _ = &mut rtcp => return End::unavailable(UDP_LOST),
+                _ = &mut rtcp, if rtcp_open => rtcp_open = false,
                 remote = tracks.recv() => if let Some(remote) = remote {
                     listeners.spawn(play_track(remote, playback.clone()));
                 },
@@ -913,7 +956,10 @@ impl Media {
                     let Some(packet) = packet else {
                         return End::unavailable("The audio devices disconnected.");
                     };
-                    if capture_is_fresh(*muted.borrow(), packet.captured_at.elapsed()) {
+                    if matches!(connection, ConnectionHealth::Connected(_))
+                        && input_error.borrow().is_none()
+                        && can_send_capture(*capture.borrow(), packet.revision, packet.encoded_at.elapsed())
+                    {
                         let sample = Sample {
                             data: packet.encoded.into(),
                             duration: PACKET_DURATION,
@@ -921,20 +967,21 @@ impl Media {
                         };
                         tokio::select! {
                             biased;
-                            change = muted.changed() => {
+                            change = capture.changed() => {
                                 if change.is_err() {
                                     return End::Left;
                                 }
-                                apply_mute(audio, &mut muted, &mut packets);
+                                audio.set_capture(*capture.borrow_and_update());
+                                connection.clear_write_failure();
                             }
                             outcome = write_with_timeout(AUDIO_WRITE_TIMEOUT, track.write_sample(&sample)) => {
-                                if let Some(end) = handle_write_outcome(
+                                handle_write_outcome(
                                     outcome,
                                     AUDIO_WRITE_TIMEOUT,
                                     &mut timed_out_writes,
-                                ) {
-                                    return end;
-                                }
+                                    &mut connection,
+                                    Instant::now(),
+                                );
                             }
                         }
                     }
@@ -944,41 +991,66 @@ impl Media {
     }
 }
 
-fn apply_mute(
-    audio: &audio::Session,
-    muted: &mut watch::Receiver<bool>,
-    packets: &mut mpsc::Receiver<audio::Packet>,
-) {
-    // Fence the producer and discard old packets even if a mute and unmute were
-    // both enqueued while a write was in progress and the watch coalesced them.
-    audio.set_muted(true);
-    while packets.try_recv().is_ok() {}
-    if !*muted.borrow_and_update() {
-        audio.set_muted(false);
-    }
-}
-
 async fn connected(states: &mut mpsc::UnboundedReceiver<RTCPeerConnectionState>) -> bool {
     loop {
         let state = states.recv().await;
         if state == Some(RTCPeerConnectionState::Connected) {
             return true;
         }
-        if connection_lost(state) {
+        if terminal_connection(state) || state == Some(RTCPeerConnectionState::Disconnected) {
             return false;
         }
     }
 }
 
-fn connection_lost(state: Option<RTCPeerConnectionState>) -> bool {
+fn terminal_connection(state: Option<RTCPeerConnectionState>) -> bool {
     matches!(
         state,
-        None | Some(
-            RTCPeerConnectionState::Disconnected
-                | RTCPeerConnectionState::Failed
-                | RTCPeerConnectionState::Closed
-        )
+        None | Some(RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed)
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionHealth {
+    Connected(Option<Instant>),
+    Interrupted(Instant),
+    Lost,
+}
+
+impl ConnectionHealth {
+    fn observe(&mut self, state: Option<RTCPeerConnectionState>, now: Instant) {
+        if terminal_connection(state) {
+            *self = Self::Lost;
+        } else if state == Some(RTCPeerConnectionState::Connected) {
+            *self = Self::Connected(None);
+        } else if state == Some(RTCPeerConnectionState::Disconnected)
+            && matches!(self, Self::Connected(_))
+        {
+            *self = Self::Interrupted(now + DISCONNECT_GRACE);
+        }
+    }
+
+    fn clear_write_failure(&mut self) {
+        if let Self::Connected(retry_until) = self {
+            *retry_until = None;
+        }
+    }
+
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::Connected(retry_until) => retry_until,
+            Self::Interrupted(deadline) => Some(deadline),
+            Self::Lost => None,
+        }
+    }
+}
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        time::sleep_until(deadline).await;
+    } else {
+        std::future::pending().await
+    }
 }
 
 async fn drain_rtcp(sender: Arc<RTCRtpSender>, stats: Arc<Mutex<LegStats>>) {
@@ -1090,7 +1162,8 @@ mod tests {
     };
 
     use super::{
-        End, MAX_CAPTURE_AGE, UDP_LOST, WriteOutcome, capture_is_fresh, handle_write_outcome,
+        CaptureMode, CaptureSetting, ConnectionHealth, DISCONNECT_GRACE, Instant, MAX_ENCODED_AGE,
+        RTCPeerConnectionState, WriteOutcome, can_send_capture, handle_write_outcome,
         malformed_rtcp, observe_receiver_reports, write_with_timeout,
     };
 
@@ -1121,28 +1194,86 @@ mod tests {
     }
 
     #[test]
-    fn timed_out_write_keeps_session_while_failure_ends_it() {
+    fn failed_writes_get_one_recovery_window_until_a_packet_succeeds() {
         let timeout = Duration::from_millis(100);
+        let now = Instant::now();
         let mut misses = 0;
-        assert!(handle_write_outcome(WriteOutcome::Written, timeout, &mut misses).is_none());
-        assert!(handle_write_outcome(WriteOutcome::TimedOut, timeout, &mut misses).is_none());
-        assert!(handle_write_outcome(WriteOutcome::TimedOut, timeout, &mut misses).is_none());
-        assert_eq!(misses, 2);
-        match handle_write_outcome(WriteOutcome::Failed, timeout, &mut misses) {
-            Some(End::Unavailable(message)) => assert_eq!(message, UDP_LOST),
-            _ => panic!("a failed write should end the voice session"),
-        }
-        assert_eq!(misses, 2);
+        let mut connection = ConnectionHealth::Connected(None);
+        handle_write_outcome(
+            WriteOutcome::TimedOut,
+            timeout,
+            &mut misses,
+            &mut connection,
+            now,
+        );
+        assert_eq!(misses, 1);
+        assert_eq!(connection.deadline(), None);
+        handle_write_outcome(
+            WriteOutcome::Failed,
+            timeout,
+            &mut misses,
+            &mut connection,
+            now,
+        );
+        handle_write_outcome(
+            WriteOutcome::Failed,
+            timeout,
+            &mut misses,
+            &mut connection,
+            now + timeout,
+        );
+        assert_eq!(connection.deadline(), Some(now + DISCONNECT_GRACE));
+        handle_write_outcome(
+            WriteOutcome::Written,
+            timeout,
+            &mut misses,
+            &mut connection,
+            now + timeout,
+        );
+        assert_eq!(connection.deadline(), None);
     }
 
     #[test]
-    fn stale_or_muted_captures_are_not_sent() {
-        assert!(capture_is_fresh(false, MAX_CAPTURE_AGE));
-        assert!(!capture_is_fresh(
-            false,
-            MAX_CAPTURE_AGE + Duration::from_millis(1)
+    fn captures_from_before_release_or_repress_are_not_sent() {
+        let live = CaptureSetting {
+            mode: CaptureMode::Sending,
+            revision: 3,
+        };
+        assert!(can_send_capture(live, 3, MAX_ENCODED_AGE));
+        assert!(!can_send_capture(
+            live,
+            3,
+            MAX_ENCODED_AGE + Duration::from_millis(1)
         ));
-        assert!(!capture_is_fresh(true, Duration::ZERO));
+        assert!(!can_send_capture(live, 1, Duration::ZERO));
+        let released = CaptureSetting {
+            mode: CaptureMode::Armed,
+            revision: 2,
+        };
+        assert!(!can_send_capture(released, 2, Duration::ZERO));
+        assert!(!can_send_capture(
+            CaptureSetting::default(),
+            0,
+            Duration::ZERO
+        ));
+    }
+
+    #[test]
+    fn temporary_disconnect_uses_one_deadline_and_connected_cancels_it() {
+        use RTCPeerConnectionState::{Connected, Disconnected, Failed};
+
+        let now = Instant::now();
+        let mut health = ConnectionHealth::Connected(Some(now + Duration::from_secs(1)));
+        health.observe(Some(Disconnected), now);
+        let deadline = now + DISCONNECT_GRACE;
+        assert_eq!(health.deadline(), Some(deadline));
+        assert_eq!(health, ConnectionHealth::Interrupted(deadline));
+        health.observe(Some(Disconnected), now + Duration::from_secs(1));
+        assert_eq!(health, ConnectionHealth::Interrupted(deadline));
+        health.observe(Some(Connected), now + Duration::from_secs(2));
+        assert_eq!(health, ConnectionHealth::Connected(None));
+        health.observe(Some(Failed), now + Duration::from_secs(3));
+        assert_eq!(health, ConnectionHealth::Lost);
     }
 
     #[test]

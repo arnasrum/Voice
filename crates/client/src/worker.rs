@@ -2331,13 +2331,13 @@ impl State {
                 );
                 self.voice = Some(ActiveVoice { origin, session });
             }
-            voice::Command::SetMuted { id, muted } => {
+            voice::Command::SetCapture { id, mode } => {
                 if let Some(voice) = self
                     .voice
                     .as_ref()
                     .filter(|voice| voice.origin == origin && voice.session.id == id)
                 {
-                    voice.session.set_muted(muted);
+                    voice.session.set_capture(mode);
                 }
             }
             voice::Command::SetDeafened { id, deafened } => {
@@ -2396,7 +2396,9 @@ impl State {
 
     fn voice_update(&mut self, update: voice::Update) {
         match update {
-            voice::Update::Connected | voice::Update::Screen(_) => {
+            voice::Update::Connected
+            | voice::Update::MicrophoneError(_)
+            | voice::Update::Screen(_) => {
                 let voice = self.voice.as_ref().expect("voice session sent an update");
                 if !voice.session.is_stopping() {
                     self.reply(Reply::Voice {

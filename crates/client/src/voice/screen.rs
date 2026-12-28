@@ -2,6 +2,7 @@ mod audio;
 mod encode;
 mod media;
 mod publish;
+mod rate;
 
 use std::sync::Arc;
 
@@ -1276,6 +1277,7 @@ a=rtpmap:98 VP8/90000\r\n";
             {
                 Some(Update::Connected) => connected = true,
                 Some(Update::Screen(receiver)) => screen = Some(receiver),
+                Some(Update::MicrophoneError(_)) => {}
                 Some(Update::Ended(_)) => panic!("voice session ended during setup"),
                 None => panic!("updates channel closed"),
             }
@@ -1306,6 +1308,7 @@ a=rtpmap:98 VP8/90000\r\n";
                 Some(Update::Screen(_)) => {
                     panic!("legacy server unexpectedly emitted screen capabilities")
                 }
+                Some(Update::MicrophoneError(_)) => {}
                 Some(Update::Ended(_)) => panic!("legacy audio session ended during setup"),
                 None => panic!("updates channel closed"),
             }
@@ -1317,7 +1320,7 @@ a=rtpmap:98 VP8/90000\r\n";
         .await;
         match quiet {
             Err(_) => {}
-            Ok(Some(Update::Connected)) => {}
+            Ok(Some(Update::Connected | Update::MicrophoneError(_))) => {}
             Ok(Some(Update::Screen(_))) => {
                 panic!("legacy server unexpectedly enabled screen sharing")
             }
@@ -1606,6 +1609,7 @@ a=rtpmap:98 VP8/90000\r\n";
             {
                 Some(Update::Connected) => connected = true,
                 Some(Update::Screen(receiver)) => screen = Some(receiver),
+                Some(Update::MicrophoneError(_)) => {}
                 Some(Update::Ended(_)) => panic!("session ended before screen capabilities"),
                 None => panic!("updates channel closed"),
             }

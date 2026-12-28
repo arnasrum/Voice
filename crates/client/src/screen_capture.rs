@@ -26,8 +26,6 @@ use other as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
-/// Upper bound for the encoder target.
-pub(crate) const TARGET_BITRATE_KBPS: u32 = 3000;
 /// Re-encode the last frame at least this often so a static share stays alive.
 pub(crate) const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Check that a shared window/display still exists at this interval.
@@ -97,6 +95,17 @@ pub(crate) struct ScreenQuality {
 impl ScreenQuality {
     pub(crate) fn fps(self) -> u32 {
         self.fps.fps()
+    }
+
+    pub(crate) fn bitrate_kbps(self) -> u32 {
+        match (self.resolution, self.fps) {
+            (ScreenResolution::P480, ScreenFps::Fps15) => 500,
+            (ScreenResolution::P480, ScreenFps::Fps30) => 750,
+            (ScreenResolution::P720, ScreenFps::Fps15) => 900,
+            (ScreenResolution::P720, ScreenFps::Fps30) => 1400,
+            (ScreenResolution::P1080, ScreenFps::Fps15) => 1600,
+            (ScreenResolution::P1080, ScreenFps::Fps30) => 2400,
+        }
     }
 
     pub(crate) fn with_resolution(self, resolution: ScreenResolution) -> Self {
@@ -363,6 +372,18 @@ pub(crate) fn scale_bgra_to_fit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowering_screen_quality_reduces_the_bandwidth_cap() {
+        let mut previous = u32::MAX;
+        for resolution in ScreenResolution::ALL {
+            for fps in [ScreenFps::Fps30, ScreenFps::Fps15] {
+                let next = ScreenQuality { resolution, fps }.bitrate_kbps();
+                assert!(next < previous);
+                previous = next;
+            }
+        }
+    }
 
     #[test]
     fn rgb_rows_to_bgra_swaps_channels_and_ignores_padding() {

@@ -10432,11 +10432,15 @@ impl ShellState {
                 if let voice::Update::Screen(receiver) = update {
                     self.observe_screen(id, receiver, cx);
                 } else {
-                    if matches!(update, voice::Update::Ended(_))
-                        && self.voice.active().is_some_and(|call| call.id == id)
-                    {
-                        self.clear_screen_session(cx);
-                        cx.notify();
+                    if self.voice.active().is_some_and(|call| call.id == id) {
+                        match update {
+                            voice::Update::Ended(_) => {
+                                self.clear_screen_session(cx);
+                                cx.notify();
+                            }
+                            voice::Update::MicrophoneError(_) => cx.notify(),
+                            _ => {}
+                        }
                     }
                     if let Some(command) = self.voice.update(id, update) {
                         let _ = self.commands.send(command);
