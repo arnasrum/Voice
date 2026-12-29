@@ -413,6 +413,7 @@ mod tests {
             settings.noise_suppression_model,
             crate::audio::NoiseSuppressionModel::Standard
         );
+        assert!(settings.agc);
         assert!(!settings.push_to_talk);
         assert_eq!(
             settings.push_to_talk_shortcut,
@@ -495,6 +496,7 @@ mod tests {
             output: crate::audio::DeviceChoice::SystemDefault,
             noise_suppression: true,
             noise_suppression_model: crate::audio::NoiseSuppressionModel::Enhanced,
+            agc: false,
             push_to_talk: true,
             push_to_talk_shortcut: crate::audio::Shortcut::from_parts(
                 "space", false, false, false, true,

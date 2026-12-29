@@ -643,6 +643,19 @@ impl ShellState {
                         })),
                     )
                     .child(
+                        settings_toggle(
+                            palette,
+                            "agc-toggle",
+                            "Automatic gain control",
+                            "Keep quiet voices audible and prevent loud input clipping. Applies immediately.",
+                            self.audio_settings.agc,
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.audio_settings.agc = !this.audio_settings.agc;
+                            this.apply_audio_settings(cx);
+                        })),
+                    )
+                    .child(
                         settings_row(palette)
                             .child(
                                 div()

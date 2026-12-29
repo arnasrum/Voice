@@ -739,6 +739,8 @@ pub enum VoiceRequest {
         channel_id: String,
         #[serde(default, skip_serializing_if = "ScreenCapabilities::is_empty")]
         screen: ScreenCapabilities,
+        #[serde(default, skip_serializing_if = "is_false")]
+        audio_feedback: bool,
     },
     Answer {
         sdp: String,
@@ -778,9 +780,16 @@ pub enum VoiceEvent {
     ScreenError {
         message: String,
     },
+    ListenerQuality {
+        quality: media_stats::ListenerQuality,
+    },
     Ended {
         message: String,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]

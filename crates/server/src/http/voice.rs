@@ -52,6 +52,7 @@ const ACCESS_RECHECK: Duration = Duration::from_secs(30);
 const ACCESS_TIMEOUT: Duration = Duration::from_secs(2);
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const FEEDBACK_INTERVAL: Duration = Duration::from_millis(200);
 
 const UNAVAILABLE: &str = "Voice media is unavailable.";
 const LOST_MEDIA: &str = "The voice media connection was lost.";
@@ -265,11 +266,16 @@ async fn serve_session(
     let first = time::timeout(JOIN_TIMEOUT, read_request(input))
         .await
         .map_err(|_| End::Message("Join a voice channel to start a voice session."))??;
-    let (channel_id, screen_requested) = match first {
-        VoiceRequest::Join { channel_id, screen } => (
+    let (channel_id, screen_requested, audio_feedback) = match first {
+        VoiceRequest::Join {
+            channel_id,
+            screen,
+            audio_feedback,
+        } => (
             Uuid::parse_str(&channel_id)
                 .map_err(|_| End::Message("The voice channel ID is invalid."))?,
             screen,
+            audio_feedback,
         ),
         VoiceRequest::Leave => return Ok(()),
         _ => {
@@ -346,7 +352,7 @@ async fn serve_session(
         )),
         request = read_answers(input, answer_tx, &awaiting_answer, &participation, screen.as_ref(), &rejections) => request,
         media = monitor_media(uplink, &participation) => media,
-        result = signaling.run(&peer, &participation, screen.as_ref()) => result,
+        result = signaling.run(&peer, &participation, screen.as_ref(), audio_feedback) => result,
         result = rejections.send(reports, &output) => result,
     }
 }
@@ -550,6 +556,7 @@ impl Signaling<'_, '_> {
         peer: &Peer,
         participation: &Participation<'_>,
         screen: Option<&ScreenSession>,
+        audio_feedback: bool,
     ) -> Result<()> {
         // Audio sources are announced only once ICE and DTLS have connected.
         self.exchange_offer(peer).await?;
@@ -570,7 +577,10 @@ impl Signaling<'_, '_> {
             self.update_screen(screen, participation, &mut last_screen)
                 .await?;
         }
-        let mut tracks = ForwardTracks::default();
+        let mut tracks = ForwardTracks::new(participation.id());
+        let mut feedback = participation.source.quality.subscribe();
+        let mut feedback_tick = time::interval(FEEDBACK_INTERVAL);
+        feedback_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut ping = time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -579,6 +589,7 @@ impl Signaling<'_, '_> {
                 .await
                 .map_err(|_| End::Message(LOST_MEDIA))?
                 .map_err(|_| End::Message(LOST_MEDIA))?;
+            tracks.sync_feedback();
             if changed {
                 self.exchange_offer(peer).await?;
             }
@@ -589,6 +600,12 @@ impl Signaling<'_, '_> {
                         break;
                     }
                     _ = ping.tick() => self.output.ping().await?,
+                    _ = feedback_tick.tick() => tracks.sync_feedback(),
+                    changed = feedback.changed(), if audio_feedback => {
+                        changed.map_err(|_| End::Closed)?;
+                        let quality = *feedback.borrow_and_update();
+                        self.output.event(VoiceEvent::ListenerQuality { quality }).await?;
+                    }
                     _ = screen_changes.changed(), if screen_state => {
                         self.update_screen(screen.unwrap(), participation, &mut last_screen).await?;
                     }

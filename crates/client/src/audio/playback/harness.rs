@@ -340,7 +340,9 @@ fn single_packet_loss_recovers_with_fec() {
     assert!(sim.stopped_at_end, "{sim:?}");
     assert_eq!(sim.arrival_count, 70, "{sim:?}");
     assert_eq!(sim.source.resets, 0, "{sim:?}");
-    assert!(sim.source.fec_recoveries >= 4, "{sim:?}");
+    // Only packets that actually carry LBRR can recover; the rest use PLC.
+    assert!(sim.source.fec_recoveries >= 1, "{sim:?}");
+    assert!(sim.source.plc_concealments >= 1, "{sim:?}");
     assert!(sim.concealment_frames >= 5, "{sim:?}");
     assert_eq!(
         sim.concealment_non_silent, sim.concealment_frames,

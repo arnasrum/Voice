@@ -818,6 +818,7 @@ mod tests {
         let empty = serde_json::to_value(VoiceRequest::Join {
             channel_id: "c".into(),
             screen: ScreenCapabilities::default(),
+            audio_feedback: false,
         })
         .expect("serialize default");
         assert!(empty.get("screen").is_none());
@@ -1254,6 +1255,7 @@ a=rtpmap:98 VP8/90000\r\n";
             None,
             AudioSettings::default(),
             Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
             Default::default(),
         );
         (session, member)
@@ -1597,6 +1599,7 @@ a=rtpmap:98 VP8/90000\r\n";
             None,
             AudioSettings::default(),
             Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
             Default::default(),
         );
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);

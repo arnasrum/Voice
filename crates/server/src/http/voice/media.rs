@@ -15,7 +15,7 @@ use voice_protocol::{SCREEN_SHARE_RTP_EXTENSION, ScreenCapabilities};
 use webrtc::{
     api::{
         API, APIBuilder,
-        interceptor_registry::{configure_rtcp_reports, configure_twcc_receiver_only},
+        interceptor_registry::configure_rtcp_reports,
         media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine},
         setting_engine::SettingEngine,
     },
@@ -95,8 +95,7 @@ impl Media {
             None,
         )?;
         // A NACK responder could retransmit a stopped share from its packet cache.
-        let interceptors =
-            configure_twcc_receiver_only(configure_rtcp_reports(Registry::new()), &mut codecs)?;
+        let interceptors = configure_rtcp_reports(Registry::new());
         let socket = UdpSocket::bind(settings.listen)
             .await
             .with_context(|| format!("Could not bind {} (VOICE_MEDIA_LISTEN)", settings.listen))?;
@@ -271,6 +270,7 @@ impl Drop for Peer {
 #[derive(Default)]
 pub(super) struct ForwardTracks {
     slots: Vec<ForwardSlot>,
+    listener_id: u64,
 }
 
 struct ForwardSlot {
@@ -285,8 +285,19 @@ struct ForwardSlot {
 
 struct ForwardSource {
     id: u64,
+    source: Arc<Source>,
     stopped: CancellationToken,
     relay: JoinHandle<()>,
+}
+
+impl Drop for ForwardTracks {
+    fn drop(&mut self) {
+        for slot in &self.slots {
+            if let Some(active) = &slot.active {
+                active.source.remove_listener_quality(self.listener_id);
+            }
+        }
+    }
 }
 
 impl Drop for ForwardSlot {
@@ -299,6 +310,24 @@ impl Drop for ForwardSlot {
 }
 
 impl ForwardTracks {
+    pub(super) fn new(listener_id: u64) -> Self {
+        Self {
+            slots: Vec::new(),
+            listener_id,
+        }
+    }
+
+    pub(super) fn sync_feedback(&self) {
+        for slot in &self.slots {
+            if let Some(active) = &slot.active {
+                let stats = slot.stats.lock().unwrap().clone();
+                active
+                    .source
+                    .update_listener_quality(self.listener_id, &stats);
+            }
+        }
+    }
+
     pub(super) async fn update(
         &mut self,
         peer: &Peer,
@@ -311,6 +340,7 @@ impl ForwardTracks {
                 .is_some_and(|source| source.stopped.is_cancelled())
                 && let Some(source) = slot.active.take()
             {
+                source.source.remove_listener_quality(self.listener_id);
                 source.relay.abort();
                 let _ = source.relay.await;
             }
@@ -362,6 +392,7 @@ impl ForwardTracks {
             }
             slot.active = Some(ForwardSource {
                 id,
+                source: Arc::clone(&source),
                 stopped: source.stopped.clone(),
                 relay: tokio::spawn(relay(
                     source,

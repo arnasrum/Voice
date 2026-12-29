@@ -1,5 +1,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 /// Set this environment variable to emit periodic voice quality stats lines.
 pub const AUDIO_STATS_ENV: &str = "VOICE_AUDIO_STATS";
 
@@ -19,6 +21,21 @@ pub struct ReceiverReportBlock {
     pub jitter: u32,
     pub last_sender_report: u32,
     pub delay: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenerQuality {
+    /// Distinct receiver reports observed across listeners (monotonic per listener).
+    #[serde(default)]
+    pub reports: u64,
+    #[serde(default)]
+    pub listeners: u32,
+    #[serde(default)]
+    pub fraction_lost: u8,
+    #[serde(default)]
+    pub jitter: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -71,7 +88,7 @@ pub fn report_rtt(last_sender_report: u32, delay: u32, now_ntp_middle: u32) -> O
 
 #[cfg(test)]
 mod tests {
-    use super::{LegStats, ReceiverReportBlock, ntp_middle, report_rtt};
+    use super::{LegStats, ListenerQuality, ReceiverReportBlock, ntp_middle, report_rtt};
     use std::time::{Duration, UNIX_EPOCH};
 
     fn report(lsr: u32, delay: u32) -> ReceiverReportBlock {
@@ -125,6 +142,26 @@ mod tests {
         stats.observe_ntp(report(0, 0), now + 65_536);
         assert_eq!(stats.reports, 2);
         assert_eq!(stats.rtt, Some(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn listener_quality_roundtrips_with_defaults() {
+        let quality = ListenerQuality {
+            reports: 4,
+            listeners: 2,
+            fraction_lost: 64,
+            jitter: 960,
+            rtt_ms: Some(125),
+        };
+        let encoded = serde_json::to_string(&quality).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ListenerQuality>(&encoded).unwrap(),
+            quality
+        );
+        assert_eq!(
+            serde_json::from_str::<ListenerQuality>("{}").unwrap(),
+            ListenerQuality::default()
+        );
     }
 
     #[test]

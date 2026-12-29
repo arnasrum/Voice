@@ -3,7 +3,10 @@ pub(crate) use screen::ScreenView;
 
 use std::{
     future::Future,
-    sync::{Arc, Mutex, atomic::AtomicU8},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -28,7 +31,7 @@ use uuid::Uuid;
 use voice_protocol::{
     APP_VERSION, CLIENT_VERSION_HEADER, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION,
     ScreenCapabilities, VoiceEvent, VoiceRequest,
-    media_stats::{LegStats, ReceiverReportBlock, audio_stats_enabled},
+    media_stats::{LegStats, ListenerQuality, ReceiverReportBlock, audio_stats_enabled},
 };
 use webrtc::{
     api::{
@@ -213,6 +216,7 @@ impl Session {
         mut previous: Option<Self>,
         devices: AudioSettings,
         noise_suppression: Arc<AtomicU8>,
+        agc: Arc<AtomicBool>,
         gains: audio::GainTable,
     ) -> Self {
         if let Some(previous) = &mut previous {
@@ -254,6 +258,7 @@ impl Session {
                 speaking_changes,
                 devices,
                 noise_suppression,
+                agc,
                 gains,
                 gain_origin,
                 watch_requests,
@@ -332,6 +337,7 @@ async fn run(
     speaking_changes: watch::Receiver<bool>,
     devices: AudioSettings,
     noise_suppression: Arc<AtomicU8>,
+    agc: Arc<AtomicBool>,
     gains: audio::GainTable,
     gain_origin: String,
     watch_requests: watch::Receiver<Option<Uuid>>,
@@ -484,6 +490,7 @@ async fn run(
         video_tracks,
     );
     let (input_error_tx, input_error) = watch::channel(None);
+    let (listener_feedback_tx, listener_feedback) = mpsc::unbounded_channel();
     let end = {
         let signaling_capture = capture.clone();
         let media = Media {
@@ -498,8 +505,10 @@ async fn run(
             input_error: input_error.clone(),
             devices,
             noise_suppression,
+            agc,
             gains,
             gain_origin,
+            listener_feedback,
         };
         tokio::select! {
             biased;
@@ -517,6 +526,7 @@ async fn run(
                 speaking_changes,
                 &mut screen,
                 updates,
+                &listener_feedback_tx,
             ) => end,
             end = media.run(updates, &mut starting_audio, &mut active_audio) => end,
             () = video.run(&peer) => unreachable!("screen reader runs until the voice session stops"),
@@ -639,6 +649,7 @@ async fn signaling(
     mut speaking: watch::Receiver<bool>,
     screen: &mut screen::Signaling,
     updates: &mpsc::UnboundedSender<Update>,
+    listener_feedback: &mpsc::UnboundedSender<ListenerQuality>,
 ) -> End {
     if let Err(end) = send(
         socket,
@@ -649,6 +660,7 @@ async fn signaling(
                 watch: true,
                 audio: advertise_audio,
             },
+            audio_feedback: true,
         },
     )
     .await
@@ -752,6 +764,9 @@ async fn signaling(
                         Ok(VoiceEvent::ScreenCapabilities { screen: caps }) => screen.enable(caps, updates),
                         Ok(VoiceEvent::ScreenState { share, watching }) => screen.state(share, watching),
                         Ok(VoiceEvent::ScreenError { message }) => screen.rejected(message),
+                        Ok(VoiceEvent::ListenerQuality { quality }) => {
+                            let _ = listener_feedback.send(quality);
+                        }
                         Err(_) => return End::unavailable(SIGNAL_UNEXPECTED),
                     },
                     Some(Ok(Message::Ping(_))) => {
@@ -827,8 +842,10 @@ struct Media {
     input_error: watch::Receiver<Option<String>>,
     devices: AudioSettings,
     noise_suppression: Arc<AtomicU8>,
+    agc: Arc<AtomicBool>,
     gains: audio::GainTable,
     gain_origin: String,
+    listener_feedback: mpsc::UnboundedReceiver<ListenerQuality>,
 }
 
 impl Media {
@@ -850,8 +867,10 @@ impl Media {
             mut input_error,
             devices,
             noise_suppression,
+            agc,
             gains,
             gain_origin,
+            mut listener_feedback,
         } = self;
         if !matches!(
             time::timeout(UDP_TIMEOUT, connected(&mut states)).await,
@@ -870,6 +889,7 @@ impl Media {
                     speaking,
                     devices,
                     noise_suppression,
+                    agc,
                     gains,
                     gain_origin,
                 )
@@ -900,20 +920,42 @@ impl Media {
         stats_log.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut quality_control = time::interval(QUALITY_INTERVAL);
         quality_control.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut listener_quality = ListenerQuality::default();
+        let mut listener_feedback_open = true;
         loop {
             tokio::select! {
                 biased;
+                quality = listener_feedback.recv(), if listener_feedback_open => match quality {
+                    Some(quality) => listener_quality = quality,
+                    None => listener_feedback_open = false,
+                },
                 _ = quality_control.tick() => {
-                    let (loss, jitter) = {
+                    let (uplink_loss, uplink_jitter, uplink_rtt, uplink_reports) = {
                         let uplink = uplink_stats.lock().unwrap();
-                        (uplink.fraction_lost, uplink.jitter)
+                        (
+                            uplink.fraction_lost,
+                            uplink.jitter,
+                            uplink.rtt.map(|rtt| rtt.as_millis().try_into().unwrap_or(u32::MAX)),
+                            uplink.reports,
+                        )
                     };
-                    audio.set_uplink_quality(loss, jitter);
+                    let loss = uplink_loss.max(listener_quality.fraction_lost);
+                    let jitter = uplink_jitter.max(listener_quality.jitter);
+                    let rtt = match (uplink_rtt, listener_quality.rtt_ms) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    let reports = uplink_reports.saturating_add(listener_quality.reports);
+                    audio.set_uplink_quality(loss, jitter, rtt, reports);
                 }
                 _ = stats_log.tick(), if stats_logging => {
                     let uplink = uplink_stats.lock().unwrap().clone();
                     let playback = playback.stats().unwrap_or_default();
-                    eprintln!("voice audio stats uplink={uplink:?} playback={playback:?}");
+                    eprintln!(
+                        "voice audio stats uplink={uplink:?} listener={listener_quality:?} playback={playback:?}"
+                    );
                 }
                 state = states.recv() => {
                     connection.observe(state, Instant::now());

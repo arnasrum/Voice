@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use opus::{Channels, Decoder};
@@ -29,6 +29,12 @@ const DRIFT_MAX_SPEED: f32 = 1.02;
 const DRIFT_DEADBAND: Duration = Duration::from_millis(10);
 const DRIFT_GAIN: f32 = 0.5;
 const DRIFT_SMOOTHING: f32 = 0.1;
+const RESAMPLE_HALF_TAPS: usize = 8;
+const RESAMPLE_TAPS: usize = RESAMPLE_HALF_TAPS * 2;
+const RESAMPLE_HISTORY: usize = RESAMPLE_TAPS - 2;
+const RESAMPLE_FUTURE: usize = 2;
+const RESAMPLE_PHASES: usize = 512;
+const RESAMPLE_CUTOFF: f64 = 0.9;
 
 #[derive(Default)]
 pub(super) struct Inbox {
@@ -250,6 +256,7 @@ struct Source {
     last_playout: Option<Instant>,
     started: bool,
     pcm: VecDeque<f32>,
+    history: [f32; RESAMPLE_HISTORY],
     phase: f32,
     drift_speed: f32,
     playout_frames: u32,
@@ -272,7 +279,8 @@ impl Source {
             next: None,
             last_playout: None,
             started: false,
-            pcm: VecDeque::new(),
+            pcm: VecDeque::with_capacity(FRAME_SAMPLES + RESAMPLE_TAPS),
+            history: [0.0; RESAMPLE_HISTORY],
             phase: 0.0,
             drift_speed: 1.0,
             playout_frames: 0,
@@ -303,6 +311,7 @@ impl Source {
                     self.high_water = Some(sequence);
                     self.decoder = None;
                     self.pcm.clear();
+                    self.history.fill(0.0);
                     self.phase = 0.0;
                     self.empty_concealed = None;
                     self.stats.resets = self.stats.resets.saturating_add(1);
@@ -391,6 +400,7 @@ impl Source {
         self.next = None;
         self.started = false;
         self.pcm.clear();
+        self.history.fill(0.0);
         self.phase = 0.0;
         self.drift_speed = 1.0;
         self.playout_frames = 0;
@@ -479,6 +489,7 @@ impl Source {
             self.phase = 0.0;
             self.empty_concealed = None;
             self.pcm.clear();
+            self.history.fill(0.0);
         }
         if self.packets.is_empty()
             && self
@@ -498,9 +509,12 @@ impl Source {
                 return Ok(false);
             }
             output.copy_from_slice(&frame);
+            self.history
+                .copy_from_slice(&frame[FRAME_SAMPLES - RESAMPLE_HISTORY..]);
         } else {
+            let table = resample_table();
             for sample in output.iter_mut() {
-                while self.pcm.len() < 2 {
+                while self.pcm.len() < RESAMPLE_FUTURE {
                     let mut frame = [0.0; FRAME_SAMPLES];
                     if !self.produce_frame(now, &mut frame)? {
                         self.rebuffer();
@@ -508,19 +522,35 @@ impl Source {
                     }
                     self.pcm.extend(frame);
                 }
-                let a = self.pcm[0];
-                let b = self.pcm[1];
-                *sample = a + (b - a) * self.phase;
-                self.phase += speed;
-                while self.phase >= 1.0 {
-                    self.phase -= 1.0;
-                    self.pcm.pop_front();
-                }
+                *sample = self.resample(table, speed);
             }
         }
         self.last_playout = Some(now);
         self.playout_frames = self.playout_frames.saturating_add(1);
         Ok(true)
+    }
+
+    fn resample(&mut self, table: &[[f32; RESAMPLE_TAPS]], speed: f32) -> f32 {
+        let index = ((self.phase * RESAMPLE_PHASES as f32) as usize).min(RESAMPLE_PHASES - 1);
+        let kernel = &table[index];
+        let mut output = 0.0_f32;
+        // Kernel is delayed by RESAMPLE_HALF_TAPS - 1 samples so it only needs
+        // two pcm samples, matching the linear path's decoder lookahead.
+        for (tap, prior) in kernel[..RESAMPLE_HISTORY].iter().zip(&self.history) {
+            output += tap * prior;
+        }
+        for (tap, sample) in kernel[RESAMPLE_HISTORY..].iter().zip(&self.pcm) {
+            output += tap * sample;
+        }
+        self.phase += speed;
+        while self.phase >= 1.0 {
+            self.phase -= 1.0;
+            if let Some(sample) = self.pcm.pop_front() {
+                self.history.copy_within(1.., 0);
+                self.history[RESAMPLE_HISTORY - 1] = sample;
+            }
+        }
+        output
     }
 
     fn produce_frame(
@@ -566,9 +596,6 @@ impl Source {
 
         // A one-frame gap can be recovered from the FEC data carried by the
         // next packet; larger gaps conceal with PLC until the gap closes.
-        // shortcut: libopus does not expose LBRR presence, so a SILK/hybrid
-        // packet without redundancy is still counted as FEC; upgrade if the
-        // binding exposes opus_packet_has_lbrr.
         let fec = first_sequence
             .filter(|first| distance(*first, sequence) == 1)
             .and_then(|_| self.packets.front())
@@ -598,8 +625,45 @@ impl Source {
     }
 }
 
+fn resample_table() -> &'static [[f32; RESAMPLE_TAPS]] {
+    static TABLE: LazyLock<Vec<[f32; RESAMPLE_TAPS]>> = LazyLock::new(|| {
+        const EDGE: f64 = 0.35875 - 0.48829 + 0.14128 - 0.01168;
+        (0..RESAMPLE_PHASES)
+            .map(|phase| {
+                let fraction = phase as f64 / RESAMPLE_PHASES as f64;
+                let mut taps = [0.0_f32; RESAMPLE_TAPS];
+                let mut sum = 0.0_f64;
+                for (index, tap) in taps.iter_mut().enumerate() {
+                    let offset = fraction - (index as f64 - (RESAMPLE_HALF_TAPS - 1) as f64);
+                    // Leave transition room below Nyquist so images stay attenuated.
+                    let x = std::f64::consts::PI * RESAMPLE_CUTOFF * offset;
+                    let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+                    let window = std::f64::consts::PI * offset / RESAMPLE_HALF_TAPS as f64;
+                    let value = sinc
+                        * (0.35875
+                            + 0.48829 * window.cos()
+                            + 0.14128 * (2.0 * window).cos()
+                            + 0.01168 * (3.0 * window).cos()
+                            - EDGE);
+                    *tap = value as f32;
+                    sum += value;
+                }
+                for tap in &mut taps {
+                    *tap /= sum as f32;
+                }
+                taps
+            })
+            .collect()
+    });
+    &TABLE
+}
+
 fn packet_supports_fec(payload: &[u8]) -> bool {
-    payload.first().is_some_and(|toc| (toc >> 3) < 16)
+    if payload.is_empty() || payload.len() > i32::MAX as usize {
+        return false;
+    }
+    // SAFETY: `payload` is valid for `len` bytes and libopus only reads them.
+    unsafe { opusic_sys::opus_packet_has_lbrr(payload.as_ptr(), payload.len() as i32) > 0 }
 }
 
 fn frame_payload(payload: &[u8]) -> &[u8] {
@@ -1510,6 +1574,82 @@ mod tests {
                 .expect("resumed frame")
         );
         assert_eq!(source.stats.resets, 1);
+    }
+
+    #[test]
+    fn drift_resampler_preserves_high_frequency_tone_without_linear_aliasing() {
+        const TONE_HZ: f32 = 10_000.0;
+        const AMPLITUDE: f32 = 0.4;
+        const OUTPUT_SAMPLES: usize = 9_600;
+        let tone = |index: i32| -> f32 {
+            let phase = 2.0 * std::f64::consts::PI * f64::from(TONE_HZ) * f64::from(index)
+                / f64::from(OPUS_RATE);
+            (phase.sin() * f64::from(AMPLITUDE)) as f32
+        };
+        let input: Vec<f32> = (0..12_000).map(tone).collect();
+        let measure = |frames: &[f32], frequency: f32| -> (f32, f32) {
+            let omega = 2.0 * std::f64::consts::PI * f64::from(frequency) / f64::from(OPUS_RATE);
+            let mut real = 0.0_f64;
+            let mut imaginary = 0.0_f64;
+            let mut total = 0.0_f64;
+            for (index, sample) in frames.iter().enumerate() {
+                let value = f64::from(*sample);
+                total += value * value;
+                let phase = omega * index as f64;
+                real += value * phase.cos();
+                imaginary += value * phase.sin();
+            }
+            let amplitude =
+                2.0 * (real * real + imaginary * imaginary).sqrt() / frames.len() as f64;
+            let tone = amplitude * amplitude / 2.0 * frames.len() as f64;
+            (amplitude as f32, ((total - tone) / total) as f32)
+        };
+        for speed in [0.98_f32, 1.02_f32] {
+            let mut source = Source::new(1, "ann".to_owned());
+            for (index, slot) in source.history.iter_mut().enumerate() {
+                *slot = tone(index as i32 - RESAMPLE_HISTORY as i32);
+            }
+            source.pcm.extend(input.iter().copied());
+            source.phase = 0.0;
+            let table = resample_table();
+            let resampled: Vec<f32> = (0..OUTPUT_SAMPLES)
+                .map(|_| source.resample(table, speed))
+                .collect();
+
+            let mut linear = Vec::with_capacity(OUTPUT_SAMPLES);
+            let mut phase = 0.0_f32;
+            let mut position = 0_usize;
+            for _ in 0..OUTPUT_SAMPLES {
+                let a = input[position];
+                let b = input[position + 1];
+                linear.push(a + (b - a) * phase);
+                phase += speed;
+                while phase >= 1.0 {
+                    phase -= 1.0;
+                    position += 1;
+                }
+            }
+
+            let frequency = TONE_HZ * speed;
+            let (resampled_amplitude, resampled_aliasing) = measure(&resampled, frequency);
+            let (linear_amplitude, linear_aliasing) = measure(&linear, frequency);
+            assert!(
+                (resampled_amplitude - AMPLITUDE).abs() < AMPLITUDE * 0.01,
+                "band-limited drift must preserve tone level at speed {speed}: {resampled_amplitude} vs {AMPLITUDE}"
+            );
+            assert!(
+                resampled_aliasing < 1e-4,
+                "band-limited drift must suppress interpolation images at speed {speed}: {resampled_aliasing}"
+            );
+            assert!(
+                resampled_aliasing < linear_aliasing / 100.0,
+                "band-limited drift must beat linear interpolation at speed {speed}: {resampled_aliasing} vs {linear_aliasing}"
+            );
+            assert!(
+                linear_amplitude < AMPLITUDE * 0.97,
+                "linear interpolation baseline must show audible loss at speed {speed}: {linear_amplitude}"
+            );
+        }
     }
 
     #[test]

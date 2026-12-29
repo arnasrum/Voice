@@ -423,6 +423,7 @@ fn rendered_audio_settings_exposes_ptt_controls(cx: &mut gpui::TestAppContext) {
             "mute-shortcut-capture",
             "deafen-shortcut-capture",
             "noise-toggle",
+            "agc-toggle",
             "noise-model-standard",
             "noise-model-enhanced",
             "voice-shortcuts",
@@ -453,6 +454,16 @@ fn rendered_audio_settings_exposes_ptt_controls(cx: &mut gpui::TestAppContext) {
                 settings.noise_suppression_model,
                 crate::audio::NoiseSuppressionModel::Enhanced
             );
+            saved = true;
+        }
+    }
+    assert!(saved);
+    settings_click(&mut view, &state, "agc-toggle");
+    state.read_with(cx, |state, _| assert!(!state.audio_settings.agc));
+    let mut saved = false;
+    while let Ok(command) = commands.try_recv() {
+        if let Command::SetAudioDevices(settings) = command {
+            assert!(!settings.agc);
             saved = true;
         }
     }

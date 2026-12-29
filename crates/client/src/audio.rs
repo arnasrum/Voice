@@ -5,6 +5,7 @@ mod limiter;
 mod local;
 pub(crate) mod pcm;
 mod playback;
+mod processing;
 mod stats;
 
 use std::collections::HashMap;
@@ -27,6 +28,7 @@ use device::{Input, Output, OutputFeeder};
 pub(crate) use local::{LocalPlayback, MicTest, SampleState, play_tone};
 use pcm::Resampler;
 use playback::{Inbox, Mixer};
+use processing::{HighPassFilter, SpeechAgc};
 pub(crate) use stats::AudioStats;
 use stats::SourceStats;
 
@@ -46,6 +48,7 @@ const EXIT_PROTECTED: u8 = 16;
 const EXIT_EMERGENCY: u8 = 55;
 const ADAPT_RISE_FRAMES: u8 = 3;
 const ADAPT_FALL_FRAMES: u8 = 5;
+const AGC_SPEECH_THRESHOLD: f32 = 0.01;
 
 pub(crate) const DEFAULT_GAIN: f32 = 1.0;
 pub(crate) const MAX_GAIN: f32 = 2.0;
@@ -300,6 +303,10 @@ impl SuppressionMode {
     }
 }
 
+fn default_agc_enabled() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AudioSettings {
     pub input: DeviceChoice,
@@ -308,6 +315,8 @@ pub(crate) struct AudioSettings {
     pub noise_suppression: bool,
     #[serde(default)]
     pub noise_suppression_model: NoiseSuppressionModel,
+    #[serde(default = "default_agc_enabled")]
+    pub agc: bool,
     #[serde(default)]
     pub push_to_talk: bool,
     #[serde(default = "default_push_to_talk_shortcut", alias = "push_to_talk_key")]
@@ -325,6 +334,7 @@ impl Default for AudioSettings {
             output: DeviceChoice::default(),
             noise_suppression: false,
             noise_suppression_model: NoiseSuppressionModel::default(),
+            agc: true,
             push_to_talk: false,
             push_to_talk_shortcut: default_push_to_talk_shortcut(),
             toggle_mute_shortcut: default_toggle_mute_shortcut(),
@@ -390,6 +400,8 @@ struct Shared {
     output_underruns: AtomicU64,
     uplink_loss: AtomicU8,
     uplink_jitter: AtomicU32,
+    uplink_rtt_ms: AtomicU32,
+    uplink_reports: AtomicU64,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -406,6 +418,7 @@ impl Session {
         speaking: watch::Sender<bool>,
         devices: AudioSettings,
         noise_suppression: Arc<AtomicU8>,
+        agc: Arc<AtomicBool>,
         gains: GainTable,
         gain_origin: String,
     ) -> Result<Self, String> {
@@ -423,6 +436,8 @@ impl Session {
             output_underruns: AtomicU64::new(0),
             uplink_loss: AtomicU8::new(0),
             uplink_jitter: AtomicU32::new(0),
+            uplink_rtt_ms: AtomicU32::new(u32::MAX),
+            uplink_reports: AtomicU64::new(0),
         });
         let output_label = match &devices.output {
             DeviceChoice::SystemDefault => "default audio output".to_owned(),
@@ -457,6 +472,7 @@ impl Session {
                     &speaking,
                     &devices.input,
                     &noise_suppression,
+                    &agc,
                 );
                 owned.stopped.store(true, Ordering::Release);
                 if let Err(error) = result {
@@ -490,11 +506,21 @@ impl Session {
         }
     }
 
-    pub(crate) fn set_uplink_quality(&self, loss_fraction: u8, jitter: u32) {
+    pub(crate) fn set_uplink_quality(
+        &self,
+        loss_fraction: u8,
+        jitter: u32,
+        rtt_ms: Option<u32>,
+        reports: u64,
+    ) {
         self.shared
             .uplink_loss
             .store(loss_fraction, Ordering::Release);
         self.shared.uplink_jitter.store(jitter, Ordering::Release);
+        self.shared
+            .uplink_rtt_ms
+            .store(rtt_ms.unwrap_or(u32::MAX), Ordering::Release);
+        self.shared.uplink_reports.store(reports, Ordering::Release);
     }
 
     pub(crate) fn set_capture(&self, setting: CaptureSetting) {
@@ -585,6 +611,7 @@ fn run(
     speaking: &watch::Sender<bool>,
     input_choice: &DeviceChoice,
     noise_suppression: &AtomicU8,
+    agc: &AtomicBool,
 ) -> Result<(), String> {
     let (reference_tx, reference_rx) = ready_channel::sync_channel(ECHO_REFERENCES);
     let reference_dropped = Arc::new(AtomicBool::new(false));
@@ -676,6 +703,7 @@ fn run(
                             setting,
                             outgoing,
                             SuppressionMode::from_u8(noise_suppression.load(Ordering::Relaxed)),
+                            agc.load(Ordering::Relaxed),
                             &mut echo,
                         )?;
                         shared
@@ -996,14 +1024,40 @@ mod tests {
             output_underruns: AtomicU64::new(0),
             uplink_loss: AtomicU8::new(0),
             uplink_jitter: AtomicU32::new(0),
+            uplink_rtt_ms: AtomicU32::new(u32::MAX),
+            uplink_reports: AtomicU64::new(0),
         });
         let session = Session {
             shared: Arc::clone(&shared),
             owner: None,
         };
-        session.set_uplink_quality(64, 3_200);
+        session.set_uplink_quality(64, 3_200, Some(450), 7);
         assert_eq!(shared.uplink_loss.load(Ordering::Acquire), 64);
         assert_eq!(shared.uplink_jitter.load(Ordering::Acquire), 3_200);
+        assert_eq!(shared.uplink_rtt_ms.load(Ordering::Acquire), 450);
+        assert_eq!(shared.uplink_reports.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn high_rtt_with_loss_contributes_to_encoder_protection() {
+        use super::{EncoderAdaptation, PROTECTED_ENCODER_PROFILE};
+        let mut adaptation = EncoderAdaptation::default();
+        let mut protected = false;
+        for _ in 0..20 {
+            if adaptation.observe_rtt(20, 0, Some(600)) == PROTECTED_ENCODER_PROFILE {
+                protected = true;
+                break;
+            }
+        }
+        assert!(protected, "high RTT with loss should raise protection");
+        // High RTT alone on a lossless path stays in the normal profile.
+        let mut clean = EncoderAdaptation::default();
+        for _ in 0..20 {
+            assert_ne!(
+                clean.observe_rtt(0, 0, Some(350)),
+                PROTECTED_ENCODER_PROFILE
+            );
+        }
     }
 
     #[test]
@@ -1052,6 +1106,8 @@ mod tests {
             output_underruns: AtomicU64::new(0),
             uplink_loss: AtomicU8::new(0),
             uplink_jitter: AtomicU32::new(0),
+            uplink_rtt_ms: AtomicU32::new(u32::MAX),
+            uplink_reports: AtomicU64::new(0),
         });
         let (feeder, mut consumer) = test_feeder(super::OPUS_RATE, 24_000, 480);
         let (tx, _rx) = ready_channel::sync_channel(4);
@@ -1102,6 +1158,8 @@ mod tests {
             output_underruns: AtomicU64::new(0),
             uplink_loss: AtomicU8::new(0),
             uplink_jitter: AtomicU32::new(0),
+            uplink_rtt_ms: AtomicU32::new(u32::MAX),
+            uplink_reports: AtomicU64::new(0),
         });
         let mut encoder = voice_encoder().expect("encoder");
         {
@@ -1189,6 +1247,8 @@ mod tests {
             output_underruns: AtomicU64::new(5),
             uplink_loss: AtomicU8::new(0),
             uplink_jitter: AtomicU32::new(0),
+            uplink_rtt_ms: AtomicU32::new(u32::MAX),
+            uplink_reports: AtomicU64::new(0),
         });
         let playback = Playback {
             shared: Arc::downgrade(&shared),
@@ -1216,6 +1276,8 @@ mod tests {
             output_underruns: AtomicU64::new(0),
             uplink_loss: AtomicU8::new(0),
             uplink_jitter: AtomicU32::new(0),
+            uplink_rtt_ms: AtomicU32::new(u32::MAX),
+            uplink_reports: AtomicU64::new(0),
         };
         assert!(!output_is_deafened(&shared));
         shared.deafened.store(true, Ordering::Release);
@@ -1279,7 +1341,17 @@ impl EncoderAdaptation {
         }
     }
 
+    #[cfg(test)]
     fn observe(&mut self, loss_fraction: u8, jitter: u32) -> EncoderProfile {
+        self.observe_rtt(loss_fraction, jitter, None)
+    }
+
+    fn observe_rtt(
+        &mut self,
+        loss_fraction: u8,
+        jitter: u32,
+        rtt_ms: Option<u32>,
+    ) -> EncoderProfile {
         // RTCP jitter is in RTP timestamp units (48 kHz); ~50 ms starts
         // protecting, ~200 ms is treated as severe congestion.
         let jitter_pressure = if jitter >= 9_600 {
@@ -1289,7 +1361,16 @@ impl EncoderAdaptation {
         } else {
             0
         };
-        let target = loss_fraction.max(jitter_pressure);
+        // High RTT makes waiting for retransmission unrealistic and signals a
+        // congested or long path; protect with FEC sooner without treating a
+        // single high-latency report as a hard failure.
+        let rtt_pressure = match rtt_ms {
+            Some(ms) if ms >= 1_000 => 48,
+            Some(ms) if ms >= 500 && loss_fraction > 0 => 48,
+            Some(ms) if ms >= 300 && loss_fraction > 0 => 24,
+            _ => 0,
+        };
+        let target = loss_fraction.max(jitter_pressure).max(rtt_pressure);
         self.average = ((u16::from(self.average) + u16::from(target) + 1) / 2).min(255) as u8;
         match self.level {
             0 => {
@@ -1376,11 +1457,14 @@ struct Capture {
     resampler: Resampler,
     encoder: Encoder,
     suppression: LiveSuppression,
+    high_pass: HighPassFilter,
+    agc: SpeechAgc,
     frame: [f32; FRAME_SAMPLES],
     filled: usize,
     adaptation: EncoderAdaptation,
     profile: EncoderProfile,
     quality_frames: u32,
+    last_quality_reports: u64,
     detector: SpeakingDetector,
     speaking: watch::Sender<bool>,
 }
@@ -1392,11 +1476,14 @@ impl Capture {
             resampler: Resampler::new(rate, OPUS_RATE),
             encoder: voice_encoder()?,
             suppression: LiveSuppression::default(),
+            high_pass: HighPassFilter::new(OPUS_RATE),
+            agc: SpeechAgc::new(OPUS_RATE),
             frame: [0.0; FRAME_SAMPLES],
             filled: 0,
             adaptation: EncoderAdaptation::default(),
             profile: DEFAULT_ENCODER_PROFILE,
             quality_frames: 0,
+            last_quality_reports: 0,
             detector: SpeakingDetector::default(),
             speaking,
         })
@@ -1409,6 +1496,7 @@ impl Capture {
         setting: CaptureSetting,
         outgoing: &Sender<Packet>,
         suppress: SuppressionMode,
+        agc_enabled: bool,
         echo: &mut EchoCanceller,
     ) -> Result<(), String> {
         if !self.started {
@@ -1435,26 +1523,39 @@ impl Capture {
                     self.quality_frames = self.quality_frames.saturating_add(1);
                     if self.quality_frames >= ADAPT_INTERVAL_FRAMES {
                         self.quality_frames = 0;
-                        let next = self.adaptation.observe(
-                            shared.uplink_loss.load(Ordering::Acquire),
-                            shared.uplink_jitter.load(Ordering::Acquire),
-                        );
-                        if next != self.profile {
-                            match configure_encoder(&mut self.encoder, next) {
-                                Ok(()) => self.profile = next,
-                                Err(error) => {
-                                    log::warn!("Could not adapt the Opus encoder: {error}")
+                        let reports = shared.uplink_reports.load(Ordering::Acquire);
+                        if reports != self.last_quality_reports {
+                            self.last_quality_reports = reports;
+                            let rtt = shared.uplink_rtt_ms.load(Ordering::Acquire);
+                            let rtt = (rtt != u32::MAX).then_some(rtt);
+                            let next = self.adaptation.observe_rtt(
+                                shared.uplink_loss.load(Ordering::Acquire),
+                                shared.uplink_jitter.load(Ordering::Acquire),
+                                rtt,
+                            );
+                            if next != self.profile {
+                                match configure_encoder(&mut self.encoder, next) {
+                                    Ok(()) => self.profile = next,
+                                    Err(error) => {
+                                        log::warn!("Could not adapt the Opus encoder: {error}")
+                                    }
                                 }
                             }
                         }
                     }
+                    self.high_pass.process(&mut self.frame);
                     echo.process(&mut self.frame);
                     for chunk in self.frame.as_chunks_mut::<{ denoise::PERIOD }>().0 {
                         self.suppression.process(chunk, suppress);
                     }
-                    let active = self.detector.update(frame_rms(&self.frame));
+                    let rms = frame_rms(&self.frame);
+                    let active = self.detector.update(rms);
                     if *self.speaking.borrow() != active {
                         self.speaking.send_replace(active);
+                    }
+                    if agc_enabled {
+                        self.agc
+                            .process(&mut self.frame, active || rms >= AGC_SPEECH_THRESHOLD);
                     }
                     // Never stall capture or build up old Opus frames if the
                     // transport can't accept this frame.

@@ -4,7 +4,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
@@ -446,6 +446,7 @@ impl Worker {
                                 audio.noise_suppression_model,
                             ) as u8,
                         )),
+                        agc: Arc::new(AtomicBool::new(audio.agc)),
                         audio,
                         member_gains,
                         api: None,
@@ -790,6 +791,7 @@ struct State {
     minted_credentials: HashSet<Origin>,
     audio: AudioSettings,
     noise_suppression: Arc<AtomicU8>,
+    agc: Arc<AtomicBool>,
     member_gains: audio::GainTable,
     api: Option<Arc<Api>>,
     memberships: Vec<SavedMembership>,
@@ -840,6 +842,7 @@ impl State {
                     ) as u8,
                     Ordering::Relaxed,
                 );
+                self.agc.store(settings.agc, Ordering::Relaxed);
                 self.audio = settings;
                 if self.profile.save_audio_settings(&self.audio).is_err() {
                     self.reply(Reply::AudioSettingsSaveFailed);
@@ -2327,6 +2330,7 @@ impl State {
                     previous,
                     self.audio.clone(),
                     self.noise_suppression.clone(),
+                    self.agc.clone(),
                     self.member_gains.clone(),
                 );
                 self.voice = Some(ActiveVoice { origin, session });
@@ -2607,6 +2611,7 @@ mod tests {
             stored_credentials: HashSet::from([origin.clone()]),
             minted_credentials: HashSet::new(),
             noise_suppression: Arc::new(AtomicU8::new(0)),
+            agc: Arc::new(AtomicBool::new(true)),
             audio: AudioSettings::default(),
             member_gains: Arc::new(Mutex::new(HashMap::new())),
             api: None,
@@ -2694,6 +2699,7 @@ mod tests {
             stored_credentials: HashSet::new(),
             minted_credentials: HashSet::new(),
             noise_suppression: Arc::new(AtomicU8::new(0)),
+            agc: Arc::new(AtomicBool::new(true)),
             audio: AudioSettings::default(),
             member_gains: Arc::new(Mutex::new(HashMap::new())),
             api: None,
@@ -2781,6 +2787,7 @@ mod tests {
             stored_credentials: HashSet::from([old.clone()]),
             minted_credentials: HashSet::new(),
             noise_suppression: Arc::new(AtomicU8::new(0)),
+            agc: Arc::new(AtomicBool::new(true)),
             audio: AudioSettings::default(),
             member_gains: Arc::clone(&gains),
             api: None,
@@ -2892,6 +2899,7 @@ mod tests {
             stored_credentials: HashSet::new(),
             minted_credentials: HashSet::new(),
             noise_suppression: Arc::new(AtomicU8::new(0)),
+            agc: Arc::new(AtomicBool::new(true)),
             audio: AudioSettings::default(),
             member_gains: Arc::new(Mutex::new(HashMap::new())),
             api: None,
@@ -2977,6 +2985,7 @@ mod tests {
             stored_credentials: HashSet::from([origin.clone(), other.clone()]),
             minted_credentials: HashSet::new(),
             noise_suppression: Arc::new(AtomicU8::new(0)),
+            agc: Arc::new(AtomicBool::new(true)),
             audio: AudioSettings::default(),
             member_gains: Arc::new(Mutex::new(HashMap::new())),
             api: None,
@@ -3190,6 +3199,7 @@ mod tests {
             stored_credentials: HashSet::from([origin.clone()]),
             minted_credentials: HashSet::from([origin.clone()]),
             noise_suppression: Arc::new(AtomicU8::new(0)),
+            agc: Arc::new(AtomicBool::new(true)),
             audio: AudioSettings::default(),
             member_gains: Arc::new(Mutex::new(HashMap::new())),
             api: None,

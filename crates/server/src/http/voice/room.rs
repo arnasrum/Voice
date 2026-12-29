@@ -9,7 +9,10 @@ use std::{
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use voice_protocol::{VoiceParticipant, VoiceRoomPresence};
+use voice_protocol::{
+    VoiceParticipant, VoiceRoomPresence,
+    media_stats::{LegStats, ListenerQuality},
+};
 use webrtc::rtp::packet::Packet;
 
 mod screen;
@@ -48,8 +51,92 @@ pub(super) struct Source {
     pub(super) revoked: AtomicBool,
     pub(super) screen: watch::Sender<Option<Arc<Share>>>,
     pub(super) screen_audio: AtomicBool,
+    listener_quality: Mutex<HashMap<u64, ListenerLegQuality>>,
+    pub(super) quality: watch::Sender<ListenerQuality>,
     muted: AtomicBool,
     speaking: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListenerLegQuality {
+    reports: u64,
+    fraction_lost: u8,
+    jitter: u32,
+    rtt_ms: Option<u32>,
+}
+
+impl ListenerLegQuality {
+    fn from_leg(stats: &LegStats) -> Self {
+        Self {
+            reports: stats.reports,
+            fraction_lost: stats.fraction_lost,
+            jitter: stats.jitter,
+            rtt_ms: stats
+                .rtt
+                .map(|rtt| rtt.as_millis().try_into().unwrap_or(u32::MAX)),
+        }
+    }
+}
+
+fn aggregate_listener_quality(legs: &HashMap<u64, ListenerLegQuality>) -> ListenerQuality {
+    let mut quality = ListenerQuality {
+        listeners: legs.len() as u32,
+        ..Default::default()
+    };
+    for leg in legs.values() {
+        quality.reports = quality.reports.saturating_add(leg.reports);
+        quality.fraction_lost = quality.fraction_lost.max(leg.fraction_lost);
+        quality.jitter = quality.jitter.max(leg.jitter);
+        quality.rtt_ms = match (quality.rtt_ms, leg.rtt_ms) {
+            (Some(current), Some(value)) => Some(current.max(value)),
+            (Some(current), None) => Some(current),
+            (None, value) => value,
+        };
+    }
+    quality
+}
+
+impl Source {
+    pub(super) fn update_listener_quality(&self, listener_id: u64, stats: &LegStats) {
+        let next = {
+            let mut legs = self.listener_quality.lock().unwrap();
+            if stats.reports == 0 {
+                legs.remove(&listener_id);
+            } else {
+                legs.insert(listener_id, ListenerLegQuality::from_leg(stats));
+            }
+            aggregate_listener_quality(&legs)
+        };
+        self.quality.send_if_modified(|current| {
+            if *current == next {
+                false
+            } else {
+                *current = next;
+                true
+            }
+        });
+    }
+
+    pub(super) fn remove_listener_quality(&self, listener_id: u64) {
+        let next = {
+            let mut legs = self.listener_quality.lock().unwrap();
+            if legs.remove(&listener_id).is_some() {
+                Some(aggregate_listener_quality(&legs))
+            } else {
+                None
+            }
+        };
+        if let Some(next) = next {
+            self.quality.send_if_modified(|current| {
+                if *current == next {
+                    false
+                } else {
+                    *current = next;
+                    true
+                }
+            });
+        }
+    }
 }
 
 pub(super) struct Participation<'a> {
@@ -170,6 +257,8 @@ impl Rooms {
             revoked: AtomicBool::new(false),
             screen: watch::channel(None).0,
             screen_audio: AtomicBool::new(false),
+            listener_quality: Mutex::new(HashMap::new()),
+            quality: watch::channel(ListenerQuality::default()).0,
             muted: AtomicBool::new(true),
             speaking: AtomicBool::new(false),
         });
@@ -270,6 +359,10 @@ impl Registry {
 }
 
 impl Participation<'_> {
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(super) fn activate(&self) {
         let registry = self.rooms.registry.lock().unwrap();
         if !self.source.stopped.is_cancelled() {
@@ -340,6 +433,57 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn listener_quality_aggregates_worst_listener_and_updates_on_removal() {
+        use std::time::Duration;
+
+        let (presence_tx, _presence_rx) = broadcast::channel(8);
+        let rooms = Rooms::new(presence_tx);
+        let room = (Uuid::new_v4(), 1);
+        let ann = rooms.join(Uuid::new_v4(), "Ann".to_owned(), room);
+        let mut quality = ann.source.quality.subscribe();
+        let leg = |reports: u64, loss: u8, jitter: u32, rtt: Option<u64>| LegStats {
+            reports,
+            fraction_lost: loss,
+            jitter,
+            rtt: rtt.map(Duration::from_millis),
+            ..Default::default()
+        };
+
+        ann.source
+            .update_listener_quality(10, &leg(0, 200, 9_600, Some(900)));
+        assert_eq!(*quality.borrow_and_update(), ListenerQuality::default());
+
+        ann.source
+            .update_listener_quality(10, &leg(1, 20, 100, Some(150)));
+        ann.source
+            .update_listener_quality(11, &leg(2, 60, 50, Some(200)));
+        let aggregate = *quality.borrow_and_update();
+        assert_eq!(aggregate.listeners, 2);
+        assert_eq!(aggregate.reports, 3);
+        assert_eq!(aggregate.fraction_lost, 60);
+        assert_eq!(aggregate.jitter, 100);
+        assert_eq!(aggregate.rtt_ms, Some(200));
+
+        // A newer report replaces that listener instead of accumulating its loss.
+        ann.source
+            .update_listener_quality(10, &leg(3, 10, 10, Some(120)));
+        let aggregate = *quality.borrow_and_update();
+        assert_eq!(aggregate.listeners, 2);
+        assert_eq!(aggregate.reports, 5);
+        assert_eq!(aggregate.fraction_lost, 60);
+
+        ann.source.remove_listener_quality(11);
+        let aggregate = *quality.borrow_and_update();
+        assert_eq!(aggregate.listeners, 1);
+        assert_eq!(aggregate.reports, 3);
+        assert_eq!(aggregate.fraction_lost, 10);
+        assert_eq!(aggregate.rtt_ms, Some(120));
+
+        ann.source.remove_listener_quality(10);
+        assert_eq!(*quality.borrow_and_update(), ListenerQuality::default());
     }
 
     #[test]

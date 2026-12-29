@@ -163,7 +163,9 @@ fn active_media_disconnect_recovers_or_expires_without_extending_grace() {
 fn screen_opt_in_is_additive_to_the_legacy_join() {
     let legacy = r#"{"type":"join","channel_id":"channel"}"#;
     let old: VoiceRequest = serde_json::from_str(legacy).unwrap();
-    assert!(matches!(&old, VoiceRequest::Join { screen, .. } if screen.is_empty()));
+    assert!(
+        matches!(&old, VoiceRequest::Join { screen, audio_feedback: false, .. } if screen.is_empty())
+    );
     assert_eq!(serde_json::to_string(&old).unwrap(), legacy);
 
     #[derive(serde::Deserialize)]
@@ -174,6 +176,7 @@ fn screen_opt_in_is_additive_to_the_legacy_join() {
     let new = VoiceRequest::Join {
         channel_id: "channel".into(),
         screen: WATCH,
+        audio_feedback: true,
     };
     let LegacyRequest::Join { channel_id } =
         serde_json::from_value(serde_json::to_value(new).unwrap()).unwrap();
@@ -236,6 +239,7 @@ async fn socket(
         Some(screen) => serde_json::to_string(&VoiceRequest::Join {
             channel_id: channel.to_owned(),
             screen,
+            audio_feedback: true,
         })?,
         // Deliberately use the pre-screen wire format, not the current serializer.
         None => serde_json::json!({"type": "join", "channel_id": channel}).to_string(),

@@ -358,14 +358,14 @@ async fn audio_relay_preserves_rtp_for_two_listeners_and_source_replacement() ->
     negotiate_audio(&sender_server, &sender_client).await?;
 
     let listener1_server = media.peer().await?;
-    let mut tracks1 = ForwardTracks::default();
+    let mut tracks1 = ForwardTracks::new(listener_a.id());
     assert!(tracks1.update(&listener1_server, &listener_a).await?);
     let listener1 = audio_client().await?;
     let mut listener1_tracks = track_events(&listener1);
     negotiate_audio(&listener1_server, &listener1).await?;
 
     let listener2_server = media.peer().await?;
-    let mut tracks2 = ForwardTracks::default();
+    let mut tracks2 = ForwardTracks::new(listener_b.id());
     assert!(tracks2.update(&listener2_server, &listener_b).await?);
     let listener2 = audio_client().await?;
     let mut listener2_tracks = track_events(&listener2);
@@ -431,10 +431,20 @@ async fn audio_relay_preserves_rtp_for_two_listeners_and_source_replacement() ->
     .await
     .context("listener receiver report did not reach server stats")?;
 
+    tracks1.sync_feedback();
+    let quality = *sender.source.quality.borrow();
+    assert_eq!(quality.listeners, 1);
+    assert!(quality.reports > 0);
+    assert!(quality.rtt_ms.is_some());
+
     let replacement = rooms.join(sender_member, "Sender".into(), room);
     replacement.activate();
     assert!(!tracks1.update(&listener1_server, &listener_a).await?);
     assert!(!tracks2.update(&listener2_server, &listener_b).await?);
+    assert_eq!(
+        *sender.source.quality.borrow(),
+        voice_protocol::media_stats::ListenerQuality::default()
+    );
     timeout(Duration::from_secs(2), async {
         while replacement.source.packets.receiver_count() < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -451,7 +461,7 @@ async fn audio_relay_preserves_rtp_for_two_listeners_and_source_replacement() ->
 
     let listener3_server = media.peer().await?;
     let listener_c = rooms.join(Uuid::new_v4(), "C".into(), room);
-    let mut tracks3 = ForwardTracks::default();
+    let mut tracks3 = ForwardTracks::new(listener_c.id());
     assert!(tracks3.update(&listener3_server, &listener_c).await?);
     let listener3 = audio_client().await?;
     let mut listener3_tracks = track_events(&listener3);
