@@ -30,5 +30,7 @@ Spec: [Biometric credential storage](../spec.md).
 - Packaging derives the application identifier (`com.apple.application-identifier`,
   falling back to `application-identifier` for Mac Catalyst profiles) and team
   identifier from the decoded profile (`security cms -D` + PlistBuddy) and
-  rejects profiles for another bundle ID.
+  rejects profiles for another bundle ID. Developer ID signed builds also claim
+  `com.apple.security.cs.disable-library-validation` because `libmpv`/`libvpx`
+  are Homebrew-linked dylibs rejected by the hardened runtime otherwise.
 - Checks: `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --locked`, `cargo test --workspace --locked`, `scripts/tests/package-macos`. Touch ID runtime behavior is ticket 02 and needs a Developer ID cert, provisioning profile, and a fingerprint.

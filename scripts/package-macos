@@ -212,7 +212,7 @@ else
     printf 'Warning: AppIcon.icns source or macOS icon tools unavailable.\n' >&2
 fi
 
-entitlements=
+profile_entitlements=
 if [ -n "$provisioning_profile" ]; then
     profile_plist="$work/provisioning-profile.plist"
     if ! security cms -D -i "$provisioning_profile" >"$profile_plist" 2>/dev/null; then
@@ -234,12 +234,8 @@ if [ -n "$provisioning_profile" ]; then
     esac
     team_id=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.team-identifier' "$profile_plist" 2>/dev/null || true)
     team_id=${team_id:-${app_id%%.*}}
-    entitlements="$work/Voice.entitlements"
-    cat >"$entitlements" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
+    profile_entitlements="$work/Voice.profile-entitlements"
+    cat >"$profile_entitlements" <<EOF
     <key>com.apple.application-identifier</key>
     <string>$app_id</string>
     <key>com.apple.developer.team-identifier</key>
@@ -248,26 +244,40 @@ if [ -n "$provisioning_profile" ]; then
     <array>
         <string>$app_id</string>
     </array>
-</dict>
-</plist>
 EOF
     cp "$provisioning_profile" "$app/Contents/embedded.provisionprofile"
 fi
 
+entitlements=
+if [ -n "$identity" ]; then
+    # libmpv and libvpx are Homebrew dylibs with a different Team ID; the
+    # hardened runtime rejects them without this exception.
+    entitlements="$work/Voice.entitlements"
+    {
+        cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+EOF
+        if [ -n "$profile_entitlements" ]; then
+            cat "$profile_entitlements"
+        fi
+        cat <<'EOF'
+</dict>
+</plist>
+EOF
+    } >"$entitlements"
+fi
+
 signed=0
 if [ -n "$identity" ]; then
-    if [ -n "$entitlements" ]; then
-        codesign --force --deep --options runtime --timestamp --entitlements "$entitlements" --sign "$identity" "$app"
-    else
-        codesign --force --deep --options runtime --timestamp --sign "$identity" "$app"
-    fi
+    codesign --force --deep --options runtime --timestamp --entitlements "$entitlements" --sign "$identity" "$app"
     codesign --verify --deep --strict --verbose=2 "$app"
     signed=1
-    if [ -n "$entitlements" ]; then
-        printf 'Signed Voice.app with %s and embedded provisioning profile.\n' "$identity"
-    else
-        printf 'Signed Voice.app with %s.\n' "$identity"
-    fi
+    printf 'Signed Voice.app with %s%s.\n' "$identity" "$( [ -n "$profile_entitlements" ] && printf ' and embedded provisioning profile')"
 else
     codesign --force --deep --sign - "$app"
     codesign --verify --deep --strict --verbose=2 "$app"

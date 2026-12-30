@@ -164,7 +164,9 @@ credential sets is present. For Touch ID–protected credentials, also pass
 `keychain-access-groups` entitlements derived from the profile, which must be
 registered for `local.voice.desktop` with Keychain Sharing enabled. Without
 the profile, signing succeeds but credential reads use the legacy file-based
-keychain. Local package without Apple credentials:
+keychain. Developer ID signed builds also claim
+`com.apple.security.cs.disable-library-validation` so the hardened runtime
+loads the Homebrew-linked `libmpv`/`libvpx` dylibs. Local package without Apple credentials:
 
 ```sh
 ./scripts/package-macos \
