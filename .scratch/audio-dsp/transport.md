@@ -1,6 +1,17 @@
 # Voice transport, codec, and playback: primary-source review (2026-12-29)
 
-Scope: the current Opus/WebRTC voice path in `crates/client/src/audio.rs`, `crates/client/src/voice.rs`, `crates/client/src/audio/playback.rs`, and `crates/server/src/http/voice/media.rs` (plus `media/audio_stats.rs` and `room.rs`), assessed against 2025/2026 primary sources. Research only; no code changed.
+Scope: the current Opus/WebRTC voice path in `crates/client/src/audio.rs`, `crates/client/src/voice.rs`, `crates/client/src/audio/playback.rs`, and `crates/server/src/http/voice/media.rs` (plus `media/audio_stats.rs` and `room.rs`), assessed against 2025/2026 primary sources. Research conducted 2026-12-29; implementation status added 2026-12-30.
+
+## Implementation status (2026-12-30)
+
+`53104ec` addressed the code-level P0/P1 items from this review:
+
+- **Listener feedback loop — implemented.** The server aggregates worst-case listener RTCP loss/jitter/RTT into `ListenerQuality` and sends it to senders that opt in with `audio_feedback`. The client merges it with uplink RRs, counts distinct reports to avoid re-counting the same report, and uses RTT in the loss policy. The unused receiver-only TWCC interceptor was removed. Live-call measurement remains.
+- **Codec runtime — partially implemented.** `opus 0.4` / `opusic-sys 0.7.9` bundles libopus 1.6.1, and FEC capability uses `opus_packet_has_lbrr`. Deep PLC/OSCE/DRED are still disabled: `opusic-sys` exposes `osce`/`dred` build features, but the high-level `opus` API does not expose those controls, and enabling them remains measurement-gated.
+- **Playback drift — implemented.** ±2% linear interpolation was replaced by a 16-tap band-limited windowed-sinc fractional resampler with an exact speed-1.0 fast path. Listening/MOS and drift-engagement measurements remain.
+- **Still deferred as recommended:** NACK/RTX, RFC 8888/GCC congestion control, frame-size changes, DTX/CNG, deep PLC/OSCE/DRED until measured, and NetEq/mediasoup/str0m migrations.
+
+Sections 1–3 below are the original 2026-12-29 findings; the "Current recommendations" section is authoritative.
 
 ## 1. Executive verdict
 
@@ -65,7 +76,20 @@ Nice-to-have, not first: full GCC/TWCC or RFC 8888 CCFB, audio NACK/RTX, DTX/CNG
 | mediasoup SFU | Mature transport; congestion control included | Mature SFU handling; audio still single-layer | C++ worker + Node/Rust process | High architecture/data migration | **Reject** for this feature |
 | str0m | Comparable RTP; no adaptive jitter buffer | NACK/BWE, but playback still custom | Rust-only | Medium migration | **Reject** for now |
 
-## 4. Prioritized next steps and justifying measurements
+## 4. Current recommendations (2026-12-30)
+
+**Verify and measure the implemented changes (P0):**
+1. Measure live listener-feedback behavior on two clients: time from loss onset to profile change, profile stability on a clean link, listener PLC/burst-loss reduction, and RTT handling. Confirm RTCP report intervals and SDP on captures.
+2. Run the hardware AEC loopback QA and release CPU/RTF benchmarks from `capture.md`; validate DFN3 latency and AEC residual on target hardware.
+3. Evaluate `opusic-c 1.6.1` / raw FFI for deep PLC, OSCE/BWE, and adaptive DRED. Gate adoption on PLCMOS/MOS at 16–24 kbps and measured burst-loss histograms; do not enable full DRED globally without delay/bitrate budget data.
+
+**Only if measurements justify (P2):**
+4. Audio NACK/RTX and TWCC/RFC 8888/GCC control as in the original plan; keep deferred for 32 kbps mono unless RTT/loss or shared-transport congestion shows a concrete problem.
+5. VAD upgrade only if VAD begins driving gain/gating/DTX; the current RMS detector is enough for AGC's speech gate and UI activity.
+
+**Keep as-is (P3):** 20 ms mono, VBR, `Voip`/`Voice`, 32 kbps baseline, `useinbandfec=1`, RTP-timing-preserving relay, hop-by-hop extension stripping, 64-tap capture resampler, limiter, RNNoise/DFN3 stack, and 40–200 ms adaptive jitter buffer.
+
+## 4a. Original prioritization at review time (2026-12-29)
 
 **P0 — Keep / improve (do before adding new codecs or controllers)**
 1. **Aggregate listener feedback to the sender.** Extend the existing listener `LegStats` collection to emit per-source aggregated loss/jitter/RTT (e.g. worst/95th-percentile listener) to the sender over existing signaling or a feedback channel; adapt the sender's Opus profile from that rather than only its own uplink RR. This follows [RFC 7667 §3.7](https://www.rfc-editor.org/rfc/rfc7667). Measure: listener PLC/underrun and burst-loss rate when uplink is clean, end-to-end one-way delay, time to react/recover, false triggers on stable calls.

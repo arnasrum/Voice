@@ -80,3 +80,7 @@ Share the HTTPS address and each invite's `code` privately. Administrators open 
 For backups, updates, external PostgreSQL, and firewall troubleshooting, see [Self-hosting](docs/self-hosting.md). If text works but voice doesn't, check that the server's advertised UDP media port is reachable. If nobody can hear you, check that you're unmuted, that Voice has microphone permission, and that the correct input was selected before joining.
 
 For building and testing from source, see [Local development](docs/local-development.md). For version compatibility and update behavior, see [Release updates](docs/release-updates.md).
+
+## License
+
+Voice is licensed under the [MIT License](LICENSE).

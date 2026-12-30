@@ -4,6 +4,19 @@ Research date: 2026-12-29. Scope: microphone capture path — device-rate conver
 noise suppression, VAD/AGC/HPF, playback limiter. Sources are primary (WebRTC source/docs,
 papers, official repos, crate metadata); repo paths are under `crates/client/src/audio/`.
 
+## Implementation status (2026-12-30)
+
+`53104ec` implemented the capture-side P1 additions identified here:
+
+- **High-pass/DC blocker — implemented.** An 80 Hz high-pass filter in `crates/client/src/audio/processing.rs` runs before AEC/denoise.
+- **Speech-gated AGC — implemented.** `SpeechAgc` runs after denoise with a conservative target/ceiling/noise gate and is exposed as the default-on `Automatic gain control` setting.
+- **Codec runtime — partially implemented.** libopus 1.6.1 is now bundled via `opus 0.4`/`opusic-sys 0.7.9`; deep PLC/OSCE/DRED remain disabled and measurement-gated.
+- **Playback drift — implemented.** See `transport.md`; ±2% linear interpolation was replaced by band-limited resampling.
+
+Still open from this review: real speaker-to-mic hardware loopback QA on macOS/Linux, release CPU/RTF measurements (including DFN3's 30 vs 40 ms latency question), and the AEC3 replacement decision if residual echo is audible. VAD remains RMS; upgrade only if it starts driving gain/gating/DTX.
+
+Sections 1–3 below are the original 2026-12-29 findings; the "Current recommendations" section is authoritative.
+
 ## 1. Executive verdict
 
 **Good enough for normal voice calls, with one real hole.**
@@ -158,7 +171,7 @@ Verdict: keep; only add sub-frame smoothing if listening tests show clipping dis
 | Current limiter | Simple, works | Zero | Trivial | In-repo | Keep |
 | WebRTC AGC2 (AGC + limiter) | Mature, full-featured | 10 ms frames, 0.5 ms subframes | Light–moderate | BSD-3 C++ / port concepts | Model new AGC on it |
 
-## 4. Prioritized next steps
+## 4a. Original prioritized next steps (2026-12-29)
 
 **Keep:** capture resampler, limiter, RNNoise Standard, DeepFilterNet3 Enhanced with warm-up
 and crossfade, playback drift interpolation.
@@ -190,6 +203,14 @@ and crossfade, playback drift interpolation.
 and comparable to libsamplerate's 97 dB mode), replacing the limiter, adopting research
 neural AEC without weights, adding ONNX for a UI dot, and WebRTC's neural residual-echo hook
 until a model is distributable.
+
+## 4. Current recommendations (2026-12-30)
+
+1. **Hardware QA (P0):** run the macOS + Linux speaker-to-mic loopback matrix in section 4, measuring ERLE, double-talk loss, lock time, 0.2–0.5 s delays, long tails, and volume steps.
+2. **Release CPU/RTF benchmark (P0):** measure AEC, RNNoise, DFN3, capture resampler, and limiter p50/p99 per 20 ms frame on Apple Silicon and x86_64; verify DFN3's effective latency against the 30 vs 40 ms discrepancy.
+3. **AEC decision (P1):** keep the custom AEC if hardware QA shows acceptable residual echo; otherwise benchmark `webrtc-audio-processing` AEC3 as an opt-in backend.
+4. **Keep:** 80 Hz HPF, speech-gated AGC with limiter, 64-tap capture resampler, RNNoise Standard, DFN3 Enhanced with warm-up/crossfade, and the current limiter.
+5. **VAD (P2):** upgrade to WebRTC VAD or Silero only if VAD begins driving gain/gating/DTX; avoid TEN VAD because of its license conditions.
 
 ## 5. Confidence and limitations
 
