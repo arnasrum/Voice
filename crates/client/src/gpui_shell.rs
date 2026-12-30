@@ -14323,11 +14323,6 @@ impl Render for ShellState {
                     .and_then(|index| self.servers.get(index))
                     .and_then(|server| server.membership.as_ref())
                     .is_some_and(|membership| membership.is_admin);
-                let sidebar_initial = sidebar_name
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .map(|c| c.to_uppercase().to_string())
-                    .unwrap_or_else(|| "?".to_owned());
                 let mut sidebar = div()
                     .id("sidebar-scroll")
                     .debug_selector(|| "sidebar-scroll".into())
@@ -14354,27 +14349,13 @@ impl Render for ShellState {
                             .mb_1()
                             .border_b_1()
                             .border_color(col(palette.hairline()))
-                            .child(if let Some(icon) = sidebar_icon {
-                                img(icon)
-                                    .size(px(28.0))
-                                    .rounded(px(8.0))
-                                    .object_fit(ObjectFit::Cover)
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .size(px(28.0))
-                                    .rounded(px(8.0))
-                                    .bg(col(palette.raised()))
-                                    .border_1()
-                                    .border_color(col(palette.hairline()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(col(palette.accent_text()))
-                                    .child(sidebar_initial)
-                                    .into_any_element()
+                            .when_some(sidebar_icon, |this, icon| {
+                                this.child(
+                                    img(icon)
+                                        .size(px(28.0))
+                                        .rounded(px(8.0))
+                                        .object_fit(ObjectFit::Cover),
+                                )
                             })
                             .child(
                                 div()
@@ -14391,7 +14372,7 @@ impl Render for ShellState {
                                     ui::icon_button(
                                         palette,
                                         "open-server-settings",
-                                        include_bytes!("../assets/settings.svg"),
+                                        include_bytes!("../assets/sliders.svg"),
                                         "Server settings",
                                         false,
                                         false,
@@ -14996,7 +14977,7 @@ impl Render for ShellState {
                             rail_button("open-server-settings", "Server settings", false)
                                 .child(
                                     gpui::svg()
-                                        .data(include_bytes!("../assets/settings.svg"))
+                                        .data(include_bytes!("../assets/sliders.svg"))
                                         .size(px(16.0))
                                         .text_color(col(default.secondary_text())),
                                 )
