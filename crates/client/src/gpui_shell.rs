@@ -14200,6 +14200,10 @@ impl Render for ShellState {
                 .then_with(|| a.server_label.cmp(&b.server_label))
         });
 
+        let server_view = self
+            .selected
+            .and_then(|index| self.servers.get(index))
+            .is_none_or(|server| !server.signed_out);
         let body = if wide {
             if self.servers.is_empty() {
                 div().flex().flex_col().flex_1().min_h_0().child(pane)
@@ -14931,7 +14935,9 @@ impl Render for ShellState {
                     .flex_1()
                     .min_h_0()
                     .child(rail)
-                    .when(!self.show_join, |this| this.child(left_sidebar))
+                    .when(!self.show_join && (self.dm_view || server_view), |this| {
+                        this.child(left_sidebar)
+                    })
                     .child(
                         div()
                             .flex()
@@ -14942,7 +14948,7 @@ impl Render for ShellState {
                             .min_w_0()
                             .child(pane),
                     )
-                    .when(!self.show_join && !self.dm_view, |this| {
+                    .when(!self.show_join && !self.dm_view && server_view, |this| {
                         this.child(members_sidebar)
                     })
             }
@@ -15335,11 +15341,13 @@ impl Render for ShellState {
                     .flex_1()
                     .min_h_0()
                     .child(top)
-                    .when(!self.show_join && !self.dm_view, |this| this.child(chips))
+                    .when(!self.show_join && !self.dm_view && server_view, |this| {
+                        this.child(chips)
+                    })
                     .when(!self.show_join && self.dm_view, |this| {
                         this.child(dm_section)
                     })
-                    .when(!self.show_join && !self.dm_view, |this| {
+                    .when(!self.show_join && !self.dm_view && server_view, |this| {
                         this.child(voice_section)
                     })
                     .child(div().flex().flex_col().flex_1().min_h_0().child(pane))
