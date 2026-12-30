@@ -21,6 +21,9 @@ MACOS_NOTARY_TEAM_ID + MACOS_NOTARY_PASSWORD.
   --update-public-key HEX    32-byte Ed25519 public key, 64 hex (VOICE_UPDATE_PUBLIC_KEY)
   --appcast-url URL          Sparkle feed URL for Info.plist (VOICE_UPDATE_APPCAST_URL)
   --identity IDENTITY        Developer ID signing identity (MACOS_SIGNING_IDENTITY)
+  --provisioning-profile PATH
+                             Developer ID provisioning profile to embed
+                             (MACOS_PROVISIONING_PROFILE)
   --notary-profile PROFILE   notarytool keychain profile (MACOS_NOTARY_PROFILE)
   -h, --help                 Show this help
 EOF
@@ -34,10 +37,11 @@ update_url=${VOICE_UPDATE_URL-}
 update_public_key=${VOICE_UPDATE_PUBLIC_KEY-}
 appcast_url=${VOICE_UPDATE_APPCAST_URL-}
 identity=${MACOS_SIGNING_IDENTITY-}
+provisioning_profile=${MACOS_PROVISIONING_PROFILE-}
 notary_profile=${MACOS_NOTARY_PROFILE-}
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --binary|--output|--version|--build-number|--update-url|--update-public-key|--appcast-url|--identity|--notary-profile)
+        --binary|--output|--version|--build-number|--update-url|--update-public-key|--appcast-url|--identity|--provisioning-profile|--notary-profile)
             [ "$#" -ge 2 ] || { usage >&2; exit 2; }
             option=$1
             value=$2
@@ -51,6 +55,7 @@ while [ "$#" -gt 0 ]; do
                 --update-public-key) update_public_key=$value ;;
                 --appcast-url) appcast_url=$value ;;
                 --identity) identity=$value ;;
+                --provisioning-profile) provisioning_profile=$value ;;
                 --notary-profile) notary_profile=$value ;;
             esac
             ;;
@@ -139,6 +144,20 @@ if [ -n "$update_public_key" ]; then
         exit 2
     fi
 fi
+if [ -n "$provisioning_profile" ]; then
+    case "$provisioning_profile" in
+        /*) ;;
+        *) provisioning_profile="$(pwd)/$provisioning_profile" ;;
+    esac
+    if [ ! -f "$provisioning_profile" ]; then
+        printf 'Provisioning profile is missing: %s\n' "$provisioning_profile" >&2
+        exit 1
+    fi
+    if [ -z "$identity" ]; then
+        printf 'A provisioning profile requires a signing identity (--identity or MACOS_SIGNING_IDENTITY).\n' >&2
+        exit 1
+    fi
+fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/voice-package.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -193,12 +212,62 @@ else
     printf 'Warning: AppIcon.icns source or macOS icon tools unavailable.\n' >&2
 fi
 
+entitlements=
+if [ -n "$provisioning_profile" ]; then
+    profile_plist="$work/provisioning-profile.plist"
+    if ! security cms -D -i "$provisioning_profile" >"$profile_plist" 2>/dev/null; then
+        printf 'Could not decode provisioning profile: %s\n' "$provisioning_profile" >&2
+        exit 1
+    fi
+    # macOS profiles use com.apple.application-identifier; Mac Catalyst profiles
+    # also carry the iOS application-identifier key.
+    app_id=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$profile_plist" 2>/dev/null || true)
+    if [ -z "$app_id" ]; then
+        app_id=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$profile_plist" 2>/dev/null || true)
+    fi
+    case "$app_id" in
+        *.local.voice.desktop) ;;
+        *)
+            printf 'Provisioning profile application identifier %s does not match bundle id local.voice.desktop.\n' "${app_id:-<missing>}" >&2
+            exit 1
+            ;;
+    esac
+    team_id=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.team-identifier' "$profile_plist" 2>/dev/null || true)
+    team_id=${team_id:-${app_id%%.*}}
+    entitlements="$work/Voice.entitlements"
+    cat >"$entitlements" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.application-identifier</key>
+    <string>$app_id</string>
+    <key>com.apple.developer.team-identifier</key>
+    <string>$team_id</string>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>$app_id</string>
+    </array>
+</dict>
+</plist>
+EOF
+    cp "$provisioning_profile" "$app/Contents/embedded.provisionprofile"
+fi
+
 signed=0
 if [ -n "$identity" ]; then
-    codesign --force --deep --options runtime --timestamp --sign "$identity" "$app"
+    if [ -n "$entitlements" ]; then
+        codesign --force --deep --options runtime --timestamp --entitlements "$entitlements" --sign "$identity" "$app"
+    else
+        codesign --force --deep --options runtime --timestamp --sign "$identity" "$app"
+    fi
     codesign --verify --deep --strict --verbose=2 "$app"
     signed=1
-    printf 'Signed Voice.app with %s.\n' "$identity"
+    if [ -n "$entitlements" ]; then
+        printf 'Signed Voice.app with %s and embedded provisioning profile.\n' "$identity"
+    else
+        printf 'Signed Voice.app with %s.\n' "$identity"
+    fi
 else
     codesign --force --deep --sign - "$app"
     codesign --verify --deep --strict --verbose=2 "$app"

@@ -132,6 +132,7 @@ settings:
 | `MACOS_SIGNING_CERTIFICATE_P12` | Secret | Apple signing only | Base64-encoded Developer ID Application `.p12` certificate |
 | `MACOS_SIGNING_CERTIFICATE_PASSWORD` | Secret | Apple signing only | Password for the `.p12` |
 | `MACOS_SIGNING_IDENTITY` | Secret | Apple signing only | Developer ID Application identity name for `codesign` |
+| `MACOS_PROVISIONING_PROFILE_BASE64` | Secret | Biometric keychain only | Base64-encoded Developer ID provisioning profile for `local.voice.desktop` with Keychain Sharing enabled. The release build embeds it and signs with keychain entitlements so credentials use the Touch ID–protected data-protection keychain. Without it, macOS falls back to the legacy keychain (no biometric prompt). |
 | `MACOS_NOTARY_PROFILE` **or** `MACOS_NOTARY_APPLE_ID` + `MACOS_NOTARY_TEAM_ID` + `MACOS_NOTARY_PASSWORD` | Secrets | Apple notarization only | `notarytool` credentials |
 
 `VOICE_UPDATE_PUBLIC_KEY` and `VOICE_UPDATE_SIGNING_KEY` are required for a
@@ -156,7 +157,14 @@ The local helpers work without Apple credentials. Without
 completed app bundle so its metadata and resources are sealed, but does not
 notarize it. Developer ID signing occurs when `MACOS_SIGNING_IDENTITY` (or
 `--identity`) is set, and notarization only when one of the notarization
-credential sets is present. Local package without Apple credentials:
+credential sets is present. For Touch ID–protected credentials, also pass
+`--provisioning-profile PATH` (or set `MACOS_PROVISIONING_PROFILE`) to
+`package-macos`: it embeds `Contents/embedded.provisionprofile` and signs with
+`com.apple.application-identifier` + `com.apple.developer.team-identifier` +
+`keychain-access-groups` entitlements derived from the profile, which must be
+registered for `local.voice.desktop` with Keychain Sharing enabled. Without
+the profile, signing succeeds but credential reads use the legacy file-based
+keychain. Local package without Apple credentials:
 
 ```sh
 ./scripts/package-macos \

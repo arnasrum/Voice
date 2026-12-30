@@ -14,62 +14,186 @@ pub trait CredentialStore: Send + Sync {
     fn delete(&self, account: &str);
 }
 
+#[derive(Clone, Copy)]
+enum Backend {
+    /// macOS data-protection keychain items with a user-presence access control.
+    #[cfg(target_os = "macos")]
+    Biometric,
+    /// The file-based keychain (macOS) or platform credential store.
+    Legacy,
+}
+
 pub struct KeyringStore {
-    /// Set once the store has answered a probe successfully; failures are
-    /// retried on the next save (e.g. a keychain unlocked after startup).
-    probed_ok: Mutex<Option<bool>>,
+    /// Set once a backend has answered a probe successfully; failures are
+    /// retried on the next call (e.g. a keychain unlocked after startup).
+    backend: Mutex<Option<Backend>>,
 }
 
 impl KeyringStore {
     pub fn new() -> Self {
         Self {
-            probed_ok: Mutex::new(None),
+            backend: Mutex::new(None),
         }
     }
 
-    fn probe() -> bool {
-        let Some(entry) = entry(PROBE_ACCOUNT) else {
-            return false;
-        };
-        let set_ok = entry.set_password("probe").is_ok();
-        let get_ok = entry.get_password().is_ok_and(|value| value == "probe");
-        let _ = entry.delete_credential();
-        set_ok && get_ok
+    fn backend(&self) -> Option<Backend> {
+        if let Ok(cached) = self.backend.lock()
+            && let Some(backend) = *cached
+        {
+            return Some(backend);
+        }
+        #[cfg(target_os = "macos")]
+        let preferred = macos::probe().then_some(Backend::Biometric);
+        #[cfg(not(target_os = "macos"))]
+        let preferred = None;
+        let backend = preferred.or_else(|| legacy_probe().then_some(Backend::Legacy))?;
+        if let Ok(mut cached) = self.backend.lock() {
+            *cached = Some(backend);
+        }
+        Some(backend)
     }
+
+    /// Moves an existing file-based keychain token into the protected store.
+    #[cfg(target_os = "macos")]
+    fn migrate_legacy(account: &str) -> Option<String> {
+        let token = legacy_get(account)?;
+        store_protected(account, &token);
+        Some(token)
+    }
+}
+
+/// Stores a token in the protected keychain and removes any legacy item once
+/// the protected write succeeds.
+#[cfg(target_os = "macos")]
+fn store_protected(account: &str, token: &str) -> bool {
+    let stored = macos::set(account, token);
+    if stored {
+        legacy_delete(account);
+    }
+    stored
 }
 
 fn entry(account: &str) -> Option<keyring::Entry> {
     keyring::Entry::new(SERVICE, account).ok()
 }
 
-impl CredentialStore for KeyringStore {
-    fn available(&self) -> bool {
-        if self
-            .probed_ok
-            .lock()
-            .is_ok_and(|probed| *probed == Some(true))
-        {
-            return true;
-        }
-        let ok = Self::probe();
-        if ok && let Ok(mut probed) = self.probed_ok.lock() {
-            *probed = Some(true);
-        }
+fn legacy_probe() -> bool {
+    let Some(entry) = entry(PROBE_ACCOUNT) else {
+        return false;
+    };
+    let set_ok = entry.set_password("probe").is_ok();
+    let get_ok = entry.get_password().is_ok_and(|value| value == "probe");
+    let _ = entry.delete_credential();
+    set_ok && get_ok
+}
+
+fn legacy_get(account: &str) -> Option<String> {
+    entry(account)?.get_password().ok()
+}
+
+fn legacy_set(account: &str, token: &str) -> bool {
+    entry(account).is_some_and(|entry| entry.set_password(token).is_ok())
+}
+
+fn legacy_delete(account: &str) {
+    if let Some(entry) = entry(account) {
+        let _ = entry.delete_credential();
+    }
+}
+
+/// macOS data-protection keychain items protected by user presence (Touch ID,
+/// Apple Watch, or the login password on Macs without Touch ID). Requires the
+/// keychain-access-groups entitlement from an embedded provisioning profile;
+/// `probe` fails without it and the store falls back to the legacy keychain.
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{PROBE_ACCOUNT, SERVICE};
+    use security_framework::passwords::{
+        AccessControlOptions, PasswordOptions, delete_generic_password_options, generic_password,
+        set_generic_password_options,
+    };
+    use security_framework_sys::base::errSecItemNotFound;
+
+    pub enum Read {
+        Found(String),
+        Missing,
+        Unavailable,
+    }
+
+    fn options(account: &str) -> PasswordOptions {
+        let mut options = PasswordOptions::new_generic_password(SERVICE, account);
+        options.use_protected_keychain();
+        options
+    }
+
+    /// Adds, reads, and removes a plain item: no access control, so probing
+    /// never prompts for authentication.
+    pub fn probe() -> bool {
+        let ok = set_generic_password_options(b"probe", options(PROBE_ACCOUNT)).is_ok()
+            && generic_password(options(PROBE_ACCOUNT)).is_ok_and(|value| value == b"probe");
+        let _ = delete_generic_password_options(options(PROBE_ACCOUNT));
         ok
     }
 
+    pub fn get(account: &str) -> Read {
+        match generic_password(options(account)) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(token) => Read::Found(token),
+                Err(_) => Read::Unavailable,
+            },
+            Err(error) if error.code() == errSecItemNotFound => Read::Missing,
+            Err(_) => Read::Unavailable,
+        }
+    }
+
+    pub fn set(account: &str, token: &str) -> bool {
+        // Recreate so an existing item always carries the access control.
+        let _ = delete_generic_password_options(options(account));
+        let mut options = options(account);
+        options.set_access_control_options(AccessControlOptions::USER_PRESENCE);
+        set_generic_password_options(token.as_bytes(), options).is_ok()
+    }
+
+    pub fn delete(account: &str) {
+        let _ = delete_generic_password_options(options(account));
+    }
+}
+
+impl CredentialStore for KeyringStore {
+    fn available(&self) -> bool {
+        self.backend().is_some()
+    }
+
     fn get(&self, account: &str) -> Option<String> {
-        entry(account)?.get_password().ok()
+        match self.backend() {
+            #[cfg(target_os = "macos")]
+            Some(Backend::Biometric) => match macos::get(account) {
+                macos::Read::Found(token) => Some(token),
+                // A cancelled or failed prompt must not fall back to the
+                // legacy keychain and bypass the access control.
+                macos::Read::Unavailable => None,
+                macos::Read::Missing => Self::migrate_legacy(account),
+            },
+            // Reads keep working directly when the probe cannot write, as before.
+            _ => legacy_get(account),
+        }
     }
 
     fn set(&self, account: &str, token: &str) -> bool {
-        entry(account).is_some_and(|entry| entry.set_password(token).is_ok())
+        match self.backend() {
+            #[cfg(target_os = "macos")]
+            Some(Backend::Biometric) => store_protected(account, token),
+            Some(Backend::Legacy) => legacy_set(account, token),
+            None => false,
+        }
     }
 
     fn delete(&self, account: &str) {
-        if let Some(entry) = entry(account) {
-            let _ = entry.delete_credential();
+        #[cfg(target_os = "macos")]
+        if matches!(self.backend(), Some(Backend::Biometric)) {
+            macos::delete(account);
         }
+        legacy_delete(account);
     }
 }
 

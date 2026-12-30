@@ -8785,6 +8785,8 @@ dependencies = [
  "reqwest",
  "ring",
  "rodio",
+ "security-framework 3.7.0",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "tempfile",

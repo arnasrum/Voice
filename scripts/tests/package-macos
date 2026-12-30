@@ -107,6 +107,67 @@ else
     fail 'VOICE_APP_VERSION override was rejected or ignored'
 fi
 
+profile_args="$work/not-a-profile"
+if output=$("$root/scripts/package-macos" \
+    --binary "$fake_binary" \
+    --output "$work/profile-missing" \
+    --version "$version" \
+    --provisioning-profile "$profile_args" 2>&1); then
+    fail 'missing provisioning profile was accepted'
+elif printf '%s' "$output" | grep -q 'Provisioning profile is missing'; then
+    pass 'missing provisioning profile is rejected'
+else
+    fail 'missing provisioning profile failed with an unexpected message'
+fi
+: >"$work/profile"
+if output=$("$root/scripts/package-macos" \
+    --binary "$fake_binary" \
+    --output "$work/profile-identity" \
+    --version "$version" \
+    --provisioning-profile "$work/profile" 2>&1); then
+    fail 'provisioning profile without signing identity was accepted'
+elif printf '%s' "$output" | grep -q 'requires a signing identity'; then
+    pass 'provisioning profile without signing identity is rejected'
+else
+    fail 'profile without identity failed with an unexpected message'
+fi
+if command -v openssl >/dev/null 2>&1; then
+    cat >"$work/profile.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Entitlements</key>
+    <dict>
+        <key>com.apple.application-identifier</key>
+        <string>ABC123.local.voice.other</string>
+        <key>com.apple.developer.team-identifier</key>
+        <string>ABC123</string>
+    </dict>
+</dict>
+</plist>
+EOF
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work/profile.key" \
+        -out "$work/profile.crt" -days 1 -subj '/CN=Voice Test' >/dev/null 2>&1
+    openssl cms -sign -binary -in "$work/profile.plist" -signer "$work/profile.crt" \
+        -inkey "$work/profile.key" -outform DER -nodetach \
+        -out "$work/profile.provisionprofile" >/dev/null 2>&1
+    if output=$("$root/scripts/package-macos" \
+        --binary "$fake_binary" \
+        --output "$work/profile-bundle" \
+        --version "$version" \
+        --identity 'Developer ID Application: Voice Test (ABC123)' \
+        --provisioning-profile "$work/profile.provisionprofile" 2>&1); then
+        fail 'provisioning profile for another bundle id was accepted'
+    elif printf '%s' "$output" | grep -q 'ABC123.local.voice.other does not match bundle id'; then
+        pass 'provisioning profile for another bundle id is rejected'
+    else
+        fail "profile bundle mismatch failed with an unexpected message: $output"
+    fi
+else
+    printf 'skip: openssl unavailable, profile bundle-id test skipped\n'
+fi
+
 if [ "$failures" -ne 0 ]; then
     printf '%s package-macos test(s) failed\n' "$failures" >&2
     exit 1

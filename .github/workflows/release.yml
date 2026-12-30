@@ -250,6 +250,17 @@ jobs:
           printf 'MACOS_SIGNING_IDENTITY=%s\n' "$SIGNING_IDENTITY" >> "$GITHUB_ENV"
           printf 'VOICE_SIGNING_KEYCHAIN=%s\n' "$keychain" >> "$GITHUB_ENV"
 
+      - name: Import macOS provisioning profile
+        env:
+          PROFILE_BASE64: ${{ secrets.MACOS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          if [ -z "$PROFILE_BASE64" ]; then
+            printf 'No macOS provisioning profile configured; biometric keychain will use the legacy fallback.\n'
+            exit 0
+          fi
+          printf '%s' "$PROFILE_BASE64" | base64 -D > "$RUNNER_TEMP/Voice.provisionprofile"
+          printf 'MACOS_PROVISIONING_PROFILE=%s\n' "$RUNNER_TEMP/Voice.provisionprofile" >> "$GITHUB_ENV"
+
       - name: Build and package macOS app
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -278,7 +289,7 @@ jobs:
           if [ -n "${VOICE_SIGNING_KEYCHAIN-}" ]; then
             security delete-keychain "$VOICE_SIGNING_KEYCHAIN" >/dev/null 2>&1 || true
           fi
-          rm -f "$RUNNER_TEMP/voice-signing.p12"
+          rm -f "$RUNNER_TEMP/voice-signing.p12" "$RUNNER_TEMP/Voice.provisionprofile"
 
       - uses: actions/upload-artifact@v7
         with:
