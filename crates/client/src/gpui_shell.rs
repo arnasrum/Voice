@@ -1409,6 +1409,7 @@ struct ShellState {
     focus_join: Option<JoinField>,
     join_submit_focus: FocusHandle,
     join_tab_focuses: [FocusHandle; 3],
+    join_remember_focus: FocusHandle,
     join_scroll: gpui::ScrollHandle,
     server_tile_focus: Vec<FocusHandle>,
     server_rail_scroll: [gpui::ScrollHandle; 2],
@@ -1899,6 +1900,7 @@ impl ShellState {
             focus_join: None,
             join_submit_focus: cx.focus_handle().tab_stop(true),
             join_tab_focuses: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            join_remember_focus: cx.focus_handle().tab_stop(true),
             join_scroll: gpui::ScrollHandle::new(),
             server_tile_focus: Vec::new(),
             server_rail_scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
@@ -7047,6 +7049,16 @@ impl ShellState {
         self.focus_join = Some(field);
     }
 
+    fn toggle_remember_me(&mut self, cx: &mut Context<Self>) {
+        self.remember_me = !self.remember_me;
+        if !self.remember_me {
+            self.plaintext_credentials.clear();
+        }
+        let remember = self.remember_me;
+        let _ = self.commands.send(Command::SetRememberMe(remember));
+        cx.notify();
+    }
+
     fn submit_join(&mut self, cx: &mut Context<Self>) {
         if self.joining {
             return;
@@ -8599,6 +8611,13 @@ impl ShellState {
                     .map(|&field| self.join_focus_handle(field, cx)),
             )
             .collect();
+        // The remember-me toggle sits between the last input and submit.
+        let mut order = order;
+        let submit = order.pop();
+        order.push(self.join_remember_focus.clone());
+        if let Some(submit) = submit {
+            order.push(submit);
+        }
         let current = window.focused(cx);
         let index = current
             .as_ref()
@@ -9225,6 +9244,28 @@ impl ShellState {
                     .children(error(kind)),
             )
         });
+        let remember = settings::settings_toggle(
+            palette,
+            "join-remember-me",
+            "Remember me on this device",
+            "Keep your server sign-ins when you close Voice.",
+            self.remember_me,
+        )
+        .track_focus(&self.join_remember_focus)
+        .on_click(cx.listener(|this, _ev, _w, cx| this.toggle_remember_me(cx)))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+            let key = event.keystroke.key.as_str();
+            let modifiers = &event.keystroke.modifiers;
+            if (key == "enter" || key == "space")
+                && !modifiers.control
+                && !modifiers.platform
+                && !modifiers.alt
+                && !modifiers.shift
+            {
+                this.toggle_remember_me(cx);
+                cx.stop_propagation();
+            }
+        }));
         let submit_label = match mode {
             JoinMode::Join => "Join server",
             JoinMode::SignIn => "Sign in",
@@ -9312,6 +9353,7 @@ impl ShellState {
                     )),
             )
             .children(fields)
+            .child(remember)
             .child(
                 div()
                     .flex()

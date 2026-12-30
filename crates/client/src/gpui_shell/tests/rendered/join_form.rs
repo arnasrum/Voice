@@ -23,6 +23,7 @@ fn rendered_join_form_is_modern_and_tab_traverses_visible_fields(cx: &mut gpui::
             "join-tab-Sign in",
             "join-tab-Join with an invite",
             "join-tab-Reset password",
+            "join-remember-me",
             "join-submit",
             "join-error",
         ],
@@ -42,6 +43,7 @@ fn rendered_join_form_is_modern_and_tab_traverses_visible_fields(cx: &mut gpui::
             state.join_display_name.read(cx).focus_handle(cx),
             state.join_username.read(cx).focus_handle(cx),
             state.join_password.read(cx).focus_handle(cx),
+            state.join_remember_focus.clone(),
             state.join_submit_focus.clone(),
         )
     });
@@ -69,9 +71,19 @@ fn rendered_join_form_is_modern_and_tab_traverses_visible_fields(cx: &mut gpui::
     view.run_until_parked();
     window
         .update(cx, |_, window, cx| {
-            assert_eq!(window.focused(cx), Some(handles.4.clone()));
+            assert_eq!(window.focused(cx), Some(handles.5.clone()));
         })
         .unwrap();
+    view.simulate_keystrokes("space");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(!state.remember_me);
+    });
+    view.simulate_keystrokes("space");
+    view.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(state.remember_me);
+    });
 
     click(&mut view, "join-tab-Sign in");
     state.read_with(cx, |state, _| {
@@ -104,7 +116,7 @@ fn rendered_short_join_form_scrolls_to_keyboard_focus(cx: &mut gpui::TestAppCont
     let card = view.debug_bounds("join-card").unwrap();
     assert!(view.debug_bounds("join-submit").unwrap().bottom() > card.bottom());
 
-    view.simulate_keystrokes("tab tab tab tab tab");
+    view.simulate_keystrokes("tab tab tab tab tab tab");
     view.run_until_parked();
     assert!(view.debug_bounds("join-submit").unwrap().bottom() <= card.bottom());
     view.simulate_keystrokes("enter");

@@ -64,7 +64,7 @@ fn settings_row(palette: Palette) -> Div {
         .pt_3()
 }
 
-fn settings_toggle(
+pub(super) fn settings_toggle(
     palette: Palette,
     id: &'static str,
     title: &'static str,
