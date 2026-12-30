@@ -192,6 +192,67 @@ fn admin_attachment_limits_form_parses_and_emits_setting(cx: &mut gpui::TestAppC
 }
 
 #[gpui::test]
+fn server_theme_controls_window_appearance(cx: &mut gpui::TestAppContext) {
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let state = cx.new(|cx| {
+        ShellState::new(
+            sender,
+            AudioSettings::default(),
+            false,
+            PathBuf::new(),
+            HashMap::new(),
+            cx,
+        )
+    });
+    let origin = Origin::parse("https://voice.example.com").unwrap();
+    state.update(cx, |state, cx| {
+        state.apply(
+            Reply::ProfileOpened {
+                origins: vec![origin],
+                signed_out: Vec::new(),
+            },
+            cx,
+        );
+        state.sync_system_appearance(WindowAppearance::Light);
+        state.apply_window_appearance(cx);
+        assert_eq!(state.applied_window_appearance, Some(None));
+
+        state.servers[0].theme = Some(ServerTheme {
+            accent: "#ff8800".into(),
+            background: "#101010".into(),
+            surface: "#202020".into(),
+            text: "#eeeeee".into(),
+        });
+        state.apply_window_appearance(cx);
+        assert_eq!(
+            state.applied_window_appearance,
+            Some(Some(WindowAppearance::Dark))
+        );
+
+        state.servers[0].theme = Some(ServerTheme {
+            accent: "#3b5bdb".into(),
+            background: "#f5f5f5".into(),
+            surface: "#ffffff".into(),
+            text: "#1f2328".into(),
+        });
+        state.apply_window_appearance(cx);
+        assert_eq!(
+            state.applied_window_appearance,
+            Some(Some(WindowAppearance::Light))
+        );
+
+        state.servers[0].theme = Some(ServerTheme {
+            accent: "invalid".into(),
+            background: "#ffffff".into(),
+            surface: "#ffffff".into(),
+            text: "#111111".into(),
+        });
+        state.apply_window_appearance(cx);
+        assert_eq!(state.applied_window_appearance, Some(None));
+    });
+}
+
+#[gpui::test]
 fn system_appearance_changes_apply_only_to_the_system_theme(cx: &mut gpui::TestAppContext) {
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
     let state = cx.new(|cx| {

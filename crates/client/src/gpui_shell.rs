@@ -406,28 +406,24 @@ fn resolve_palette(theme: Option<&ServerTheme>) -> Palette {
     resolve_palette_with_fallback(theme, Palette::DEFAULT)
 }
 
-fn resolve_palette_with_fallback(theme: Option<&ServerTheme>, fallback: Palette) -> Palette {
-    let Some(theme) = theme else {
-        return fallback;
-    };
-    let parsed = (
-        parse_hex_color(&theme.accent),
-        parse_hex_color(&theme.background),
-        parse_hex_color(&theme.surface),
-        parse_hex_color(&theme.text),
-    );
-    let (Some(accent), Some(background), Some(surface), Some(text)) = parsed else {
-        return fallback;
-    };
+fn resolve_server_theme(theme: &ServerTheme) -> Option<Palette> {
+    let accent = parse_hex_color(&theme.accent)?;
+    let background = parse_hex_color(&theme.background)?;
+    let surface = parse_hex_color(&theme.surface)?;
+    let text = parse_hex_color(&theme.text)?;
     if contrast_ratio(text, background) < 3.0 || contrast_ratio(text, surface) < 3.0 {
-        return fallback;
+        return None;
     }
-    Palette {
+    Some(Palette {
         accent,
         background,
         surface,
         text,
-    }
+    })
+}
+
+fn resolve_palette_with_fallback(theme: Option<&ServerTheme>, fallback: Palette) -> Palette {
+    theme.and_then(resolve_server_theme).unwrap_or(fallback)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1474,6 +1470,7 @@ struct ShellState {
     admin_denied_origin: Option<Origin>,
     default_theme: DefaultTheme,
     system_palette: Palette,
+    applied_window_appearance: Option<Option<WindowAppearance>>,
     system_appearance_observer: Option<gpui::Subscription>,
     theme_save_error: Option<&'static str>,
     form_palette: Palette,
@@ -1967,6 +1964,7 @@ impl ShellState {
             admin_denied_origin: None,
             default_theme,
             system_palette: Palette::DARK,
+            applied_window_appearance: None,
             system_appearance_observer: None,
             theme_save_error: None,
             form_palette: default_theme.resolved_palette(Palette::DARK),
@@ -6870,15 +6868,19 @@ impl ShellState {
         self.default_theme.resolved_palette(self.system_palette)
     }
 
-    fn palette(&self) -> Palette {
-        let fallback = self.default_palette();
+    fn active_server_palette(&self) -> Option<Palette> {
         if self.show_join {
-            return fallback;
+            return None;
         }
         self.selected
             .and_then(|index| self.servers.get(index))
-            .map(|server| resolve_palette_with_fallback(server.theme.as_ref(), fallback))
-            .unwrap_or(fallback)
+            .and_then(|server| server.theme.as_ref())
+            .and_then(resolve_server_theme)
+    }
+
+    fn palette(&self) -> Palette {
+        self.active_server_palette()
+            .unwrap_or_else(|| self.default_palette())
     }
 
     fn upsert_home(&mut self, origin: Origin, ready: ReadyServer, cx: &mut Context<Self>) -> usize {
@@ -8297,7 +8299,7 @@ impl ShellState {
                 .map(|_| "Could not save theme preference.")
         };
         self.apply_window_appearance(cx);
-        if theme == DefaultTheme::System {
+        if theme == DefaultTheme::System && self.active_server_palette().is_none() {
             let appearance = cx.window_appearance();
             self.sync_system_appearance(appearance);
         }
@@ -8309,13 +8311,25 @@ impl ShellState {
         cx.notify();
     }
 
-    fn apply_window_appearance(&self, cx: &mut Context<Self>) {
-        let appearance = match self.default_theme {
-            DefaultTheme::System => None,
-            DefaultTheme::Light => Some(WindowAppearance::Light),
-            DefaultTheme::Dark => Some(WindowAppearance::Dark),
+    fn apply_window_appearance(&mut self, cx: &mut Context<Self>) {
+        let appearance = if let Some(palette) = self.active_server_palette() {
+            Some(if palette.is_light() {
+                WindowAppearance::Light
+            } else {
+                WindowAppearance::Dark
+            })
+        } else {
+            match self.default_theme {
+                DefaultTheme::System => None,
+                DefaultTheme::Light => Some(WindowAppearance::Light),
+                DefaultTheme::Dark => Some(WindowAppearance::Dark),
+            }
         };
+        if self.applied_window_appearance == Some(appearance) {
+            return;
+        }
         cx.set_window_appearance(appearance);
+        self.applied_window_appearance = Some(appearance);
     }
 
     fn sync_system_appearance(&mut self, appearance: WindowAppearance) -> bool {
@@ -13436,12 +13450,17 @@ impl Render for ShellState {
         self.sync_screen_focus(window, cx);
         self.ensure_thumbnails();
         self.ensure_attachment_images();
+        self.apply_window_appearance(cx);
+        let follow_system =
+            self.default_theme == DefaultTheme::System && self.active_server_palette().is_none();
         if self.system_appearance_observer.is_none() {
-            self.apply_window_appearance(cx);
-            self.sync_system_appearance(window.appearance());
-            let observer = cx.observe_window_appearance(window, |this, window, cx| {
+            if follow_system {
+                self.sync_system_appearance(cx.window_appearance());
+            }
+            let observer = cx.observe_window_appearance(window, |this, _window, cx| {
                 if this.default_theme == DefaultTheme::System
-                    && this.sync_system_appearance(window.appearance())
+                    && this.active_server_palette().is_none()
+                    && this.sync_system_appearance(cx.window_appearance())
                 {
                     let palette = this.palette();
                     this.sync_form_palette(palette, cx);
@@ -13452,7 +13471,7 @@ impl Render for ShellState {
                 }
             });
             self.system_appearance_observer = Some(observer);
-        } else if self.sync_system_appearance(window.appearance()) {
+        } else if follow_system && self.sync_system_appearance(cx.window_appearance()) {
             let palette = self.palette();
             self.sync_form_palette(palette, cx);
             if self.show_settings {
@@ -13461,7 +13480,6 @@ impl Render for ShellState {
         }
         let palette = self.palette();
         self.sync_form_palette(palette, cx);
-        let default = self.default_palette();
         let width = window.bounds().size.width;
         let wide = width >= px(760.0);
         let tile_size = if wide { 40.0 } else { 32.0 };
@@ -13475,7 +13493,7 @@ impl Render for ShellState {
                 .debug_selector(move || id.into())
                 .aria_label(label)
                 .aria_selected(active)
-                .tooltip(ui::tooltip(label, default))
+                .tooltip(ui::tooltip(label, palette))
                 .role(gpui::Role::Button)
                 .focusable()
                 .tab_stop(true)
@@ -13487,30 +13505,30 @@ impl Render for ShellState {
                 .rounded(px(9.0))
                 .border_1()
                 .border_color(if active {
-                    col(default.accent)
+                    col(palette.accent)
                 } else {
                     gpui::transparent_black()
                 })
                 .bg(col(if active {
-                    default.selection_fill()
+                    palette.selection_fill()
                 } else {
-                    default.raised()
+                    palette.raised()
                 }))
                 .text_color(col(if active {
-                    default.text
+                    palette.text
                 } else {
-                    default.secondary_text()
+                    palette.secondary_text()
                 }))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .cursor_pointer()
                 .hover(move |style| {
                     if active {
-                        style.border_color(col(default.text))
+                        style.border_color(col(palette.text))
                     } else {
-                        style.bg(col(default.hover()))
+                        style.bg(col(palette.hover()))
                     }
                 })
-                .focus_ring(default)
+                .focus_ring(palette)
         };
         let tile = |state: &Self, index: usize, cx: &mut Context<Self>| {
             let server = &state.servers[index];
@@ -13530,30 +13548,30 @@ impl Render for ShellState {
                     .role(gpui::Role::Button)
                     .aria_label(format!("{} server", server_display_label(server)))
                     .aria_selected(selected)
-                    .tooltip(ui::tooltip(server_display_label(server), default))
+                    .tooltip(ui::tooltip(server_display_label(server), palette))
                     .track_focus(&state.server_tile_focus[index])
                     .size(px(tile_size))
                     .flex_none()
                     .rounded(px(9.0))
                     .border_1()
-                    .bg(col(default.raised()))
+                    .bg(col(palette.raised()))
                     .when(selected, |this| {
-                        this.bg(col(default.selection_fill()))
-                            .border_color(col(default.accent))
-                            .hover(|style| style.border_color(col(default.text)))
+                        this.bg(col(palette.selection_fill()))
+                            .border_color(col(palette.accent))
+                            .hover(|style| style.border_color(col(palette.text)))
                     })
                     .when(!selected, |this| {
                         this.border_color(gpui::transparent_black())
-                            .hover(|style| style.bg(col(default.hover())))
+                            .hover(|style| style.bg(col(palette.hover())))
                     })
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .text_color(col(if selected {
-                        default.text
+                        palette.text
                     } else {
-                        default.secondary_text()
+                        palette.secondary_text()
                     }))
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -13569,7 +13587,7 @@ impl Render for ShellState {
                     } else {
                         server.tile_label().into_any_element()
                     }),
-                default,
+                palette,
             )
         };
 
@@ -14217,9 +14235,9 @@ impl Render for ShellState {
                     .items_center()
                     .gap_2()
                     .py_3()
-                    .bg(col(default.canvas()))
+                    .bg(col(palette.canvas()))
                     .border_r_1()
-                    .border_color(col(default.hairline()))
+                    .border_color(col(palette.hairline()))
                     .child(
                         rail_button("dm-view-rail", "Direct messages", self.dm_view)
                             .child(brand_mark(tile_size * 0.68))
@@ -14230,7 +14248,7 @@ impl Render for ShellState {
                             .w(px(24.0))
                             .h(px(1.0))
                             .flex_none()
-                            .bg(col(default.hairline())),
+                            .bg(col(palette.hairline())),
                     )
                     .child(
                         div()
@@ -14249,7 +14267,7 @@ impl Render for ShellState {
                     )
                     .child(
                         rail_button("add-server-rail", "Add server", false)
-                            .when(self.show_join, |button| ui::disabled(button, default))
+                            .when(self.show_join, |button| ui::disabled(button, palette))
                             .text_lg()
                             .child("+")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -14265,7 +14283,7 @@ impl Render for ShellState {
                                 gpui::svg()
                                     .data(include_bytes!("../assets/settings.svg"))
                                     .size(px(17.0))
-                                    .text_color(col(default.secondary_text())),
+                                    .text_color(col(palette.secondary_text())),
                             )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
@@ -14949,9 +14967,9 @@ impl Render for ShellState {
                     .gap_1()
                     .px_3()
                     .py_2()
-                    .bg(col(default.canvas()))
+                    .bg(col(palette.canvas()))
                     .border_b_1()
-                    .border_color(col(default.hairline()))
+                    .border_color(col(palette.hairline()))
                     .child(
                         rail_button("dm-view-narrow", "Direct messages", self.dm_view)
                             .child(brand_mark(tile_size * 0.68))
@@ -14979,7 +14997,7 @@ impl Render for ShellState {
                                     gpui::svg()
                                         .data(include_bytes!("../assets/sliders.svg"))
                                         .size(px(16.0))
-                                        .text_color(col(default.secondary_text())),
+                                        .text_color(col(palette.secondary_text())),
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_server_settings(window, cx)
@@ -14988,7 +15006,7 @@ impl Render for ShellState {
                     })
                     .child(
                         rail_button("add-server-narrow", "Add server", false)
-                            .when(self.show_join, |button| ui::disabled(button, default))
+                            .when(self.show_join, |button| ui::disabled(button, palette))
                             .text_lg()
                             .child("+")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -15004,7 +15022,7 @@ impl Render for ShellState {
                                 gpui::svg()
                                     .data(include_bytes!("../assets/settings.svg"))
                                     .size(px(16.0))
-                                    .text_color(col(default.secondary_text())),
+                                    .text_color(col(palette.secondary_text())),
                             )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
