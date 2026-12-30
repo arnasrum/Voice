@@ -7,7 +7,7 @@ password. See the [spec](../spec.md).
 
 **Blocked by:** none.
 
-**Status:** claimed
+**Status:** resolved
 
 - [x] Sessions signed out because the Touch ID prompt was cancelled can reopen with Touch ID from the signed-out screen (`Command::Unlock` → store read → `FetchHome`).
 - [x] `Command::Unlock` only restores credentials for joined memberships when remember-me is on; a missing credential or failed prompt replies `UnlockFailed`, leaves the signed-out state and membership file untouched, and shows a failure message.
@@ -20,3 +20,4 @@ password. See the [spec](../spec.md).
 - `ShellState.unlocking` / `unlock_failed` drive the button label (“Waiting for Touch ID…”) and the failure message; `HomeLoaded` clears both.
 - Password autofill remains out of scope: the client never stores passwords.
 - Checks: `cargo test -p voice-client restore_credential`, `rendered::signed_out`, rendered join-form tests, full workspace check/tests.
+- Verified manually (2026-12-30, signed + profiled build, `/tmp/voice-bio-profile` against the local dev server): cancelling the launch prompt showed the signed-out screen; **Use saved sign-in** prompted Touch ID again and restored the server session.

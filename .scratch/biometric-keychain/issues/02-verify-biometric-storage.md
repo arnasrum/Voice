@@ -25,4 +25,5 @@ Spec: [Biometric credential storage](../spec.md).
 - Signed Developer ID build with the embedded `Voice Developer ID` profile used the data-protection keychain (`SecItemAdd_ios` / `SecItemCopyMatching_ios` probe); `membership.json` carried `token: null`; the item appeared under `keychain-2.db` group `3Z9WD7YTCS.local.voice.desktop`.
 - Relaunching the signed build showed the Touch ID prompt; authorizing opened the server home. Cancelling showed the signed-out screen and left the stored item intact.
 - The default profile's file-based keychain entry for `https://07j2bgm.cserverhost.cloud/` migrated into the protected store on first launch and the legacy `login.keychain-db` item was removed.
+- Signed-out recovery confirmed: cancel at launch → signed out screen → **Use saved sign-in** → Touch ID prompt again → session restored.
 - Still unexercised: remember-me off deleting the protected item, and the ad-hoc/profile-less fallback relaunch.
