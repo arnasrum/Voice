@@ -324,10 +324,17 @@ where
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _| {
-                let mut samples = Vec::with_capacity(data.len() / channels);
+                let frames = data.len() / channels;
+                let mut samples = Vec::with_capacity(frames * 2);
                 for frame in data.chunks_exact(channels) {
-                    let sum: f32 = frame.iter().map(|sample| f32::from_sample(*sample)).sum();
-                    samples.push(sum / channels as f32);
+                    let left = f32::from_sample(frame[0]);
+                    let right = if channels > 1 {
+                        f32::from_sample(frame[1])
+                    } else {
+                        left
+                    };
+                    samples.push(left);
+                    samples.push(right);
                 }
                 if !samples.is_empty() {
                     let _ = tx.try_send(AudioFrame {

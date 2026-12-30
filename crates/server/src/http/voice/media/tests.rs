@@ -108,6 +108,17 @@ async fn existing_voice_offer_stays_audio_only() -> anyhow::Result<()> {
     let sdp = timeout(Duration::from_secs(5), peer.offer()).await??;
     assert!(sdp.lines().any(|line| line.starts_with("m=audio ")));
     assert!(sdp.lines().any(|line| line == "a=rtpmap:111 opus/48000/2"));
+    assert!(
+        sdp.lines()
+            .any(|line| line.starts_with("a=rtcp-fb:111 nack"))
+    );
+    assert!(
+        sdp.lines()
+            .any(|line| line.starts_with("a=rtcp-fb:111 transport-cc"))
+    );
+    assert!(sdp.lines().any(|line| {
+        line.starts_with("a=extmap:") && line.contains("transport-wide-cc-extensions-01")
+    }));
     assert!(!sdp.lines().any(|line| line.starts_with("m=video ")));
     Ok(())
 }

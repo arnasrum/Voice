@@ -2,10 +2,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use opus::{Channels, Decoder};
+use opus::Channels;
 
 use super::{
-    FRAME_SAMPLES, GainTable, OPUS_RATE, clamp_gain, gain_key, limiter::Limiter, stats::SourceStats,
+    FRAME_SAMPLES, GainTable, OPUS_RATE, STEREO_SAMPLES, clamp_gain, gain_key, limiter::Limiter,
+    opus_ext::Decoder, stats::SourceStats,
 };
 
 const QUEUE_PACKETS: usize = 20;
@@ -43,8 +44,20 @@ pub(super) struct Inbox {
 }
 
 impl Inbox {
+    #[cfg(test)]
     pub(super) fn push(&mut self, stream: u32, member_id: &str, sequence: u16, opus: Vec<u8>) {
-        self.insert(stream, member_id, sequence, opus, Instant::now());
+        self.push_with_channels(stream, member_id, sequence, opus, 1);
+    }
+
+    pub(super) fn push_with_channels(
+        &mut self,
+        stream: u32,
+        member_id: &str,
+        sequence: u16,
+        opus: Vec<u8>,
+        channels: usize,
+    ) {
+        self.insert(stream, member_id, sequence, opus, Instant::now(), channels);
     }
 
     #[cfg(test)]
@@ -56,7 +69,7 @@ impl Inbox {
         opus: Vec<u8>,
         received: Instant,
     ) {
-        self.insert(stream, member_id, sequence, opus, received);
+        self.insert(stream, member_id, sequence, opus, received, 1);
     }
 
     fn insert(
@@ -66,6 +79,7 @@ impl Inbox {
         sequence: u16,
         opus: Vec<u8>,
         received: Instant,
+        channels: usize,
     ) {
         if opus.is_empty() || opus.len() > MAX_PAYLOAD_BYTES {
             return;
@@ -76,6 +90,7 @@ impl Inbox {
             Pending {
                 revision: *revision,
                 member_id: member_id.to_owned(),
+                channels: channels.clamp(1, 2),
                 packets: VecDeque::with_capacity(QUEUE_PACKETS),
                 received: 0,
                 sequence_gaps: 0,
@@ -115,6 +130,7 @@ impl Inbox {
 struct Pending {
     revision: u64,
     member_id: String,
+    channels: usize,
     packets: VecDeque<Packet>,
     received: u64,
     sequence_gaps: u64,
@@ -188,10 +204,13 @@ impl Mixer {
         });
         for (&id, pending) in &mut inbox.sources {
             if !pending.packets.is_empty() {
-                let source = self
-                    .sources
-                    .entry(id)
-                    .or_insert_with(|| Source::new(pending.revision, pending.member_id.clone()));
+                let source = self.sources.entry(id).or_insert_with(|| {
+                    Source::new(
+                        pending.revision,
+                        pending.member_id.clone(),
+                        pending.channels,
+                    )
+                });
                 if source.member_id != pending.member_id {
                     source.member_id = pending.member_id.clone();
                 }
@@ -205,6 +224,7 @@ impl Mixer {
         self.publish_stats();
     }
 
+    #[cfg(test)]
     pub(super) fn mix(
         &mut self,
         output: &mut [f32; FRAME_SAMPLES],
@@ -214,6 +234,7 @@ impl Mixer {
         self.mix_at(Instant::now(), output, gains, gain_origin)
     }
 
+    #[cfg(test)]
     fn mix_at(
         &mut self,
         now: Instant,
@@ -245,18 +266,71 @@ impl Mixer {
         self.publish_stats();
         Ok(audible)
     }
+
+    pub(super) fn mix_stereo(
+        &mut self,
+        output: &mut [f32; STEREO_SAMPLES],
+        gains: &GainTable,
+        gain_origin: &str,
+    ) -> Result<bool, String> {
+        self.mix_stereo_at(Instant::now(), output, gains, gain_origin)
+    }
+
+    fn mix_stereo_at(
+        &mut self,
+        now: Instant,
+        output: &mut [f32; STEREO_SAMPLES],
+        gains: &GainTable,
+        gain_origin: &str,
+    ) -> Result<bool, String> {
+        let mut pcm = [0.0; STEREO_SAMPLES];
+        output.fill(0.0);
+        let mut audible = false;
+        let table = gains.lock().unwrap();
+        for source in self.sources.values_mut() {
+            let length = FRAME_SAMPLES * source.channels;
+            if source.decode(now, &mut pcm[..length])? {
+                let gain = table
+                    .get(&gain_key(gain_origin, &source.member_id))
+                    .copied()
+                    .map_or(1.0, clamp_gain);
+                if source.channels == 1 {
+                    for (frame, sample) in output.chunks_exact_mut(2).zip(&pcm[..FRAME_SAMPLES]) {
+                        let sample = sample * gain;
+                        frame[0] += sample;
+                        frame[1] += sample;
+                    }
+                } else {
+                    for (mixed, sample) in output.iter_mut().zip(&pcm[..length]) {
+                        *mixed += sample * gain;
+                    }
+                }
+                audible = true;
+            }
+        }
+        if let Some(limiter) = &mut self.limiter {
+            if audible {
+                limiter.process(output);
+            } else {
+                limiter.reset();
+            }
+        }
+        self.publish_stats();
+        Ok(audible)
+    }
 }
 
 struct Source {
     revision: u64,
     member_id: String,
+    channels: usize,
     packets: VecDeque<Packet>,
     decoder: Option<Decoder>,
     next: Option<u16>,
     last_playout: Option<Instant>,
     started: bool,
     pcm: VecDeque<f32>,
-    history: [f32; RESAMPLE_HISTORY],
+    history: [[f32; RESAMPLE_HISTORY]; 2],
     phase: f32,
     drift_speed: f32,
     playout_frames: u32,
@@ -266,21 +340,24 @@ struct Source {
     last_received: Option<Instant>,
     empty_concealed: Option<u16>,
     high_water: Option<u16>,
+    dred_for: Option<u16>,
+    dred_available: i32,
     stats: SourceStats,
 }
 
 impl Source {
-    fn new(revision: u64, member_id: String) -> Self {
+    fn new(revision: u64, member_id: String, channels: usize) -> Self {
         Self {
             revision,
             member_id,
+            channels,
             packets: VecDeque::with_capacity(QUEUE_PACKETS),
             decoder: None,
             next: None,
             last_playout: None,
             started: false,
-            pcm: VecDeque::with_capacity(FRAME_SAMPLES + RESAMPLE_TAPS),
-            history: [0.0; RESAMPLE_HISTORY],
+            pcm: VecDeque::with_capacity(STEREO_SAMPLES + RESAMPLE_TAPS * channels),
+            history: [[0.0; RESAMPLE_HISTORY]; 2],
             phase: 0.0,
             drift_speed: 1.0,
             playout_frames: 0,
@@ -290,6 +367,8 @@ impl Source {
             last_received: None,
             empty_concealed: None,
             high_water: None,
+            dred_for: None,
+            dred_available: 0,
             stats: SourceStats::default(),
         }
     }
@@ -310,8 +389,10 @@ impl Source {
                     self.next = Some(sequence);
                     self.high_water = Some(sequence);
                     self.decoder = None;
+                    self.dred_for = None;
+                    self.dred_available = 0;
                     self.pcm.clear();
-                    self.history.fill(0.0);
+                    self.clear_history();
                     self.phase = 0.0;
                     self.empty_concealed = None;
                     self.stats.resets = self.stats.resets.saturating_add(1);
@@ -397,10 +478,12 @@ impl Source {
 
     fn rebuffer(&mut self) {
         self.decoder = None;
+        self.dred_for = None;
+        self.dred_available = 0;
         self.next = None;
         self.started = false;
         self.pcm.clear();
-        self.history.fill(0.0);
+        self.clear_history();
         self.phase = 0.0;
         self.drift_speed = 1.0;
         self.playout_frames = 0;
@@ -432,7 +515,8 @@ impl Source {
         };
         if self.target_delay > MIN_TARGET_DELAY + FRAME_DURATION {
             // Build cushion without replaying speech or advancing the decoder through a hold.
-            let staged = FRAME_DURATION.mul_f32(self.pcm.len() as f32 / FRAME_SAMPLES as f32);
+            let staged = FRAME_DURATION
+                .mul_f32((self.pcm.len() / self.channels) as f32 / FRAME_SAMPLES as f32);
             let deficit = self
                 .target_delay
                 .saturating_sub(buffered + staged + FRAME_DURATION);
@@ -446,7 +530,11 @@ impl Source {
         }
     }
 
-    fn decode(&mut self, now: Instant, output: &mut [f32; FRAME_SAMPLES]) -> Result<bool, String> {
+    fn decode(&mut self, now: Instant, output: &mut [f32]) -> Result<bool, String> {
+        let frame_samples = FRAME_SAMPLES * self.channels;
+        if output.len() != frame_samples {
+            return Err("Playback output frame has the wrong channel count.".to_owned());
+        }
         // A delayed worker must not catch up by playing old speech.
         let before = self.packets.len();
         self.packets
@@ -489,7 +577,7 @@ impl Source {
             self.phase = 0.0;
             self.empty_concealed = None;
             self.pcm.clear();
-            self.history.fill(0.0);
+            self.clear_history();
         }
         if self.packets.is_empty()
             && self
@@ -503,26 +591,30 @@ impl Source {
         self.update_drift();
         let speed = self.drift_speed;
         if (speed - 1.0).abs() < f32::EPSILON && self.phase.abs() < 1e-6 && self.pcm.is_empty() {
-            let mut frame = [0.0; FRAME_SAMPLES];
-            if !self.produce_frame(now, &mut frame)? {
+            let mut frame = [0.0; STEREO_SAMPLES];
+            if !self.produce_frame(now, &mut frame[..frame_samples])? {
                 self.rebuffer();
                 return Ok(false);
             }
-            output.copy_from_slice(&frame);
-            self.history
-                .copy_from_slice(&frame[FRAME_SAMPLES - RESAMPLE_HISTORY..]);
+            output.copy_from_slice(&frame[..frame_samples]);
+            for channel in 0..self.channels {
+                for index in 0..RESAMPLE_HISTORY {
+                    self.history[channel][index] =
+                        frame[(FRAME_SAMPLES - RESAMPLE_HISTORY + index) * self.channels + channel];
+                }
+            }
         } else {
             let table = resample_table();
-            for sample in output.iter_mut() {
-                while self.pcm.len() < RESAMPLE_FUTURE {
-                    let mut frame = [0.0; FRAME_SAMPLES];
-                    if !self.produce_frame(now, &mut frame)? {
+            for frame in output.chunks_exact_mut(self.channels) {
+                while self.pcm.len() < RESAMPLE_FUTURE * self.channels {
+                    let mut decoded = [0.0; STEREO_SAMPLES];
+                    if !self.produce_frame(now, &mut decoded[..frame_samples])? {
                         self.rebuffer();
                         return Ok(false);
                     }
-                    self.pcm.extend(frame);
+                    self.pcm.extend(&decoded[..frame_samples]);
                 }
-                *sample = self.resample(table, speed);
+                self.resample_frame(table, speed, frame);
             }
         }
         self.last_playout = Some(now);
@@ -530,34 +622,60 @@ impl Source {
         Ok(true)
     }
 
+    fn clear_history(&mut self) {
+        for history in &mut self.history {
+            history.fill(0.0);
+        }
+    }
+
+    #[cfg(test)]
     fn resample(&mut self, table: &[[f32; RESAMPLE_TAPS]], speed: f32) -> f32 {
+        let mut output = [0.0];
+        self.resample_frame(table, speed, &mut output);
+        output[0]
+    }
+
+    fn resample_frame(&mut self, table: &[[f32; RESAMPLE_TAPS]], speed: f32, output: &mut [f32]) {
+        let channels = self.channels;
         let index = ((self.phase * RESAMPLE_PHASES as f32) as usize).min(RESAMPLE_PHASES - 1);
         let kernel = &table[index];
-        let mut output = 0.0_f32;
         // Kernel is delayed by RESAMPLE_HALF_TAPS - 1 samples so it only needs
         // two pcm samples, matching the linear path's decoder lookahead.
-        for (tap, prior) in kernel[..RESAMPLE_HISTORY].iter().zip(&self.history) {
-            output += tap * prior;
-        }
-        for (tap, sample) in kernel[RESAMPLE_HISTORY..].iter().zip(&self.pcm) {
-            output += tap * sample;
+        for (channel, out) in output.iter_mut().enumerate().take(channels) {
+            let mut value = 0.0_f32;
+            for (tap, prior) in kernel[..RESAMPLE_HISTORY]
+                .iter()
+                .zip(&self.history[channel])
+            {
+                value += tap * prior;
+            }
+            for (step, tap) in kernel[RESAMPLE_HISTORY..].iter().enumerate() {
+                value += tap * self.pcm[step * channels + channel];
+            }
+            *out = value;
         }
         self.phase += speed;
         while self.phase >= 1.0 {
             self.phase -= 1.0;
-            if let Some(sample) = self.pcm.pop_front() {
-                self.history.copy_within(1.., 0);
-                self.history[RESAMPLE_HISTORY - 1] = sample;
+            for channel in 0..channels {
+                if let Some(sample) = self.pcm.pop_front() {
+                    self.history[channel].copy_within(1.., 0);
+                    self.history[channel][RESAMPLE_HISTORY - 1] = sample;
+                }
             }
         }
-        output
     }
 
-    fn produce_frame(
-        &mut self,
-        now: Instant,
-        pcm: &mut [f32; FRAME_SAMPLES],
-    ) -> Result<bool, String> {
+    fn produce_frame(&mut self, now: Instant, pcm: &mut [f32]) -> Result<bool, String> {
+        let channels = self.channels;
+        if pcm.len() != FRAME_SAMPLES * channels {
+            return Err("Playback decoder frame has the wrong channel count.".to_owned());
+        }
+        let opus_channels = if channels == 2 {
+            Channels::Stereo
+        } else {
+            Channels::Mono
+        };
         let Some(next) = self.next else {
             return Ok(false);
         };
@@ -566,6 +684,8 @@ impl Source {
             Some(first) if distance(first, next) < DISCONTINUITY_PACKETS => next,
             Some(first) => {
                 self.decoder = None;
+                self.dred_for = None;
+                self.dred_available = 0;
                 self.stats.resets = self.stats.resets.saturating_add(1);
                 first
             }
@@ -576,6 +696,8 @@ impl Source {
 
         if first_sequence == Some(sequence) {
             self.empty_concealed = None;
+            self.dred_for = None;
+            self.dred_available = 0;
             let packet = self.packets.pop_front().expect("front packet exists");
             self.stats.buffer_delay = now.saturating_duration_since(packet.received);
             // Empty input requests loss concealment for a gap before a queued packet.
@@ -583,7 +705,7 @@ impl Source {
             let decoder = match &mut self.decoder {
                 Some(decoder) => decoder,
                 slot => slot.insert(
-                    Decoder::new(OPUS_RATE, Channels::Mono)
+                    Decoder::new(OPUS_RATE, opus_channels)
                         .map_err(|error| format!("Could not start an Opus decoder: {error}"))?,
                 ),
             };
@@ -594,8 +716,8 @@ impl Source {
             return Ok(decoded);
         }
 
-        // A one-frame gap can be recovered from the FEC data carried by the
-        // next packet; larger gaps conceal with PLC until the gap closes.
+        // A one-frame gap can be recovered from the LBRR data carried by the
+        // next packet; DRED covers multi-frame and non-LBRR gaps, then PLC.
         let fec = first_sequence
             .filter(|first| distance(*first, sequence) == 1)
             .and_then(|_| self.packets.front())
@@ -604,7 +726,7 @@ impl Source {
         let decoder = match &mut self.decoder {
             Some(decoder) => decoder,
             slot => slot.insert(
-                Decoder::new(OPUS_RATE, Channels::Mono)
+                Decoder::new(OPUS_RATE, opus_channels)
                     .map_err(|error| format!("Could not start an Opus decoder: {error}"))?,
             ),
         };
@@ -613,6 +735,24 @@ impl Source {
         {
             self.stats.fec_recoveries = self.stats.fec_recoveries.saturating_add(1);
             return Ok(true);
+        }
+        if let (Some(first), Some(front)) = (first_sequence, self.packets.front()) {
+            let gap = distance(first, sequence);
+            let offset = i32::from(gap) * FRAME_SAMPLES as i32;
+            if gap > 0 && gap <= 104 {
+                if self.dred_for != Some(first) {
+                    self.dred_for = Some(first);
+                    self.dred_available = decoder
+                        .parse_dred(&front.opus, offset.min(OPUS_RATE as i32), OPUS_RATE as i32)
+                        .unwrap_or(0);
+                }
+                if self.dred_available >= offset
+                    && decoder.decode_dred(offset, pcm, FRAME_SAMPLES).ok() == Some(FRAME_SAMPLES)
+                {
+                    self.stats.dred_recoveries = self.stats.dred_recoveries.saturating_add(1);
+                    return Ok(true);
+                }
+            }
         }
         let concealed = decoder.decode_float(&[], pcm, false).ok() == Some(FRAME_SAMPLES);
         if concealed {
@@ -676,6 +816,7 @@ fn frame_payload(payload: &[u8]) -> &[u8] {
     }
 }
 
+#[cfg(test)]
 fn add_scaled(output: &mut [f32], pcm: &[f32], gain: f32) {
     for (mixed, sample) in output.iter_mut().zip(pcm) {
         *mixed += *sample * gain;
@@ -989,7 +1130,7 @@ mod tests {
     }
 
     fn source_from(kept: &[(u16, &[u8])], now: Instant) -> Source {
-        let mut source = Source::new(1, "ann".to_owned());
+        let mut source = Source::new(1, "ann".to_owned(), 1);
         for (sequence, opus) in kept {
             source.push(Packet {
                 sequence: *sequence,
@@ -1243,7 +1384,7 @@ mod tests {
     #[test]
     fn adaptive_target_rises_with_jitter_and_lowers_gradually() {
         let now = Instant::now();
-        let mut source = Source::new(1, "ann".to_owned());
+        let mut source = Source::new(1, "ann".to_owned(), 1);
         for index in 0..20u64 {
             let arrival = now
                 + Duration::from_millis(index * 20)
@@ -1297,7 +1438,7 @@ mod tests {
                 packet[..len].to_vec()
             })
             .collect::<Vec<_>>();
-        let mut source = Source::new(1, "ann".to_owned());
+        let mut source = Source::new(1, "ann".to_owned(), 1);
         let now = Instant::now();
         for (sequence, received_ms) in [
             (1u16, 0u64),
@@ -1341,7 +1482,7 @@ mod tests {
     fn packets_arriving_during_pause_do_not_replay_stale_speech() {
         let frames = encode_voice_tone(440.0, 40);
         let base = Instant::now();
-        let mut source = Source::new(1, "ann".to_owned());
+        let mut source = Source::new(1, "ann".to_owned(), 1);
         for sequence in 1..=2u16 {
             source.push(Packet {
                 sequence,
@@ -1379,7 +1520,7 @@ mod tests {
     fn late_duplicates_after_pause_or_discontinuity_reset_are_rejected() {
         let frames = encode_voice_tone(440.0, 40);
         let base = Instant::now();
-        let mut source = Source::new(1, "ann".to_owned());
+        let mut source = Source::new(1, "ann".to_owned(), 1);
         for sequence in 1..=5u16 {
             source.push(Packet {
                 sequence,
@@ -1466,7 +1607,7 @@ mod tests {
     fn late_duplicate_after_empty_queue_is_not_replayed() {
         let frames = encode_voice_tone(440.0, 4);
         let now = Instant::now();
-        let mut source = Source::new(1, "ann".to_owned());
+        let mut source = Source::new(1, "ann".to_owned(), 1);
         for sequence in 1..=2u16 {
             source.push(Packet {
                 sequence,
@@ -1505,7 +1646,7 @@ mod tests {
     #[test]
     fn long_pause_after_resampling_clears_queued_packets_and_resumes() {
         let frames = encode_voice_tone(440.0, 20);
-        let mut source = Source::new(1, "ann".to_owned());
+        let mut source = Source::new(1, "ann".to_owned(), 1);
         let now = Instant::now();
         for index in 0..14u16 {
             source.push(Packet {
@@ -1605,8 +1746,8 @@ mod tests {
             (amplitude as f32, ((total - tone) / total) as f32)
         };
         for speed in [0.98_f32, 1.02_f32] {
-            let mut source = Source::new(1, "ann".to_owned());
-            for (index, slot) in source.history.iter_mut().enumerate() {
+            let mut source = Source::new(1, "ann".to_owned(), 1);
+            for (index, slot) in source.history[0].iter_mut().enumerate() {
                 *slot = tone(index as i32 - RESAMPLE_HISTORY as i32);
             }
             source.pcm.extend(input.iter().copied());
@@ -1769,5 +1910,108 @@ mod tests {
         assert!(source.decode(now, &mut pcm).unwrap());
         assert_eq!(source.next, Some(5));
         assert_eq!(source.packets.front().unwrap().sequence, 5);
+    }
+
+    #[test]
+    fn stereo_screen_source_mixes_with_distinct_channels() {
+        use opus::{Application, Encoder};
+
+        let mut encoder =
+            Encoder::new(OPUS_RATE, Channels::Stereo, Application::Audio).expect("encoder");
+        let mut packets = Vec::new();
+        for frame in 0..2 {
+            let mut pcm = [0.0_f32; STEREO_SAMPLES];
+            for index in 0..FRAME_SAMPLES {
+                let t = (frame * FRAME_SAMPLES + index) as f32 / OPUS_RATE as f32;
+                pcm[index * 2] = (std::f32::consts::TAU * 440.0 * t).sin() * 0.4;
+                pcm[index * 2 + 1] = (std::f32::consts::TAU * 660.0 * t).sin() * 0.4;
+            }
+            let mut packet = [0_u8; 1500];
+            let len = encoder.encode_float(&pcm, &mut packet).expect("encode");
+            packets.push(packet[..len].to_vec());
+        }
+        let now = Instant::now();
+        let mut inbox = Inbox::default();
+        for (index, packet) in packets.into_iter().enumerate() {
+            inbox.push_with_channels(1, "screen-audio", (index + 1) as u16, packet, 2);
+        }
+        let gains: GainTable = Arc::new(Mutex::new(HashMap::new()));
+        let mut mixer = Mixer::default();
+        mixer.receive(&mut inbox);
+        let mut output = [0.0_f32; STEREO_SAMPLES];
+        assert!(
+            mixer
+                .mix_stereo_at(now, &mut output, &gains, "scope")
+                .expect("mix")
+        );
+        let difference = output
+            .chunks_exact(2)
+            .map(|pair| (pair[0] - pair[1]).powi(2))
+            .sum::<f32>();
+        assert!(difference > 10.0, "stereo mix collapsed to mono");
+    }
+
+    #[test]
+    fn dred_recovers_multi_frame_gap_from_following_packet() {
+        use super::super::{
+            EMERGENCY_ENCODER_PROFILE, PROTECTED_ENCODER_PROFILE, configure_encoder, voice_encoder,
+        };
+
+        for (profile, skip_last) in [
+            (PROTECTED_ENCODER_PROFILE, 9_u16),
+            (EMERGENCY_ENCODER_PROFILE, 8_u16),
+        ] {
+            let mut encoder = voice_encoder().expect("encoder");
+            configure_encoder(&mut encoder, profile).expect("DRED profile");
+            let mut packets = Vec::new();
+            for frame in 0..20 {
+                let mut pcm = [0.0_f32; FRAME_SAMPLES];
+                for (index, sample) in pcm.iter_mut().enumerate() {
+                    let t = (frame * FRAME_SAMPLES + index) as f32 / OPUS_RATE as f32;
+                    *sample = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.4;
+                }
+                let mut packet = [0_u8; 1500];
+                let len = encoder.encode_float(&pcm, &mut packet).expect("encode");
+                packets.push(packet[..len].to_vec());
+            }
+
+            let base = Instant::now();
+            let mut source = Source::new(1, "ann".to_owned(), 1);
+            for (index, packet) in packets.into_iter().enumerate() {
+                let sequence = (index + 1) as u16;
+                if (7..=skip_last).contains(&sequence) {
+                    continue;
+                }
+                source.push(Packet {
+                    sequence,
+                    opus: packet,
+                    received: base + Duration::from_millis(u64::from(sequence) * 20),
+                });
+            }
+            let mut pcm = [0.0_f32; FRAME_SAMPLES];
+            for step in 1..=14_u16 {
+                let at = base + Duration::from_millis(u64::from(step) * 20);
+                assert!(
+                    source.decode(at, &mut pcm).expect("decode"),
+                    "decode step {step} failed for {profile:?}"
+                );
+            }
+            let gap = u64::from(skip_last - 6);
+            assert_eq!(
+                source.stats.dred_recoveries + source.stats.plc_concealments,
+                gap,
+                "gap accounting differs for {profile:?}, stats: {:?}",
+                source.stats
+            );
+            assert!(
+                source.stats.dred_recoveries >= gap.saturating_sub(1),
+                "expected most of the gap recovered by DRED for {profile:?}, stats: {:?}",
+                source.stats
+            );
+            assert_eq!(
+                source.stats.fec_recoveries, 0,
+                "loss profiles should use DRED, not LBRR FEC, for {profile:?}"
+            );
+        }
     }
 }

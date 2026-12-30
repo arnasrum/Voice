@@ -14,6 +14,13 @@ const NTP_UNIX_OFFSET_SECS: u64 = 2_208_988_800;
 /// Relative RTT above this is treated as a stale/mismatched SR reference.
 const MAX_RTT_FIXED: i32 = 60 * 65_536;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportFeedback {
+    pub packets: u32,
+    pub received: u32,
+    pub jitter: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReceiverReportBlock {
     pub fraction_lost: u8,
@@ -61,6 +68,58 @@ impl LegStats {
             self.rtt = Some(rtt);
         }
     }
+
+    pub fn observe_transport(&mut self, feedback: TransportFeedback) {
+        if feedback.packets == 0 {
+            return;
+        }
+        self.reports = self.reports.saturating_add(1);
+        let lost = feedback.packets.saturating_sub(feedback.received);
+        self.fraction_lost = ((u64::from(lost) * 256 + u64::from(feedback.packets) / 2)
+            / u64::from(feedback.packets))
+        .min(255) as u8;
+        self.jitter = feedback.jitter;
+    }
+}
+
+/// Summarize one transport-wide congestion feedback report. `received` marks
+/// packet status in transport sequence order; `deltas_us` is aligned with that
+/// order and carries `Some(arrival_delta)` for packets that reported a delta.
+/// The nominal interval separates transport jitter from loss gaps so
+/// consecutive lost packets do not look like timing noise.
+pub fn summarize_transport_feedback(
+    received: &[bool],
+    deltas_us: &[Option<i64>],
+    nominal_us: i64,
+) -> TransportFeedback {
+    let packets = received.len().min(u32::MAX as usize) as u32;
+    let received_count = received.iter().filter(|&&value| value).count() as u32;
+    let mut deviations = 0_u128;
+    let mut observations = 0_u32;
+    let mut lost_run = 0_i64;
+    for (&is_received, delta) in received.iter().zip(deltas_us) {
+        if is_received {
+            if let Some(delta) = delta {
+                let expected = nominal_us.saturating_mul(lost_run + 1);
+                deviations += delta.abs_diff(expected) as u128;
+                observations += 1;
+            }
+            lost_run = 0;
+        } else {
+            lost_run += 1;
+        }
+    }
+    let jitter_us = if observations == 0 {
+        0
+    } else {
+        deviations / u128::from(observations)
+    };
+    let jitter = (jitter_us * 48_000 / 1_000_000).min(u128::from(u32::MAX)) as u32;
+    TransportFeedback {
+        packets,
+        received: received_count,
+        jitter,
+    }
 }
 
 /// Middle 32 bits of the current NTP timestamp, matching RTCP LSR units.
@@ -88,7 +147,10 @@ pub fn report_rtt(last_sender_report: u32, delay: u32, now_ntp_middle: u32) -> O
 
 #[cfg(test)]
 mod tests {
-    use super::{LegStats, ListenerQuality, ReceiverReportBlock, ntp_middle, report_rtt};
+    use super::{
+        LegStats, ListenerQuality, ReceiverReportBlock, ntp_middle, report_rtt,
+        summarize_transport_feedback,
+    };
     use std::time::{Duration, UNIX_EPOCH};
 
     fn report(lsr: u32, delay: u32) -> ReceiverReportBlock {
@@ -162,6 +224,49 @@ mod tests {
             serde_json::from_str::<ListenerQuality>("{}").unwrap(),
             ListenerQuality::default()
         );
+    }
+
+    #[test]
+    fn transport_feedback_reports_loss_and_jitter() {
+        let summary = summarize_transport_feedback(
+            &[true, true, false, true, true],
+            &[Some(20_000), Some(20_000), None, Some(40_000), Some(20_000)],
+            20_000,
+        );
+        assert_eq!(summary.packets, 5);
+        assert_eq!(summary.received, 4);
+        assert_eq!(summary.jitter, 0);
+
+        let summary = summarize_transport_feedback(
+            &[true, true, true],
+            &[Some(20_000), Some(30_000), Some(20_000)],
+            20_000,
+        );
+        assert_eq!(summary.jitter, 159);
+
+        let mut stats = LegStats::default();
+        stats.observe_transport(summary);
+        assert_eq!(stats.reports, 1);
+        assert_eq!(stats.fraction_lost, 0);
+        assert_eq!(stats.jitter, 159);
+
+        let early = summarize_transport_feedback(
+            &[true, false, false, true],
+            &[Some(20_000), None, None, Some(20_000)],
+            20_000,
+        );
+        assert_eq!(early.jitter, 960);
+        let mut stats = LegStats::default();
+        stats.observe_transport(early);
+        assert_eq!(stats.fraction_lost, 128);
+
+        let no_delta = summarize_transport_feedback(
+            &[true, true, true, true],
+            &[Some(20_000), None, None, None],
+            20_000,
+        );
+        assert_eq!(no_delta.received, 4);
+        assert_eq!(no_delta.jitter, 0);
     }
 
     #[test]

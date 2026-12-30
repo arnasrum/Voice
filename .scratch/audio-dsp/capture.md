@@ -10,10 +10,10 @@ papers, official repos, crate metadata); repo paths are under `crates/client/src
 
 - **High-pass/DC blocker — implemented.** An 80 Hz high-pass filter in `crates/client/src/audio/processing.rs` runs before AEC/denoise.
 - **Speech-gated AGC — implemented.** `SpeechAgc` runs after denoise with a conservative target/ceiling/noise gate and is exposed as the default-on `Automatic gain control` setting.
-- **Codec runtime — partially implemented.** libopus 1.6.1 is now bundled via `opus 0.4`/`opusic-sys 0.7.9`; deep PLC/OSCE/DRED remain disabled and measurement-gated.
+- **Codec runtime — implemented.** libopus 1.6.1 is bundled via `opus 0.4`/`opusic-sys 0.7.9` with `dred`/`osce`; decoders enable neural deep PLC and OSCE BWE, and loss-adaptive voice profiles enable DRED.
 - **Playback drift — implemented.** See `transport.md`; ±2% linear interpolation was replaced by band-limited resampling.
 
-Still open from this review: real speaker-to-mic hardware loopback QA on macOS/Linux, release CPU/RTF measurements (including DFN3's 30 vs 40 ms latency question), and the AEC3 replacement decision if residual echo is audible. VAD remains RMS; upgrade only if it starts driving gain/gating/DTX.
+Still open from this review: real speaker-to-mic hardware loopback QA on macOS/Linux, release CPU/RTF measurements (including DFN3's 30 vs 40 ms latency question and the added stereo loopback AEC load), and the AEC3 replacement decision if residual echo is audible. VAD remains RMS; upgrade only if it starts driving gain/gating/DTX.
 
 Sections 1–3 below are the original 2026-12-29 findings; the "Current recommendations" section is authoritative.
 

@@ -41,9 +41,12 @@ use super::{
     encode::{CLOCK_RATE, Vp8Encoder},
     rate::{CongestionControl, Pacer, Rate},
 };
-use crate::screen_capture::{
-    self, BgraFrame, CaptureEvent, KEEPALIVE, SOURCE_CHECK, ScreenSource,
-    frame_interval as frame_duration,
+use crate::{
+    audio::ReferenceTap,
+    screen_capture::{
+        self, BgraFrame, CaptureEvent, KEEPALIVE, SOURCE_CHECK, ScreenSource,
+        frame_interval as frame_duration,
+    },
 };
 
 const MTU: usize = 1160;
@@ -61,14 +64,20 @@ pub(crate) struct PublishMedia {
     pub(super) track: Arc<TrackLocalStaticRTP>,
     pub(super) sender: Arc<RTCRtpSender>,
     pub(super) audio: Option<PublishAudio>,
+    pub(super) reference: ReferenceTap,
 }
 
 impl PublishMedia {
-    pub(crate) fn new(track: Arc<TrackLocalStaticRTP>, sender: Arc<RTCRtpSender>) -> Self {
+    pub(crate) fn new(
+        track: Arc<TrackLocalStaticRTP>,
+        sender: Arc<RTCRtpSender>,
+        reference: ReferenceTap,
+    ) -> Self {
         Self {
             track,
             sender,
             audio: None,
+            reference,
         }
     }
 
@@ -199,8 +208,9 @@ async fn run(
             let track = Arc::clone(&audio.track);
             let sender = Arc::clone(&audio.sender);
             let audio_stop = stop.clone();
+            let reference = media.reference.clone();
             Some(tokio::spawn(async move {
-                super::audio::publish(input, track, sender, audio_stop).await;
+                super::audio::publish(input, track, sender, audio_stop, reference).await;
             }))
         }
         _ => None,

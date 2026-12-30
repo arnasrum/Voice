@@ -151,6 +151,12 @@ impl ScreenMedia {
                 .await?;
             screen.audio_send = Some(Arc::clone(&transceiver));
             let sender = transceiver.sender().await;
+            let rtcp_sender = Arc::clone(&sender);
+            tokio::spawn(super::audio_stats::drain_rtcp(
+                rtcp_sender,
+                super::audio_stats::new_stats(),
+                None,
+            ));
             let audio_watches = watches.clone();
             let audio_stopped = stopped.clone();
             tokio::spawn(async move {

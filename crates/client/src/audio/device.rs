@@ -241,13 +241,13 @@ impl OutputFeeder {
         let rate = self.rate as usize;
         // Some backends request several periods at startup. Follow the current
         // callback size, plus a bounded cushion so a scheduling hiccup does not
-        // immediately produce silence.
+        // immediately produce silence. The ring stores interleaved stereo.
         let period = self
             .demand
             .load(Ordering::Relaxed)
             .clamp(rate / 100, rate / 10);
         let cushion = rate * OUTPUT_CUSHION_MS as usize / 1000;
-        self.samples.queued() < period + cushion.max(1)
+        self.samples.queued() / 2 < period + cushion.max(1)
     }
 
     pub(super) fn underruns(&self) -> u64 {
@@ -283,7 +283,7 @@ impl Output {
         let config = default.config();
         let rate = config.sample_rate.0;
         let (samples, reader) =
-            pcm::ring((u64::from(rate) * u64::from(OUTPUT_RING_MS) / 1000) as usize);
+            pcm::ring((u64::from(rate) * u64::from(OUTPUT_RING_MS) / 1000 * 2) as usize);
         let failure = Failure::default();
         let demand = Arc::new(AtomicUsize::new(0));
         let underruns = Arc::new(AtomicU64::new(0));
@@ -365,16 +365,31 @@ fn fill_output<T>(data: &mut [T], channels: usize, batch: &mut pcm::Reader<'_>) 
 where
     T: Sample + FromSample<f32>,
 {
+    if channels == 0 {
+        return 0;
+    }
     let mut missing = 0_u64;
+    let clamp = |sample: f32| T::from_sample(sample.clamp(-1.0, 1.0 - f32::EPSILON));
     for frame in data.chunks_exact_mut(channels) {
-        let value = match batch.pop() {
-            Some(sample) => T::from_sample(sample.clamp(-1.0, 1.0 - f32::EPSILON)),
-            None => {
-                missing += 1;
-                T::EQUILIBRIUM
-            }
+        let Some(left) = batch.pop() else {
+            missing += 1;
+            frame.fill(T::EQUILIBRIUM);
+            continue;
         };
-        frame.fill(value);
+        let Some(right) = batch.pop() else {
+            missing += 1;
+            frame.fill(T::EQUILIBRIUM);
+            continue;
+        };
+        if channels == 1 {
+            frame[0] = clamp(0.5 * (left + right));
+        } else {
+            frame[0] = clamp(left);
+            frame[1] = clamp(right);
+            for channel in frame.iter_mut().skip(2) {
+                *channel = clamp(0.5 * (left + right));
+            }
+        }
     }
     missing
 }
@@ -436,28 +451,27 @@ mod tests {
         let mut data = [0.0_f32; 6];
         let mut missing = 0;
         consumer.read(|batch| {
-            missing = fill_output(&mut data, 1, batch);
+            missing = fill_output(&mut data, 2, batch);
         });
-        assert_eq!(missing, 4);
+        assert_eq!(missing, 2);
         assert_eq!(data[..2], [0.5, -0.5]);
-        assert_eq!(data[2..], [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(data[2..], [0.0; 4]);
 
         producer.write(|batch| {
-            for _ in 0..3 {
-                batch.push(0.25);
-            }
+            batch.push(0.25);
+            batch.push(0.75);
         });
         consumer.read(|batch| {
-            missing = fill_output(&mut data[..2], 1, batch);
+            missing = fill_output(&mut data[..2], 2, batch);
         });
         assert_eq!(missing, 0);
-        assert_eq!(data[..2], [0.25, 0.25]);
+        assert_eq!(data[..2], [0.25, 0.75]);
     }
 
     #[test]
     fn feeder_uses_bounded_cushion_and_wakes_after_consumption() {
         let rate = 48_000_u32;
-        let (producer, mut consumer) = pcm::ring(rate as usize / 2);
+        let (producer, mut consumer) = pcm::ring(rate as usize);
         let mut feeder = OutputFeeder {
             samples: producer,
             demand: Arc::new(AtomicUsize::new(480)),
@@ -466,21 +480,22 @@ mod tests {
         };
         let target = 480 + rate as usize * OUTPUT_CUSHION_MS as usize / 1000;
         assert!(feeder.needs_samples());
-        let mut written = 0;
+        let mut written_frames = 0;
         while feeder.needs_samples() {
             feeder.samples.write(|batch| {
                 for index in 0..480 {
                     batch.push(index as f32);
-                    written += 1;
+                    batch.push(index as f32);
+                    written_frames += 1;
                 }
             });
         }
-        assert!(written >= target);
-        assert!(written <= target + 480);
-        assert_eq!(feeder.samples.queued(), written);
+        assert!(written_frames >= target);
+        assert!(written_frames <= target + 480);
+        assert_eq!(feeder.samples.queued(), written_frames * 2);
 
         consumer.read(|batch| {
-            for _ in 0..240 {
+            for _ in 0..480 {
                 assert!(batch.pop().is_some());
             }
         });

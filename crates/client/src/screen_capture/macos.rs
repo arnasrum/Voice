@@ -608,15 +608,31 @@ unsafe fn read_audio(sample_buffer: &CMSampleBuffer) -> Option<AudioFrame> {
     if frames == usize::MAX || frames == 0 || total_channels == 0 || total_channels > 8 {
         return None;
     }
-    let scale = 1.0 / total_channels as f32;
-    let mut samples = Vec::with_capacity(frames);
+    let mut samples = Vec::with_capacity(frames * 2);
     for frame in 0..frames {
-        let mut sum = 0.0_f32;
+        let mut first = None;
+        let mut second = None;
         for (values, buffer_channels) in &planar {
             let start = frame * buffer_channels;
-            sum += values[start..start + buffer_channels].iter().sum::<f32>();
+            for &sample in &values[start..start + buffer_channels] {
+                if first.is_none() {
+                    first = Some(sample);
+                } else if second.is_none() {
+                    second = Some(sample);
+                } else {
+                    break;
+                }
+            }
+            if second.is_some() {
+                break;
+            }
         }
-        samples.push(sum * scale);
+        let Some(left) = first else {
+            return None;
+        };
+        let right = second.unwrap_or(left);
+        samples.push(left);
+        samples.push(right);
     }
     Some(AudioFrame {
         sample_rate: rate.round() as u32,

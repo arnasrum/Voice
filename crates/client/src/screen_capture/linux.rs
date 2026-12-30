@@ -41,7 +41,8 @@ use zbus::{
 
 use super::{
     AudioFrame, BgraFrame, CaptureEvent, FRAME_QUEUE, RgbLayout, ScreenQuality, ScreenSource,
-    ScreenSourceId, fit_dimensions, frame_interval, rgb_rows_to_bgra, scale_bgra_to_fit,
+    ScreenSourceId, fit_dimensions, frame_interval, interleave_stereo, rgb_rows_to_bgra,
+    scale_bgra_to_fit,
 };
 
 pub(crate) const USES_NATIVE_PICKER: bool = true;
@@ -872,15 +873,11 @@ fn run_audio_pipewire(gate: Arc<LoopGate>, tx: mpsc::Sender<AudioFrame>) -> Resu
                 .chunks_exact(4)
                 .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
                 .collect();
-            let mut mono = Vec::with_capacity(samples.len() / channels);
-            let scale = 1.0 / channels as f32;
-            for frame in samples.chunks_exact(channels) {
-                mono.push(frame.iter().sum::<f32>() * scale);
-            }
-            if !mono.is_empty() {
+            let samples = interleave_stereo(&samples, channels);
+            if !samples.is_empty() {
                 let _ = user_data.tx.try_send(AudioFrame {
                     sample_rate: rate,
-                    samples: mono,
+                    samples,
                 });
             }
         })

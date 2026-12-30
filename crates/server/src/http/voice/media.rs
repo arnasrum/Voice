@@ -1,6 +1,7 @@
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -34,7 +35,7 @@ use webrtc::{
     },
     rtp::packet::Packet,
     rtp_transceiver::{
-        RTCPFeedback, RTCRtpTransceiverInit,
+        RTCPFeedback, RTCRtpTransceiverInit, TYPE_RTCP_FB_NACK, TYPE_RTCP_FB_TRANSPORT_CC,
         rtp_codec::{
             RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability,
             RTPCodecType,
@@ -42,6 +43,7 @@ use webrtc::{
         rtp_sender::RTCRtpSender,
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
+    sdp::extmap::TRANSPORT_CC_URI,
     track::{
         track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
         track_remote::TrackRemote,
@@ -94,8 +96,16 @@ impl Media {
             RTPCodecType::Video,
             None,
         )?;
-        // A NACK responder could retransmit a stopped share from its packet cache.
-        let interceptors = configure_rtcp_reports(Registry::new());
+        codecs.register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: TRANSPORT_CC_URI.into(),
+            },
+            RTPCodecType::Audio,
+            None,
+        )?;
+        // Audio-only NACK/RTX (same-SSRC retransmission) and TWCC. Video has
+        // only PLI feedback, so its stopped-share packets are never cached.
+        let interceptors = audio_interceptors();
         let socket = UdpSocket::bind(settings.listen)
             .await
             .with_context(|| format!("Could not bind {} (VOICE_MEDIA_LISTEN)", settings.listen))?;
@@ -271,6 +281,7 @@ impl Drop for Peer {
 pub(super) struct ForwardTracks {
     slots: Vec<ForwardSlot>,
     listener_id: u64,
+    transport: audio_stats::SharedTransport,
 }
 
 struct ForwardSlot {
@@ -314,13 +325,18 @@ impl ForwardTracks {
         Self {
             slots: Vec::new(),
             listener_id,
+            transport: Arc::new(Mutex::new(voice_protocol::media_stats::LegStats::default())),
         }
     }
 
     pub(super) fn sync_feedback(&self) {
+        let transport = self.transport.lock().unwrap().clone();
         for slot in &self.slots {
             if let Some(active) = &slot.active {
-                let stats = slot.stats.lock().unwrap().clone();
+                let mut stats = slot.stats.lock().unwrap().clone();
+                stats.reports = stats.reports.saturating_add(transport.reports);
+                stats.fraction_lost = stats.fraction_lost.max(transport.fraction_lost);
+                stats.jitter = stats.jitter.max(transport.jitter);
                 active
                     .source
                     .update_listener_quality(self.listener_id, &stats);
@@ -375,13 +391,18 @@ impl ForwardTracks {
                 let sender = transceiver.sender().await;
                 let rtcp_sender = Arc::clone(&sender);
                 let stats = audio_stats::new_stats();
+                let transport = Arc::clone(&self.transport);
                 self.slots.push(ForwardSlot {
                     member_id: source.member_id,
                     sender,
                     track,
                     timeline: Arc::new(Mutex::new(Timeline::default())),
                     stats: Arc::clone(&stats),
-                    rtcp: tokio::spawn(audio_stats::drain_rtcp(rtcp_sender, stats)),
+                    rtcp: tokio::spawn(audio_stats::drain_rtcp(
+                        rtcp_sender,
+                        stats,
+                        Some(transport),
+                    )),
                     active: None,
                 });
                 changed = true;
@@ -538,8 +559,40 @@ fn opus() -> RTCRtpCodecCapability {
         clock_rate: 48_000,
         channels: 2,
         sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
+        rtcp_feedback: vec![
+            RTCPFeedback {
+                typ: TYPE_RTCP_FB_NACK.into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: TYPE_RTCP_FB_TRANSPORT_CC.into(),
+                parameter: String::new(),
+            },
+        ],
         ..Default::default()
     }
+}
+
+fn audio_interceptors() -> Registry {
+    let mut registry = configure_rtcp_reports(Registry::new());
+    // TWCC sender runs before the NACK responder so retransmissions get a
+    // fresh transport-wide sequence number.
+    registry.add(Box::new(
+        webrtc::interceptor::twcc::sender::Sender::builder(),
+    ));
+    registry.add(Box::new(
+        webrtc::interceptor::nack::responder::Responder::builder().with_log2_size(8),
+    ));
+    registry.add(Box::new(
+        webrtc::interceptor::nack::generator::Generator::builder()
+            .with_log2_size_minus_6(3)
+            .with_skip_last_n(2)
+            .with_interval(Duration::from_millis(40)),
+    ));
+    registry.add(Box::new(
+        webrtc::interceptor::twcc::receiver::Receiver::builder(),
+    ));
+    registry
 }
 
 fn vp8() -> RTCRtpCodecCapability {

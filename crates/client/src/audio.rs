@@ -3,19 +3,21 @@ mod denoise;
 mod device;
 mod limiter;
 mod local;
+pub(crate) mod opus_ext;
 pub(crate) mod pcm;
 mod playback;
 mod processing;
 mod stats;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc as ready_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait};
-use opus::{Application, Bitrate, Channels, Encoder, Signal};
+use opus::{Application, Bitrate, Channels, Signal};
+use opus_ext::Encoder;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{
     mpsc::{Sender, UnboundedSender},
@@ -34,6 +36,9 @@ use stats::SourceStats;
 
 const OPUS_RATE: u32 = 48_000;
 const FRAME_SAMPLES: usize = OPUS_RATE as usize / 50;
+const STEREO_SAMPLES: usize = FRAME_SAMPLES * 2;
+const ECHO_CHUNK_SAMPLES: usize = FRAME_SAMPLES;
+const REFERENCE_QUEUE_CHUNKS: usize = 16;
 const OWNER_INTERVAL: Duration = Duration::from_millis(4);
 const PLAYBACK_INTERVAL: Duration = Duration::from_millis(2);
 const ECHO_REFERENCES: usize = 16;
@@ -387,6 +392,118 @@ pub(crate) struct Session {
     owner: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ReferenceTap {
+    chunks: Arc<Mutex<VecDeque<[f32; STEREO_SAMPLES]>>>,
+}
+
+impl ReferenceTap {
+    pub(crate) fn push(&self, frame: &[f32; STEREO_SAMPLES]) {
+        let mut chunks = self.chunks.lock().unwrap();
+        if chunks.len() >= REFERENCE_QUEUE_CHUNKS {
+            chunks.pop_front();
+        }
+        chunks.push_back(*frame);
+    }
+
+    pub(crate) fn pop(&self) -> Option<[f32; STEREO_SAMPLES]> {
+        self.chunks.lock().unwrap().pop_front()
+    }
+
+    pub(crate) fn clear(&self) {
+        self.chunks.lock().unwrap().clear();
+    }
+}
+
+pub(crate) struct LoopbackEcho {
+    left: EchoCanceller,
+    right: EchoCanceller,
+    left_buf: [f32; ECHO_CHUNK_SAMPLES],
+    right_buf: [f32; ECHO_CHUNK_SAMPLES],
+    filled: usize,
+    reference: ReferenceTap,
+}
+
+impl LoopbackEcho {
+    pub(crate) fn new(reference: ReferenceTap) -> Self {
+        Self {
+            left: EchoCanceller::new(),
+            right: EchoCanceller::new(),
+            left_buf: [0.0; ECHO_CHUNK_SAMPLES],
+            right_buf: [0.0; ECHO_CHUNK_SAMPLES],
+            filled: 0,
+            reference,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.left.suspend();
+        self.right.suspend();
+        self.left_buf.fill(0.0);
+        self.right_buf.fill(0.0);
+        self.filled = 0;
+        self.reference.clear();
+    }
+
+    pub(crate) fn push(&mut self, frame: &[f32; STEREO_SAMPLES], emit: impl FnMut(f32, f32)) {
+        self.push_inner(frame, emit, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_at(
+        &mut self,
+        frame: &[f32; STEREO_SAMPLES],
+        emit: impl FnMut(f32, f32),
+        now: Option<Instant>,
+    ) {
+        self.push_inner(frame, emit, now);
+    }
+
+    fn push_inner(
+        &mut self,
+        frame: &[f32; STEREO_SAMPLES],
+        mut emit: impl FnMut(f32, f32),
+        now: Option<Instant>,
+    ) {
+        for pair in frame.chunks_exact(2) {
+            self.left_buf[self.filled] = pair[0];
+            self.right_buf[self.filled] = pair[1];
+            self.filled += 1;
+            if self.filled == ECHO_CHUNK_SAMPLES {
+                self.flush(&mut emit, now);
+            }
+        }
+    }
+
+    fn flush(&mut self, emit: &mut impl FnMut(f32, f32), now: Option<Instant>) {
+        if let Some(reference) = self.reference.pop() {
+            let mut left = [0.0_f32; ECHO_CHUNK_SAMPLES];
+            let mut right = [0.0_f32; ECHO_CHUNK_SAMPLES];
+            for (index, pair) in reference.chunks_exact(2).enumerate() {
+                left[index] = pair[0];
+                right[index] = pair[1];
+            }
+            if let Some(now) = now {
+                self.left.push_reference_at(&left, now);
+                self.right.push_reference_at(&right, now);
+                self.left.process_at(&mut self.left_buf, now);
+                self.right.process_at(&mut self.right_buf, now);
+            } else {
+                self.left.push_reference(&left);
+                self.right.push_reference(&right);
+                self.left.process(&mut self.left_buf);
+                self.right.process(&mut self.right_buf);
+            }
+        }
+        for index in 0..ECHO_CHUNK_SAMPLES {
+            emit(self.left_buf[index], self.right_buf[index]);
+        }
+        self.left_buf.fill(0.0);
+        self.right_buf.fill(0.0);
+        self.filled = 0;
+    }
+}
+
 struct Shared {
     stopped: Arc<AtomicBool>,
     deafened: AtomicBool,
@@ -421,6 +538,7 @@ impl Session {
         agc: Arc<AtomicBool>,
         gains: GainTable,
         gain_origin: String,
+        reference_tap: ReferenceTap,
     ) -> Result<Self, String> {
         let setting = CaptureSetting::default();
         let shared = Arc::new(Shared {
@@ -473,6 +591,7 @@ impl Session {
                     &devices.input,
                     &noise_suppression,
                     &agc,
+                    reference_tap,
                 );
                 owned.stopped.store(true, Ordering::Release);
                 if let Err(error) = result {
@@ -571,7 +690,14 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
-    pub(crate) fn push(&self, stream: u32, member_id: &str, sequence: u16, opus: Vec<u8>) {
+    pub(crate) fn push_with_channels(
+        &self,
+        stream: u32,
+        member_id: &str,
+        sequence: u16,
+        opus: Vec<u8>,
+        channels: usize,
+    ) {
         if let Some(shared) = self.shared.upgrade()
             && !shared.stopped.load(Ordering::Acquire)
         {
@@ -579,7 +705,7 @@ impl Playback {
                 .inbox
                 .lock()
                 .unwrap()
-                .push(stream, member_id, sequence, opus);
+                .push_with_channels(stream, member_id, sequence, opus, channels);
         }
     }
 
@@ -612,6 +738,7 @@ fn run(
     input_choice: &DeviceChoice,
     noise_suppression: &AtomicU8,
     agc: &AtomicBool,
+    reference_tap: ReferenceTap,
 ) -> Result<(), String> {
     let (reference_tx, reference_rx) = ready_channel::sync_channel(ECHO_REFERENCES);
     let reference_dropped = Arc::new(AtomicBool::new(false));
@@ -625,7 +752,9 @@ fn run(
         thread::Builder::new()
             .name("voice-playback".into())
             .spawn(move || {
-                if let Err(message) = playback_loop(shared, feeder, reference_tx, &dropped, &stop) {
+                if let Err(message) =
+                    playback_loop(shared, feeder, reference_tx, &dropped, &stop, reference_tap)
+                {
                     *error.lock().unwrap() = Some(message);
                 }
             })
@@ -743,31 +872,78 @@ fn playback_loop(
     reference: ready_channel::SyncSender<[f32; FRAME_SAMPLES]>,
     reference_dropped: &AtomicBool,
     stop: &AtomicBool,
+    reference_tap: ReferenceTap,
 ) -> Result<(), String> {
     let mut mixer = Mixer::with_limiter_and_stats(shared.source_stats.clone());
-    let mut resampler = Resampler::new(OPUS_RATE, feeder.rate);
-    let mut mixed = [0.0; FRAME_SAMPLES];
-    let silence = [0.0; FRAME_SAMPLES];
+    let mut resampler_left = Resampler::new(OPUS_RATE, feeder.rate);
+    let mut resampler_right = Resampler::new(OPUS_RATE, feeder.rate);
+    let mut left_out = Vec::with_capacity(FRAME_SAMPLES + 64);
+    let mut right_out = Vec::with_capacity(FRAME_SAMPLES + 64);
+    let mut mixed = [0.0; STEREO_SAMPLES];
+    let silence = [0.0; STEREO_SAMPLES];
+    let mut mono_reference = [0.0; FRAME_SAMPLES];
     while !stop.load(Ordering::Acquire) && !shared.stopped.load(Ordering::Acquire) {
         mixer.receive(&mut shared.inbox.lock().unwrap());
         if output_is_deafened(&shared) {
             mixer.reset_limiter();
             while feeder.needs_samples() {
-                write_output(&mut feeder, &mut resampler, &silence);
-                send_reference(&reference, reference_dropped, &silence);
+                write_output(
+                    &mut feeder,
+                    &mut resampler_left,
+                    &mut resampler_right,
+                    &silence,
+                    &mut left_out,
+                    &mut right_out,
+                );
+                mono_reference.fill(0.0);
+                send_reference(
+                    &reference,
+                    reference_dropped,
+                    &reference_tap,
+                    &silence,
+                    &mono_reference,
+                );
             }
         } else {
             while feeder.needs_samples() {
-                if !mixer.mix(&mut mixed, &shared.gains, &shared.gain_origin)? {
+                if !mixer.mix_stereo(&mut mixed, &shared.gains, &shared.gain_origin)? {
                     // Keep the device fed with silence while no member is audible.
                     while feeder.needs_samples() {
-                        write_output(&mut feeder, &mut resampler, &mixed);
-                        send_reference(&reference, reference_dropped, &mixed);
+                        write_output(
+                            &mut feeder,
+                            &mut resampler_left,
+                            &mut resampler_right,
+                            &mixed,
+                            &mut left_out,
+                            &mut right_out,
+                        );
+                        stereo_reference(&mixed, &mut mono_reference);
+                        send_reference(
+                            &reference,
+                            reference_dropped,
+                            &reference_tap,
+                            &mixed,
+                            &mono_reference,
+                        );
                     }
                     break;
                 }
-                write_output(&mut feeder, &mut resampler, &mixed);
-                send_reference(&reference, reference_dropped, &mixed);
+                write_output(
+                    &mut feeder,
+                    &mut resampler_left,
+                    &mut resampler_right,
+                    &mixed,
+                    &mut left_out,
+                    &mut right_out,
+                );
+                stereo_reference(&mixed, &mut mono_reference);
+                send_reference(
+                    &reference,
+                    reference_dropped,
+                    &reference_tap,
+                    &mixed,
+                    &mono_reference,
+                );
             }
         }
         shared
@@ -781,26 +957,43 @@ fn playback_loop(
     Ok(())
 }
 
+fn stereo_reference(stereo: &[f32; STEREO_SAMPLES], mono: &mut [f32; FRAME_SAMPLES]) {
+    for (out, pair) in mono.iter_mut().zip(stereo.chunks_exact(2)) {
+        *out = 0.5 * (pair[0] + pair[1]);
+    }
+}
+
 fn send_reference(
     reference: &ready_channel::SyncSender<[f32; FRAME_SAMPLES]>,
     dropped: &AtomicBool,
-    frame: &[f32; FRAME_SAMPLES],
+    tap: &ReferenceTap,
+    stereo: &[f32; STEREO_SAMPLES],
+    mono: &[f32; FRAME_SAMPLES],
 ) {
-    if reference.try_send(*frame).is_err() {
+    tap.push(stereo);
+    if reference.try_send(*mono).is_err() {
         dropped.store(true, Ordering::Release);
     }
 }
 
 fn write_output(
     feeder: &mut OutputFeeder,
-    resampler: &mut Resampler,
-    frame: &[f32; FRAME_SAMPLES],
+    resampler_left: &mut Resampler,
+    resampler_right: &mut Resampler,
+    frame: &[f32; STEREO_SAMPLES],
+    left_out: &mut Vec<f32>,
+    right_out: &mut Vec<f32>,
 ) {
+    left_out.clear();
+    right_out.clear();
+    for pair in frame.chunks_exact(2) {
+        resampler_left.push(pair[0], |sample| left_out.push(sample));
+        resampler_right.push(pair[1], |sample| right_out.push(sample));
+    }
     feeder.samples.write(|batch| {
-        for sample in frame.iter().copied() {
-            resampler.push(sample, |sample| {
-                batch.push(sample);
-            });
+        for (left, right) in left_out.iter().zip(right_out.iter()) {
+            batch.push(*left);
+            batch.push(*right);
         }
     });
 }
@@ -886,6 +1079,65 @@ mod tests {
     }
 
     #[test]
+    fn loopback_echo_attenuates_playback_reference() {
+        use super::{FRAME_SAMPLES, LoopbackEcho, ReferenceTap, STEREO_SAMPLES};
+
+        let frames = 60_usize;
+        let mut state = 0x1234_5678_u32;
+        let reference: Vec<[f32; STEREO_SAMPLES]> = (0..frames)
+            .map(|_| {
+                let mut samples = [0.0_f32; STEREO_SAMPLES];
+                for sample in &mut samples {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *sample = ((state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.8;
+                }
+                samples
+            })
+            .collect();
+        let delay = 2_000_usize;
+        let tap = ReferenceTap::default();
+        let mut echo = LoopbackEcho::new(tap.clone());
+        echo.reset();
+        let mut output = Vec::with_capacity(frames * FRAME_SAMPLES);
+        let mut input_energy = 0.0_f64;
+        let mut output_energy = 0.0_f64;
+        let mut now = Instant::now();
+        for frame in 0..frames {
+            tap.push(&reference[frame]);
+            let mut capture = [0.0_f32; STEREO_SAMPLES];
+            for index in 0..FRAME_SAMPLES {
+                let absolute = frame * FRAME_SAMPLES + index;
+                if absolute >= delay {
+                    let delayed = absolute - delay;
+                    let frame_ref = &reference[delayed / FRAME_SAMPLES];
+                    let base = (delayed % FRAME_SAMPLES) * 2;
+                    capture[index * 2] = frame_ref[base] * 0.4;
+                    capture[index * 2 + 1] = frame_ref[base + 1] * 0.4;
+                }
+            }
+            echo.push_at(
+                &capture,
+                |left, right| output.push([left, right]),
+                Some(now),
+            );
+            now += Duration::from_millis(20);
+            if frame >= 30 {
+                input_energy += capture
+                    .iter()
+                    .map(|sample| f64::from(*sample).powi(2))
+                    .sum::<f64>();
+            }
+        }
+        for pair in output.iter().skip(30 * FRAME_SAMPLES) {
+            output_energy += f64::from(pair[0]).powi(2) + f64::from(pair[1]).powi(2);
+        }
+        assert!(
+            output_energy < input_energy * 0.25,
+            "loopback echo was not attenuated: input={input_energy}, output={output_energy}"
+        );
+    }
+
+    #[test]
     fn voice_encoder_uses_loss_resilient_profile() {
         use opus::{Application, Bitrate, Signal};
 
@@ -935,7 +1187,8 @@ mod tests {
         assert_eq!(adaptation.profile(), PROTECTED_ENCODER_PROFILE);
         assert!(PROTECTED_ENCODER_PROFILE.bitrate < DEFAULT_ENCODER_PROFILE.bitrate);
         assert!(PROTECTED_ENCODER_PROFILE.loss_perc > DEFAULT_ENCODER_PROFILE.loss_perc);
-        assert!(PROTECTED_ENCODER_PROFILE.inband_fec);
+        assert!(!PROTECTED_ENCODER_PROFILE.inband_fec);
+        assert!(PROTECTED_ENCODER_PROFILE.dred_frames > 0);
 
         let mut reached_emergency = false;
         for _ in 0..20 {
@@ -949,6 +1202,8 @@ mod tests {
         assert!(EMERGENCY_ENCODER_PROFILE.loss_perc > PROTECTED_ENCODER_PROFILE.loss_perc);
         assert!(EMERGENCY_ENCODER_PROFILE.bitrate >= 16_000);
         assert!(EMERGENCY_ENCODER_PROFILE.loss_perc <= 40);
+        assert!(!EMERGENCY_ENCODER_PROFILE.inband_fec);
+        assert!(EMERGENCY_ENCODER_PROFILE.dred_frames > 0);
 
         // Recovery steps down only after sustained clean reports.
         let mut protected_again = false;
@@ -1061,7 +1316,7 @@ mod tests {
     }
 
     #[test]
-    fn encoder_profiles_apply_bounded_settings_without_dropping_fec() {
+    fn encoder_profiles_apply_bounded_settings() {
         use super::{
             DEFAULT_ENCODER_PROFILE, EMERGENCY_ENCODER_PROFILE, PROTECTED_ENCODER_PROFILE,
             configure_encoder,
@@ -1073,8 +1328,9 @@ mod tests {
             PROTECTED_ENCODER_PROFILE,
             EMERGENCY_ENCODER_PROFILE,
         ] {
-            let mut encoder = opus::Encoder::new(48_000, opus::Channels::Mono, Application::Voip)
-                .expect("encoder");
+            let mut encoder =
+                super::opus_ext::Encoder::new(48_000, opus::Channels::Mono, Application::Voip)
+                    .expect("encoder");
             configure_encoder(&mut encoder, profile).expect("configure");
             assert_eq!(
                 encoder.get_bitrate().unwrap(),
@@ -1085,7 +1341,16 @@ mod tests {
             assert!(encoder.get_vbr().unwrap());
             assert_eq!(encoder.get_inband_fec().unwrap(), profile.inband_fec);
             assert_eq!(encoder.get_packet_loss_perc().unwrap(), profile.loss_perc);
+            assert_eq!(encoder.get_dred_duration().unwrap(), profile.dred_frames);
         }
+    }
+
+    #[test]
+    fn extended_decoder_enables_deep_plc_and_osce_bwe() {
+        let mut decoder =
+            super::opus_ext::Decoder::new(48_000, opus::Channels::Mono).expect("decoder");
+        assert_eq!(decoder.get_complexity().unwrap(), 7);
+        assert_eq!(decoder.get_osce_bwe().unwrap(), 1);
     }
 
     #[test]
@@ -1117,7 +1382,14 @@ mod tests {
         let thread_dropped = Arc::clone(&dropped);
         let thread_shared = Arc::clone(&shared);
         let handle = thread::spawn(move || {
-            playback_loop(thread_shared, feeder, tx, &thread_dropped, &thread_stop)
+            playback_loop(
+                thread_shared,
+                feeder,
+                tx,
+                &thread_dropped,
+                &thread_stop,
+                super::ReferenceTap::default(),
+            )
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut popped = 0;
@@ -1186,7 +1458,14 @@ mod tests {
         let thread_dropped = Arc::clone(&dropped);
         let thread_shared = Arc::clone(&shared);
         let handle = thread::spawn(move || {
-            playback_loop(thread_shared, feeder, tx, &thread_dropped, &thread_stop)
+            playback_loop(
+                thread_shared,
+                feeder,
+                tx,
+                &thread_dropped,
+                &thread_stop,
+                super::ReferenceTap::default(),
+            )
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1293,6 +1572,7 @@ struct EncoderProfile {
     loss_perc: i32,
     complexity: i32,
     inband_fec: bool,
+    dred_frames: i32,
 }
 
 const DEFAULT_ENCODER_PROFILE: EncoderProfile = EncoderProfile {
@@ -1300,18 +1580,21 @@ const DEFAULT_ENCODER_PROFILE: EncoderProfile = EncoderProfile {
     loss_perc: VOICE_LOSS_PERC,
     complexity: VOICE_COMPLEXITY,
     inband_fec: true,
+    dred_frames: 0,
 };
 const PROTECTED_ENCODER_PROFILE: EncoderProfile = EncoderProfile {
     bitrate: 24_000,
     loss_perc: 25,
     complexity: VOICE_COMPLEXITY,
-    inband_fec: true,
+    inband_fec: false,
+    dred_frames: 10,
 };
 const EMERGENCY_ENCODER_PROFILE: EncoderProfile = EncoderProfile {
-    bitrate: 16_000,
+    bitrate: 22_000,
     loss_perc: 40,
     complexity: VOICE_COMPLEXITY,
-    inband_fec: true,
+    inband_fec: false,
+    dred_frames: 5,
 };
 
 struct EncoderAdaptation {
@@ -1433,7 +1716,7 @@ impl EncoderAdaptation {
 }
 
 fn configure_encoder(encoder: &mut Encoder, profile: EncoderProfile) -> Result<(), String> {
-    let configure = |result: opus::Result<()>| {
+    let configure = |result: opus_ext::Result<()>| {
         result.map_err(|error| format!("Could not configure the Opus encoder: {error}"))
     };
     configure(encoder.set_bitrate(Bitrate::Bits(profile.bitrate)))?;
@@ -1442,6 +1725,7 @@ fn configure_encoder(encoder: &mut Encoder, profile: EncoderProfile) -> Result<(
     configure(encoder.set_signal(Signal::Voice))?;
     configure(encoder.set_inband_fec(profile.inband_fec))?;
     configure(encoder.set_packet_loss_perc(profile.loss_perc))?;
+    configure(encoder.set_dred_duration(profile.dred_frames))?;
     Ok(())
 }
 

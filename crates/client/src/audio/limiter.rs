@@ -1,7 +1,5 @@
 //! Zero-latency peak limiter for the mixed playback signal.
 
-use super::FRAME_SAMPLES;
-
 const THRESHOLD: f32 = 0.891_250_9;
 /// Per-sample release coefficient (~100 ms time constant at 48 kHz).
 const RELEASE_STEP: f32 = 0.000_208;
@@ -21,7 +19,7 @@ impl Limiter {
         self.gain = 1.0;
     }
 
-    pub(super) fn process(&mut self, frame: &mut [f32; FRAME_SAMPLES]) {
+    pub(super) fn process(&mut self, frame: &mut [f32]) {
         for sample in frame.iter_mut() {
             if !sample.is_finite() {
                 *sample = 0.0;
@@ -52,7 +50,8 @@ impl Limiter {
 
 #[cfg(test)]
 mod tests {
-    use super::{FRAME_SAMPLES, Limiter, THRESHOLD};
+    use super::{Limiter, THRESHOLD};
+    use crate::audio::FRAME_SAMPLES;
 
     #[test]
     fn passes_audio_below_threshold_unchanged() {

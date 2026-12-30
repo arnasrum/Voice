@@ -48,14 +48,25 @@ use webrtc::{
         peer_connection_state::RTCPeerConnectionState,
         sdp::session_description::RTCSessionDescription,
     },
-    rtcp::{packet::Packet as RtcpPacket, receiver_report::ReceiverReport},
+    rtcp::{
+        packet::Packet as RtcpPacket,
+        receiver_report::ReceiverReport,
+        transport_feedbacks::transport_layer_cc::{
+            PacketStatusChunk, SymbolTypeTcc, TransportLayerCc,
+        },
+    },
     rtp_transceiver::{
-        RTCPFeedback, RTCRtpTransceiver, RTCRtpTransceiverInit,
-        rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
+        RTCPFeedback, RTCRtpTransceiver, RTCRtpTransceiverInit, TYPE_RTCP_FB_NACK,
+        TYPE_RTCP_FB_TRANSPORT_CC,
+        rtp_codec::{
+            RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability,
+            RTPCodecType,
+        },
         rtp_receiver::RTCRtpReceiver,
         rtp_sender::RTCRtpSender,
         rtp_transceiver_direction::RTCRtpTransceiverDirection,
     },
+    sdp::extmap::TRANSPORT_CC_URI,
     track::{
         track_local::{
             track_local_static_rtp::TrackLocalStaticRTP,
@@ -380,13 +391,7 @@ async fn run(
     let mut publish_audio_track = None;
     let mut publish_audio_uplink = None;
     if crate::screen_capture::audio_supported() {
-        let capability = RTCRtpCodecCapability {
-            mime_type: MIME_TYPE_OPUS.to_owned(),
-            clock_rate: 48_000,
-            channels: 2,
-            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-            ..Default::default()
-        };
+        let capability = opus_capability();
         let track = Arc::new(TrackLocalStaticSample::new(
             capability,
             "screen-audio".into(),
@@ -461,16 +466,25 @@ async fn run(
         Box::pin(async {})
     }));
     let sender = uplink.sender().await;
+    let reference_tap = audio::ReferenceTap::default();
     let publish_media = match (&publish_track, &publish_uplink) {
         (Some(track), Some(transceiver)) => {
-            let mut media =
-                screen::PublishMedia::new(Arc::clone(track), transceiver.sender().await);
+            let mut media = screen::PublishMedia::new(
+                Arc::clone(track),
+                transceiver.sender().await,
+                reference_tap.clone(),
+            );
             if let (Some(audio_track), Some(audio_uplink)) =
                 (&publish_audio_track, &publish_audio_uplink)
             {
+                let audio_sender = audio_uplink.sender().await;
+                tokio::spawn(drain_rtcp(
+                    Arc::clone(&audio_sender),
+                    Arc::new(Mutex::new(LegStats::default())),
+                ));
                 media = media.with_audio(
                     Arc::clone(audio_track),
-                    audio_uplink.sender().await,
+                    audio_sender,
                     Arc::clone(audio_uplink),
                 );
             }
@@ -509,6 +523,7 @@ async fn run(
             gains,
             gain_origin,
             listener_feedback,
+            reference_tap,
         };
         tokio::select! {
             biased;
@@ -599,14 +614,50 @@ async fn open(endpoint: Url, authorization: Option<HeaderValue>) -> Result<Socke
     }
 }
 
-async fn new_peer() -> webrtc::error::Result<(RTCPeerConnection, Arc<TrackLocalStaticSample>)> {
-    let codec = RTCRtpCodecCapability {
+fn opus_capability() -> RTCRtpCodecCapability {
+    RTCRtpCodecCapability {
         mime_type: MIME_TYPE_OPUS.to_owned(),
-        clock_rate: 48000,
+        clock_rate: 48_000,
         channels: 2,
         sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+        rtcp_feedback: vec![
+            RTCPFeedback {
+                typ: TYPE_RTCP_FB_NACK.to_owned(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: TYPE_RTCP_FB_TRANSPORT_CC.to_owned(),
+                parameter: String::new(),
+            },
+        ],
         ..Default::default()
-    };
+    }
+}
+
+fn audio_interceptors() -> Registry {
+    let mut registry = configure_rtcp_reports(Registry::new());
+    // TWCC sender runs before the NACK responder so retransmissions get a
+    // fresh transport-wide sequence number.
+    registry.add(Box::new(
+        webrtc::interceptor::twcc::sender::Sender::builder(),
+    ));
+    registry.add(Box::new(
+        webrtc::interceptor::nack::responder::Responder::builder().with_log2_size(8),
+    ));
+    registry.add(Box::new(
+        webrtc::interceptor::nack::generator::Generator::builder()
+            .with_log2_size_minus_6(3)
+            .with_skip_last_n(2)
+            .with_interval(Duration::from_millis(40)),
+    ));
+    registry.add(Box::new(
+        webrtc::interceptor::twcc::receiver::Receiver::builder(),
+    ));
+    registry
+}
+
+async fn new_peer() -> webrtc::error::Result<(RTCPeerConnection, Arc<TrackLocalStaticSample>)> {
+    let codec = opus_capability();
     let mut engine = MediaEngine::default();
     engine.register_codec(
         RTCRtpCodecParameters {
@@ -616,6 +667,13 @@ async fn new_peer() -> webrtc::error::Result<(RTCPeerConnection, Arc<TrackLocalS
         },
         RTPCodecType::Audio,
     )?;
+    engine.register_header_extension(
+        RTCRtpHeaderExtensionCapability {
+            uri: TRANSPORT_CC_URI.to_owned(),
+        },
+        RTPCodecType::Audio,
+        None,
+    )?;
     screen::register(&mut engine)?;
     let mut settings = SettingEngine::default();
     settings.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
@@ -624,7 +682,7 @@ async fn new_peer() -> webrtc::error::Result<(RTCPeerConnection, Arc<TrackLocalS
     let peer = APIBuilder::new()
         .with_setting_engine(settings)
         .with_media_engine(engine)
-        .with_interceptor_registry(configure_rtcp_reports(Registry::new()))
+        .with_interceptor_registry(audio_interceptors())
         .build()
         .new_peer_connection(RTCConfiguration::default())
         .await?;
@@ -846,6 +904,7 @@ struct Media {
     gains: audio::GainTable,
     gain_origin: String,
     listener_feedback: mpsc::UnboundedReceiver<ListenerQuality>,
+    reference_tap: audio::ReferenceTap,
 }
 
 impl Media {
@@ -871,6 +930,7 @@ impl Media {
             gains,
             gain_origin,
             mut listener_feedback,
+            reference_tap,
         } = self;
         if !matches!(
             time::timeout(UDP_TIMEOUT, connected(&mut states)).await,
@@ -892,6 +952,7 @@ impl Media {
                     agc,
                     gains,
                     gain_origin,
+                    reference_tap,
                 )
             }))
             .await;
@@ -1108,10 +1169,60 @@ async fn drain_rtcp(sender: Arc<RTCRtpSender>, stats: Arc<Mutex<LegStats>>) {
         match sender.read(&mut buffer).await {
             Ok((packets, _)) => {
                 observe_receiver_reports(&packets, expected_ssrc, &stats, SystemTime::now());
+                observe_transport_feedback(&packets, &stats);
             }
             Err(error) if malformed_rtcp(&error) => continue,
             Err(_) => return,
         }
+    }
+}
+
+fn observe_transport_feedback(
+    packets: &[Box<dyn RtcpPacket + Send + Sync>],
+    stats: &Mutex<LegStats>,
+) {
+    for packet in packets {
+        let Some(report) = packet.as_any().downcast_ref::<TransportLayerCc>() else {
+            continue;
+        };
+        let mut symbols = Vec::new();
+        for chunk in &report.packet_chunks {
+            match chunk {
+                PacketStatusChunk::RunLengthChunk(run) => {
+                    symbols.extend(std::iter::repeat_n(
+                        run.packet_status_symbol,
+                        usize::from(run.run_length),
+                    ));
+                }
+                PacketStatusChunk::StatusVectorChunk(vector) => {
+                    symbols.extend(vector.symbol_list.iter().copied());
+                }
+            }
+        }
+        symbols.truncate(usize::from(report.packet_status_count));
+        let mut deltas = report.recv_deltas.iter();
+        let mut received = Vec::with_capacity(symbols.len());
+        let mut aligned = Vec::with_capacity(symbols.len());
+        for symbol in symbols {
+            match symbol {
+                SymbolTypeTcc::PacketNotReceived => {
+                    received.push(false);
+                    aligned.push(None);
+                }
+                SymbolTypeTcc::PacketReceivedSmallDelta
+                | SymbolTypeTcc::PacketReceivedLargeDelta => {
+                    received.push(true);
+                    aligned.push(deltas.next().map(|delta| delta.delta));
+                }
+                SymbolTypeTcc::PacketReceivedWithoutDelta => {
+                    received.push(true);
+                    aligned.push(None);
+                }
+            }
+        }
+        let feedback =
+            voice_protocol::media_stats::summarize_transport_feedback(&received, &aligned, 20_000);
+        stats.lock().unwrap().observe_transport(feedback);
     }
 }
 
@@ -1176,12 +1287,14 @@ async fn drain_receiver_rtcp(receiver: Arc<RTCRtpReceiver>) {
 async fn play_track(track: Arc<TrackRemote>, playback: audio::Playback) {
     let ssrc = track.ssrc();
     let member_id = track.id();
+    let channels = if member_id == "screen-audio" { 2 } else { 1 };
     while let Ok((packet, _)) = track.read_rtp().await {
-        playback.push(
+        playback.push_with_channels(
             ssrc,
             &member_id,
             packet.header.sequence_number,
             packet.payload.to_vec(),
+            channels,
         );
     }
     playback.remove(ssrc);
@@ -1199,14 +1312,18 @@ mod tests {
 
     use voice_protocol::media_stats::{LegStats, ntp_middle};
     use webrtc::rtcp::{
-        packet::Packet as RtcpPacket, receiver_report::ReceiverReport,
+        packet::Packet as RtcpPacket,
+        receiver_report::ReceiverReport,
         reception_report::ReceptionReport,
+        transport_feedbacks::transport_layer_cc::{
+            PacketStatusChunk, RecvDelta, RunLengthChunk, SymbolTypeTcc, TransportLayerCc,
+        },
     };
 
     use super::{
         CaptureMode, CaptureSetting, ConnectionHealth, DISCONNECT_GRACE, Instant, MAX_ENCODED_AGE,
         RTCPeerConnectionState, WriteOutcome, can_send_capture, handle_write_outcome,
-        malformed_rtcp, observe_receiver_reports, write_with_timeout,
+        malformed_rtcp, observe_receiver_reports, observe_transport_feedback, write_with_timeout,
     };
 
     struct Pending;
@@ -1356,6 +1473,57 @@ mod tests {
             Box::new(webrtc::rtcp::sender_report::SenderReport::default());
         observe_receiver_reports(&[other], None, &stats, now);
         assert_eq!(stats.lock().unwrap().reports, 1);
+    }
+
+    #[tokio::test]
+    async fn client_audio_offer_advertises_nack_and_transport_cc() {
+        let (peer, track) = super::new_peer().await.expect("peer");
+        peer.add_track(track).await.expect("add audio track");
+        let offer = peer.create_offer(None).await.expect("offer");
+        assert!(
+            offer
+                .sdp
+                .lines()
+                .any(|line| line.starts_with("a=rtcp-fb:111 nack"))
+        );
+        assert!(
+            offer
+                .sdp
+                .lines()
+                .any(|line| line.starts_with("a=rtcp-fb:111 transport-cc"))
+        );
+        assert!(offer.sdp.lines().any(|line| {
+            line.starts_with("a=extmap:") && line.contains("transport-wide-cc-extensions-01")
+        }));
+    }
+
+    #[test]
+    fn transport_feedback_updates_uplink_stats() {
+        let report: Box<dyn RtcpPacket + Send + Sync> = Box::new(TransportLayerCc {
+            sender_ssrc: 7,
+            media_ssrc: 42,
+            base_sequence_number: 10,
+            packet_status_count: 4,
+            packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+                packet_status_symbol: SymbolTypeTcc::PacketReceivedSmallDelta,
+                run_length: 4,
+                ..Default::default()
+            })],
+            recv_deltas: vec![20_000, 20_000, 30_000, 20_000]
+                .into_iter()
+                .map(|delta| RecvDelta {
+                    type_tcc_packet: SymbolTypeTcc::PacketReceivedSmallDelta,
+                    delta,
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let stats = Mutex::new(LegStats::default());
+        observe_transport_feedback(&[report], &stats);
+        let observed = stats.lock().unwrap();
+        assert_eq!(observed.reports, 1);
+        assert_eq!(observed.fraction_lost, 0);
+        assert_eq!(observed.jitter, 120);
     }
 
     #[test]

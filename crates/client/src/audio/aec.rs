@@ -101,7 +101,7 @@ impl EchoCanceller {
         self.push_reference_at(frame, Instant::now());
     }
 
-    fn push_reference_at(&mut self, frame: &[f32; FRAME_SAMPLES], now: Instant) {
+    pub(super) fn push_reference_at(&mut self, frame: &[f32; FRAME_SAMPLES], now: Instant) {
         let mut clean = [0.0_f32; FRAME_SAMPLES];
         let mut energy = 0.0_f32;
         for (out, &raw) in clean.iter_mut().zip(frame.iter()) {
@@ -415,7 +415,7 @@ impl EchoCanceller {
         self.process_at(frame, Instant::now());
     }
 
-    fn process_at(&mut self, frame: &mut [f32; FRAME_SAMPLES], now: Instant) {
+    pub(super) fn process_at(&mut self, frame: &mut [f32; FRAME_SAMPLES], now: Instant) {
         self.frames = self.frames.wrapping_add(1);
         if frame.iter().any(|sample| !sample.is_finite()) {
             for sample in frame.iter_mut() {

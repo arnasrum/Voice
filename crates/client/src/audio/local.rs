@@ -370,6 +370,7 @@ impl LocalPlayback {
                                     for &sample in &chunk[..len] {
                                         resampler.push(sample, |sample| {
                                             batch.push(sample);
+                                            batch.push(sample);
                                         });
                                     }
                                 });

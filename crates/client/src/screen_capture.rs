@@ -161,10 +161,33 @@ pub(crate) struct BgraFrame {
     pub(crate) pixels: Vec<u8>,
 }
 
-/// Mono system audio captured alongside a screen share.
+/// System audio captured alongside a screen share.
+///
+/// `samples` is interleaved stereo (`[L, R, L, R, ...]`) at `sample_rate` and
+/// always has an even length.
 pub(crate) struct AudioFrame {
     pub(crate) sample_rate: u32,
     pub(crate) samples: Vec<f32>,
+}
+
+/// Converts interleaved PCM with `channels` channels per frame into interleaved
+/// stereo. Mono is duplicated; two or more channels keep the first two.
+/// Incomplete trailing frames are dropped.
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+pub(crate) fn interleave_stereo(samples: &[f32], channels: usize) -> Vec<f32> {
+    if channels == 0 {
+        return Vec::new();
+    }
+    let frames = samples.len() / channels;
+    let mut stereo = Vec::with_capacity(frames * 2);
+    for frame in samples[..frames * channels].chunks_exact(channels) {
+        if channels == 1 {
+            stereo.extend_from_slice(&[frame[0], frame[0]]);
+        } else {
+            stereo.extend_from_slice(&frame[..2]);
+        }
+    }
+    stereo
 }
 
 pub(crate) enum CaptureEvent {
@@ -372,6 +395,26 @@ pub(crate) fn scale_bgra_to_fit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleave_stereo_duplicates_mono_and_keeps_left_right() {
+        assert_eq!(
+            interleave_stereo(&[1.0, 2.0, 3.0], 1),
+            [1.0, 1.0, 2.0, 2.0, 3.0, 3.0]
+        );
+        assert_eq!(
+            interleave_stereo(&[1.0, 2.0, 3.0, 4.0], 2),
+            [1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            interleave_stereo(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 4),
+            [1.0, 2.0, 5.0, 6.0]
+        );
+        assert_eq!(interleave_stereo(&[], 2), Vec::<f32>::new());
+        assert_eq!(interleave_stereo(&[1.0, 2.0, 3.0], 2), [1.0, 2.0]);
+        assert_eq!(interleave_stereo(&[1.0, 2.0], 3), Vec::<f32>::new());
+        assert_eq!(interleave_stereo(&[1.0, 2.0], 0), Vec::<f32>::new());
+    }
 
     #[test]
     fn lowering_screen_quality_reduces_the_bandwidth_cap() {
