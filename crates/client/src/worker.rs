@@ -101,6 +101,7 @@ pub enum Command {
     OpenProfile,
     Join(Origin, JoinRequest),
     SignIn(Origin, SignInRequest),
+    Unlock(Origin),
     ResetPassword(Origin, ResetPasswordRequest),
     Admin(Origin, AdminAction),
     UpgradeAccount(Origin, UpgradeRequest),
@@ -172,6 +173,9 @@ pub enum Reply {
         username: String,
         password: String,
         error: SignInFailure,
+    },
+    UnlockFailed {
+        origin: Origin,
     },
     ResetPasswordFailed {
         username: String,
@@ -817,6 +821,7 @@ impl State {
             Command::OpenProfile => self.open_profile(),
             Command::Join(origin, request) => self.join(origin, request),
             Command::SignIn(origin, request) => self.signin(origin, request),
+            Command::Unlock(origin) => self.unlock(origin),
             Command::ResetPassword(origin, request) => self.reset_password(origin, request),
             Command::Admin(origin, action) => self.admin(origin, action),
             Command::UpgradeAccount(origin, request) => self.upgrade_account(origin, request),
@@ -1044,6 +1049,38 @@ impl State {
             plaintext: self.plaintext_credentials.clone(),
         });
         result
+    }
+
+    /// Moves a remembered credential back into a signed-in-again membership.
+    /// Reading the store may prompt for biometrics; returns false when
+    /// remember-me is off, the membership is not joined, or no token is stored.
+    fn restore_credential(&mut self, origin: &Origin) -> bool {
+        if !self.remember_me {
+            return false;
+        }
+        let Some(index) = self
+            .memberships
+            .iter()
+            .position(|saved| &saved.origin == origin && saved.joined)
+        else {
+            return false;
+        };
+        let account = crate::creds::account(self.profile.directory(), origin);
+        let Some(token) = self.store.get(&account) else {
+            return false;
+        };
+        self.memberships[index].token = Some(token);
+        self.stored_credentials.insert(origin.clone());
+        let _ = self.persist();
+        true
+    }
+
+    fn unlock(&mut self, origin: Origin) {
+        if self.restore_credential(&origin) {
+            self.fetch_home(origin);
+        } else {
+            self.reply(Reply::UnlockFailed { origin });
+        }
     }
 
     fn set_remember_me(&mut self, remember_me: bool) {
@@ -3218,6 +3255,91 @@ mod tests {
             responses,
         };
         (state, origin, values, deleted, replies)
+    }
+
+    #[test]
+    fn restore_credential_puts_stored_token_back_into_joined_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::new(dir.path().to_path_buf());
+        if profile.load().is_err() {
+            panic!("profile should load");
+        }
+        let origin = Origin::parse("https://unlock.example").unwrap();
+        profile
+            .save(
+                &[SavedMembership {
+                    origin: origin.clone(),
+                    token: None,
+                    joined: true,
+                }],
+                true,
+            )
+            .unwrap();
+        let account = crate::creds::account(dir.path(), &origin);
+        let values = Arc::new(Mutex::new(HashMap::from([(
+            account,
+            "stored-token".to_owned(),
+        )])));
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let (text_events, _text_updates) = tokio::sync::mpsc::unbounded_channel();
+        let (responses, replies) = mpsc::channel();
+        let mut state = State {
+            profile,
+            store: Box::new(TestStore {
+                values: Arc::clone(&values),
+                deleted: Arc::clone(&deleted),
+            }),
+            remember_me: true,
+            plaintext_credentials: Vec::new(),
+            stored_credentials: HashSet::new(),
+            minted_credentials: HashSet::new(),
+            noise_suppression: Arc::new(AtomicU8::new(0)),
+            agc: Arc::new(AtomicBool::new(true)),
+            audio: AudioSettings::default(),
+            member_gains: Arc::new(Mutex::new(HashMap::new())),
+            api: None,
+            memberships: vec![SavedMembership {
+                origin: origin.clone(),
+                token: None,
+                joined: true,
+            }],
+            network: JoinSet::new(),
+            homes: HashMap::new(),
+            join: None,
+            text: HashMap::new(),
+            text_events,
+            text_generation: 0,
+            voice: None,
+            responses,
+        };
+        assert!(state.restore_credential(&origin));
+        assert_eq!(
+            state
+                .membership(&origin)
+                .and_then(|saved| saved.token.as_deref()),
+            Some("stored-token")
+        );
+        assert!(state.stored_credentials.contains(&origin));
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::CredentialStorage { .. })
+        ));
+        let loaded = match state.profile.load() {
+            Ok(loaded) => loaded,
+            Err(_) => panic!("profile should reload"),
+        };
+        assert_eq!(loaded.memberships[0].token, None);
+        assert!(deleted.lock().unwrap().is_empty());
+
+        state.remember_me = false;
+        state.memberships[0].token = None;
+        assert!(!state.restore_credential(&origin));
+        assert!(
+            state
+                .membership(&origin)
+                .is_some_and(|saved| saved.token.is_none())
+        );
+        assert!(replies.try_recv().is_err());
     }
 
     #[test]

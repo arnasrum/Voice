@@ -40,8 +40,10 @@ Tickets: [01](issues/01-touch-id-keychain.md), [02](issues/02-verify-biometric-s
 - **Cancelled authentication.** A cancelled or failed prompt returns no token
   and does not fall back to the legacy keychain (which would bypass the
   access control). The membership row in `membership.json` is kept, so the
-  server shows as signed out with the existing Sign in shortcut; signing in
-  again rewrites the token. The stored item is not deleted by a cancel.
+  server shows as signed out. The signed-out screen offers **Use saved
+  sign-in** (re-reads the stored credential and prompts Touch ID again) next
+  to the password Sign in form; the stored item is not deleted by a cancel.
+  Signing in with a password rewrites the token.
 - **Probe never prompts.** Store availability is probed with a plain
   (unprotected) data-protection keychain item, so startup probing and "Remember
   me" saves do not request authentication.

@@ -1422,6 +1422,8 @@ struct ShellState {
     join_password: Entity<TextInput>,
     remember_me: bool,
     plaintext_credentials: Vec<Origin>,
+    unlocking: Option<Origin>,
+    unlock_failed: Option<Origin>,
     account_checked_origin: Option<Origin>,
     upgrade_origin: Option<Origin>,
     upgrade_error: Option<String>,
@@ -1913,6 +1915,8 @@ impl ShellState {
             join_password,
             remember_me: true,
             plaintext_credentials: Vec::new(),
+            unlocking: None,
+            unlock_failed: None,
             account_checked_origin: None,
             upgrade_origin: None,
             upgrade_error: None,
@@ -10004,6 +10008,12 @@ impl ShellState {
                 };
                 self.show_join_error(error.message(), focus);
             }
+            Reply::UnlockFailed { origin } => {
+                if self.unlocking.as_ref() == Some(&origin) {
+                    self.unlocking = None;
+                }
+                self.unlock_failed = Some(origin);
+            }
             Reply::ResetPasswordFailed {
                 username,
                 reset_token,
@@ -10297,6 +10307,12 @@ impl ShellState {
                 origin,
                 result: Ok(server),
             } => {
+                if self.unlocking.as_ref() == Some(&origin) {
+                    self.unlocking = None;
+                }
+                if self.unlock_failed.as_ref() == Some(&origin) {
+                    self.unlock_failed = None;
+                }
                 self.compatibility_actions.remove(&origin);
                 let index = self.upsert_home(origin, server, cx);
                 if self.selected.is_none() {
@@ -10310,6 +10326,9 @@ impl ShellState {
                 origin,
                 result: Err(error),
             } => {
+                if self.unlocking.as_ref() == Some(&origin) {
+                    self.unlocking = None;
+                }
                 let compatibility = match &error {
                     ApiError::Compatibility { message, action } => Some((message.clone(), *action)),
                     _ => None,
@@ -13646,6 +13665,10 @@ impl Render for ShellState {
                     self.release_config.as_ref(),
                     self.release_manifest.as_ref(),
                 );
+                let unlocking = self.unlocking.as_ref() == Some(&self.servers[index].origin);
+                let unlock_failed =
+                    self.unlock_failed.as_ref() == Some(&self.servers[index].origin);
+                let remember_me = self.remember_me;
                 let server = &self.servers[index];
                 let origin = server.origin.clone();
                 let address = origin.as_str().trim_end_matches('/').to_owned();
@@ -13713,6 +13736,53 @@ impl Render for ShellState {
                     );
                 } else if server.signed_out {
                     let signin_idx = index;
+                    let unlock_origin = origin.clone();
+                    let body = if unlock_failed {
+                        "Could not unlock the saved sign-in. Sign in with your password."
+                    } else if remember_me {
+                        "Unlock your saved sign-in with Touch ID, or sign in with your password."
+                    } else {
+                        "No credential is stored for this server on this device. Sign in again to reconnect."
+                    };
+                    let mut actions = div().flex().flex_row().flex_none().gap_2();
+                    if remember_me {
+                        actions = actions.child(
+                            ui::button(
+                                palette,
+                                "unlock-saved-sign-in",
+                                if unlocking {
+                                    "Waiting for Touch ID…"
+                                } else {
+                                    "Use saved sign-in"
+                                },
+                                ui::ButtonKind::Primary,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _ev, _w, cx| {
+                                    if this.unlocking.is_some() {
+                                        return;
+                                    }
+                                    this.unlocking = Some(unlock_origin.clone());
+                                    this.unlock_failed = None;
+                                    let _ =
+                                        this.commands.send(Command::Unlock(unlock_origin.clone()));
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    }
+                    actions = actions.child(
+                        ui::button(
+                            palette,
+                            "sign-in-again",
+                            "Sign in",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.unlock_failed = None;
+                            this.signin_for(signin_idx, cx);
+                        })),
+                    );
                     column = column.child(
                         div()
                             .p_6()
@@ -13736,20 +13806,14 @@ impl Render for ShellState {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(col(palette.secondary_text()))
-                                    .child("No credential is stored for this server on this device. Sign in again to reconnect."),
+                                    .text_color(col(if unlock_failed {
+                                        palette.danger()
+                                    } else {
+                                        palette.secondary_text()
+                                    }))
+                                    .child(body),
                             )
-                            .child(
-                                ui::button(
-                                    palette,
-                                    "sign-in-again",
-                                    "Sign in",
-                                    ui::ButtonKind::Secondary,
-                                )
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.signin_for(signin_idx, cx);
-                                })),
-                            ),
+                            .child(actions),
                     );
                 } else if let Some(message) = &server.unavailable {
                     let retry_origin = origin.clone();
