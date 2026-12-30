@@ -57,7 +57,9 @@ fn rendered_join_form_is_modern_and_tab_traverses_visible_fields(cx: &mut gpui::
             assert_eq!(window.focused(cx), Some(handles.0.clone()));
         })
         .unwrap();
-    for expected in [&handles.1, &handles.2, &handles.3, &handles.4, &handles.5] {
+    for expected in [
+        &handles.1, &handles.2, &handles.3, &handles.4, &handles.5, &handles.6,
+    ] {
         view.simulate_keystrokes("tab");
         view.run_until_parked();
         let expected = expected.clone();
