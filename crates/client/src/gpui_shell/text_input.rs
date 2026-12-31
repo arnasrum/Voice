@@ -122,6 +122,7 @@ pub(super) struct TextInput {
     hover: Rgb,
     hover_outline: Rgb,
     undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
     hscroll: ScrollHandle,
     pub(super) vscroll: ScrollHandle,
     metrics: Rc<RefCell<MultilineMetrics>>,
@@ -154,6 +155,7 @@ impl TextInput {
             hover: default.hover(),
             hover_outline: default.outline(),
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             hscroll: ScrollHandle::new(),
             vscroll: ScrollHandle::new(),
             metrics: Rc::new(RefCell::new(MultilineMetrics::default())),
@@ -206,6 +208,7 @@ impl TextInput {
 
     pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
         self.undo_stack.clear();
+        self.redo_stack.clear();
         self.content.clear();
         self.cursor = 0;
         self.anchor = None;
@@ -223,6 +226,7 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         self.undo_stack.clear();
+        self.redo_stack.clear();
         self.content = content;
         self.cursor = self.content.len();
         self.anchor = None;
@@ -724,6 +728,7 @@ impl TextInput {
         if self.undo_stack.len() > 100 {
             self.undo_stack.remove(0);
         }
+        self.redo_stack.clear();
     }
 
     fn replace_selection(&mut self, text: &str) {
@@ -968,6 +973,14 @@ impl TextInput {
                     self.delete_range(self.cursor, next);
                 }
             }
+            "left" if platform => {
+                let (line_start, _) = self.line_bounds(self.cursor);
+                self.move_cursor(line_start, shift);
+            }
+            "right" if platform => {
+                let (_, line_end) = self.line_bounds(self.cursor);
+                self.move_cursor(line_end, shift);
+            }
             "left" if word_modifier => {
                 let (start, end) = self.selected_range();
                 let target = if start != end && !shift {
@@ -1082,6 +1095,28 @@ impl TextInput {
             }
             "z" if command && !keystroke.modifiers.shift => {
                 if let Some((content, cursor)) = self.undo_stack.pop() {
+                    self.redo_stack
+                        .push((std::mem::take(&mut self.content), self.cursor));
+                    self.content = content;
+                    self.cursor = cursor.min(self.content.len());
+                    self.anchor = None;
+                    self.marked_range = None;
+                }
+            }
+            "z" if command && keystroke.modifiers.shift => {
+                if let Some((content, cursor)) = self.redo_stack.pop() {
+                    self.undo_stack
+                        .push((std::mem::take(&mut self.content), self.cursor));
+                    self.content = content;
+                    self.cursor = cursor.min(self.content.len());
+                    self.anchor = None;
+                    self.marked_range = None;
+                }
+            }
+            "y" if control && !platform => {
+                if let Some((content, cursor)) = self.redo_stack.pop() {
+                    self.undo_stack
+                        .push((std::mem::take(&mut self.content), self.cursor));
                     self.content = content;
                     self.cursor = cursor.min(self.content.len());
                     self.anchor = None;
@@ -1753,6 +1788,84 @@ mod tests {
             assert_eq!(input.content, "x");
             input.handle_key(&key_event("z", None, true, false), None, cx);
             assert_eq!(input.content, "hell");
+        });
+    }
+
+    #[gpui::test]
+    fn redo_restores_undone_edits_and_clears_on_new_edit(cx: &mut gpui::TestAppContext) {
+        let input = cx.new(|cx| TextInput::new(cx));
+        input.update(cx, |input, cx| {
+            input.set_content("hello".into(), String::new(), cx);
+            input.handle_key(&key_event("backspace", None, false, false), None, cx);
+            assert_eq!(input.content, "hell");
+            input.handle_key(&key_event("z", None, true, false), None, cx);
+            assert_eq!(input.content, "hello");
+            input.handle_key(
+                &key_event_with(
+                    "z",
+                    None,
+                    gpui::Modifiers {
+                        control: true,
+                        shift: true,
+                        ..Default::default()
+                    },
+                ),
+                None,
+                cx,
+            );
+            assert_eq!(input.content, "hell");
+            input.handle_key(&key_event("z", None, true, false), None, cx);
+            assert_eq!(input.content, "hello");
+            input.handle_key(&key_event("a", Some("!"), false, false), None, cx);
+            assert_eq!(input.content, "hello!");
+            input.handle_key(
+                &key_event_with(
+                    "z",
+                    None,
+                    gpui::Modifiers {
+                        control: true,
+                        shift: true,
+                        ..Default::default()
+                    },
+                ),
+                None,
+                cx,
+            );
+            assert_eq!(input.content, "hello!");
+        });
+    }
+
+    #[gpui::test]
+    fn platform_left_and_right_move_to_line_edges(cx: &mut gpui::TestAppContext) {
+        let input = cx.new(|cx| TextInput::new(cx));
+        input.update(cx, |input, cx| {
+            input.set_content("one\ntwo".into(), String::new(), cx);
+            input.handle_key(
+                &key_event_with(
+                    "left",
+                    None,
+                    gpui::Modifiers {
+                        platform: true,
+                        ..Default::default()
+                    },
+                ),
+                None,
+                cx,
+            );
+            assert_eq!(input.cursor, 4);
+            input.handle_key(
+                &key_event_with(
+                    "right",
+                    None,
+                    gpui::Modifiers {
+                        platform: true,
+                        ..Default::default()
+                    },
+                ),
+                None,
+                cx,
+            );
+            assert_eq!(input.cursor, 7);
         });
     }
 

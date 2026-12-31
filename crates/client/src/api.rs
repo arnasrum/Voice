@@ -12,7 +12,7 @@ use voice_protocol::{
     SignInRequest, UpgradeRequest,
 };
 
-#[derive(Clone, Hash, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct Origin(Url);
 

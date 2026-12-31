@@ -352,6 +352,71 @@ fn accepted_mid_luminance_theme_keeps_semantic_roles_readable() {
 }
 
 #[test]
+fn platform_shortcuts_match_native_defaults() {
+    let cmd = gpui::Modifiers {
+        platform: true,
+        ..Default::default()
+    };
+    let ctrl = gpui::Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    let shift = gpui::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let cmd_ctrl = gpui::Modifiers {
+        platform: true,
+        control: true,
+        ..Default::default()
+    };
+    let alt = gpui::Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    if cfg!(target_os = "macos") {
+        assert_eq!(platform_shortcut("q", &cmd), Some(PlatformShortcut::Quit));
+        assert_eq!(
+            platform_shortcut("w", &cmd),
+            Some(PlatformShortcut::CloseWindow)
+        );
+        assert_eq!(
+            platform_shortcut("m", &cmd),
+            Some(PlatformShortcut::Minimize)
+        );
+        assert_eq!(platform_shortcut("h", &cmd), Some(PlatformShortcut::Hide));
+        assert_eq!(
+            platform_shortcut("f", &cmd_ctrl),
+            Some(PlatformShortcut::Fullscreen)
+        );
+        assert_eq!(platform_shortcut("q", &ctrl), None);
+        assert_eq!(platform_shortcut("h", &ctrl), None);
+    } else {
+        assert_eq!(platform_shortcut("q", &ctrl), Some(PlatformShortcut::Quit));
+        assert_eq!(
+            platform_shortcut("w", &ctrl),
+            Some(PlatformShortcut::CloseWindow)
+        );
+        assert_eq!(
+            platform_shortcut("m", &ctrl),
+            Some(PlatformShortcut::Minimize)
+        );
+        assert_eq!(platform_shortcut("q", &cmd), None);
+        assert_eq!(platform_shortcut("h", &ctrl), None);
+    }
+    assert_eq!(platform_shortcut("q", &shift), None);
+    assert_eq!(
+        platform_shortcut("f11", &gpui::Modifiers::default()),
+        Some(PlatformShortcut::Fullscreen)
+    );
+    assert_eq!(
+        platform_shortcut("f4", &alt),
+        Some(PlatformShortcut::CloseWindow)
+    );
+    assert_eq!(platform_shortcut("f4", &gpui::Modifiers::default()), None);
+}
+
+#[test]
 fn derived_shades_stay_between_endpoints() {
     let palette = Palette::DEFAULT;
     assert_eq!(mix((0, 0, 0), (255, 255, 255), 0.0), (0, 0, 0));

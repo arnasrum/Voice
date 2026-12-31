@@ -68,6 +68,7 @@ mod pending_send;
 mod profile;
 mod quick_switcher;
 mod screen_viewer;
+mod server_layout;
 mod settings;
 mod text_input;
 mod ui;
@@ -91,6 +92,7 @@ use message_actions::{MessageDelete, MessageEdit, MessageMenu, MessageThread};
 use pending_send::PendingSend;
 use profile::ProfilePopup;
 use quick_switcher::{PendingSearchJump, QuickSearchState, QuickSwitcher, SearchJumpTarget};
+use server_layout::ServerLayout;
 use text_input::{Dismiss, EditLast, Edited, PasteFiles, PasteImage, Submit, TextInput};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1359,6 +1361,60 @@ enum CallDeviceKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlatformShortcut {
+    Quit,
+    CloseWindow,
+    Minimize,
+    Hide,
+    Fullscreen,
+}
+
+fn platform_shortcut(key: &str, modifiers: &gpui::Modifiers) -> Option<PlatformShortcut> {
+    let primary = if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    };
+    let opposing = if cfg!(target_os = "macos") {
+        modifiers.control
+    } else {
+        modifiers.platform
+    };
+    let plain_primary = primary && !opposing && !modifiers.alt && !modifiers.shift;
+    if plain_primary {
+        match key {
+            "q" => return Some(PlatformShortcut::Quit),
+            "w" => return Some(PlatformShortcut::CloseWindow),
+            "m" => return Some(PlatformShortcut::Minimize),
+            "h" if cfg!(target_os = "macos") => return Some(PlatformShortcut::Hide),
+            _ => {}
+        }
+    }
+    if cfg!(target_os = "macos")
+        && primary
+        && modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && key == "f"
+    {
+        return Some(PlatformShortcut::Fullscreen);
+    }
+    if !modifiers.control
+        && !modifiers.platform
+        && !modifiers.alt
+        && !modifiers.shift
+        && key == "f11"
+    {
+        return Some(PlatformShortcut::Fullscreen);
+    }
+    if modifiers.alt && !modifiers.control && !modifiers.platform && !modifiers.shift && key == "f4"
+    {
+        return Some(PlatformShortcut::CloseWindow);
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VoiceShortcutAction {
     ToggleMute,
     ToggleDeafen,
@@ -1409,6 +1465,11 @@ struct ShellState {
     join_scroll: gpui::ScrollHandle,
     server_tile_focus: Vec<FocusHandle>,
     server_rail_scroll: [gpui::ScrollHandle; 2],
+    server_layout: ServerLayout,
+    server_menu: Option<ServerMenu>,
+    folder_dialog: Option<FolderDialog>,
+    folder_error: Option<String>,
+    folder_name_input: Entity<TextInput>,
     focus_upgrade: Option<UpgradeField>,
     join_origin: Entity<TextInput>,
     join_invite: Entity<TextInput>,
@@ -1792,6 +1853,7 @@ impl ShellState {
         );
         let admin_channel_rename_input =
             input(cx, "admin-channel-rename-input", "Channel name", false, "");
+        let folder_name_input = input(cx, "folder-name-input", "Folder name", false, "Folder name");
         let emote_search = cx.new(|cx| {
             let mut input = TextInput::new(cx);
             input.set_frameless();
@@ -1885,6 +1947,11 @@ impl ShellState {
             cx.notify();
         })
         .detach();
+        cx.subscribe(&folder_name_input, |this, _input, _event: &Submit, cx| {
+            this.submit_folder_dialog(cx);
+        })
+        .detach();
+        let server_layout = ServerLayout::load(&profile_dir);
         let mut state = Self {
             servers: Vec::new(),
             server_versions: HashMap::new(),
@@ -1903,6 +1970,11 @@ impl ShellState {
             join_scroll: gpui::ScrollHandle::new(),
             server_tile_focus: Vec::new(),
             server_rail_scroll: std::array::from_fn(|_| gpui::ScrollHandle::new()),
+            server_layout,
+            server_menu: None,
+            folder_dialog: None,
+            folder_error: None,
+            folder_name_input,
             focus_upgrade: None,
             join_origin,
             join_invite,
@@ -5212,7 +5284,111 @@ impl ShellState {
         if self.dm_view {
             self.leave_dm_view(cx);
         }
+        self.server_menu = None;
         self.switch_server(index, cx);
+    }
+
+    fn server_origins(&self) -> Vec<Origin> {
+        self.servers
+            .iter()
+            .map(|server| server.origin.clone())
+            .collect()
+    }
+
+    fn persist_server_layout(&mut self) {
+        let origins = self.server_origins();
+        self.server_layout.reconcile(&origins);
+        let _ = self.server_layout.save(&self.profile_dir);
+    }
+
+    fn reorder_server(&mut self, origin: &Origin, delta: isize, cx: &mut Context<Self>) {
+        let origins = self.server_origins();
+        if self.server_layout.move_origin(&origins, origin, delta) {
+            self.persist_server_layout();
+            cx.notify();
+        }
+    }
+
+    fn move_server_to_folder(&mut self, origin: &Origin, folder: &str, cx: &mut Context<Self>) {
+        let origins = self.server_origins();
+        if self.server_layout.move_to_folder(&origins, origin, folder) {
+            self.persist_server_layout();
+            cx.notify();
+        }
+    }
+
+    fn remove_server_from_folder(&mut self, origin: &Origin, cx: &mut Context<Self>) {
+        let origins = self.server_origins();
+        if self.server_layout.remove_from_folder(&origins, origin) {
+            self.persist_server_layout();
+            cx.notify();
+        }
+    }
+
+    fn delete_server_folder(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if self.server_layout.delete_folder(folder) {
+            self.persist_server_layout();
+            cx.notify();
+        }
+    }
+
+    fn toggle_server_folder(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if self.server_layout.toggle_folder(folder) {
+            let _ = self.server_layout.save(&self.profile_dir);
+            cx.notify();
+        }
+    }
+
+    fn open_folder_dialog(
+        &mut self,
+        dialog: FolderDialog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = match &dialog {
+            FolderDialog::Create { .. } => String::new(),
+            FolderDialog::Rename { old } => old.clone(),
+        };
+        self.server_menu = None;
+        self.folder_error = None;
+        self.folder_name_input.update(cx, |input, cx| {
+            input.set_content(initial, "Folder name".into(), cx)
+        });
+        self.folder_dialog = Some(dialog);
+        window.focus(&self.folder_name_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn close_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        self.folder_dialog = None;
+        self.folder_error = None;
+        cx.notify();
+    }
+
+    fn submit_folder_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.folder_dialog.clone() else {
+            return;
+        };
+        let name = self.folder_name_input.read(cx).value();
+        let origins = self.server_origins();
+        let result = match &dialog {
+            FolderDialog::Create { origin } => {
+                self.server_layout.create_folder(&origins, &name, origin)
+            }
+            FolderDialog::Rename { old } => self.server_layout.rename_folder(old, &name),
+        };
+        match result {
+            Ok(()) => {
+                self.folder_dialog = None;
+                self.folder_error = None;
+                self.persist_server_layout();
+                cx.notify();
+            }
+            Err(error) => {
+                self.folder_error = Some(error.to_owned());
+                cx.notify();
+            }
+        }
     }
 
     fn member_gain(&self, origin: &Origin, member_id: &str) -> f32 {
@@ -7402,6 +7578,7 @@ impl ShellState {
         preferences.migrate_origin(&old, &new_origin);
         self.notifications.set_preferences(preferences);
         self.save_notification_preferences();
+        self.server_layout.rename_origin(&old, &new_origin);
         let server = &mut self.servers[index];
         server.origin = new_origin.clone();
         server.signed_out = true;
@@ -7419,6 +7596,7 @@ impl ShellState {
         server.upload_max_bytes = 0;
         server.message_max_bytes = 0;
         server.chat = ChatData::default();
+        self.persist_server_layout();
         self.prune_thumbnails();
         self.prune_media_state();
         if changed_drafts {
@@ -7608,6 +7786,7 @@ impl ShellState {
             self.clear_server_channel_selection(index);
         }
         self.servers.remove(index);
+        self.persist_server_layout();
         self.prune_origin_drafts(&origin);
         self.prune_thumbnails();
         self.prune_media_state();
@@ -8384,6 +8563,7 @@ impl ShellState {
             return;
         };
         self.servers.remove(index);
+        self.persist_server_layout();
         self.prune_origin_drafts(origin);
         self.prune_thumbnails();
         self.prune_media_state();
@@ -9948,6 +10128,7 @@ impl ShellState {
                         }
                     })
                     .collect();
+                self.persist_server_layout();
                 self.dm_notification_last.clear();
                 self.selected = (!self.servers.is_empty()).then_some(0);
                 self.show_join = self.selected.is_none();
@@ -10950,6 +11131,24 @@ struct ConversationMenu {
     server_index: usize,
     kind: ConversationMenuKind,
     position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+enum ServerMenuTarget {
+    Server(Origin),
+    Folder(String),
+}
+
+#[derive(Clone)]
+struct ServerMenu {
+    target: ServerMenuTarget,
+    position: Point<Pixels>,
+}
+
+#[derive(Clone)]
+enum FolderDialog {
+    Create { origin: Origin },
+    Rename { old: String },
 }
 
 #[derive(Clone)]
@@ -13084,6 +13283,335 @@ impl ShellState {
                 .into_any_element(),
         )
     }
+    fn render_server_menu(
+        &mut self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let menu = self.server_menu.clone()?;
+        let mut card = div()
+            .id("server-menu")
+            .debug_selector(|| "server-menu".into())
+            .role(gpui::Role::MenuListPopup)
+            .aria_label("Server actions")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(248.0))
+            .max_h(px(360.0))
+            .overflow_y_scroll()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(col(palette.outline()))
+            .bg(col(palette.surface))
+            .p_1()
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            );
+        match &menu.target {
+            ServerMenuTarget::Server(origin) => {
+                let Some(server) = self.servers.iter().find(|server| &server.origin == origin)
+                else {
+                    self.server_menu = None;
+                    return None;
+                };
+                let label = server_display_label(server);
+                let origins = self.server_origins();
+                let can_up = self.server_layout.can_move(&origins, origin, -1);
+                let can_down = self.server_layout.can_move(&origins, origin, 1);
+                let current_folder = self
+                    .server_layout
+                    .folder_for_origin(origin)
+                    .map(str::to_owned);
+                let folders: Vec<String> = self
+                    .server_layout
+                    .folders
+                    .iter()
+                    .map(|folder| folder.name.clone())
+                    .collect();
+                card = card.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(col(palette.secondary_text()))
+                        .truncate()
+                        .child(label),
+                );
+                for (id, text, enabled, delta) in [
+                    ("server-menu-move-up", "Move up", can_up, -1isize),
+                    ("server-menu-move-down", "Move down", can_down, 1isize),
+                ] {
+                    let origin = origin.clone();
+                    let button = ui::button(palette, id, text, ui::ButtonKind::Secondary).w_full();
+                    let button = if enabled {
+                        button
+                    } else {
+                        ui::disabled(button, palette)
+                    };
+                    card = card.child(button.on_click(cx.listener(
+                        move |this, _event, _window, cx| {
+                            this.server_menu = None;
+                            this.reorder_server(&origin, delta, cx);
+                        },
+                    )));
+                }
+                let create_origin = origin.clone();
+                card = card.child(
+                    ui::button(
+                        palette,
+                        "server-menu-new-folder",
+                        "New folder with this server…",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.open_folder_dialog(
+                            FolderDialog::Create {
+                                origin: create_origin.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+                );
+                if current_folder.is_some() {
+                    let remove_origin = origin.clone();
+                    card = card.child(
+                        ui::button(
+                            palette,
+                            "server-menu-remove-folder",
+                            "Remove from folder",
+                            ui::ButtonKind::Secondary,
+                        )
+                        .w_full()
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.server_menu = None;
+                                this.remove_server_from_folder(&remove_origin, cx);
+                            },
+                        )),
+                    );
+                }
+                for folder in folders {
+                    if current_folder.as_deref() == Some(folder.as_str()) {
+                        continue;
+                    }
+                    let move_origin = origin.clone();
+                    let move_folder = folder.clone();
+                    card = card.child(
+                        ui::button(
+                            palette,
+                            format!("server-menu-folder-{folder}"),
+                            format!("Move to folder “{folder}”"),
+                            ui::ButtonKind::Secondary,
+                        )
+                        .w_full()
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.server_menu = None;
+                                this.move_server_to_folder(&move_origin, &move_folder, cx);
+                            },
+                        )),
+                    );
+                }
+            }
+            ServerMenuTarget::Folder(folder) => {
+                let collapsed = self.server_layout.is_collapsed(folder);
+                card = card.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(col(palette.secondary_text()))
+                        .truncate()
+                        .child(folder.clone()),
+                );
+                let rename_folder = folder.clone();
+                card = card.child(
+                    ui::button(
+                        palette,
+                        "folder-menu-rename",
+                        "Rename folder…",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.open_folder_dialog(
+                            FolderDialog::Rename {
+                                old: rename_folder.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+                );
+                let toggle_folder = folder.clone();
+                card = card.child(
+                    ui::button(
+                        palette,
+                        "folder-menu-toggle",
+                        if collapsed {
+                            "Expand folder"
+                        } else {
+                            "Collapse folder"
+                        },
+                        ui::ButtonKind::Secondary,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.server_menu = None;
+                        this.toggle_server_folder(&toggle_folder, cx);
+                    })),
+                );
+                let delete_folder = folder.clone();
+                card = card.child(
+                    ui::button(
+                        palette,
+                        "folder-menu-delete",
+                        "Delete folder",
+                        ui::ButtonKind::Danger,
+                    )
+                    .w_full()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.server_menu = None;
+                        this.delete_server_folder(&delete_folder, cx);
+                    })),
+                );
+            }
+        }
+        let backdrop = div()
+            .id("server-menu-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.server_menu = None;
+                    cx.notify();
+                }),
+            );
+        let anchored_menu = deferred(
+            anchored()
+                .position(menu.position)
+                .offset(gpui::point(px(8.0), px(8.0)))
+                .snap_to_window_with_margin(px(8.0))
+                .child(card),
+        )
+        .with_priority(22);
+        Some(
+            div()
+                .child(deferred(backdrop).with_priority(21))
+                .child(anchored_menu)
+                .into_any_element(),
+        )
+    }
+
+    fn render_folder_dialog(
+        &mut self,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let dialog = self.folder_dialog.clone()?;
+        let title = match &dialog {
+            FolderDialog::Create { .. } => "New folder",
+            FolderDialog::Rename { .. } => "Rename folder",
+        };
+        let mut card = div()
+            .id("folder-dialog")
+            .debug_selector(|| "folder-dialog".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(360.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(col(palette.outline()))
+            .bg(col(palette.surface))
+            .p_4()
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(self.folder_name_input.clone());
+        if let Some(error) = &self.folder_error {
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(col(palette.danger()))
+                    .child(error.clone()),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap_2()
+                .child(
+                    ui::button(
+                        palette,
+                        "folder-dialog-cancel",
+                        "Cancel",
+                        ui::ButtonKind::Secondary,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.close_folder_dialog(cx);
+                    })),
+                )
+                .child(
+                    ui::button(
+                        palette,
+                        "folder-dialog-save",
+                        "Save",
+                        ui::ButtonKind::Primary,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.submit_folder_dialog(cx);
+                    })),
+                ),
+        );
+        let backdrop = div()
+            .id("folder-dialog-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .bg(rgb(0x000000).opacity(0.35))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.close_folder_dialog(cx);
+                }),
+            )
+            .child(card);
+        Some(deferred(backdrop).with_priority(32).into_any_element())
+    }
 }
 
 fn titlebar_button(
@@ -13538,6 +14066,7 @@ impl Render for ShellState {
                 .as_deref()
                 .and_then(|url| state.thumbnails.get(url))
                 .cloned();
+            let menu_origin = server.origin.clone();
             ui::focus_ring(
                 div()
                     .id(format!("gpui-tile-{index}"))
@@ -13575,6 +14104,16 @@ impl Render for ShellState {
                     }))
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            this.server_menu = Some(ServerMenu {
+                                target: ServerMenuTarget::Server(menu_origin.clone()),
+                                position: event.position,
+                            });
+                            cx.notify();
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.open_server(index, cx);
                     }))
@@ -13590,6 +14129,118 @@ impl Render for ShellState {
                 palette,
             )
         };
+        let folder_header = |state: &Self, folder: &str, compact: bool, cx: &mut Context<Self>| {
+            let collapsed = state.server_layout.is_collapsed(folder);
+            let menu_folder = folder.to_owned();
+            let toggle_folder = folder.to_owned();
+            let label = format!("Folder {folder}");
+            ui::focus_ring(
+                div()
+                    .id(format!("server-folder-{folder}"))
+                    .debug_selector({
+                        let name = folder.to_owned();
+                        move || format!("server-folder-{name}")
+                    })
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .aria_selected(!collapsed)
+                    .tooltip(ui::tooltip(label, palette))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .h(px(24.0))
+                    .max_w(if compact { px(96.0) } else { px(52.0) })
+                    .px_1()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(col(palette.hairline()))
+                    .bg(col(palette.surface))
+                    .text_color(col(palette.secondary_text()))
+                    .text_xs()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(col(palette.hover())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.toggle_server_folder(&toggle_folder, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            this.server_menu = Some(ServerMenu {
+                                target: ServerMenuTarget::Folder(menu_folder.clone()),
+                                position: event.position,
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(if collapsed { "▸" } else { "▾" })
+                    .child(div().min_w_0().truncate().child(folder.to_owned())),
+                palette,
+            )
+        };
+        let origins = self.server_origins();
+        let groups = self.server_layout.groups(&origins);
+        let index_by_origin: HashMap<Origin, usize> = self
+            .servers
+            .iter()
+            .enumerate()
+            .map(|(index, server)| (server.origin.clone(), index))
+            .collect();
+        let render_wide_group =
+            |state: &Self, group: &server_layout::ServerRailGroup, cx: &mut Context<Self>| {
+                if let Some(folder) = &group.folder {
+                    let collapsed = state.server_layout.is_collapsed(folder);
+                    let mut column = div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .w_full()
+                        .child(folder_header(state, folder, false, cx));
+                    if !collapsed {
+                        for origin in &group.origins {
+                            if let Some(&index) = index_by_origin.get(origin) {
+                                column = column.child(tile(state, index, cx));
+                            }
+                        }
+                    }
+                    column.into_any_element()
+                } else {
+                    let origin = &group.origins[0];
+                    match index_by_origin.get(origin) {
+                        Some(&index) => tile(state, index, cx).into_any_element(),
+                        None => div().into_any_element(),
+                    }
+                }
+            };
+        let render_narrow_group =
+            |state: &Self, group: &server_layout::ServerRailGroup, cx: &mut Context<Self>| {
+                if let Some(folder) = &group.folder {
+                    let collapsed = state.server_layout.is_collapsed(folder);
+                    let mut row = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_none()
+                        .child(folder_header(state, folder, true, cx));
+                    if !collapsed {
+                        for origin in &group.origins {
+                            if let Some(&index) = index_by_origin.get(origin) {
+                                row = row.child(tile(state, index, cx));
+                            }
+                        }
+                    }
+                    row.into_any_element()
+                } else {
+                    let origin = &group.origins[0];
+                    match index_by_origin.get(origin) {
+                        Some(&index) => tile(state, index, cx).into_any_element(),
+                        None => div().into_any_element(),
+                    }
+                }
+            };
 
         let normal = !self.worker_stopped && self.profile_error.is_none();
         let pane = if let Some(viewer) = self.render_screen_viewer(palette, window, cx) {
@@ -14263,7 +14914,11 @@ impl Render for ShellState {
                             .gap_1()
                             .py_1()
                             .overflow_y_scroll()
-                            .children((0..self.servers.len()).map(|index| tile(self, index, cx))),
+                            .children(
+                                groups
+                                    .iter()
+                                    .map(|group| render_wide_group(self, group, cx)),
+                            ),
                     )
                     .child(
                         rail_button("add-server-rail", "Add server", false)
@@ -14988,7 +15643,11 @@ impl Render for ShellState {
                             .flex_1()
                             .min_w_0()
                             .overflow_x_scroll()
-                            .children((0..self.servers.len()).map(|index| tile(self, index, cx))),
+                            .children(
+                                groups
+                                    .iter()
+                                    .map(|group| render_narrow_group(self, group, cx)),
+                            ),
                     )
                     .when(compact_server_admin, |this| {
                         this.child(
@@ -15416,6 +16075,12 @@ impl Render for ShellState {
         if let Some(menu) = self.render_member_volume_menu(palette, cx) {
             overlays.push(menu);
         }
+        if let Some(menu) = self.render_server_menu(palette, cx) {
+            overlays.push(menu);
+        }
+        if let Some(dialog) = self.render_folder_dialog(palette, cx) {
+            overlays.push(dialog);
+        }
         if let Some(popup) = self.render_profile_popup(palette, cx) {
             let backdrop = div()
                 .id("profile-backdrop")
@@ -15507,6 +16172,26 @@ impl Render for ShellState {
                 } else {
                     modifiers.control
                 };
+                if let Some(shortcut) = platform_shortcut(key, modifiers) {
+                    match shortcut {
+                        PlatformShortcut::Quit => {
+                            this.flush_drafts(cx);
+                            save_window_bounds(&this.profile_dir, window);
+                            cx.quit();
+                        }
+                        PlatformShortcut::CloseWindow => {
+                            this.flush_drafts(cx);
+                            save_window_bounds(&this.profile_dir, window);
+                            window.remove_window();
+                        }
+                        PlatformShortcut::Minimize => window.minimize_window(),
+                        PlatformShortcut::Hide => cx.hide(),
+                        PlatformShortcut::Fullscreen => window.toggle_fullscreen(),
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if primary && !modifiers.alt && !modifiers.shift && key == "k" {
                     this.open_quick_switcher(window, cx);
                     cx.stop_propagation();
@@ -15569,6 +16254,17 @@ impl Render for ShellState {
                 }
                 if key == "escape" && this.quick_switcher.open {
                     this.close_quick_switcher(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.folder_dialog.is_some() {
+                    this.close_folder_dialog(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if key == "escape" && this.server_menu.is_some() {
+                    this.server_menu = None;
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }

@@ -106,6 +106,7 @@ mod navigation;
 mod notifications;
 mod screen_viewer;
 mod server_emotes;
+mod server_folders;
 mod settings_dialog;
 mod signed_out;
 mod timeline;
