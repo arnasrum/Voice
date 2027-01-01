@@ -223,6 +223,16 @@ async fn socket(
     channel: &str,
     screen: Option<ScreenCapabilities>,
 ) -> Result<Socket> {
+    socket_with(addr, member, channel, screen, false).await
+}
+
+async fn socket_with(
+    addr: SocketAddr,
+    member: &Member,
+    channel: &str,
+    screen: Option<ScreenCapabilities>,
+    e2ee: bool,
+) -> Result<Socket> {
     let mut request = format!("ws://{addr}/v1/voice").into_client_request()?;
     let headers = request.headers_mut();
     headers.insert(
@@ -243,7 +253,15 @@ async fn socket(
             channel_id: channel.to_owned(),
             screen,
             camera: Default::default(),
-            e2ee: false,
+            e2ee,
+            audio_feedback: true,
+            screen_feedback: false,
+        })?,
+        None if e2ee => serde_json::to_string(&VoiceRequest::Join {
+            channel_id: channel.to_owned(),
+            screen: Default::default(),
+            camera: Default::default(),
+            e2ee: true,
             audio_feedback: true,
             screen_feedback: false,
         })?,
@@ -332,7 +350,18 @@ impl Client {
         channel: &str,
         screen: Option<ScreenCapabilities>,
     ) -> Result<Self> {
-        time::timeout(WAIT, Self::connect(addr, member, channel, screen))
+        time::timeout(WAIT, Self::connect(addr, member, channel, screen, false))
+            .await
+            .context("join voice timed out")?
+    }
+
+    async fn join_e2ee(
+        addr: SocketAddr,
+        member: &Member,
+        channel: &str,
+        screen: Option<ScreenCapabilities>,
+    ) -> Result<Self> {
+        time::timeout(WAIT, Self::connect(addr, member, channel, screen, true))
             .await
             .context("join voice timed out")?
     }
@@ -342,6 +371,7 @@ impl Client {
         member: &Member,
         channel: &str,
         screen: Option<ScreenCapabilities>,
+        e2ee: bool,
     ) -> Result<Self> {
         let caps = screen.unwrap_or_default();
         let enabled = caps.publish || caps.watch;
@@ -443,9 +473,20 @@ impl Client {
         } else {
             None
         };
-        let mut socket = socket(addr, member, channel, screen).await?;
-        let Some(VoiceEvent::Offer { sdp }) = event(&mut socket).await? else {
-            anyhow::bail!("expected initial voice offer");
+        let mut socket = socket_with(addr, member, channel, screen, e2ee).await?;
+        let mut e2ee_offered = false;
+        let sdp = loop {
+            match event(&mut socket).await? {
+                Some(VoiceEvent::Offer { sdp }) => {
+                    assert!(!e2ee || e2ee_offered, "server omitted E2EE capabilities");
+                    break sdp;
+                }
+                Some(VoiceEvent::E2eeCapabilities { supported }) if e2ee => {
+                    assert!(supported, "server must offer E2EE when requested");
+                    e2ee_offered = true;
+                }
+                other => anyhow::bail!("expected initial voice offer, got {other:?}"),
+            }
         };
         let screen_extension = answer(&peer, &mut socket, sdp, enabled).await?;
         send(&mut socket, &VoiceRequest::SetMuted { muted: false }).await?;
@@ -1033,6 +1074,120 @@ async fn screen_relay_authenticates_arbitrates_and_revokes_media() -> Result<()>
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn e2ee_roster_and_opaque_key_material_relay_between_clients() -> Result<()> {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return Ok(());
+    };
+    let store = Store::connect(&url)
+        .await
+        .context("connect to test DATABASE_URL")?;
+    let (presence, _) = broadcast::channel(64);
+    let state = Arc::new(AppState {
+        store,
+        server_name: "e2ee relay test".into(),
+        text: TextState::new(None, presence.clone()),
+        voice: Some(test_voice_state(presence).await),
+        attachments: RwLock::new(AttachmentLimits::default()),
+        previews: PreviewConfig::disabled(),
+        hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        dummy_hash: String::new(),
+    });
+    let app = Router::new()
+        .route("/v1/voice", get(upgrade))
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let room = state
+        .store
+        .create_channel(&format!("e2ee {}", Uuid::new_v4()), ChannelKind::Voice)
+        .await?
+        .id;
+    let ann = member(&state.store, "e2ee-a").await?;
+    let bob = member(&state.store, "e2ee-b").await?;
+    let (mut ann_client, mut bob_client) = tokio::try_join!(
+        Client::join_e2ee(addr, &ann, &room, None),
+        Client::join_e2ee(addr, &bob, &room, None)
+    )?;
+
+    async fn roster(client: &mut Client) -> Result<(u64, Vec<voice_protocol::E2eeMember>, String)> {
+        match client
+            .event_matching(|event| {
+                matches!(event, VoiceEvent::E2eeRoster { members, .. } if members.len() == 2)
+            })
+            .await?
+        {
+            VoiceEvent::E2eeRoster {
+                version,
+                members,
+                leader,
+            } => Ok((version, members, leader.context("missing leader")?)),
+            _ => unreachable!(),
+        }
+    }
+
+    let (ann_version, ann_members, ann_leader) = roster(&mut ann_client).await?;
+    let (bob_version, bob_members, bob_leader) = roster(&mut bob_client).await?;
+    assert_eq!(ann_version, bob_version);
+    assert_eq!(ann_members, bob_members);
+    assert_eq!(ann_leader, bob_leader);
+    let version = ann_version;
+    let leader = ann_leader;
+
+    let (leader_client, publisher, publisher_id) = if leader == ann.id {
+        (&mut ann_client, &mut bob_client, bob.id.clone())
+    } else {
+        (&mut bob_client, &mut ann_client, ann.id.clone())
+    };
+    let package = vec![0x11, 0x22, 0x33];
+    publisher.request(VoiceRequest::E2eeKeyPackage {
+        version,
+        package: package.clone(),
+    })?;
+    let relayed = leader_client
+        .event_matching(|event| matches!(event, VoiceEvent::E2eeKeyPackage { .. }))
+        .await?;
+    assert!(matches!(
+        relayed,
+        VoiceEvent::E2eeKeyPackage { version: v, member_id, package: p }
+            if v == version && member_id == publisher_id && p == package
+    ));
+
+    let welcome = vec![0x44, 0x55, 0x66];
+    let sorted_members: Vec<String> = ann_members.iter().map(|m| m.member_id.clone()).collect();
+    leader_client.request(VoiceRequest::E2eeWelcome {
+        version,
+        members: sorted_members.clone(),
+        welcome: welcome.clone(),
+    })?;
+    let relayed = publisher
+        .event_matching(|event| matches!(event, VoiceEvent::E2eeWelcome { .. }))
+        .await?;
+    assert!(matches!(
+        relayed,
+        VoiceEvent::E2eeWelcome { version: v, from, members: m, welcome: w }
+            if v == version
+                && from == leader
+                && m == sorted_members
+                && w == welcome
+    ));
+
+    // A legacy participant cannot enter an encrypted call once E2EE is active.
+    let carol = member(&state.store, "e2ee-c").await?;
+    let mut legacy = socket(addr, &carol, &room, None).await?;
+    let outcome = time::timeout(WAIT, event(&mut legacy)).await??;
+    assert!(
+        !matches!(outcome, Some(VoiceEvent::Offer { .. })),
+        "legacy participant was offered encrypted media: {outcome:?}"
+    );
+
+    drop((ann_client, bob_client));
+    server.abort();
     Ok(())
 }
 

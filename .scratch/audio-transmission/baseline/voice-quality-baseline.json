@@ -2245,9 +2245,9 @@
   ],
   "limitations": [
     "Fixtures are macOS TTS and synthetic noise, not real recorded calls.",
-    "x86_64 CPU/RTF and real device output latency are not measured on this Apple Silicon host.",
+    "x86_64 CPU/RTF and real device output latency are not measured natively on this Apple Silicon host.",
     "GigaEdge ONNX was run through a Python/onnxruntime reproduction of the C++ reference, not the C++ SDK.",
-    "NISQA/SIGMOS were not run (separate torch-heavy stack); AECMOS echo/deg need real recordings for final judgement.",
+    "NISQA v2/SIGMOS are run separately by scripts/audio-quality/nisqa_sigmos.sh; AECMOS echo/deg need real recordings for final judgement.",
     "PLCMOS uses one fixed numpy rater seed per call; DNSMOS uses 16 kHz downsampled 9.01 s windows."
   ]
 }

@@ -16,12 +16,26 @@ frames?
   rekeying and legacy-server fallback covered by tests. See the spec's
   Implementation section for scope and the active-host limitation.
 - [ ] Measure overhead and transition behavior on two real clients through a
-  self-hosted server (not run in this environment); UX for key loss is currently
-  “do not send/accept media until the new epoch is ready”, with a visible
-  encryption error when a fallback occurs.
+  self-hosted server. Partially done: constant 17-byte SFrame overhead/frame (21.2% at
+  80-byte 32 kbps/20 ms, 4.2% at 400 B, 1.4% at 1200 B); in-process removal
+  rekey ~71 ms (debug); two real WebRTC clients through the server relay
+  E2EE capabilities/roster/opaque KeyPackage/Welcome and reject a mixed legacy
+  participant (`e2ee_roster_and_opaque_key_material_relay_between_clients`,
+  run against PostgreSQL). Remaining: two shipped client apps over a real
+  network, live VBR/epoch timing and CPU, and full crypto handshake through the
+  server. UX for key loss is currently “do not send/accept media until the new
+  epoch is ready”, with a visible encryption error when a fallback occurs.
 
 ## Comments
 
+- **2027-01-01 — second pass:** Added SFrame overhead and removal-rekey tests
+  in `voice/e2ee.rs` (7 E2EE client tests pass, including duplicate
+  roster/key-package idempotence): overhead 17 B/frame (21.2% at 80 B);
+  in-process removal rekey ~70 ms debug. Added and ran a real-server
+  two-client WebSocket/WebRTC test (`DATABASE_URL` PostgreSQL): E2EE capability
+  negotiation, matching rosters, opaque KeyPackage/Welcome relay, and legacy
+  rejection. `cargo test -p voice-server --offline http::voice::tests` with
+  `DATABASE_URL` passed 6 (1 ignored); full suites re-run at the end.
 - **2027-01-01:** Implemented in `crates/client/src/voice/e2ee.rs`,
   `crates/client/src/voice/{voice,screen/publish,screen/media,camera/publish,camera/media}.rs`,
   `crates/server/src/http/voice/{room/e2ee,voice}.rs` and protocol E2EE

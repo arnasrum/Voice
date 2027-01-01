@@ -162,10 +162,11 @@ impl E2ee {
             return;
         }
         let leader = leader.and_then(|id| Uuid::parse_str(&id).ok());
-        let changed = inner
+        let same_roster = inner
             .roster
             .as_ref()
-            .is_some_and(|old| old.version != version || old.member_ids != member_ids);
+            .is_some_and(|old| old.version == version && old.member_ids == member_ids);
+        let changed = !same_roster;
         // Stop encrypting with the previous group as soon as membership may
         // have changed; retain its decryption keys for in-flight frames.
         if changed || inner.roster.is_none() {
@@ -185,6 +186,13 @@ impl E2ee {
         });
         inner.error = None;
         let is_leader = leader == Some(inner.member_id);
+        if is_leader && same_roster && inner.group.is_some() {
+            // Duplicate roster delivery must not rebuild an established group
+            // and reset send keys or emit a second Welcome.
+            drop(inner);
+            self.publish_view();
+            return;
+        }
         if is_leader {
             if members.len() == 1 {
                 if let Err(error) = Self::install_leader_group(&mut inner) {
@@ -228,7 +236,10 @@ impl E2ee {
         let Some(member) = Uuid::parse_str(member_id).ok() else {
             return;
         };
-        if member == inner.member_id || !roster.member_ids.contains(&member_id.to_owned()) {
+        if member == inner.member_id
+            || !roster.member_ids.contains(&member_id.to_owned())
+            || inner.group.is_some()
+        {
             return;
         }
         inner.packages.insert(member, package);
@@ -261,6 +272,7 @@ impl E2ee {
         };
         if version != roster.version
             || roster.leader.map(|id| id.to_string()).as_deref() != Some(from)
+            || inner.group.is_some()
         {
             return;
         }
@@ -719,6 +731,103 @@ mod tests {
         assert_eq!(
             client.decrypt_audio(&encrypted).as_deref(),
             Some(b"solo".as_slice())
+        );
+    }
+
+    #[test]
+    fn duplicate_roster_and_key_package_do_not_rebuild_an_established_group() {
+        let ids = ids();
+        let clients = setup(&ids, 2);
+        let leader = ids[0];
+        let roster = members(&ids);
+        let old = clients[0].encrypt_audio(b"before").expect("encrypt");
+        // A repeated roster delivery for the same version must not create a
+        // new group or emit another Welcome.
+        clients[0].on_roster(2, roster.clone(), Some(leader.to_string()));
+        clients[1].on_roster(2, roster, Some(leader.to_string()));
+        assert!(clients[0].next_request().is_none());
+        assert!(clients[1].next_request().is_none());
+        // A late duplicate KeyPackage must not disturb the installed group.
+        clients[0].on_key_package(2, &ids[1].to_string(), vec![0xff, 0x00]);
+        assert!(clients[0].next_request().is_none());
+        for client in &clients {
+            assert!(client.is_encrypted(), "{:?}", client.view().borrow().error);
+        }
+        assert_eq!(
+            clients[1].decrypt_audio(&old).as_deref(),
+            Some(b"before".as_slice())
+        );
+        let fresh = clients[0].encrypt_audio(b"after").expect("fresh encrypt");
+        assert_eq!(
+            clients[1].decrypt_audio(&fresh).as_deref(),
+            Some(b"after".as_slice())
+        );
+    }
+
+    #[test]
+    fn sframe_overhead_is_constant_for_audio_and_video_payloads() {
+        let id = ids()[0];
+        let client = E2ee::new(Some(id)).unwrap();
+        client.on_capabilities(true);
+        client.on_roster(1, members(&[id]), Some(id.to_string()));
+        let mut overhead = None;
+        for size in [80usize, 400, 1200] {
+            let payload = vec![0x5au8; size];
+            let encrypted = client.encrypt_frame(&payload).expect("encrypt");
+            let extra = encrypted.len() - size;
+            assert_eq!(
+                *overhead.get_or_insert(extra),
+                extra,
+                "SFrame overhead depends on payload size"
+            );
+            assert_eq!(
+                client.decrypt_frame(&encrypted).as_deref(),
+                Some(payload.as_slice())
+            );
+            let percent = 100.0 * extra as f64 / size as f64;
+            eprintln!("sframe payload={size} overhead={extra} ({percent:.1}%)");
+        }
+        let extra = overhead.unwrap();
+        assert!(extra <= 24, "SFrame overhead {extra} bytes exceeds budget");
+        let pct_32kbps_20ms = 100.0 * extra as f64 / 80.0;
+        assert!(
+            pct_32kbps_20ms <= 30.0,
+            "SFrame overhead {pct_32kbps_20ms:.1}% exceeds 30% at 32 kbps/20 ms"
+        );
+    }
+
+    #[test]
+    fn removing_a_member_rekey_time_is_bounded_and_decrypts_inflight_frames() {
+        let ids = ids();
+        let clients = setup(&ids, 2);
+        let old = clients[0].encrypt_audio(b"inflight").expect("old encrypt");
+        let remaining = [ids[0], ids[1]];
+        let leader = remaining.iter().min().copied().unwrap();
+        let roster = members(&remaining);
+        let started = Instant::now();
+        for index in 0..2 {
+            clients[index].on_roster(3, roster.clone(), Some(leader.to_string()));
+        }
+        deliver(&clients[..2], leader);
+        let elapsed = started.elapsed();
+        eprintln!("in-process removal rekey: {:?}", elapsed);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "in-process rekey took {:?}",
+            elapsed
+        );
+        assert!(clients[0].is_encrypted() && clients[1].is_encrypted());
+        // A stale in-flight frame still decrypts with the retained old key
+        // while new send keys are already active.
+        assert_eq!(
+            clients[1].decrypt_audio(&old).as_deref(),
+            Some(b"inflight".as_slice())
+        );
+        let fresh = clients[0].encrypt_audio(b"fresh").expect("fresh encrypt");
+        assert!(clients[2].decrypt_audio(&fresh).is_none());
+        assert_eq!(
+            clients[1].decrypt_audio(&fresh).as_deref(),
+            Some(b"fresh".as_slice())
         );
     }
 

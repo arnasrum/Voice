@@ -32,6 +32,17 @@ scripts/audio-quality/run.sh
   - GigaEdge Enhance `quality48` (`ai-sage/GigaEdge-Enhance` rev `f1553bd1...`,
     8.7 MB, MIT);
 - runs `harness.py`, writes the baseline JSON and Markdown report.
+- NISQA v2 and SIGMOS need a separate PyTorch venv; run once after the main
+  harness (reuses the temp tools/models under `${VOICEQ_TMP:-/tmp/voiceq}`):
+  ```sh
+  scripts/audio-quality/nisqa_sigmos.sh
+  ```
+  It scores the same 24 denoiser outputs with NISQA v2 (`nisqa==2.0.post2`,
+  torch 2.2.1) and Microsoft SIGMOS (ONNX), downloading pinned SHA-256-verified
+  weights into `/tmp/voiceq/nisqa/models` (NISQA `nisqa.tar` is CC BY-NC-SA 4.0
+  non-commercial weights, code MIT; SIGMOS is MIT). Writes
+  `.scratch/audio-transmission/baseline/nisqa-sigmos-baseline.json` (~30 s
+  scoring after the one-time venv/model setup).
 
 Requires network on the first run (pip + Hugging Face weights). Re-runs are
 offline once cached. A quick smoke/short timing run:
@@ -84,9 +95,12 @@ metric regressions fail.
      by cross-correlation on clean speech and cross-checked against structural
      values (`DfTract::delay() == 1440` samples = 30 ms; DPDFNet2 streaming
      offset 40 ms; GigaEdge quality48 16 ms).
-   - CPU/RTF: 5 timed passes over 4.8 s of `fan` audio on one thread, reporting
-     per-frame p50/p95/p99 ms and per-pass RTF p50/p99 for the full wrapper
-     (STFT/ISTFT + model). ONNX session-only time is reported separately.
+    - CPU/RTF: 5 timed passes over 4.8 s of `fan` audio on one thread, reporting
+      per-frame p50/p95/p99 ms and per-pass RTF p50/p99 for the full wrapper
+      (STFT/ISTFT + model). ONNX session-only time is reported separately.
+    - NISQA v2 and SIGMOS P.804 scores on the same 24 outputs are produced by
+      the separate `nisqa_sigmos.sh` script and committed in
+      `nisqa-sigmos-baseline.json` (see the baseline report for means).
 
 3. **Real Opus roundtrip + loss** — `opus_loss` binary uses libopus 1.6.x
    via `opusic-sys` with the production encoder controls and the exact
@@ -147,12 +161,18 @@ calls covering keyboard, fan, babble, quiet speech and double-talk.
 ## Limits
 
 - Fixtures are macOS TTS + synthetic noise, not real microphones/rooms.
-- x86_64 CPU/RTF and real hardware loopback latency are unmeasured on this
-  Apple Silicon host; the delay budget states its device assumptions.
+- x86_64 CPU/RTF and real hardware loopback latency are unmeasured natively on
+  this Apple Silicon host; the delay budget states its device assumptions. The
+  Docker `--platform linux/amd64` image runs under QEMU TCG on this host (no
+  native x86_64): the Rust `dfn3` build timed out at 20 min compiling `tract`
+  and the ONNX timing run was cancelled with no result after 3m40s.
+- NISQA weights are CC BY-NC-SA 4.0 (non-commercial, offline evaluation only);
+  SIGMOS is MIT. Both score TTS/synthetic fixtures, not real calls.
 - GigaEdge `quality48` runs through a Python/onnxruntime reproduction of the
   C++ streaming reference (periodic Hann 32 ms window / 16 ms hop, complex
   mask decompression, recurrent state tensors), not the official C++ SDK.
-- NISQA/SIGMOS are not included (separate torch-heavy stack).
+- NISQA/SIGMOS are run by the separate `nisqa_sigmos.sh` script, not inside
+  `harness.py`.
 - PLCMOS is stochastic in `speechmos`; the harness seeds numpy before each call
   and reports one fixed-seed value. DNSMOS evaluates 16 kHz downsampled 9.01 s
   windows (short clips are repeated by `speechmos`).

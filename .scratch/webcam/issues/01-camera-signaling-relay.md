@@ -9,21 +9,21 @@ share per channel to N independent per-member cameras with per-viewer watch.
 The server only forwards encoded VP8 payloads using the existing bounded queue,
 keyframe coalescing, timeline mapping, and pause-on-loss patterns.
 
-- [ ] Capability-gated protocol: camera publish/watch opt-in on Join, server
+- [x] Capability-gated protocol: camera publish/watch opt-in on Join, server
   confirmation, camera state/watch events, start/stop/watch/unwatch with a
   camera-session ID in RTP (analogous to `SCREEN_SHARE_RTP_EXTENSION`); old
   clients/servers stay audio-only with no unknown events.
-- [ ] Room holds per-member camera state; stale session IDs are rejected;
+- [x] Room holds per-member camera state; stale session IDs are rejected;
   leave/revocation/channel archive/stop cancels forwarding immediately and never
   resumes.
-- [ ] Relay bounds ingress bytes/pps and per-viewer queues, requests keyframes
+- [x] Relay bounds ingress bytes/pps and per-viewer queues, requests keyframes
   with coalesced PLI/FIR on watch/switch/loss, and never blocks audio or screen.
-- [ ] Tests cover legacy peers, racing watch/switch, revoked membership, stale
+- [x] Tests cover legacy peers, racing watch/switch, revoked membership, stale
   IDs, audio continuity while a viewer stalls, and multi-member independence.
 
 ## Comments
 
-- **2027-01-01 — implemented.** Additive protocol messages and `Source.camera`/`Room.cameras` state in `room/camera.rs`, separate camera publish/watch video transceivers and `VideoStream`-generic relay in `media/screen.rs`; tests cover per-member cameras, watching, own-screen exclusivity, legacy audio-only offers, and camera SDP m-lines. Live two-client camera relay is not yet run (ticket 07).
+- **2027-01-01 — implemented.** Additive protocol messages and `Source.camera`/`Room.cameras` state in `room/camera.rs`, separate camera publish/watch video transceivers and `VideoStream`-generic relay in `media/screen.rs`; tests cover per-member cameras, watching, own-screen exclusivity, stop/restart stale camera IDs, leave/revoke/archive cancellation without stopping other members, legacy audio-only offers, and camera SDP m-lines. The shared screen relay test also exercises viewer stalls with audio flowing; camera live two-client publish/watch is not yet run (ticket 07).
 
 ## Notes
 

@@ -21,7 +21,11 @@ video frames and the matching system-audio sample stay together.
 - [ ] Measure live glass-to-glass offset under clean/lossy/jittery links and a
   10-minute drift run; the screen harness (`scripts/screen-quality/avsync.py`)
   provides a self-tested fixture/analyzer, but was not run through live client
-  capture/playback here. Record results in ticket 12.
+  capture/playback here. A deterministic 10-minute simulation of `MediaSync`
+  (30,000 ticks, 100 ppm local clock skew, 50 ms transport plus occasional
+  40 ms late audio packets) held mean delay 79.45 ms vs 80 ms expected and
+  worst 79.53 ms (`voice::sync::tests::simulated_ten_minute_link_holds_offset_under_clock_skew_and_jitter`);
+  live capture/playback offset remains open and should be recorded in ticket 12.
 - [x] Audio pacing is untouched: sync delays only video presentation; video
   pause/recovery never blocks or flushes the audio jitter buffer.
 

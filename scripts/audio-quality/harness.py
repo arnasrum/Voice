@@ -822,7 +822,8 @@ def render_markdown(report: dict) -> str:
         "TTS spectral characteristics differ from live microphones."
     )
     lines.append(
-        "- x86_64 CPU/RTF and device loopback latency were not measured on this Apple Silicon host."
+        "- x86_64 CPU/RTF and device loopback latency were not measured natively on this Apple Silicon host; "
+        "the delay budget states its device assumptions."
     )
     lines.append(
         "- GigaEdge `quality48` was run through a Python/onnxruntime reproduction of the C++ streaming "
@@ -835,7 +836,8 @@ def render_markdown(report: dict) -> str:
         "call and reports one fixed-seed score. DNSMOS uses 16 kHz downsampled 9.01 s windows."
     )
     lines.append(
-        "- NISQA/SIGMOS were not run (NISQA needs a separate Python/torch model stack); AECMOS final "
+        "- NISQA v2 and SIGMOS are scored separately by `scripts/audio-quality/nisqa_sigmos.sh` "
+        "(`nisqa-sigmos-baseline.json`); NISQA weights are CC BY-NC-SA 4.0 non-commercial; AECMOS final "
         "judgement still needs real recordings and blind listening where large changes are proposed."
     )
     lines.append("")
@@ -844,10 +846,12 @@ def render_markdown(report: dict) -> str:
     lines.append("- `scripts/audio-quality/run.sh` — setup (temp venv + temp Rust tools + pinned ONNX weights) and run")
     lines.append("- `scripts/audio-quality/harness.py` — metrics, fixtures, comparison gate")
     lines.append("- `scripts/audio-quality/denoisers.py` — ONNX streaming wrappers and pinned weight downloads")
+    lines.append("- `scripts/audio-quality/nisqa_sigmos.sh` / `nisqa_sigmos.py` — separate temp-venv NISQA v2 + SIGMOS P.804 scoring")
     lines.append("- `scripts/audio-quality/delay_budget.py` — impairment/playback model and stage assumptions")
     lines.append("- `scripts/audio-quality/tools/` — temp-compiled `dfn3`, `opus_loss`, `aec` runners")
     lines.append("- `scripts/audio-quality/fixtures/` — committed TTS speech fixtures")
     lines.append("- `.scratch/audio-transmission/baseline/voice-quality-baseline.json` — machine-readable baseline")
+    lines.append("- `.scratch/audio-transmission/baseline/nisqa-sigmos-baseline.json` — NISQA v2 / SIGMOS denoiser scores")
     lines.append("")
     return "\n".join(lines)
 
@@ -1469,9 +1473,9 @@ def main() -> int:
         "subjective_anchor": thresholds["denoiser_adoption"]["subjective_anchor_required"],
         "limitations": [
             "Fixtures are macOS TTS and synthetic noise, not real recorded calls.",
-            "x86_64 CPU/RTF and real device output latency are not measured on this Apple Silicon host.",
+            "x86_64 CPU/RTF and real device output latency are not measured natively on this Apple Silicon host.",
             "GigaEdge ONNX was run through a Python/onnxruntime reproduction of the C++ reference, not the C++ SDK.",
-            "NISQA/SIGMOS were not run (separate torch-heavy stack); AECMOS echo/deg need real recordings for final judgement.",
+            "NISQA v2/SIGMOS are run separately by scripts/audio-quality/nisqa_sigmos.sh; AECMOS echo/deg need real recordings for final judgement.",
             "PLCMOS uses one fixed numpy rater seed per call; DNSMOS uses 16 kHz downsampled 9.01 s windows.",
         ],
     }

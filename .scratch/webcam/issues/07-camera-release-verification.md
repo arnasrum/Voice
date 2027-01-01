@@ -19,9 +19,10 @@ the screen-share verification discipline.
 - [ ] Measure lip-sync offset under clean, jittery, and lossy links; publish
   supported platforms, bandwidth/egress expectations, and user instructions
   only after native checks pass.
-- [ ] Document that there is no in-app background blur/effects in v0 and what
+- [x] Document that there is no in-app background blur/effects in v0 and what
   the OS provides (macOS system video effects, Windows Studio Effects; Linux
-  none by default).
+  none by default). Documented in `docs/local-development.md` and the webcam
+  spec; no in-app effects are implemented.
 
 ## Comments
 

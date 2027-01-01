@@ -91,6 +91,29 @@ VARIANTS = [
     },
 ]
 
+# Opt-in variants run only when requested via --variants so the default run
+# reproduces the 7-variant screen baseline.
+HARDWARE_VARIANTS = [
+    {
+        "id": "h264_videotoolbox",
+        "codec": "H.264 (VideoToolbox)",
+        "description": "macOS hardware H.264, realtime, average-bitrate mode (-b:v/-maxrate), hardware only (allow_sw=0), prio_speed=1, gop 150",
+        "builder": "videotoolbox",
+        "ffmpeg_encoder": "h264_videotoolbox",
+        "extension": ".mp4",
+        "measure_hw_decode": True,
+    },
+    {
+        "id": "hevc_videotoolbox",
+        "codec": "HEVC (VideoToolbox)",
+        "description": "macOS hardware HEVC, realtime, average-bitrate mode (-b:v/-maxrate), hardware only (allow_sw=0), prio_speed=1, gop 150",
+        "builder": "videotoolbox",
+        "ffmpeg_encoder": "hevc_videotoolbox",
+        "extension": ".mp4",
+        "measure_hw_decode": True,
+    },
+]
+
 
 def build_encode_args(variant, target_kbps, encoded_path):
     k = int(target_kbps)
@@ -130,6 +153,14 @@ def build_encode_args(variant, target_kbps, encoded_path):
             "-svtav1-params", params,
             "-f", "webm", encoded_path,
         ]
+    if variant["builder"] == "videotoolbox":
+        return [
+            "-c:v", variant["ffmpeg_encoder"],
+            "-b:v", f"{k}k", "-maxrate", f"{k}k", "-bufsize", f"{k}k",
+            "-realtime", "true", "-allow_sw", "0", "-prio_speed", "1",
+            "-g", "150", "-pix_fmt", "yuv420p",
+            "-f", "mp4", encoded_path,
+        ]
     raise ValueError(variant["builder"])
 
 
@@ -148,6 +179,26 @@ def run_measured(cmd, timeout=900):
         "stdout": proc.stdout.decode("utf-8", "replace"),
         "stderr": proc.stderr.decode("utf-8", "replace"),
     }
+
+
+def encode_probe_kbps(variant, target_kbps, ref_y4m, duration_s, workdir, timeout=300):
+    """Encode only and return achieved kbps, used for target/bitrate matching."""
+    encoded = os.path.join(
+        workdir, f"probe_{variant['id']}_{int(target_kbps)}k{variant.get('extension', '.webm')}"
+    )
+    cmd = [
+        "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+        "-i", ref_y4m,
+    ] + build_encode_args(variant, target_kbps, encoded)
+    result = run_measured(cmd, timeout=timeout)
+    if result["returncode"] != 0 or not os.path.exists(encoded):
+        if os.path.exists(encoded):
+            os.remove(encoded)
+        return None, result["stderr"][-300:]
+    packets = metrics.probe_packets(encoded)
+    total_bytes = sum(p["size"] for p in packets)
+    os.remove(encoded)
+    return round(8.0 * total_bytes / duration_s / 1000.0, 1), None
 
 
 def first_line(text):
@@ -191,7 +242,7 @@ def environment_info():
 
 
 def variant_by_id(variant_id):
-    for variant in VARIANTS:
+    for variant in VARIANTS + HARDWARE_VARIANTS:
         if variant["id"] == variant_id:
             return variant
     raise ValueError(f"unknown variant {variant_id}")
@@ -263,8 +314,9 @@ def benchmark_clip(meta, variant, target_kbps, rate_multiplier, ref_y4m, workdir
     width, height, fps = meta["width"], meta["height"], meta["fps"]
     frames = meta["frames"]
     stem = f"{meta['fixture']}_{width}x{height}_{fps}fps_{variant['id']}_{target_kbps}k"
-    encoded = os.path.join(workdir, stem + ".webm")
+    encoded = os.path.join(workdir, stem + variant.get("extension", ".webm"))
     decoded = os.path.join(workdir, stem + ".decoded.y4m")
+    decoded_hw = os.path.join(workdir, stem + ".decoded-hw.y4m")
 
     row = {
         "fixture": meta["fixture"],
@@ -335,6 +387,27 @@ def benchmark_clip(meta, variant, target_kbps, rate_multiplier, ref_y4m, workdir
             "frames_match": dec_frames == frames and remainder == 0,
         }
 
+        if variant.get("measure_hw_decode"):
+            dec_hw = run_measured(
+                [
+                    "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+                    "-hwaccel", "videotoolbox",
+                    "-i", encoded,
+                    "-pix_fmt", "yuv420p", "-c:v", "rawvideo", "-f", "yuv4mpegpipe", decoded_hw,
+                ]
+            )
+            if dec_hw["returncode"] != 0 or not os.path.exists(decoded_hw):
+                row["decode_hw"] = {"error": dec_hw["stderr"][-500:]}
+            else:
+                hw_frames, hw_remainder = metrics.y4m_frame_count(decoded_hw, width, height)
+                row["decode_hw"] = {
+                    "wall_s": dec_hw["wall_s"],
+                    "cpu_s": dec_hw["cpu_s"],
+                    "cpu_percent": dec_hw["cpu_percent"],
+                    "decoded_frames": hw_frames,
+                    "frames_match": hw_frames == frames and hw_remainder == 0,
+                }
+
         vmaf_data, vmaf_err = metrics.vmaf(decoded, ref_y4m, model_path, tmpdir)
         ss = metrics.ssim_psnr(decoded, ref_y4m)
         row["quality"] = {
@@ -356,7 +429,7 @@ def benchmark_clip(meta, variant, target_kbps, rate_multiplier, ref_y4m, workdir
         row["status"] = "exception"
         row["error"] = f"{type(exc).__name__}: {exc}"
     finally:
-        for path in (encoded, decoded):
+        for path in (encoded, decoded, decoded_hw):
             if os.path.exists(path):
                 os.remove(path)
     return row

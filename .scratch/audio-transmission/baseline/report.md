@@ -57,6 +57,30 @@ RTF = wall time / audio duration on one thread; p99 over per-frame and per-pass 
 
 Delay gate (30 ms lookahead spec): DeepFilterNet3 30 ms; DPDFNet2 48 kHz HR 40.0 ms (exceeds spec); GigaEdge quality48 16.0 ms (within spec).
 
+### NISQA v2 and SIGMOS P.804 denoiser scores
+
+Measured separately with `scripts/audio-quality/nisqa_sigmos.sh` on the same 24 aligned outputs (same 0.48 s warm-up and measured-delay trim as the harness) on the same host: Apple M5 / macOS 27.3.1 / Python 3.9.6 / torch 2.2.1 / nisqa 2.0.post2 / onnxruntime 1.19.2 / numpy 1.26.4 / librosa 0.10.1. Weights are SHA-256 verified: NISQA `nisqa.tar` v2.0 multidimensional (`7ec4cf93...`, code MIT, weights CC BY-NC-SA 4.0 non-commercial, offline reference only) and Microsoft SIG-Challenge SIGMOS ONNX (`f939dcc1...`, MIT, direct port of the 48 kHz reference STFT: 960 window / 480 hop, 1 thread). Full 24-row output is in `nisqa-sigmos-baseline.json`; means over the 6 conditions:
+
+| Model | NISQA MOS | NISQA Noi / Dis / Col / Loud | SIGMOS OVRL | SIGMOS SIG / NOISE / COL / DISC / LOUD / REVERB |
+|---|---:|---|---:|---|
+| none | 1.775 | 2.09 / 3.19 / 2.32 / 2.39 | 2.041 | 2.72 / 2.48 / 3.11 / 3.69 / 2.49 / 3.71 |
+| dfn3 | 3.494 | 3.55 / 3.67 / 3.57 / 3.63 | 2.971 | 3.71 / 3.98 / 3.68 / 3.97 / 3.34 / 4.15 |
+| dpdfnet2 | 4.271 | 3.84 / 4.24 / 3.89 / 4.09 | 3.100 | 3.85 / 4.36 / 3.71 / 4.26 / 3.14 / 4.05 |
+| gigaedge | 2.427 | 2.78 / 3.32 / 3.20 / 3.25 | 2.054 | 2.45 / 3.27 / 2.97 / 2.97 / 3.31 / 3.62 |
+
+DPDFNet2 beats DFN3 on mean NISQA MOS (+0.777) and SIGMOS OVRL (+0.128, with higher SIG/NOISE/DISC but lower LOUD/REVERB); GigaEdge is worse than DFN3 on both mean NISQA (-1.067) and SIGMOS OVRL (-0.917). These agree with the DNSMOS/PESQ/SI-SDR ranking, so the 30 ms-path gate outcome is unchanged. Notes: NISQA's weights are non-commercial and SIGMOS is MIT; both score TTS/synthetic fixtures (no real calls/blind listening).
+
+Per-condition NISQA MOS and SIGMOS OVRL:
+
+| Condition | none | dfn3 | dpdfnet2 | gigaedge |
+|---|---|---|---|---|
+| clean | 4.839 / 3.110 | 4.848 / 3.094 | 4.862 / 3.209 | 3.853 / 2.593 |
+| fan | 0.651 / 1.564 | 3.491 / 3.046 | 3.516 / 2.763 | 2.123 / 1.663 |
+| keyboard | 1.796 / 1.806 | 2.165 / 2.713 | 4.894 / 3.487 | 1.942 / 2.164 |
+| babble | 2.038 / 2.107 | 4.056 / 3.193 | 5.005 / 3.014 | 2.955 / 2.522 |
+| quiet_speech | 0.621 / 2.495 | 2.758 / 2.772 | 2.829 / 2.999 | 1.515 / 1.718 |
+| double_talk | 0.708 / 1.165 | 3.646 / 3.011 | 4.519 / 3.125 | 2.173 / 1.666 |
+
 ## Opus packet loss: PLC vs FEC vs DRED
 
 Real libopus 1.6.x roundtrip on `clean_a.wav` (4.0 s, 200 x 20 ms packets) with deterministic seeded loss masks; decoder order is FEC -> DRED -> neural PLC (complexity 7, OSCE BWE), mirroring `playback.rs`. PLCMOS v2 uses a fixed rater seed.
@@ -138,18 +162,20 @@ Subjective anchor for large perceptual changes (not run by this automated harnes
 ## Limitations
 
 - Fixtures are macOS `say` TTS and deterministic synthetic noise, not real recorded calls; TTS spectral characteristics differ from live microphones.
-- x86_64 CPU/RTF and device loopback latency were not measured on this Apple Silicon host.
+- x86_64 CPU/RTF and device loopback latency were not measured natively on this Apple Silicon host. Docker `--platform linux/amd64` here runs x86_64 under QEMU TCG (confirmed by `lscpu` Vendor Apple and jemalloc QEMU warnings): the temp Rust `dfn3` runner build hit a 20 min timeout while compiling `tract` crates (no binary produced), and the DPDFNet2/GigaEdge ONNX timing run produced no result after 3m40s and was cancelled; no x86_64 RTF numbers are claimed.
 - GigaEdge `quality48` was run through a Python/onnxruntime reproduction of the C++ streaming reference (periodic Hann 32 ms window / 16 ms hop, complex mask decompression, state tensors); it was not linked against the official C++ SDK. ONNX Runtime CPU build overhead is included in wrapper frame timing and reported separately for session.run when available.
 - PLCMOS rater embeddings are stochastic in speechmos; this baseline seeds numpy before each call and reports one fixed-seed score. DNSMOS uses 16 kHz downsampled 9.01 s windows.
-- NISQA/SIGMOS were not run (NISQA needs a separate Python/torch model stack); AECMOS final judgement still needs real recordings and blind listening where large changes are proposed.
+- NISQA v2 and SIGMOS were run by the separate `nisqa_sigmos.sh` script (NISQA weights are CC BY-NC-SA 4.0 non-commercial; SIGMOS is MIT) on the same TTS/synthetic fixtures, not real calls; AECMOS final judgement still needs real recordings and blind listening where large changes are proposed.
 
 ## Files
 
 - `scripts/audio-quality/run.sh` — setup (temp venv + temp Rust tools + pinned ONNX weights) and run
 - `scripts/audio-quality/harness.py` — metrics, fixtures, comparison gate
 - `scripts/audio-quality/denoisers.py` — ONNX streaming wrappers and pinned weight downloads
+- `scripts/audio-quality/nisqa_sigmos.sh` / `nisqa_sigmos.py` — separate temp-venv NISQA v2 + SIGMOS P.804 scoring over the 24 denoiser outputs
 - `scripts/audio-quality/delay_budget.py` — impairment/playback model and stage assumptions
 - `scripts/audio-quality/tools/` — temp-compiled `dfn3`, `opus_loss`, `aec` runners
 - `scripts/audio-quality/fixtures/` — committed TTS speech fixtures
 - `.scratch/audio-transmission/baseline/voice-quality-baseline.json` — machine-readable baseline
+- `.scratch/audio-transmission/baseline/nisqa-sigmos-baseline.json` — NISQA v2 / SIGMOS scores for all 24 denoiser outputs
 

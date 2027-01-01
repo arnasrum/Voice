@@ -22,7 +22,7 @@ metadata, hot-plug, and clean stop.
 
 ## Comments
 
-- **2027-01-01 — implemented, hardware verification pending.** `crates/client/src/camera_capture.rs` uses nokhwa AVFoundation, requests `AVCaptureDevice` camera authorization, adds `NSCameraUsageDescription`, scales frames to 640×360/1280×720, and reports permission/device errors without silent fallback. Not exercised with a physical camera in this environment.
+- **2027-01-01 — implemented, hardware verification pending.** `crates/client/src/camera_capture.rs` uses nokhwa AVFoundation, requests `AVCaptureDevice` camera authorization, adds `NSCameraUsageDescription`, scales frames to 640×360/1280×720, and reports permission/device errors without silent fallback. Enumeration was exercised on this Apple Silicon machine: nokhwa returned `MacBook Pro Camera` (index 0) and `Arnas’s iPhone Camera` (index 1). Process camera authorization was still `NotDetermined` in the non-interactive test environment, so capture frames/permission grant/deny/hot-plug remain untested here; `scripts/package-macos` now adds `com.apple.security.device.camera` to signed hardened-runtime entitlements.
 
 ## Notes
 

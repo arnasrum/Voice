@@ -24,7 +24,7 @@ a viewer/preview path that does not allocate one libmpv instance per tile.
 
 ## Comments
 
-- **2027-01-01 — implemented.** Screen encoder wrapper now takes a screen-content/max-keyframe mode; camera uses `Vp8Encoder::new_camera` (screen tuning off, 60-frame max keyframe interval), 360p 500 kbps / 720p 1.8 Mbps, 30 fps, PLI/FIR and receiver-report congestion control in `camera/publish.rs`, raw preview plus `RenderImage` viewer in `camera/media.rs`. Unit test verifies camera RTP extension/timestamps; live camera encode/decode is unverified.
+- **2027-01-01 — implemented.** Screen encoder wrapper now takes a screen-content/max-keyframe mode; camera uses `Vp8Encoder::new_camera` (screen tuning off, 60-frame max keyframe interval), 360p 500 kbps / 720p 1.8 Mbps, 30 fps, PLI/FIR and receiver-report congestion control in `camera/publish.rs`, raw preview plus `RenderImage` viewer in `camera/media.rs`. Unit tests verify camera RTP extension/timestamps and that the camera libvpx encoder emits its first keyframe immediately and then about every 60 frames (~2 s) without early screen-mode keyframes (`camera_encoder_requests_keyframes_about_every_two_seconds`). Live camera encode/decode is unverified (macOS camera permission is not granted in the non-interactive environment; the capture device enumeration itself returned two cameras).
 
 ## Notes
 

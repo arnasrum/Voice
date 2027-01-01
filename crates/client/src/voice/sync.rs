@@ -302,6 +302,72 @@ mod tests {
     }
 
     #[test]
+    fn simulated_ten_minute_link_holds_offset_under_clock_skew_and_jitter() {
+        let sync = MediaSync::new();
+        let playback = Duration::from_millis(60);
+        sync.set_playback_delay(playback);
+        let expected = playback + OUTPUT_CUSHION;
+        let base_unix = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let base_server_ntp = ntp_middle(base_unix);
+        let base_mono = Instant::now();
+        // 100 ppm local clock skew and deterministic transport jitter.
+        let skew = 100e-6_f64;
+        let transport = 0.050_f64;
+        let mut worst = Duration::ZERO;
+        let mut sum = Duration::ZERO;
+        let mut samples = 0_u32;
+        for tick in 0..30_000_u32 {
+            let server_time = f64::from(tick) * 0.020;
+            let local_elapsed = server_time * (1.0 + skew);
+            let local_unix = base_unix + Duration::from_secs_f64(local_elapsed);
+            let local_ntp = ntp_middle(local_unix);
+            let server_ntp = base_server_ntp.wrapping_add((server_time * 65_536.0).round() as u32);
+            let audio_rtp = (10_000_u32).wrapping_add((server_time * 48_000.0) as u32);
+            let video_rtp = (50_000_u32).wrapping_add((server_time * 90_000.0) as u32);
+            if tick % 50 == 0 {
+                sync.observe_sender_report(AUDIO_SSRC, server_ntp, audio_rtp, AUDIO_CLOCK);
+                sync.observe_sender_report(VIDEO_SSRC, server_ntp, video_rtp, VIDEO_CLOCK);
+            }
+            // The audio packet sent 50 ms ago arrives now, with an occasional
+            // late packet that the minimum filter should ignore.
+            let sent_time = server_time - transport;
+            let late = if tick % 37 == 0 { 0.040 } else { 0.0 };
+            let audio_sent_rtp = (10_000_u32).wrapping_add((sent_time.max(0.0) * 48_000.0) as u32);
+            let arrival_unix = base_unix + Duration::from_secs_f64(local_elapsed + late);
+            sync.observe_audio(
+                "member",
+                AUDIO_SSRC,
+                audio_sent_rtp,
+                arrival_unix,
+                base_mono + Duration::from_secs_f64(server_time + late),
+            );
+            let video_sent_rtp = (50_000_u32).wrapping_add((sent_time.max(0.0) * 90_000.0) as u32);
+            let delay = sync
+                .present_delay("member", VIDEO_SSRC, video_sent_rtp, local_ntp)
+                .expect("mapped video");
+            // Ignore the first few ticks while the sender-report map settles.
+            if tick > 200 {
+                worst = worst.max(delay);
+                sum += delay;
+                samples += 1;
+            }
+        }
+        let mean = sum / samples;
+        eprintln!(
+            "10-minute simulation: mean={:?} worst={:?} expected={:?}",
+            mean, worst, expected
+        );
+        assert!(
+            mean.abs_diff(expected) < Duration::from_millis(5),
+            "mean sync delay drifted: {mean:?} vs {expected:?}"
+        );
+        assert!(
+            worst <= Duration::from_millis(140),
+            "late audio packets moved worst-case delay to {worst:?}"
+        );
+    }
+
+    #[test]
     fn delay_is_clamped_to_a_bounded_sync_window() {
         let sync = sync_with_maps();
         let base = local_ntp();

@@ -1,14 +1,18 @@
 //! Platform seam for publishing camera video.
 //!
 //! macOS uses AVFoundation through nokhwa, Windows uses Media Foundation, and
-//! Linux uses V4L2. Other platforms compile against the same seam.
+//! Linux uses the XDG camera portal through PipeWire when available, with V4L2
+//! through nokhwa for direct devices. Other platforms compile against the same
+//! seam.
 
 #![cfg_attr(
     not(any(target_os = "macos", target_os = "windows", target_os = "linux")),
     allow(dead_code)
 )]
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use native as platform;
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 use other as platform;
@@ -90,6 +94,9 @@ pub(crate) async fn start(
         _platform: handle,
     })
 }
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod native {
@@ -495,6 +502,36 @@ mod native {
             let mut pixels = [10, 20, 30, 255, 1, 2, 3, 255];
             rgba_to_bgra(&mut pixels);
             assert_eq!(pixels, [30, 20, 10, 255, 3, 2, 1, 255]);
+        }
+
+        #[tokio::test]
+        #[ignore = "requires a camera device and granted camera permission"]
+        async fn live_camera_produces_a_frame() {
+            let devices = crate::camera_capture::list_devices().expect("camera devices");
+            let device = devices.first().expect("a camera device").clone();
+            let mut capture = crate::camera_capture::start(&device.id, CameraQuality::P360)
+                .await
+                .expect("camera start");
+            let frame = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match capture.events.recv().await {
+                        Some(CameraEvent::Frame(frame)) => break frame,
+                        Some(CameraEvent::Stopped(reason)) => panic!("capture stopped: {reason}"),
+                        None => panic!("capture channel closed before a frame"),
+                    }
+                }
+            })
+            .await
+            .expect("camera frame in time");
+            assert_eq!((frame.width, frame.height), (640, 360));
+            assert_eq!(frame.pixels.len(), (640 * 360 * 4) as usize);
+            assert!(
+                frame
+                    .pixels
+                    .chunks_exact(4)
+                    .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0),
+                "captured frame is blank"
+            );
         }
 
         #[test]

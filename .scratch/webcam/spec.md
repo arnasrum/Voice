@@ -1,7 +1,7 @@
 # Webcam video in voice channels
 
-**Status:** v0 implemented (2027-01-01); native camera hardware verification on
-macOS/Windows/Linux and Linux XDG camera-portal support remain open.
+**Status:** v0 implemented (2027-01-01); native camera hardware/permission
+verification on macOS/Windows/Linux and native Linux portal runtime remain open.
 
 ## Outcome
 
@@ -75,9 +75,13 @@ spotlight/small-pane; measure before claiming group support.
   `MediaSync`), UI start/stop + quality toggle + watch buttons and preview/view
   pane in the voice bar.
 - Capture: `camera_capture.rs` via nokhwa (`AVFoundation` on macOS, Media
-  Foundation on Windows, V4L2 on Linux), with macOS camera authorization request
-  and `NSCameraUsageDescription`; 640×360 or 1280×720 presets, BGRA scaling,
-  bounded frame queue, explicit device identity, and no silent fallback.
+  Foundation on Windows) and direct V4L2 on Linux; Linux additionally uses the
+  XDG camera portal (`org.freedesktop.portal.Camera` + PipeWire) when available
+  (`camera_capture/linux.rs`), with explicit `portal` vs numeric V4L2 device
+  selection and no silent fallback. macOS requests camera authorization and has
+  `NSCameraUsageDescription` + the camera entitlement in `scripts/package-macos`;
+  640×360 or 1280×720 presets, BGRA scaling, bounded frame queue, explicit
+  device identity, and actionable permission/denial errors.
 - Sync: camera video is scheduled against the publisher's voice audio through
   the shared RTCP Sender-Report clock in `voice/sync.rs`.
 - Tests run: full client suite (464 passed, 4 ignored), full server suite (122
@@ -85,12 +89,17 @@ spotlight/small-pane; measure before claiming group support.
 
 ### Known limits
 
-- Linux capture uses V4L2 only; the XDG camera portal/PipeWire path is not
-  implemented. Windows/Linux code has not been native-compiled or hardware
-  tested in this environment; only macOS arm64 was built.
-- Camera hardware permission/device/hot-plug behavior, physical frame quality,
-  Windows and Linux runtime capture, and two-client live camera relay remain
-  unverified.
+- Linux compiles for aarch64 with the XDG camera portal/PipeWire path
+  (`cargo check -p voice-client --offline --locked --all-targets` in
+  `rust:bookworm`/rustc 1.100.1); the Windows cfg path cross-checked with
+  `cargo check --all-targets --target x86_64-pc-windows-gnu`; macOS arm64 full
+  client builds. No runtime camera capture was verified: macOS device
+  enumeration returned `MacBook Pro Camera` and `Arnas’s iPhone Camera` but
+  process camera authorization was `NotDetermined`; Windows/Linux native
+  runtime, real portal prompts/denial/hot-plug, and physical frame quality
+  remain unverified.
+- Camera hardware permission/hot-plug behavior, physical frame quality, and
+  two-client live camera publish/watch remain unverified.
 - v0 shows preview when publishing and watches one camera at a time.
 
 ## Research

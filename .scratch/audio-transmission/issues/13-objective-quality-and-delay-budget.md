@@ -10,15 +10,19 @@ offline benchmark (not in the audio thread or normal unit tests) scoring PLC,
 AEC, and noise suppression, and a delay-budget report that sums capture lookahead,
 encode, network, jitter buffer, decode, and device output.
 
-- [ ] Score existing recorded/synthetic fixtures with PLCMOS v2 (FEC vs DRED vs
+- [x] Score existing recorded/synthetic fixtures with PLCMOS v2 (FEC vs DRED vs
   PLC at 0/10/20/40% loss and bursts), AECMOS (residual echo), DNSMOS
   (P.835/P.808), and NISQA/SIGMOS where applicable; commit baseline numbers.
+  (Done on the committed TTS/synthetic fixtures + 24 denoiser outputs; real
+  recorded calls remain the human-only gap.)
 - [x] Test/benchmark a per-stage mouth-to-ear delay breakdown (p50/p95) against
   ITU-T G.114 (150 ms transparent target, 400 ms planning limit) under the
   existing impairment profiles; report exceedance rather than failing high
   jitter fixtures outright.
 - [ ] Gate future DSP/encoder/jitter-buffer changes on no perceptual regression
-  beyond an agreed threshold and on the selected delay budget.
+  beyond an agreed threshold and on the selected delay budget. (Harness
+  `--compare` implements the proposed thresholds and was checked against the
+  baseline; CI wiring and human agreement of thresholds are still pending.)
 - [x] Document the subjective anchor (P.800 DMOS / P.808 / P.835 MUSHRA) to run
   for large perceptual changes.
 
@@ -58,6 +62,17 @@ onnxruntime 1.19.2 / libopus 1.6.x.
   no-AEC echo/deg 1.46/4.38 -> AEC 1.73/4.15; AEC+DFN3 4.07/4.37;
   AEC+DPDFNet2 4.40/4.40; AEC+GigaEdge quality48 2.23/3.51. DNSMOS/PESQ/SI-SDR
   rows are in the report.
+- **NISQA v2 / SIGMOS P.804 (24 denoiser outputs, same alignment/warm-up as
+  the harness; separate temp venv):** NISQA v2 (`nisqa==2.0.post2`, torch
+  2.2.1, Python 3.9.6 arm64) means over the 6 conditions: none 1.775, DFN3
+  3.494, DPDFNet2 4.271, GigaEdge 2.427 (NISQA overall MOS). SIGMOS (MIT
+  Microsoft SIG-Challenge ONNX) mean OVRL: none 2.041, DFN3 2.971, DPDFNet2
+  3.100, GigaEdge 2.054. Full 24 per-condition rows and all NISQA/SIGMOS
+  dimensions are in `nisqa-sigmos-baseline.json`; means agree with the
+  DNSMOS/PESQ/SI-SDR ranking (DPDFNet2 > DFN3 > GigaEdge). Reproduce with
+  `scripts/audio-quality/run.sh` then `scripts/audio-quality/nisqa_sigmos.sh`
+  (weights pinned + SHA-256 verified outside the repo). NISQA model weights are
+  CC BY-NC-SA 4.0 (non-commercial), so offline reference only; SIGMOS is MIT.
 - **Mouth-to-ear delay budget (p50/p95, suppression enabled = +30 ms DFN3
   lookahead):** LAN baseline 146.5 ms p95 (116.5 ms suppression off) — within
   G.114's 150 ms transparent target; WAN 80 ms 206.5 ms; jitter/reorder/dup
@@ -74,9 +89,13 @@ onnxruntime 1.19.2 / libopus 1.6.x.
   G.114 exceedance informational. Compare logic was checked against the
   baseline (0 violations) and a mutated metric (captured 3 violations);
   CI wiring and human agreement of thresholds are still pending.
-- **Unverified / not done:** NISQA/SIGMOS were not run (separate torch-heavy
-  stack), so the first checkbox stays open; fixtures are TTS/synthetic, not
-  real recorded calls; x86_64 and hardware loopback were not measured.
+- **Unverified / not done:** fixtures are TTS/synthetic, not real recorded
+  calls; hardware loopback latency and real-call blind listening/subjective
+  anchor remain human-only; no native x86_64 host was available (Docker
+  `--platform linux/amd64` runs under QEMU TCG here: Rust `dfn3` build timed
+  out at 20 min compiling `tract`, ONNX timing run produced no result after
+  3m40s and was cancelled, so no x86_64 numbers are claimed); CI wiring/agreed
+  gate thresholds remain pending.
 - **Subjective anchor documentation:** README and baseline report specify
   ITU-T P.800 DMOS / P.808 / P.835 (SIG/BAK/OVRL) / MUSHRA on real recorded
   calls for large perceptual changes.

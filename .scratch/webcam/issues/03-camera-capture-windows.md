@@ -19,7 +19,7 @@ delivery with capture timestamps, hot-plug, and privacy-setting errors.
 
 ## Comments
 
-- **2027-01-01 — implemented, native build/runtime pending.** Same `camera_capture.rs` seam uses nokhwa Media Foundation on Windows; no Windows target toolchain/runtime was available here to compile or test it. `windows` crate manifest features were not extended beyond nokhwa's requirements; verify an MSVC build.
+- **2027-01-01 — implemented, cross-checked, native runtime pending.** Same `camera_capture.rs` seam uses nokhwa Media Foundation on Windows. Cross-checked with `cargo check -p voice-client --all-targets --target x86_64-pc-windows-gnu` in a Debian `rust:bookworm` container using `gcc-mingw-w64-x86-64`, `g++-mingw-w64-x86-64`, `cmake`, and the public libvpx headers copied out of `/usr/include/vpx` into a neutral include dir (`VPX_INCLUDE_DIR=/opt/vpx-cross/include`, `VPX_LIB_DIR=/usr/lib/x86_64-linux-gnu`); the Windows cfg path compiled cleanly (3 pre-existing warnings in unrelated files). This validates Rust/type/build-script compilation only, not an MSVC link; native Windows camera permission (`E_ACCESSDENIED` mapping to Settings), Media Foundation format negotiation/hot-plug, and runtime capture remain unverified. `Cargo.toml` uses nokhwa's own Windows dependency features; the direct `windows` crate features were not changed.
 
 ## Notes
 

@@ -58,8 +58,9 @@ keep hop-by-hop)? Do not half-implement.
   legacy participants in one call are rejected by the server.
 - Tests cover 3-member handshake and cross-member SFrame decrypt, removal
   rekeying with immediate send-key retirement and retained in-flight decode,
-  single-member encryption, legacy fallback, encrypted video frame assembly,
-  and server roster/relay validation.
+  single-member encryption, legacy fallback, duplicate roster/key-package
+  idempotence, encrypted video frame assembly, and server roster/relay
+  validation.
 
 ### Known limits
 
@@ -68,7 +69,15 @@ keep hop-by-hop)? Do not half-implement.
   A malicious *active* host that forges the roster can add an identity to the
   group. This protects against a passive host and accidental plaintext, not an
   actively subverting host.
-- Two real clients through a self-hosted server and measured SFrame overhead /
-  epoch-transition latency remain unverified here; unit/in-process tests only.
+- Measured in-process: SFrame overhead is a constant **17 bytes** per frame
+  regardless of payload size — 21.2% at an 80-byte Opus frame (32 kbps/20 ms),
+  4.2% at 400 bytes, 1.4% at 1200 bytes; in-process 3→2 member removal rekey
+  (MLS KeyPackage/Welcome exchange + key derivation) measured ~71 ms in a debug
+  build. Two real WebRTC clients through the server were verified for
+  E2EE capabilities, roster, opaque KeyPackage/Welcome relay, and mixed-legacy
+  rejection (`http::voice::tests::e2ee_roster_and_opaque_key_material_relay_between_clients`);
+  the full crypto handshake was exercised in-process, not yet in two shipped
+  client apps over a real network. Live VBR/transition timing and CPU remain to
+  be measured.
 - Media E2EE covers call audio and screen/camera video frames. Text, files,
   screen source titles, and traffic metadata remain outside its scope.

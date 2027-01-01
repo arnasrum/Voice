@@ -287,6 +287,47 @@ mod tests {
     }
 
     #[test]
+    fn camera_stops_on_stop_leave_revoke_and_archive_without_stopping_others() {
+        let rooms = Rooms::new(broadcast::channel(8).0);
+        let channel = (Uuid::new_v4(), 1);
+        let ann_id = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+        let bob_id = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
+        let ann = rooms.join(ann_id, "Ann".into(), channel);
+        let bob = rooms.join(bob_id, "Bob".into(), channel);
+        ann.activate();
+        bob.activate();
+        ann.start_camera().unwrap();
+        let first_id = ann.camera_active().unwrap();
+        assert!(bob.watch_camera(first_id).is_ok());
+        ann.stop_camera(first_id).unwrap();
+        assert!(bob.watch_camera(first_id).is_err());
+        assert_eq!(ann.stop_camera(first_id), Err(NO_CAMERA));
+        ann.start_camera().unwrap();
+        let second_id = ann.camera_active().unwrap();
+        assert_ne!(first_id, second_id);
+        assert!(bob.watch_camera(second_id).is_ok());
+
+        rooms.revoke_member(ann_id);
+        assert!(ann.source.stopped.is_cancelled());
+        assert!(ann.source.revoked.load(Ordering::Acquire));
+        assert!(bob.watch_camera(second_id).is_err());
+        assert!(!bob.source.stopped.is_cancelled());
+        assert!(bob.camera_list().is_empty());
+
+        bob.start_camera().unwrap();
+        let bob_camera = bob.camera_active().unwrap();
+        rooms.archive_channel(channel.0);
+        assert!(bob.source.stopped.is_cancelled());
+        assert!(bob.watch_camera(bob_camera).is_err());
+        let next = rooms.join(bob_id, "Bob".into(), (channel.0, 2));
+        next.activate();
+        assert!(next.camera_active().is_none());
+        assert!(next.watch_camera(bob_camera).is_err());
+        next.start_camera().unwrap();
+        assert_ne!(next.camera_active().unwrap(), bob_camera);
+    }
+
+    #[test]
     fn e2ee_roster_rejects_mixed_members_and_relays_opaque_bytes() {
         let rooms = Rooms::new(broadcast::channel(8).0);
         let room = (Uuid::new_v4(), 1);

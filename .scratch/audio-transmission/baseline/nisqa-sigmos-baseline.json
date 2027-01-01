@@ -1,0 +1,584 @@
+{
+  "schema_version": 1,
+  "generated_at": "2027-01-01T18:46:04+00:00",
+  "environment": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu": "Apple M5",
+    "python": "3.9.6",
+    "torch": "2.2.1",
+    "nisqa": "2.0.post2",
+    "onnxruntime": "1.19.2",
+    "numpy": "1.26.4",
+    "librosa": "0.10.1",
+    "scipy": "1.12.0",
+    "soundfile": "0.13.1"
+  },
+  "models": {
+    "nisqa": {
+      "filename": "nisqa.tar",
+      "sha256": "7ec4cf937514dd3f8860b21e66fabd8ca87a168572675ef8d979c4c4ad2e805c",
+      "license": "Code MIT; model weights CC BY-NC-SA 4.0 (non-commercial; offline evaluation only)",
+      "source": "gabrielmittag/NISQA v2.0 multidimensional (NISQA_DIM)",
+      "url": "https://raw.githubusercontent.com/gabrielmittag/NISQA/master/weights/nisqa.tar",
+      "bytes": 1051663,
+      "sha256_verified": "7ec4cf937514dd3f8860b21e66fabd8ca87a168572675ef8d979c4c4ad2e805c"
+    },
+    "sigmos": {
+      "filename": "model-sigmos_1697718653_41d092e8-epo-200.onnx",
+      "sha256": "f939dcc1945055a435565b4369e27dafd0f87df3cea4e2ff6eb81225e52cc53b",
+      "license": "MIT (Microsoft SIG-Challenge, ICASSP 2024)",
+      "source": "microsoft/SIG-Challenge ICASSP2024/sigmos",
+      "url": "https://media.githubusercontent.com/media/microsoft/SIG-Challenge/main/ICASSP2024/sigmos/model-sigmos_1697718653_41d092e8-epo-200.onnx",
+      "bytes": 26264942,
+      "sha256_verified": "f939dcc1945055a435565b4369e27dafd0f87df3cea4e2ff6eb81225e52cc53b"
+    }
+  },
+  "delay_lags_samples": {
+    "dfn3": 1440,
+    "dpdfnet2": 1920,
+    "gigaedge": 768
+  },
+  "conditions": {
+    "clean": {
+      "reference_fixture": "clean_a.wav",
+      "noise": "none",
+      "snr_db": null,
+      "metrics": {
+        "none": {
+          "nisqa": {
+            "mos_pred": 4.8391,
+            "noi_pred": 4.1563,
+            "dis_pred": 4.6563,
+            "col_pred": 4.4343,
+            "loud_pred": 4.5971
+          },
+          "sigmos": {
+            "MOS_COL": 3.7135,
+            "MOS_DISC": 4.2056,
+            "MOS_LOUD": 3.2123,
+            "MOS_NOISE": 4.3982,
+            "MOS_REVERB": 3.8879,
+            "MOS_SIG": 3.6716,
+            "MOS_OVRL": 3.1101
+          }
+        },
+        "dfn3": {
+          "nisqa": {
+            "mos_pred": 4.8475,
+            "noi_pred": 4.2418,
+            "dis_pred": 4.6465,
+            "col_pred": 4.4251,
+            "loud_pred": 4.59
+          },
+          "sigmos": {
+            "MOS_COL": 3.698,
+            "MOS_DISC": 4.1656,
+            "MOS_LOUD": 3.1522,
+            "MOS_NOISE": 4.4248,
+            "MOS_REVERB": 3.9386,
+            "MOS_SIG": 3.5873,
+            "MOS_OVRL": 3.0941
+          }
+        },
+        "dpdfnet2": {
+          "nisqa": {
+            "mos_pred": 4.8622,
+            "noi_pred": 4.2096,
+            "dis_pred": 4.6794,
+            "col_pred": 4.4553,
+            "loud_pred": 4.6131
+          },
+          "sigmos": {
+            "MOS_COL": 3.8005,
+            "MOS_DISC": 4.1147,
+            "MOS_LOUD": 3.3915,
+            "MOS_NOISE": 4.5012,
+            "MOS_REVERB": 3.8285,
+            "MOS_SIG": 3.6519,
+            "MOS_OVRL": 3.2093
+          }
+        },
+        "gigaedge": {
+          "nisqa": {
+            "mos_pred": 3.8533,
+            "noi_pred": 3.7308,
+            "dis_pred": 3.8595,
+            "col_pred": 3.7045,
+            "loud_pred": 4.1258
+          },
+          "sigmos": {
+            "MOS_COL": 2.9545,
+            "MOS_DISC": 3.7624,
+            "MOS_LOUD": 3.1469,
+            "MOS_NOISE": 4.0916,
+            "MOS_REVERB": 3.642,
+            "MOS_SIG": 2.8433,
+            "MOS_OVRL": 2.5932
+          }
+        }
+      }
+    },
+    "fan": {
+      "reference_fixture": "clean_b.wav",
+      "noise": "synthetic fan (2nd-order low-pass 1.4 kHz + 60/120 Hz hum)",
+      "snr_db": 5.0,
+      "metrics": {
+        "none": {
+          "nisqa": {
+            "mos_pred": 0.6512,
+            "noi_pred": 1.5364,
+            "dis_pred": 2.6829,
+            "col_pred": 1.2438,
+            "loud_pred": 1.6208
+          },
+          "sigmos": {
+            "MOS_COL": 2.9367,
+            "MOS_DISC": 2.7331,
+            "MOS_LOUD": 1.868,
+            "MOS_NOISE": 1.2921,
+            "MOS_REVERB": 3.5602,
+            "MOS_SIG": 2.5269,
+            "MOS_OVRL": 1.5644
+          }
+        },
+        "dfn3": {
+          "nisqa": {
+            "mos_pred": 3.4913,
+            "noi_pred": 3.2955,
+            "dis_pred": 3.3768,
+            "col_pred": 3.434,
+            "loud_pred": 3.7112
+          },
+          "sigmos": {
+            "MOS_COL": 4.0321,
+            "MOS_DISC": 4.5985,
+            "MOS_LOUD": 3.4214,
+            "MOS_NOISE": 3.7161,
+            "MOS_REVERB": 4.3123,
+            "MOS_SIG": 4.0888,
+            "MOS_OVRL": 3.0458
+          }
+        },
+        "dpdfnet2": {
+          "nisqa": {
+            "mos_pred": 3.5157,
+            "noi_pred": 3.4267,
+            "dis_pred": 3.4485,
+            "col_pred": 3.232,
+            "loud_pred": 3.5562
+          },
+          "sigmos": {
+            "MOS_COL": 3.8596,
+            "MOS_DISC": 4.4778,
+            "MOS_LOUD": 2.1526,
+            "MOS_NOISE": 4.3983,
+            "MOS_REVERB": 4.188,
+            "MOS_SIG": 4.0009,
+            "MOS_OVRL": 2.7633
+          }
+        },
+        "gigaedge": {
+          "nisqa": {
+            "mos_pred": 2.1235,
+            "noi_pred": 1.9268,
+            "dis_pred": 3.0246,
+            "col_pred": 2.7987,
+            "loud_pred": 3.1061
+          },
+          "sigmos": {
+            "MOS_COL": 2.9795,
+            "MOS_DISC": 2.0476,
+            "MOS_LOUD": 3.4732,
+            "MOS_NOISE": 2.446,
+            "MOS_REVERB": 3.2314,
+            "MOS_SIG": 2.2108,
+            "MOS_OVRL": 1.6632
+          }
+        }
+      }
+    },
+    "keyboard": {
+      "reference_fixture": "clean_c.wav",
+      "noise": "synthetic keyboard clicks (1.2-5 kHz decaying bursts, 4-10/s) + room floor",
+      "snr_db": 12.0,
+      "metrics": {
+        "none": {
+          "nisqa": {
+            "mos_pred": 1.7958,
+            "noi_pred": 1.9992,
+            "dis_pred": 3.3535,
+            "col_pred": 2.9929,
+            "loud_pred": 2.5295
+          },
+          "sigmos": {
+            "MOS_COL": 3.1846,
+            "MOS_DISC": 3.5498,
+            "MOS_LOUD": 2.8106,
+            "MOS_NOISE": 2.3625,
+            "MOS_REVERB": 3.2143,
+            "MOS_SIG": 2.5314,
+            "MOS_OVRL": 1.8062
+          }
+        },
+        "dfn3": {
+          "nisqa": {
+            "mos_pred": 2.1651,
+            "noi_pred": 2.7246,
+            "dis_pred": 2.2803,
+            "col_pred": 2.922,
+            "loud_pred": 3.2781
+          },
+          "sigmos": {
+            "MOS_COL": 3.3734,
+            "MOS_DISC": 2.8477,
+            "MOS_LOUD": 4.172,
+            "MOS_NOISE": 3.6901,
+            "MOS_REVERB": 4.0197,
+            "MOS_SIG": 3.0553,
+            "MOS_OVRL": 2.7127
+          }
+        },
+        "dpdfnet2": {
+          "nisqa": {
+            "mos_pred": 4.8941,
+            "noi_pred": 4.1983,
+            "dis_pred": 4.7038,
+            "col_pred": 4.3837,
+            "loud_pred": 4.6247
+          },
+          "sigmos": {
+            "MOS_COL": 4.069,
+            "MOS_DISC": 4.5315,
+            "MOS_LOUD": 3.9473,
+            "MOS_NOISE": 4.4283,
+            "MOS_REVERB": 4.4682,
+            "MOS_SIG": 4.1942,
+            "MOS_OVRL": 3.4874
+          }
+        },
+        "gigaedge": {
+          "nisqa": {
+            "mos_pred": 1.9419,
+            "noi_pred": 2.9429,
+            "dis_pred": 3.2202,
+            "col_pred": 3.1304,
+            "loud_pred": 3.2689
+          },
+          "sigmos": {
+            "MOS_COL": 3.1118,
+            "MOS_DISC": 2.6544,
+            "MOS_LOUD": 4.0598,
+            "MOS_NOISE": 3.1676,
+            "MOS_REVERB": 3.9551,
+            "MOS_SIG": 2.6009,
+            "MOS_OVRL": 2.1643
+          }
+        }
+      }
+    },
+    "babble": {
+      "reference_fixture": "clean_a.wav",
+      "noise": "synthetic multi-talker babble from clean_b/clean_c shifted/reversed",
+      "snr_db": 5.0,
+      "metrics": {
+        "none": {
+          "nisqa": {
+            "mos_pred": 2.0377,
+            "noi_pred": 1.7891,
+            "dis_pred": 3.2568,
+            "col_pred": 2.4843,
+            "loud_pred": 2.5254
+          },
+          "sigmos": {
+            "MOS_COL": 3.2206,
+            "MOS_DISC": 3.9979,
+            "MOS_LOUD": 2.9494,
+            "MOS_NOISE": 2.7489,
+            "MOS_REVERB": 3.2944,
+            "MOS_SIG": 2.5691,
+            "MOS_OVRL": 2.107
+          }
+        },
+        "dfn3": {
+          "nisqa": {
+            "mos_pred": 4.0557,
+            "noi_pred": 3.9895,
+            "dis_pred": 3.7199,
+            "col_pred": 3.7926,
+            "loud_pred": 4.2605
+          },
+          "sigmos": {
+            "MOS_COL": 4.0414,
+            "MOS_DISC": 4.1886,
+            "MOS_LOUD": 3.8254,
+            "MOS_NOISE": 3.7743,
+            "MOS_REVERB": 4.2409,
+            "MOS_SIG": 3.8791,
+            "MOS_OVRL": 3.1929
+          }
+        },
+        "dpdfnet2": {
+          "nisqa": {
+            "mos_pred": 5.0047,
+            "noi_pred": 4.2145,
+            "dis_pred": 4.6011,
+            "col_pred": 4.4504,
+            "loud_pred": 4.612
+          },
+          "sigmos": {
+            "MOS_COL": 3.6042,
+            "MOS_DISC": 4.6182,
+            "MOS_LOUD": 3.2948,
+            "MOS_NOISE": 4.4361,
+            "MOS_REVERB": 3.7234,
+            "MOS_SIG": 3.9825,
+            "MOS_OVRL": 3.0139
+          }
+        },
+        "gigaedge": {
+          "nisqa": {
+            "mos_pred": 2.9553,
+            "noi_pred": 3.0938,
+            "dis_pred": 3.4953,
+            "col_pred": 3.7216,
+            "loud_pred": 4.0124
+          },
+          "sigmos": {
+            "MOS_COL": 3.462,
+            "MOS_DISC": 3.3278,
+            "MOS_LOUD": 3.549,
+            "MOS_NOISE": 3.3137,
+            "MOS_REVERB": 3.5774,
+            "MOS_SIG": 3.1392,
+            "MOS_OVRL": 2.5218
+          }
+        }
+      }
+    },
+    "quiet_speech": {
+      "reference_fixture": "clean_b.wav",
+      "noise": "fan at 5 dB SNR over speech scaled to -30 dBFS peak",
+      "snr_db": 5.0,
+      "metrics": {
+        "none": {
+          "nisqa": {
+            "mos_pred": 0.621,
+            "noi_pred": 1.4684,
+            "dis_pred": 2.4919,
+            "col_pred": 1.5595,
+            "loud_pred": 1.4253
+          },
+          "sigmos": {
+            "MOS_COL": 3.1337,
+            "MOS_DISC": 4.536,
+            "MOS_LOUD": 2.4184,
+            "MOS_NOISE": 2.8781,
+            "MOS_REVERB": 4.5963,
+            "MOS_SIG": 3.0549,
+            "MOS_OVRL": 2.4949
+          }
+        },
+        "dfn3": {
+          "nisqa": {
+            "mos_pred": 2.7584,
+            "noi_pred": 3.6041,
+            "dis_pred": 4.094,
+            "col_pred": 3.156,
+            "loud_pred": 1.945
+          },
+          "sigmos": {
+            "MOS_COL": 3.0092,
+            "MOS_DISC": 3.8868,
+            "MOS_LOUD": 2.1602,
+            "MOS_NOISE": 4.3746,
+            "MOS_REVERB": 4.1056,
+            "MOS_SIG": 3.9254,
+            "MOS_OVRL": 2.7715
+          }
+        },
+        "dpdfnet2": {
+          "nisqa": {
+            "mos_pred": 2.8288,
+            "noi_pred": 3.1334,
+            "dis_pred": 3.5959,
+            "col_pred": 2.7624,
+            "loud_pred": 2.8956
+          },
+          "sigmos": {
+            "MOS_COL": 3.1907,
+            "MOS_DISC": 4.0582,
+            "MOS_LOUD": 2.8336,
+            "MOS_NOISE": 4.3066,
+            "MOS_REVERB": 3.859,
+            "MOS_SIG": 3.9443,
+            "MOS_OVRL": 2.9988
+          }
+        },
+        "gigaedge": {
+          "nisqa": {
+            "mos_pred": 1.5149,
+            "noi_pred": 2.9755,
+            "dis_pred": 2.8914,
+            "col_pred": 2.3324,
+            "loud_pred": 1.3334
+          },
+          "sigmos": {
+            "MOS_COL": 2.7959,
+            "MOS_DISC": 3.326,
+            "MOS_LOUD": 1.9792,
+            "MOS_NOISE": 3.8643,
+            "MOS_REVERB": 3.6491,
+            "MOS_SIG": 2.1319,
+            "MOS_OVRL": 1.7178
+          }
+        }
+      },
+      "note": "PESQ/SI-SDR use the unscaled clean_b reference; input peak is ~-30 dBFS"
+    },
+    "double_talk": {
+      "reference_fixture": "clean_a.wav",
+      "noise": "near clean_a + 300 ms delayed -4 dB clean_b + fan at 8 dB SNR",
+      "snr_db": 8.0,
+      "metrics": {
+        "none": {
+          "nisqa": {
+            "mos_pred": 0.7078,
+            "noi_pred": 1.6068,
+            "dis_pred": 2.7244,
+            "col_pred": 1.1905,
+            "loud_pred": 1.665
+          },
+          "sigmos": {
+            "MOS_COL": 2.4456,
+            "MOS_DISC": 3.1266,
+            "MOS_LOUD": 1.6852,
+            "MOS_NOISE": 1.2179,
+            "MOS_REVERB": 3.7221,
+            "MOS_SIG": 1.9933,
+            "MOS_OVRL": 1.165
+          }
+        },
+        "dfn3": {
+          "nisqa": {
+            "mos_pred": 3.646,
+            "noi_pred": 3.4223,
+            "dis_pred": 3.8738,
+            "col_pred": 3.6662,
+            "loud_pred": 3.9674
+          },
+          "sigmos": {
+            "MOS_COL": 3.9024,
+            "MOS_DISC": 4.1411,
+            "MOS_LOUD": 3.2789,
+            "MOS_NOISE": 3.8863,
+            "MOS_REVERB": 4.3023,
+            "MOS_SIG": 3.7367,
+            "MOS_OVRL": 3.0114
+          }
+        },
+        "dpdfnet2": {
+          "nisqa": {
+            "mos_pred": 4.5194,
+            "noi_pred": 3.8854,
+            "dis_pred": 4.4345,
+            "col_pred": 4.0551,
+            "loud_pred": 4.2428
+          },
+          "sigmos": {
+            "MOS_COL": 3.708,
+            "MOS_DISC": 3.7526,
+            "MOS_LOUD": 3.2116,
+            "MOS_NOISE": 4.1079,
+            "MOS_REVERB": 4.2458,
+            "MOS_SIG": 3.3071,
+            "MOS_OVRL": 3.1248
+          }
+        },
+        "gigaedge": {
+          "nisqa": {
+            "mos_pred": 2.173,
+            "noi_pred": 1.9966,
+            "dis_pred": 3.3989,
+            "col_pred": 3.4943,
+            "loud_pred": 3.6259
+          },
+          "sigmos": {
+            "MOS_COL": 2.5416,
+            "MOS_DISC": 2.6894,
+            "MOS_LOUD": 3.6267,
+            "MOS_NOISE": 2.7494,
+            "MOS_REVERB": 3.6574,
+            "MOS_SIG": 1.7594,
+            "MOS_OVRL": 1.6662
+          }
+        }
+      },
+      "note": "reference is the near-end speaker clean_a"
+    }
+  },
+  "means_over_conditions": {
+    "none": {
+      "nisqa.mos_pred": 1.7754,
+      "nisqa.noi_pred": 2.0927,
+      "nisqa.dis_pred": 3.1943,
+      "nisqa.col_pred": 2.3176,
+      "nisqa.loud_pred": 2.3939,
+      "sigmos.MOS_COL": 3.1058,
+      "sigmos.MOS_DISC": 3.6915,
+      "sigmos.MOS_LOUD": 2.4907,
+      "sigmos.MOS_NOISE": 2.483,
+      "sigmos.MOS_REVERB": 3.7125,
+      "sigmos.MOS_SIG": 2.7245,
+      "sigmos.MOS_OVRL": 2.0413
+    },
+    "dfn3": {
+      "nisqa.mos_pred": 3.494,
+      "nisqa.noi_pred": 3.5463,
+      "nisqa.dis_pred": 3.6652,
+      "nisqa.col_pred": 3.566,
+      "nisqa.loud_pred": 3.6254,
+      "sigmos.MOS_COL": 3.6761,
+      "sigmos.MOS_DISC": 3.9714,
+      "sigmos.MOS_LOUD": 3.335,
+      "sigmos.MOS_NOISE": 3.9777,
+      "sigmos.MOS_REVERB": 4.1532,
+      "sigmos.MOS_SIG": 3.7121,
+      "sigmos.MOS_OVRL": 2.9714
+    },
+    "dpdfnet2": {
+      "nisqa.mos_pred": 4.2708,
+      "nisqa.noi_pred": 3.8446,
+      "nisqa.dis_pred": 4.2439,
+      "nisqa.col_pred": 3.8898,
+      "nisqa.loud_pred": 4.0907,
+      "sigmos.MOS_COL": 3.7053,
+      "sigmos.MOS_DISC": 4.2588,
+      "sigmos.MOS_LOUD": 3.1386,
+      "sigmos.MOS_NOISE": 4.3631,
+      "sigmos.MOS_REVERB": 4.0522,
+      "sigmos.MOS_SIG": 3.8468,
+      "sigmos.MOS_OVRL": 3.0996
+    },
+    "gigaedge": {
+      "nisqa.mos_pred": 2.427,
+      "nisqa.noi_pred": 2.7777,
+      "nisqa.dis_pred": 3.315,
+      "nisqa.col_pred": 3.197,
+      "nisqa.loud_pred": 3.2454,
+      "sigmos.MOS_COL": 2.9742,
+      "sigmos.MOS_DISC": 2.9679,
+      "sigmos.MOS_LOUD": 3.3058,
+      "sigmos.MOS_NOISE": 3.2721,
+      "sigmos.MOS_REVERB": 3.6187,
+      "sigmos.MOS_SIG": 2.4476,
+      "sigmos.MOS_OVRL": 2.0544
+    }
+  },
+  "notes": [
+    "Same 6 deterministic conditions and 4 variants (input/DFN3/DPDFNet2/GigaEdge) as harness.py, aligned with each model's measured algorithmic delay and 0.48 s warm-up.",
+    "NISQA v2 (NISQA_DIM) outputs overall mos_pred plus noisiness/discontinuity/coloration/loudness; model weights are CC BY-NC-SA 4.0 (non-commercial), so this is an offline reference score only.",
+    "SIGMOS outputs ITU-T P.804 dimensions; model is MIT-licensed Microsoft SIG-Challenge ONNX, run with the same 48 kHz STFT as the reference (960 window, 480 hop).",
+    "Fixtures are macOS say TTS + synthetic noise; no real recorded calls or blind listening."
+  ]
+}

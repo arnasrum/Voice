@@ -284,6 +284,37 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
+    fn camera_encoder_requests_keyframes_about_every_two_seconds() {
+        let mut encoder = Vp8Encoder::new_camera(32, 48, 500).expect("libvpx VP8 encoder");
+        let frame = frame(32, 48, [80, 90, 100]);
+        let rate = Rate { kbps: 500, fps: 30 };
+        let mut keyframes = Vec::new();
+        for index in 0..=70 {
+            let packet = encoder
+                .encode(&frame, rate, i64::from(index) * 3000, index == 0)
+                .expect("encode");
+            let keyframe = packet.first().is_some_and(|b| b & 1 == 0);
+            if keyframe {
+                keyframes.push(index);
+            }
+        }
+        assert_eq!(
+            keyframes.first(),
+            Some(&0),
+            "first camera frame is a keyframe"
+        );
+        assert!(
+            keyframes.iter().any(|&index| (55..=66).contains(&index)),
+            "camera keyframes: {keyframes:?}"
+        );
+        assert!(
+            !keyframes.iter().any(|&index| (2..55).contains(&index)),
+            "camera encoder emitted an early keyframe: {keyframes:?}"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[test]
     fn encodes_and_decodes_a_solid_frame() {
         let mut encoder = Vp8Encoder::new(32, 48, 500).expect("libvpx VP8 encoder");
         let red = frame(32, 48, [220, 30, 30]);

@@ -82,12 +82,25 @@ later) and its bundled FFmpeg VP8 decoder: install `mpv` with Homebrew on macOS,
 or `libmpv-dev` on Debian or Ubuntu. Keep the shared library installed at
 runtime.
 
-Sharing a screen or window is implemented for macOS and Linux: macOS uses
-ScreenCaptureKit and Linux uses the ScreenCast desktop portal with PipeWire;
-both encode VP8 through libvpx. macOS asks for Screen & System Audio Recording
-permission the first time you share; grant it in System Settings → Privacy &
-Security if sharing reports that it is blocked. Windows publishing is not
-available yet.
+Sharing a screen or window is implemented for macOS, Windows, and Linux: macOS
+uses ScreenCaptureKit (and ScreenCaptureKit for system audio), Windows uses
+Windows Graphics Capture and WASAPI loopback, and Linux uses the ScreenCast
+desktop portal with PipeWire; all encode VP8 through libvpx. macOS asks for
+Screen & System Audio Recording permission the first time you share; grant it
+in System Settings → Privacy & Security if sharing reports that it is blocked.
+
+Camera publishing is implemented on macOS (AVFoundation), Windows (Media
+Foundation), and Linux (the XDG desktop camera portal with PipeWire when
+available, otherwise direct V4L2). macOS asks for Camera permission the first
+time you start a camera; the shipped app includes `NSCameraUsageDescription`
+and the camera entitlement. Windows exposes camera privacy settings under
+Settings → Privacy & security → Camera. Linux needs `pipewire`, a session
+manager such as WirePlumber, `xdg-desktop-portal`, and a desktop portal backend
+with Camera support (`xdg-desktop-portal-gnome`, `xdg-desktop-portal-kde`, or a
+camera-capable wlroots portal; when no portal is available, V4L2 devices are
+used directly). The client requests at most one camera stream per member and
+shows a local preview only while publishing; no in-app background blur or
+video effects are provided in v0 (OS camera effects remain available).
 
 From the repository root:
 
