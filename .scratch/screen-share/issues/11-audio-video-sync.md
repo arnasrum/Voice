@@ -19,13 +19,15 @@ video frames and the matching system-audio sample stay together.
   5 s window) plus the live audio jitter-buffer target delay and 20 ms output
   cushion, clamped to 0–500 ms with no reset of the audio path.
 - [ ] Measure live glass-to-glass offset under clean/lossy/jittery links and a
-  10-minute drift run; the screen harness (`scripts/screen-quality/avsync.py`)
-  provides a self-tested fixture/analyzer, but was not run through live client
-  capture/playback here. A deterministic 10-minute simulation of `MediaSync`
-  (30,000 ticks, 100 ppm local clock skew, 50 ms transport plus occasional
-  40 ms late audio packets) held mean delay 79.45 ms vs 80 ms expected and
-  worst 79.53 ms (`voice::sync::tests::simulated_ten_minute_link_holds_offset_under_clock_skew_and_jitter`);
-  live capture/playback offset remains open and should be recorded in ticket 12.
+  10-minute drift run. Completed: 10-minute local OS playback/capture baseline
+  (ffplay/CoreAudio → ScreenCaptureKit PTS): 60/60 pulses, mean 45.99 ms,
+  p95 52.28 ms, drift 0.15 ms/min, first→last 10.64 ms; recorded in ticket 12
+  and `baseline/avsync-live-macos.{json,md}`. A deterministic 10-minute
+  simulation of `MediaSync` (30,000 ticks, 100 ppm skew, 50 ms transport plus
+  occasional 40 ms late audio) held mean 79.45 ms vs 80 ms expected, worst
+  79.53 ms. Still open: the same 10-minute offset/drift through the app
+  publisher→server→viewer path under clean/lossy/jittery network links,
+  jitter-buffer/RTCP scheduling, and hardware glass-to-glass.
 - [x] Audio pacing is untouched: sync delays only video presentation; video
   pause/recovery never blocks or flushes the audio jitter buffer.
 
@@ -37,6 +39,14 @@ video frames and the matching system-audio sample stay together.
   `voice.rs` receiver RTCP SR parsing, audio playback target-delay publication,
   and screen/camera viewer loops. Camera ticket 06 uses the same clock. Live
   measurement remains open.
+- **2027-01-01 — live 10-minute OS-capture baseline completed.** Reran after
+  reopening the display with temporary output unmute: 600 s, 60/60 pulses,
+  mean 45.99 ms (audio−video), p50 44.91 ms, p95 52.28 ms, min 34.56 ms,
+  max 52.39 ms, std 5.57 ms, drift 0.15 ms/min, first→last 10.64 ms; visual
+  luma 0.04→238.333 and audio −1.3 dBFS verified. Baseline:
+  `.scratch/screen-share/baseline/avsync-live-macos.{json,md}`. This covers
+  the local OS playback/capture pipeline only; app-relay/network lossy/jittery
+  links and hardware glass-to-glass remain open.
 - **2027-01-01 — macOS OS-capture harness + failed 10-min attempt (screen-quality agent).** Added `scripts/screen-quality/avsync_macos.swift` (ScreenCaptureKit display + system-audio capture using CMSampleBuffer PTS, sampled luma, displayTime attachment, mono audio + per-buffer PTS) and `scripts/screen-quality/live_avsync.py` (generated H.264/AAC or PCM flash/click clip, `ffplay -fs`, SCK capture at 60 fps, avsync.py analysis, JSON/Markdown output). Short live prototype runs (15–30 s, main display, fullscreen stimulus) verified visual flash luma 0.04→238.33 and non-silent audio (−1.3 dBFS): 5/5 pulses, ~46–58 ms audio-minus-video offset depending on run, <0.1 ms within-run spread at 60 fps capture. This is the local OS playback/capture pipeline only, not app relay/network/lossy-link measurement. The 10-minute live run failed at 108 s when the host entered Clamshell Sleep (display off; SCK reported “Failed to find any displays or windows to capture”) and no raw artifact survived; the 10–30 min live baseline is still open (ticket 12). The existing clean/lossy/jittery live client/network checkbox remains open.
 
 ## Notes

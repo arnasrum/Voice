@@ -21,8 +21,11 @@ multi-viewer scale, readable-text quality, CPU/egress, and audio/video offset.
 - [ ] Per-platform CPU/power and pipeline latency breakdown (capture→convert→
   encode→packetize→network→depacketize→decode→present), including macOS arm64,
   Windows x64, Linux Wayland/X11.
-- [ ] A/V offset and drift measurement over 10–30 minutes (visual flash/clap
+- [x] A/V offset and drift measurement over 10–30 minutes (visual flash/clap
   through OS capture), including [11](11-audio-video-sync.md) once implemented.
+  (Completed 600 s local OS playback/capture run: 60/60 pulses, mean 45.99 ms,
+  p50 44.91 ms, p95 52.28 ms, drift 0.15 ms/min, first→last 10.64 ms; scope is
+  ffplay/CoreAudio → ScreenCaptureKit PTS, not app relay/network.)
 - [ ] Capture/platform matrix: native Windows/X11, portals, permission denial,
   source closure, 4K/60, HDR/wide-gamut, cursor, DPI, packaged updates.
 
@@ -34,6 +37,23 @@ multi-viewer scale, readable-text quality, CPU/egress, and audio/video offset.
   loss-recovery tuning.
 
 ## Comments
+
+- **2027-01-01 — live 10-minute macOS OS-capture A/V baseline measured.** Ran
+  `caffeinate -dimsu python3 scripts/screen-quality/live_avsync.py --duration 600 --first 5 --interval 10 --fps 30 --capture-fps 60 --out .scratch/screen-share/baseline/avsync-live-macos.json --md .scratch/screen-share/baseline/avsync-live-macos.md`
+  with system output temporarily unmuted (restored to muted/volume 0 after).
+  Host: Apple M5, macOS 27.3.1, main display 3024×1964 Retina, capture 1512×982
+  at 60 fps (18,329 complete frames over 604.16 s). Stimulus: fullscreen ffplay
+  756×490@30 H.264/AAC, 60 flash/click pulses every 10 s (100 ms white flash +
+  30 ms 1 kHz click). Result: 60/60 pulses matched, both visual and audio
+  detectors verified (luma 0.04→238.333; audio peak −1.3 dBFS); offset
+  (audio − video) mean **45.99 ms**, p50 **44.91 ms**, p95 **52.28 ms**,
+  min 34.56 ms, max 52.39 ms, std 5.57 ms; drift **0.15 ms/min**, residual std
+  5.55 ms, first→last 34.56→45.21 ms (**10.64 ms** over 590 s). Scope/limits:
+  local OS playback/capture path only (ffplay/CoreAudio/ScreenCaptureKit PTS);
+  excludes app relay/network, display scanout, speaker→mic, and glass-to-glass
+  hardware. The per-pulse trace shows step changes of ~9–17 ms (player/display
+  timing), not a monotonic drift. Baseline committed as
+  `baseline/avsync-live-macos.{json,md}`.
 
 - **2027-01-01 — live macOS ScreenCaptureKit tests verified.** With ScreenRecording permission granted on this host, ignored live tests passed:
   - `screen_capture::macos::tests::screen_capture_kit_enumerates_and_streams_a_frame` — real display capture, 1280×720 BGRA frame.
