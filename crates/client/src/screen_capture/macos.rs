@@ -714,6 +714,57 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "needs a logged-in macOS GUI session with Screen and System Audio Recording permission"]
+    async fn screen_capture_kit_streams_screen_and_system_audio() {
+        let sources = list_sources().await.expect("screen capture sources");
+        let source = sources.into_iter().next().expect("at least one source");
+        let (width, height, mut events, mut audio, _handle) =
+            start(source, ScreenQuality::default(), true)
+                .await
+                .expect("start capture");
+        let frame = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("first frame in time")
+            .expect("capture event");
+        match frame {
+            CaptureEvent::Frame(frame) => {
+                assert_eq!((frame.width, frame.height), (width, height));
+                assert_eq!(
+                    frame.pixels.len(),
+                    (frame.width * frame.height * 4) as usize
+                );
+            }
+            CaptureEvent::Stopped(error) => panic!("capture stopped: {error:?}"),
+        }
+        let audio = audio.as_mut().expect("system audio capture");
+        // Play a system sound so the stream definitely carries non-silent PCM.
+        let mut player = std::process::Command::new("afplay")
+            .arg("/System/Library/Sounds/Ping.aiff")
+            .spawn()
+            .expect("play test sound");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut loudest = 0.0_f32;
+        loop {
+            match tokio::time::timeout_at(deadline, audio.recv()).await {
+                Ok(Some(frame)) => {
+                    assert!(frame.sample_rate == 48_000 || frame.sample_rate == 44_100);
+                    assert!(frame.samples.len() % 2 == 0);
+                    loudest = frame
+                        .samples
+                        .iter()
+                        .fold(loudest, |max, sample| max.max(sample.abs()));
+                    if loudest > 1e-3 {
+                        break;
+                    }
+                }
+                Ok(None) => panic!("audio stream closed before sound was captured"),
+                Err(_) => panic!("timed out waiting for captured system audio (peak {loudest})"),
+            }
+        }
+        let _ = player.wait();
+    }
+
+    #[tokio::test]
     #[ignore = "needs a logged-in macOS GUI session with Screen Recording permission"]
     async fn screen_capture_kit_enumerates_and_streams_a_frame() {
         let sources = list_sources().await.expect("screen capture sources");
