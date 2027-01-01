@@ -282,6 +282,78 @@ mod tests {
         assert!(out[8] < 100 && out[10] < 120);
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "needs a logged-in macOS GUI session with Screen Recording permission"]
+    async fn live_macos_screen_capture_encodes_and_decodes() {
+        use crate::screen_capture::{
+            CaptureEvent, ScreenFps, ScreenQuality, ScreenResolution, list_sources, start,
+        };
+        use crate::video::decode_screen;
+
+        let sources = list_sources().await.expect("screen capture sources");
+        let source = sources
+            .into_iter()
+            .find(|source| !source.is_window())
+            .expect("display source");
+        let quality = ScreenQuality {
+            resolution: ScreenResolution::P720,
+            fps: ScreenFps::Fps30,
+        };
+        let mut capture = start(source, quality, false).await.expect("start capture");
+        let (width, height) = (capture.width, capture.height);
+        let mut encoder =
+            Vp8Encoder::new(width, height, quality.bitrate_kbps()).expect("VP8 encoder");
+        let playback = decode_screen(width as u16, height as u16).expect("VP8 decoder");
+        let mut updates = playback.updates.clone();
+        let rate = Rate {
+            kbps: quality.bitrate_kbps(),
+            fps: quality.fps(),
+        };
+        let mut encoded_times = Vec::new();
+        for index in 0..10 {
+            let frame = loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), capture.events.recv())
+                    .await
+                    .expect("capture frame in time")
+                {
+                    Some(CaptureEvent::Frame(frame)) => break frame,
+                    Some(CaptureEvent::Stopped(error)) => panic!("capture stopped: {error:?}"),
+                    None => panic!("capture ended before frame"),
+                }
+            };
+            let started = std::time::Instant::now();
+            let packet = encoder
+                .encode(&frame, rate, (index * 3000) as i64, index == 0)
+                .expect("encode captured frame");
+            encoded_times.push(started.elapsed());
+            playback
+                .frames
+                .try_send(packet.to_vec())
+                .expect("queue decoded frame");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    updates.changed().await.expect("decoder update");
+                    if matches!(&*updates.borrow(), Ok(Some(_))) {
+                        break;
+                    }
+                    if matches!(&*updates.borrow(), Err(_)) {
+                        panic!("decoder failed: {:?}", *updates.borrow());
+                    }
+                }
+            })
+            .await
+            .expect("decoded frame in time");
+        }
+        encoded_times.sort();
+        eprintln!(
+            "live capture encode: p50={:?} worst={:?}",
+            encoded_times[encoded_times.len() / 2],
+            encoded_times.last().unwrap()
+        );
+        assert!(encoded_times.last().unwrap() < &std::time::Duration::from_millis(200));
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
     fn camera_encoder_requests_keyframes_about_every_two_seconds() {

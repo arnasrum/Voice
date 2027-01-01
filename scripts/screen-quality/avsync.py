@@ -322,9 +322,14 @@ def offset_stats(pairs):
         "offsets_ms": [round(v, 2) for v in offsets_ms],
         "mean_ms": round(float(offsets_ms.mean()), 2),
         "median_ms": round(float(np.median(offsets_ms)), 2),
+        "p50_ms": round(float(np.median(offsets_ms)), 2),
+        "p95_ms": round(float(np.percentile(offsets_ms, 95)), 2),
         "min_ms": round(float(offsets_ms.min()), 2),
         "max_ms": round(float(offsets_ms.max()), 2),
         "std_ms": round(float(offsets_ms.std()), 2),
+        "first_ms": round(float(offsets_ms[0]), 2),
+        "last_ms": round(float(offsets_ms[-1]), 2),
+        "first_vs_last_change_ms": round(float(offsets_ms[-1] - offsets_ms[0]), 2),
     }
     if len(pairs) >= 2 and t.max() > t.min():
         slope, intercept = np.polyfit(t, offsets_ms, 1)
