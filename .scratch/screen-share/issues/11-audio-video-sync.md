@@ -37,6 +37,7 @@ video frames and the matching system-audio sample stay together.
   `voice.rs` receiver RTCP SR parsing, audio playback target-delay publication,
   and screen/camera viewer loops. Camera ticket 06 uses the same clock. Live
   measurement remains open.
+- **2027-01-01 — macOS OS-capture harness + failed 10-min attempt (screen-quality agent).** Added `scripts/screen-quality/avsync_macos.swift` (ScreenCaptureKit display + system-audio capture using CMSampleBuffer PTS, sampled luma, displayTime attachment, mono audio + per-buffer PTS) and `scripts/screen-quality/live_avsync.py` (generated H.264/AAC or PCM flash/click clip, `ffplay -fs`, SCK capture at 60 fps, avsync.py analysis, JSON/Markdown output). Short live prototype runs (15–30 s, main display, fullscreen stimulus) verified visual flash luma 0.04→238.33 and non-silent audio (−1.3 dBFS): 5/5 pulses, ~46–58 ms audio-minus-video offset depending on run, <0.1 ms within-run spread at 60 fps capture. This is the local OS playback/capture pipeline only, not app relay/network/lossy-link measurement. The 10-minute live run failed at 108 s when the host entered Clamshell Sleep (display off; SCK reported “Failed to find any displays or windows to capture”) and no raw artifact survived; the 10–30 min live baseline is still open (ticket 12). The existing clean/lossy/jittery live client/network checkbox remains open.
 
 ## Notes
 
