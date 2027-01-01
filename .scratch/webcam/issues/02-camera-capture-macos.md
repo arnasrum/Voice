@@ -1,6 +1,6 @@
 # 02: macOS camera capture
 
-Status: ready-for-agent
+Status: ready-for-human
 Blocked by: 01, 05
 Spec: [Webcam video](../spec.md)
 
@@ -19,6 +19,10 @@ metadata, hot-plug, and clean stop.
   device and camera indicator promptly.
 - [ ] Native verification on Apple Silicon covering grant/deny, no camera,
   hot-plug, format negotiation, and rotation with an external/Continuity camera.
+
+## Comments
+
+- **2027-01-01 — implemented, hardware verification pending.** `crates/client/src/camera_capture.rs` uses nokhwa AVFoundation, requests `AVCaptureDevice` camera authorization, adds `NSCameraUsageDescription`, scales frames to 640×360/1280×720, and reports permission/device errors without silent fallback. Not exercised with a physical camera in this environment.
 
 ## Notes
 

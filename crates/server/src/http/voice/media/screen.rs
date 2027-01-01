@@ -38,8 +38,9 @@ use super::{
     RTCSessionDescription, RTPCodecType, SCREEN_SHARE_RTP_EXTENSION, ScreenCapabilities, Source,
     TrackRemote, VP8_PAYLOAD_TYPE, opus, transceiver_init, vp8,
 };
-use crate::http::voice::room::Share;
+use crate::http::voice::room::{CameraShare, Share, VideoStream};
 use voice_protocol::reorder::{Pushed, Reorder, VIDEO_REORDER_CAPACITY, VIDEO_REORDER_DELAY};
+use voice_protocol::{CAMERA_RTP_EXTENSION, CameraCapabilities};
 
 const PLI_INTERVAL: Duration = Duration::from_millis(500);
 const VIEWER_PAUSE: Duration = Duration::from_secs(2);
@@ -60,6 +61,10 @@ pub(in super::super) struct ScreenMedia {
     negotiated: OnceCell<Negotiated>,
     publish: watch::Sender<Option<Format>>,
     watching: watch::Sender<Option<Arc<Watch>>>,
+    camera_receive: Option<Arc<RTCRtpTransceiver>>,
+    camera_send: Option<Arc<RTCRtpTransceiver>>,
+    camera_publish: watch::Sender<Option<Format>>,
+    camera_watching: watch::Sender<Option<Arc<Watch>>>,
     _stop: DropGuard,
 }
 
@@ -72,12 +77,14 @@ struct Format {
 struct Negotiated {
     publish: Option<Format>,
     watch: Option<Format>,
+    camera_publish: Option<Format>,
+    camera_watch: Option<Format>,
     audio: bool,
 }
 
 struct Watch {
     id: Uuid,
-    share: Arc<Share>,
+    stream: Arc<dyn VideoStream>,
     extension: u8,
     stopped: CancellationToken,
     loss: Notify,
@@ -85,10 +92,10 @@ struct Watch {
 }
 
 impl Watch {
-    fn new(share: Arc<Share>, extension: u8) -> Self {
+    fn new(stream: Arc<dyn VideoStream>, extension: u8) -> Self {
         Self {
             id: Uuid::new_v4(),
-            share,
+            stream,
             extension,
             stopped: CancellationToken::new(),
             loss: Notify::new(),
@@ -99,7 +106,7 @@ impl Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.share.remove_viewer_quality(self.id);
+        self.stream.remove_viewer_quality(self.id);
     }
 }
 
@@ -108,10 +115,18 @@ impl ScreenMedia {
         peer: &Arc<RTCPeerConnection>,
         source: &Arc<Source>,
         caps: ScreenCapabilities,
-    ) -> webrtc::error::Result<(Self, Option<Incoming>, Option<AudioIncoming>)> {
+        camera_caps: CameraCapabilities,
+    ) -> webrtc::error::Result<(
+        Self,
+        Option<Incoming>,
+        Option<Incoming>,
+        Option<AudioIncoming>,
+    )> {
         let stopped = source.stopped.child_token();
         let (publish, format) = watch::channel(None);
         let (watching, watches) = watch::channel(None);
+        let (camera_publish, camera_format) = watch::channel(None);
+        let (camera_watching, camera_watches) = watch::channel(None);
         let mut screen = Self {
             peer: Arc::downgrade(peer),
             source: Arc::clone(source),
@@ -123,9 +138,14 @@ impl ScreenMedia {
             negotiated: OnceCell::new(),
             publish,
             watching,
+            camera_receive: None,
+            camera_send: None,
+            camera_publish,
+            camera_watching,
             _stop: stopped.clone().drop_guard(),
         };
         let mut incoming = None;
+        let mut camera_incoming = None;
         let mut audio_incoming = None;
         if caps.publish && caps.audio {
             let transceiver = peer
@@ -194,7 +214,7 @@ impl ScreenMedia {
                 tokio::select! {
                     biased;
                     _ = stopped.cancelled() => {}
-                    _ = ingest(peer, &source, format, rx) => {}
+                    _ = ingest(peer, source.screen.subscribe(), format, rx) => {}
                 }
             });
         }
@@ -212,6 +232,7 @@ impl ScreenMedia {
                 .await?;
             let sender = transceiver.sender().await;
             screen.send = Some(transceiver);
+            let stopped = stopped.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     biased;
@@ -221,11 +242,59 @@ impl ScreenMedia {
                 }
             });
         }
-        Ok((screen, incoming, audio_incoming))
+        if camera_caps.publish {
+            let transceiver = peer
+                .add_transceiver_from_kind(
+                    RTPCodecType::Video,
+                    Some(transceiver_init(RTCRtpTransceiverDirection::Recvonly)),
+                )
+                .await?;
+            let (tx, rx) = mpsc::channel(1);
+            camera_incoming = Some((Arc::downgrade(&transceiver), tx));
+            screen.camera_receive = Some(transceiver);
+            let source = Arc::clone(source);
+            let peer = screen.peer.clone();
+            let stopped = stopped.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => {}
+                    _ = ingest(peer, source.camera.subscribe(), camera_format, rx) => {}
+                }
+            });
+        }
+        if camera_caps.watch {
+            let track = Arc::new(TrackLocalStaticRTP::new(
+                vp8(),
+                "camera".into(),
+                "camera".into(),
+            ));
+            let transceiver = peer
+                .add_transceiver_from_track(
+                    track.clone(),
+                    Some(transceiver_init(RTCRtpTransceiverDirection::Sendonly)),
+                )
+                .await?;
+            let sender = transceiver.sender().await;
+            screen.camera_send = Some(transceiver);
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => {}
+                    _ = forward(camera_watches.clone(), &sender, &track) => {}
+                    _ = feedback(camera_watches, &sender) => {}
+                }
+            });
+        }
+        Ok((screen, incoming, camera_incoming, audio_incoming))
     }
 
     pub(in super::super) async fn capabilities(&self) -> ScreenCapabilities {
-        if self.receive.is_none() && self.send.is_none() {
+        if self.receive.is_none()
+            && self.send.is_none()
+            && self.camera_receive.is_none()
+            && self.camera_send.is_none()
+        {
             return ScreenCapabilities::default();
         }
         let Some(peer) = self.peer.upgrade() else {
@@ -243,12 +312,28 @@ impl ScreenMedia {
                     self.receive.as_deref(),
                     RTCRtpTransceiverDirection::Recvonly,
                     Direction::SendOnly,
+                    SCREEN_SHARE_RTP_EXTENSION,
                 );
                 let watch = negotiated_format(
                     sdp.as_ref(),
                     self.send.as_deref(),
                     RTCRtpTransceiverDirection::Sendonly,
                     Direction::RecvOnly,
+                    SCREEN_SHARE_RTP_EXTENSION,
+                );
+                let camera_publish = negotiated_format(
+                    sdp.as_ref(),
+                    self.camera_receive.as_deref(),
+                    RTCRtpTransceiverDirection::Recvonly,
+                    Direction::SendOnly,
+                    CAMERA_RTP_EXTENSION,
+                );
+                let camera_watch = negotiated_format(
+                    sdp.as_ref(),
+                    self.camera_send.as_deref(),
+                    RTCRtpTransceiverDirection::Sendonly,
+                    Direction::RecvOnly,
+                    CAMERA_RTP_EXTENSION,
                 );
                 let audio = self.audio
                     && (self.audio_receive.is_some() || self.audio_send.is_some())
@@ -267,6 +352,7 @@ impl ScreenMedia {
                         )
                     });
                 self.publish.send_replace(publish);
+                self.camera_publish.send_replace(camera_publish);
                 self.source.screen_audio.store(audio, Ordering::Release);
                 if let Some(share) = self.source.screen.borrow().clone() {
                     share.audio.store(audio, Ordering::Release);
@@ -274,6 +360,8 @@ impl ScreenMedia {
                 Negotiated {
                     publish,
                     watch,
+                    camera_publish,
+                    camera_watch,
                     audio,
                 }
             })
@@ -285,27 +373,56 @@ impl ScreenMedia {
         }
     }
 
-    pub(in super::super) fn watch(&self, share: Option<Arc<Share>>) {
-        self.watching.send_if_modified(|current| {
-            if let (Some(current), Some(share)) = (current.as_ref(), share.as_ref())
-                && current.share.id == share.id
-            {
-                return false;
-            }
-            if let Some(old) = current.take() {
-                old.stopped.cancel();
-            }
-            *current = self
-                .negotiated
-                .get()
-                .and_then(|caps| caps.watch)
-                .and_then(|format| {
-                    let share = share.filter(|share| !share.stopped.is_cancelled())?;
-                    Some(Arc::new(Watch::new(share, format.extension)))
-                });
-            true
-        });
+    pub(in super::super) async fn camera_capabilities(&self) -> CameraCapabilities {
+        let _ = self.capabilities().await;
+        let Some(negotiated) = self.negotiated.get() else {
+            return CameraCapabilities::default();
+        };
+        CameraCapabilities {
+            publish: negotiated.camera_publish.is_some(),
+            watch: negotiated.camera_watch.is_some(),
+        }
     }
+
+    pub(in super::super) fn watch(&self, share: Option<Arc<Share>>) {
+        set_watch(
+            &self.watching,
+            self.negotiated.get().and_then(|caps| caps.watch),
+            share.map(|share| share as Arc<dyn VideoStream>),
+        );
+    }
+
+    pub(in super::super) fn watch_camera(&self, camera: Option<Arc<CameraShare>>) {
+        set_watch(
+            &self.camera_watching,
+            self.negotiated.get().and_then(|caps| caps.camera_watch),
+            camera.map(|camera| camera as Arc<dyn VideoStream>),
+        );
+    }
+}
+
+fn set_watch(
+    sender: &watch::Sender<Option<Arc<Watch>>>,
+    format: Option<Format>,
+    stream: Option<Arc<dyn VideoStream>>,
+) {
+    sender.send_if_modified(|current| {
+        if let (Some(current), Some(stream)) = (current.as_ref(), stream.as_ref())
+            && current.stream.id() == stream.id()
+        {
+            return false;
+        }
+        if let Some(old) = current.take() {
+            old.stopped.cancel();
+        }
+        *current = stream
+            .filter(|stream| !stream.stopped().is_cancelled())
+            .and_then(|stream| {
+                let format = format?;
+                Some(Arc::new(Watch::new(stream, format.extension)))
+            });
+        true
+    });
 }
 
 fn negotiated_format(
@@ -313,6 +430,7 @@ fn negotiated_format(
     transceiver: Option<&RTCRtpTransceiver>,
     local_direction: RTCRtpTransceiverDirection,
     remote_direction: Direction,
+    extension_uri: &str,
 ) -> Option<Format> {
     let sdp = sdp?;
     let transceiver = transceiver?;
@@ -335,7 +453,7 @@ fn negotiated_format(
         .find(|ext| {
             ext.uri
                 .as_ref()
-                .is_some_and(|uri| uri.as_str() == SCREEN_SHARE_RTP_EXTENSION)
+                .is_some_and(|uri| uri.as_str() == extension_uri)
         })?;
     if !matches!(
         extension.direction,
@@ -532,7 +650,7 @@ async fn forward_audio(
             tokio::select! {
                 biased;
                 _ = watch.stopped.cancelled() => {}
-                _ = watch.share.stopped.cancelled() => {}
+                _ = watch.stream.stopped().cancelled() => {}
                 _ = relay_audio(&watch, track, &mut timeline) => {}
             }
         }
@@ -543,7 +661,10 @@ async fn forward_audio(
 }
 
 async fn relay_audio(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut super::Timeline) {
-    let mut incoming = watch.share.audio_packets.subscribe();
+    let Some(audio) = watch.stream.audio_packets() else {
+        return;
+    };
+    let mut incoming = audio.subscribe();
     let mut started = false;
     loop {
         match incoming.recv().await {
@@ -570,16 +691,20 @@ async fn relay_audio(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut 
                 }
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                incoming = watch.share.audio_packets.subscribe();
+                if let Some(audio) = watch.stream.audio_packets() {
+                    incoming = audio.subscribe();
+                } else {
+                    return;
+                }
             }
             Err(broadcast::error::RecvError::Closed) => return,
         }
     }
 }
 
-async fn ingest(
+async fn ingest<T: VideoStream + 'static>(
     peer: Weak<RTCPeerConnection>,
-    source: &Source,
+    mut streams: watch::Receiver<Option<Arc<T>>>,
     mut format: watch::Receiver<Option<Format>>,
     mut incoming: mpsc::Receiver<Arc<TrackRemote>>,
 ) {
@@ -587,8 +712,10 @@ async fn ingest(
         Ok(format) => format.expect("negotiated format"),
         Err(_) => return,
     };
-    let mut shares = source.screen.subscribe();
-    let mut share = shares.borrow_and_update().clone();
+    let mut share = streams
+        .borrow_and_update()
+        .clone()
+        .map(|stream| stream as Arc<dyn VideoStream>);
     let mut track: Option<Arc<TrackRemote>> = None;
     let mut track_ended = false;
     let mut pending_pli = false;
@@ -597,12 +724,17 @@ async fn ingest(
     let mut budget = IngressBudget::new();
     let mut buffer = [0; PACKET_BUFFER];
     loop {
-        let active = share.as_ref().filter(|share| !share.stopped.is_cancelled());
+        let active = share
+            .as_ref()
+            .filter(|share| !share.stopped().is_cancelled());
         tokio::select! {
             biased;
-            changed = shares.changed() => {
+            changed = streams.changed() => {
                 if changed.is_err() { return; }
-                share = shares.borrow_and_update().clone();
+                share = streams
+                    .borrow_and_update()
+                    .clone()
+                    .map(|stream| stream as Arc<dyn VideoStream>);
                 pending_pli = false;
                 deadline = Instant::now() + VIDEO_IDLE;
                 if track_ended && let Some(share) = &share {
@@ -616,7 +748,7 @@ async fn ingest(
             _ = sleep_until(deadline), if active.is_some() => {
                 if let Some(share) = active { share.stop(); }
             }
-            _ = async { active.expect("active share").keyframe.notified().await }, if active.is_some() && !pending_pli => {
+            _ = async { active.expect("active share").keyframe().notified().await }, if active.is_some() && !pending_pli => {
                 pending_pli = true;
             }
             _ = sleep_until(next_pli), if active.is_some() && pending_pli && track.is_some() => {
@@ -629,7 +761,7 @@ async fn ingest(
                 let packets = [pli];
                 tokio::select! {
                     biased;
-                    _ = share.stopped.cancelled() => {}
+                    _ = share.stopped().cancelled() => {}
                     _ = timeout(WRITE_TIMEOUT, peer.write_rtcp(&packets)) => {}
                 }
                 pending_pli = false;
@@ -658,8 +790,8 @@ async fn ingest(
                 if packet.header.payload_type != format.payload_type
                     || packet.payload.is_empty()
                     || !packet.header.get_extension(format.extension)
-                        .is_some_and(|id| id.as_ref() == share.id.as_bytes())
-                    || share.stopped.is_cancelled()
+                        .is_some_and(|id| id.as_ref() == share.id().as_bytes())
+                    || share.stopped().is_cancelled()
                 {
                     continue;
                 }
@@ -670,7 +802,7 @@ async fn ingest(
                     ..Default::default()
                 };
                 deadline = Instant::now() + VIDEO_IDLE;
-                let _ = share.packets.send(packet);
+                let _ = share.packets().send(packet);
             }
         }
     }
@@ -721,7 +853,7 @@ async fn feedback(watches: watch::Receiver<Option<Arc<Watch>>>, sender: &RTCRtpS
     while let Ok((packets, _)) = sender.read_rtcp().await {
         if let Some(watch) = watches.borrow().as_ref()
             && !watch.stopped.is_cancelled()
-            && !watch.share.stopped.is_cancelled()
+            && !watch.stream.stopped().is_cancelled()
         {
             viewer.observe(watch, ssrc, &packets, Instant::now());
         }
@@ -746,8 +878,8 @@ impl ViewerFeedback {
         packets: &[Box<dyn RtcpPacket + Send + Sync>],
         now: Instant,
     ) {
-        if self.share_id != Some(watch.share.id) {
-            self.share_id = Some(watch.share.id);
+        if self.share_id != Some(watch.stream.id()) {
+            self.share_id = Some(watch.stream.id());
             self.lossy = false;
             self.quality_sequence = None;
         }
@@ -767,7 +899,7 @@ impl ViewerFeedback {
                         })
                     {
                         self.quality_sequence = Some(block.last_sequence_number);
-                        watch.share.update_viewer_quality(
+                        watch.stream.update_viewer_quality(
                             watch.id,
                             block.fraction_lost,
                             block.jitter,
@@ -826,7 +958,7 @@ async fn forward(
             tokio::select! {
                 biased;
                 _ = watch.stopped.cancelled() => {}
-                _ = watch.share.stopped.cancelled() => {}
+                _ = watch.stream.stopped().cancelled() => {}
                 _ = relay_watch(&watch, track, &mut timeline) => {}
             }
         }
@@ -837,7 +969,7 @@ async fn forward(
 }
 
 async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut Timeline) {
-    let mut incoming = watch.share.packets.subscribe();
+    let mut incoming = watch.stream.packets().subscribe();
     let mut gate = FrameGate::default();
     let mut reorder = Reorder::new(VIDEO_REORDER_DELAY, VIDEO_REORDER_CAPACITY);
     let mut origin = None;
@@ -856,7 +988,7 @@ async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut 
         .header
         .set_extension(
             watch.extension,
-            Bytes::copy_from_slice(watch.share.id.as_bytes()),
+            Bytes::copy_from_slice(watch.stream.id().as_bytes()),
         )
         .is_err()
     {
@@ -873,14 +1005,14 @@ async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut 
             last_pause = pause;
             sleep_until(until).await;
             // Discard dependent frames queued during the pause, rather than sending a catch-up burst.
-            incoming = watch.share.packets.subscribe();
+            incoming = watch.stream.packets().subscribe();
             gate.lagged();
             reorder.reset();
             request_keyframe = true;
             continue;
         }
         if std::mem::take(&mut request_keyframe) {
-            watch.share.keyframe.notify_one();
+            watch.stream.keyframe().notify_one();
         }
         let wait = reorder.deadline();
         let ready = tokio::select! {
@@ -889,7 +1021,7 @@ async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut 
             _ = watch.loss.notified() => {
                 reorder.reset();
                 gate.recover();
-                watch.share.keyframe.notify_one();
+                watch.stream.keyframe().notify_one();
                 continue;
             }
             _ = async {
@@ -911,16 +1043,20 @@ async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut 
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     reorder.reset();
                     gate.lagged();
-                    watch.share.keyframe.notify_one();
+                    watch.stream.keyframe().notify_one();
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         };
         for packet in ready {
-            let (forward, lost) = gate.accept(&packet);
+            let (forward, lost) = if watch.stream.e2ee() {
+                (true, false)
+            } else {
+                gate.accept(&packet)
+            };
             if lost {
-                watch.share.keyframe.notify_one();
+                watch.stream.keyframe().notify_one();
             }
             if !forward {
                 continue;
@@ -941,7 +1077,7 @@ async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut 
             outgoing.header.marker = packet.header.marker;
             outgoing.payload = packet.payload;
             // Never reuse a sequence number if cancellation races a datagram write.
-            if watch.stopped.is_cancelled() || watch.share.stopped.is_cancelled() {
+            if watch.stopped.is_cancelled() || watch.stream.stopped().is_cancelled() {
                 return;
             }
             timeline.sequence = timeline.sequence.wrapping_add(1);
@@ -954,7 +1090,7 @@ async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut 
             if !matches!(written, Ok(Ok(n)) if n > 0) {
                 gate.recover();
                 reorder.reset();
-                watch.share.keyframe.notify_one();
+                watch.stream.keyframe().notify_one();
                 continue 'relay;
             }
         }

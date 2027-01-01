@@ -1,6 +1,6 @@
 # 03: Windows camera capture
 
-Status: ready-for-agent
+Status: ready-for-human
 Blocked by: 01, 05
 Spec: [Webcam video](../spec.md)
 
@@ -16,6 +16,10 @@ delivery with capture timestamps, hot-plug, and privacy-setting errors.
   stop; no silent fallback to another device or capture API.
 - [ ] Verify natively on Windows x64: permission denied, no device, hot-plug,
   camera-in-use error, and phone-link/Continuity-style non-USB devices.
+
+## Comments
+
+- **2027-01-01 — implemented, native build/runtime pending.** Same `camera_capture.rs` seam uses nokhwa Media Foundation on Windows; no Windows target toolchain/runtime was available here to compile or test it. `windows` crate manifest features were not extended beyond nokhwa's requirements; verify an MSVC build.
 
 ## Notes
 

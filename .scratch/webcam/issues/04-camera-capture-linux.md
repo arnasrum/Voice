@@ -1,6 +1,6 @@
 # 04: Linux camera capture
 
-Status: ready-for-agent
+Status: ready-for-human
 Blocked by: 01, 05
 Spec: [Webcam video](../spec.md)
 
@@ -18,6 +18,10 @@ selection must remain explicit; no silent fallback between methods.
   keep voice usable; stop releases resources promptly.
 - [ ] Verify natively on Wayland and X11 distributions (at least wlroots and
   GNOME/KDE portal if available), documenting supported desktops and packages.
+
+## Comments
+
+- **2027-01-01 — partially implemented, portal missing.** `camera_capture.rs` uses nokhwa V4L2 on Linux and reports explicit device errors. The XDG desktop camera portal/PipeWire path was not implemented, and no Linux target toolchain/runtime was available to compile or test it.
 
 ## Notes
 

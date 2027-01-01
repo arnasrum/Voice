@@ -1,6 +1,6 @@
 # 11: Preserve audio/video timing on screen and camera streams
 
-Status: ready-for-agent
+Status: ready-for-human
 Blocked by: none
 Spec: [Screen sharing](../spec.md)
 
@@ -11,15 +11,28 @@ Add a shared per-publisher mapping (for example translate the publisher's RTCP
 Sender Report clock into each recipient leg) and align viewer playback so that
 video frames and the matching system-audio sample stay together.
 
-- [ ] The server anchors a publisher's audio and video outgoing timelines to a
-  common source clock instead of independent per-track origins, while preserving
-  existing per-viewer sequence/timestamp continuity and source replacement.
-- [ ] The viewer schedules audio and video against the same clock (RTCP Sender
-  Report NTP/RTP mapping or an equivalent explicit offset) and applies a bounded
-  correction without resets on clean links.
-- [ ] Measure offset under clean, lossy, and jittery links and over a 10-minute
-  run; record results in [12](12-screen-quality-measurement.md).
-- [ ] No audio latency or interruption when video is paused or recovering.
+- [x] Shared clock: kept the relay's per-viewer timeline continuity and used
+  each forwarded stream's RTCP Sender Report to map both audio and video RTP
+  timestamps to the common server NTP clock (no independent-origin assumption).
+- [x] The viewer (`crates/client/src/voice/sync.rs`) schedules video frames from
+  the video Sender Report against the audio arrival offset (minimum filter,
+  5 s window) plus the live audio jitter-buffer target delay and 20 ms output
+  cushion, clamped to 0–500 ms with no reset of the audio path.
+- [ ] Measure live glass-to-glass offset under clean/lossy/jittery links and a
+  10-minute drift run; the screen harness (`scripts/screen-quality/avsync.py`)
+  provides a self-tested fixture/analyzer, but was not run through live client
+  capture/playback here. Record results in ticket 12.
+- [x] Audio pacing is untouched: sync delays only video presentation; video
+  pause/recovery never blocks or flushes the audio jitter buffer.
+
+## Comments
+
+- **2027-01-01:** Implemented client-side scheduling and unit tests in
+  `voice/sync.rs` (6 tests: SR clock rates, noisy-arrival min filter, jitter
+  buffer delay, fallback source, unknown mapping, clamp). Wired through
+  `voice.rs` receiver RTCP SR parsing, audio playback target-delay publication,
+  and screen/camera viewer loops. Camera ticket 06 uses the same clock. Live
+  measurement remains open.
 
 ## Notes
 

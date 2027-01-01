@@ -2,11 +2,11 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use voice_protocol::{
@@ -15,7 +15,11 @@ use voice_protocol::{
 };
 use webrtc::rtp::packet::Packet;
 
+mod camera;
+mod e2ee;
 mod screen;
+pub(super) use camera::CameraShare;
+pub(super) use e2ee::E2eeRelay;
 pub(super) use screen::Share;
 
 // A restored channel is a new room: newly admitted members must never exchange RTP
@@ -40,7 +44,27 @@ struct Room {
     changes: watch::Sender<()>,
     screen_changes: watch::Sender<()>,
     share: Option<Arc<Share>>,
+    cameras: HashMap<Uuid, Arc<CameraShare>>,
+    e2ee: broadcast::Sender<E2eeRelay>,
+    e2ee_version: AtomicU64,
     sources: HashMap<u64, Arc<Source>>,
+}
+
+/// A video stream the relay can forward: a screen share or one member's camera.
+pub(in crate::http::voice) trait VideoStream: Send + Sync {
+    fn id(&self) -> Uuid;
+    fn stopped(&self) -> &CancellationToken;
+    fn stop(&self);
+    fn packets(&self) -> &broadcast::Sender<Packet>;
+    fn audio_packets(&self) -> Option<&broadcast::Sender<Packet>> {
+        None
+    }
+    fn e2ee(&self) -> bool {
+        false
+    }
+    fn keyframe(&self) -> &Notify;
+    fn update_viewer_quality(&self, viewer: Uuid, fraction_lost: u8, jitter: u32);
+    fn remove_viewer_quality(&self, viewer: Uuid);
 }
 
 pub(super) struct Source {
@@ -50,7 +74,10 @@ pub(super) struct Source {
     pub(super) stopped: CancellationToken,
     pub(super) revoked: AtomicBool,
     pub(super) screen: watch::Sender<Option<Arc<Share>>>,
+    pub(super) camera: watch::Sender<Option<Arc<CameraShare>>>,
     pub(super) screen_audio: AtomicBool,
+    pub(super) e2ee: AtomicBool,
+    pub(super) e2ee_decided: AtomicBool,
     listener_quality: Mutex<HashMap<u64, ListenerLegQuality>>,
     pub(super) quality: watch::Sender<ListenerQuality>,
     muted: AtomicBool,
@@ -148,6 +175,7 @@ pub(super) struct Participation<'a> {
     pub(super) archived: CancellationToken,
     pub(super) changes: watch::Receiver<()>,
     pub(super) screen_changes: watch::Receiver<()>,
+    pub(super) e2ee_events: broadcast::Receiver<E2eeRelay>,
 }
 
 impl Rooms {
@@ -246,6 +274,9 @@ impl Rooms {
             changes: watch::channel(()).0,
             screen_changes: watch::channel(()).0,
             share: None,
+            cameras: HashMap::new(),
+            e2ee: broadcast::channel(64).0,
+            e2ee_version: AtomicU64::new(0),
             sources: HashMap::new(),
         });
         let source = Arc::new(Source {
@@ -256,7 +287,10 @@ impl Rooms {
             stopped: current.archived.child_token(),
             revoked: AtomicBool::new(false),
             screen: watch::channel(None).0,
+            camera: watch::channel(None).0,
             screen_audio: AtomicBool::new(false),
+            e2ee: AtomicBool::new(false),
+            e2ee_decided: AtomicBool::new(false),
             listener_quality: Mutex::new(HashMap::new()),
             quality: watch::channel(ListenerQuality::default()).0,
             muted: AtomicBool::new(true),
@@ -272,6 +306,7 @@ impl Rooms {
             archived: current.archived.clone(),
             changes: current.changes.subscribe(),
             screen_changes: current.screen_changes.subscribe(),
+            e2ee_events: current.e2ee.subscribe(),
         };
         if changed {
             publish(&self.presence);
@@ -309,6 +344,11 @@ fn snapshot(registry: &Registry) -> Vec<VoiceRoomPresence> {
                         muted,
                         speaking: !muted && source.speaking.load(Ordering::Relaxed),
                         sharing_screen: share_owner == Some(*member_id),
+                        camera: source
+                            .camera
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|camera| !camera.stopped.is_cancelled()),
                     })
                 })
                 .collect();
@@ -341,6 +381,9 @@ impl Registry {
         let source = current.sources.remove(&id).unwrap();
         let present = source.ready.is_cancelled();
         source.stopped.cancel();
+        if present {
+            current.e2ee_version.fetch_add(1, Ordering::AcqRel);
+        }
         if current
             .share
             .as_ref()
@@ -348,6 +391,9 @@ impl Registry {
             && let Some(share) = current.share.take()
         {
             share.stop();
+        }
+        if let Some(camera) = current.cameras.remove(&source.member_id) {
+            camera.stop();
         }
         if current.sources.is_empty() {
             self.rooms.remove(&room);
@@ -367,7 +413,9 @@ impl Participation<'_> {
         let registry = self.rooms.registry.lock().unwrap();
         if !self.source.stopped.is_cancelled() {
             self.source.ready.cancel();
-            registry.rooms[&self.room].changes.send_replace(());
+            let room = &registry.rooms[&self.room];
+            room.e2ee_version.fetch_add(1, Ordering::AcqRel);
+            room.changes.send_replace(());
             publish(&self.rooms.presence);
         }
     }

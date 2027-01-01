@@ -15,13 +15,14 @@ use webrtc::{
 
 use super::{SCREEN_SHARE_RTP_EXTENSION, ScreenView, Target};
 use crate::video::{ScreenPlayback, decode_screen};
+use crate::voice::e2ee::FrameCipher;
 use voice_protocol::reorder::{Pushed, Reorder, VIDEO_REORDER_CAPACITY, VIDEO_REORDER_DELAY};
 
 const MAX_FRAME: usize = 2 * 1024 * 1024;
 const PLI_INTERVAL: Duration = Duration::from_millis(500);
 const CORRUPT_TRACK: &str = "The screen video stopped. Start watching again to retry.";
 
-type Size = (u16, u16);
+pub(crate) type Size = (u16, u16);
 
 pub(in crate::voice) type Incoming = (Arc<TrackRemote>, Arc<RTCRtpReceiver>);
 
@@ -30,6 +31,8 @@ pub(in crate::voice) struct Video {
     pub(super) selection: watch::Receiver<Option<Target>>,
     pub(super) view: watch::Sender<ScreenView>,
     pub(super) failed: mpsc::Sender<(Target, String)>,
+    pub(crate) sync: Arc<super::super::sync::MediaSync>,
+    pub(super) cipher: Option<Arc<dyn FrameCipher>>,
 }
 
 struct Remote {
@@ -47,7 +50,7 @@ impl Video {
         let mut target = *self.selection.borrow_and_update();
         let mut remote: Option<Remote> = None;
         let mut tracks_open = true;
-        let mut frames = Frames::default();
+        let mut frames = Frames::new(self.cipher.clone());
         let mut decoder: Option<Decoder> = None;
         let mut request_pli = false;
         let mut next_pli = Instant::now();
@@ -66,7 +69,7 @@ impl Video {
                         pending::<()>().await;
                     }
                     target = *self.selection.borrow_and_update();
-                    frames = Frames::default();
+                    frames = Frames::new(self.cipher.clone());
                     decoder = None;
                     request_pli = target.is_some();
                     continue;
@@ -84,7 +87,7 @@ impl Video {
                     {
                         remote = Some(Remote { track, extension });
                         decoder = None;
-                        frames = Frames::default();
+                        frames = Frames::new(self.cipher.clone());
                         request_pli = target.is_some();
                     } else if let Some(target) = target {
                         self.report(target, "The server did not negotiate the screen video format.".into());
@@ -155,7 +158,33 @@ impl Video {
                 request_pli = true;
             }
             let Some(target) = target else { continue };
-            for Frame { size, data } in ready {
+            let share = self.view.borrow().share.clone();
+            let sync_source = match &share {
+                Some(share) if share.audio => "screen-audio".to_owned(),
+                Some(share) => share.member_id.clone(),
+                None => continue,
+            };
+            let video_ssrc = remote
+                .as_ref()
+                .map(|remote| remote.track.ssrc())
+                .unwrap_or(0);
+            for Frame {
+                timestamp,
+                size,
+                data,
+            } in ready
+            {
+                if let Some(delay) =
+                    self.sync
+                        .present_delay_now(&sync_source, video_ssrc, timestamp)
+                    && !delay.is_zero()
+                {
+                    sleep(delay).await;
+                }
+                // A selection change during the presentation wait makes this frame stale.
+                if *self.selection.borrow() != Some(target) {
+                    break;
+                }
                 if !frame_budget.take() {
                     decoder = None;
                     frames.recover();
@@ -198,13 +227,20 @@ impl Video {
     }
 }
 
-struct FrameBudget {
+pub(crate) struct FrameBudget {
     tokens: f32,
     updated: Instant,
 }
 
 impl FrameBudget {
-    fn take(&mut self) -> bool {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            tokens: 3.0,
+            updated: now,
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> bool {
         self.take_at(Instant::now())
     }
 
@@ -220,20 +256,28 @@ impl FrameBudget {
     }
 }
 
-struct Frames {
+pub(crate) struct Frames {
     reorder: Reorder<Packet>,
     sequence: Option<u16>,
     partial: Option<PartialFrame>,
     size: Option<Size>,
+    cipher: Option<Arc<dyn FrameCipher>>,
 }
 
 impl Default for Frames {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl Frames {
+    pub(crate) fn new(cipher: Option<Arc<dyn FrameCipher>>) -> Self {
         Self {
             reorder: Reorder::new(VIDEO_REORDER_DELAY, VIDEO_REORDER_CAPACITY),
             sequence: None,
             partial: None,
             size: None,
+            cipher,
         }
     }
 }
@@ -243,22 +287,23 @@ struct PartialFrame {
     data: Vec<u8>,
 }
 
-struct Frame {
-    size: Size,
-    data: Vec<u8>,
+pub(crate) struct Frame {
+    pub(crate) timestamp: u32,
+    pub(crate) size: Size,
+    pub(crate) data: Vec<u8>,
 }
 
 impl Frames {
-    fn recover(&mut self) {
+    pub(crate) fn recover(&mut self) {
         self.partial = None;
         self.size = None;
     }
 
-    fn deadline(&self) -> Option<std::time::Instant> {
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
         self.reorder.deadline()
     }
 
-    fn push(&mut self, packet: Packet, now: std::time::Instant) -> (Vec<Frame>, bool) {
+    pub(crate) fn push(&mut self, packet: Packet, now: std::time::Instant) -> (Vec<Frame>, bool) {
         match self
             .reorder
             .push(packet.header.sequence_number, packet, now)
@@ -268,7 +313,7 @@ impl Frames {
         }
     }
 
-    fn expire(&mut self, now: std::time::Instant) -> (Vec<Frame>, bool) {
+    pub(crate) fn expire(&mut self, now: std::time::Instant) -> (Vec<Frame>, bool) {
         match self.reorder.expire(now) {
             Some(packets) => self.assemble(packets),
             None => (Vec::new(), false),
@@ -313,7 +358,7 @@ impl Frames {
                 self.recover();
                 lost = true;
             }
-            if payload[0] & 1 != 0 && self.size.is_none() {
+            if payload[0] & 1 != 0 && self.size.is_none() && self.cipher.is_none() {
                 return (None, lost);
             }
             self.partial = Some(PartialFrame {
@@ -334,7 +379,15 @@ impl Frames {
         if !packet.header.marker {
             return (None, lost);
         }
-        let data = self.partial.take().unwrap().data;
+        let partial = self.partial.take().unwrap();
+        let mut data = partial.data;
+        if let Some(cipher) = &self.cipher {
+            let Some(plain) = cipher.decrypt_frame(&data) else {
+                self.recover();
+                return (None, true);
+            };
+            data = plain;
+        }
         if data.len() < 3 {
             self.recover();
             return (None, true);
@@ -345,7 +398,14 @@ impl Frames {
                 return (None, true);
             }
         }
-        (self.size.map(|size| Frame { size, data }), lost)
+        (
+            self.size.map(|size| Frame {
+                timestamp: partial.timestamp,
+                size,
+                data,
+            }),
+            lost,
+        )
     }
 }
 
@@ -407,6 +467,7 @@ mod tests {
             .0
             .unwrap();
         assert_eq!(key.size, (16, 16));
+        assert_eq!(key.timestamp, 8);
         assert_eq!(key.data, [&START[1..], &END[1..]].concat());
         assert!(
             push_one(&mut frames, packet(1, 9, true, DELTA), now)
@@ -432,6 +493,67 @@ mod tests {
         );
         assert!(
             push_one(&mut frames, packet(7, 12, true, END), now)
+                .0
+                .is_some()
+        );
+    }
+
+    struct XorCipher;
+
+    impl FrameCipher for XorCipher {
+        fn decrypt_frame(&self, payload: &[u8]) -> Option<Vec<u8>> {
+            Some(payload.iter().map(|byte| byte ^ 0xAA).collect())
+        }
+    }
+
+    #[test]
+    fn encrypted_frames_are_decrypted_before_keyframe_parsing() {
+        let now = std::time::Instant::now();
+        let mut frames = Frames::new(Some(Arc::new(XorCipher)));
+        let encrypt = |plain: &[u8]| -> Vec<u8> { plain.iter().map(|byte| byte ^ 0xAA).collect() };
+        let encrypted_packet = |sequence_number: u16,
+                                timestamp: u32,
+                                marker: bool,
+                                descriptor: u8,
+                                bytes: &[u8]|
+         -> Packet {
+            let mut payload = Vec::with_capacity(bytes.len() + 1);
+            payload.push(descriptor);
+            payload.extend_from_slice(bytes);
+            Packet {
+                header: Header {
+                    sequence_number,
+                    timestamp,
+                    marker,
+                    ..Default::default()
+                },
+                payload: payload.into(),
+            }
+        };
+        let frame = [&START[1..], &END[1..]].concat();
+        let ciphertext = encrypt(&frame);
+        let split = ciphertext.len() / 2;
+        assert!(
+            push_one(
+                &mut frames,
+                encrypted_packet(1, 1, false, 0x10, &ciphertext[..split]),
+                now
+            )
+            .0
+            .is_none()
+        );
+        let key = push_one(
+            &mut frames,
+            encrypted_packet(2, 1, true, 0x00, &ciphertext[split..]),
+            now,
+        )
+        .0
+        .unwrap();
+        assert_eq!(key.size, (16, 16));
+        assert_eq!(key.data, frame);
+        let delta = encrypt(&DELTA[1..]);
+        assert!(
+            push_one(&mut frames, encrypted_packet(3, 2, true, 0x10, &delta), now)
                 .0
                 .is_some()
         );

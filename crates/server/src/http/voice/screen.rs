@@ -9,14 +9,14 @@ use super::{Participation, VoiceRequest, media::ScreenMedia, room::Share};
 pub(super) type ScreenState = (Option<ScreenShare>, Option<String>);
 
 pub(super) struct ScreenSession {
-    media: ScreenMedia,
+    media: Arc<ScreenMedia>,
     capabilities: OnceLock<ScreenCapabilities>,
     watched: Mutex<Option<Arc<Share>>>,
     pub(super) changed: Notify,
 }
 
 impl ScreenSession {
-    pub(super) fn new(media: ScreenMedia) -> Self {
+    pub(super) fn new(media: Arc<ScreenMedia>) -> Self {
         Self {
             media,
             capabilities: OnceLock::new(),

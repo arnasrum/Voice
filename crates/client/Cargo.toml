@@ -18,10 +18,16 @@ futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.3"
 deep-filter-rt = "0.2.1"
 log = "0.4"
-ndarray = "0.17"
-nnnoiseless = { version = "0.5.2", default-features = false }
-no_denormals = "0.3"
-opus = "0.4"
+ ndarray = "0.17"
+ nnnoiseless = { version = "0.5.2", default-features = false }
+ no_denormals = "0.3"
+ nokhwa = { version = "0.10.11", default-features = false, features = ["input-native", "decoding"] }
+ openmls = "0.10.0"
+ openmls_basic_credential = "0.7.0"
+ openmls_rust_crypto = "0.7.0"
+ openmls_traits = "0.7.0"
+ opus = "0.4"
+ sframe = { version = "2.1.1", default-features = false, features = ["rust-crypto"] }
 opusic-sys = { version = "0.7.9", features = ["dred", "osce"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
@@ -49,7 +55,8 @@ security-framework = { version = "3", features = ["OSX_10_15"] }
 security-framework-sys = "2"
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSDockTile", "NSImage", "NSResponder"] }
+ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSDockTile", "NSImage", "NSResponder"] }
+ objc2-av-foundation = { version = "=0.3.2", default-features = false, features = ["AVCaptureDevice", "AVMediaFormat", "block2"] }
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGDirectDisplay"] }
 objc2-core-media = { version = "=0.3.2", default-features = false, features = ["CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-audio-types", "objc2-core-video"] }

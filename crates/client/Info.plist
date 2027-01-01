@@ -22,6 +22,8 @@
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Voice uses your camera when you turn on video in a voice channel.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Voice uses your microphone when you unmute in a voice channel.</string>
     <key>SUFeedURL</key>

@@ -13,7 +13,7 @@ use bytes::Bytes;
 use super::rate::Rate;
 use crate::screen_capture::BgraFrame;
 
-pub(super) const CLOCK_RATE: u32 = 90_000;
+pub(crate) const CLOCK_RATE: u32 = 90_000;
 
 // libvpx codec contexts have no thread affinity; access is serialized by the caller.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -28,6 +28,8 @@ mod ffi {
             height: c_int,
             bitrate_kbps: c_int,
             clock_rate: c_int,
+            screen_content: c_int,
+            max_keyframe_interval: c_int,
             err: *mut c_char,
             err_cap: usize,
         ) -> *mut c_void;
@@ -66,7 +68,22 @@ pub(crate) struct Vp8Encoder {
 }
 
 impl Vp8Encoder {
-    pub(super) fn new(width: u32, height: u32, bitrate_kbps: u32) -> Result<Self, String> {
+    pub(crate) fn new(width: u32, height: u32, bitrate_kbps: u32) -> Result<Self, String> {
+        Self::configured(width, height, bitrate_kbps, true, 150)
+    }
+
+    /// Camera coding: no screen-content tuning, keyframe every two seconds at 30 fps.
+    pub(crate) fn new_camera(width: u32, height: u32, bitrate_kbps: u32) -> Result<Self, String> {
+        Self::configured(width, height, bitrate_kbps, false, 60)
+    }
+
+    fn configured(
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        screen_content: bool,
+        max_keyframe_interval: i32,
+    ) -> Result<Self, String> {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             use std::ffi::c_char;
@@ -80,6 +97,8 @@ impl Vp8Encoder {
                     height as i32,
                     bitrate_kbps as i32,
                     CLOCK_RATE as i32,
+                    i32::from(screen_content),
+                    max_keyframe_interval,
                     err.as_mut_ptr(),
                     err.len(),
                 )
@@ -103,7 +122,7 @@ impl Vp8Encoder {
         }
     }
 
-    pub(super) fn encode(
+    pub(crate) fn encode(
         &mut self,
         frame: &BgraFrame,
         rate: Rate,

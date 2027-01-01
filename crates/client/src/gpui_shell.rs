@@ -56,6 +56,7 @@ use crate::{
     },
 };
 
+mod camera_viewer;
 mod composer;
 mod conversation_view;
 mod conversation_visit;
@@ -10684,14 +10685,16 @@ impl ShellState {
             Reply::ScreenSources { id, result } => {
                 self.apply_screen_sources(id, result, cx);
             }
-            Reply::Voice { id, update } => {
-                if let voice::Update::Screen(receiver) = update {
-                    self.observe_screen(id, receiver, cx);
-                } else {
+            Reply::Voice { id, update } => match update {
+                voice::Update::Screen(receiver) => self.observe_screen(id, receiver, cx),
+                voice::Update::Camera(receiver) => self.observe_camera(id, receiver, cx),
+                voice::Update::E2ee(receiver) => self.observe_e2ee(id, receiver, cx),
+                update => {
                     if self.voice.active().is_some_and(|call| call.id == id) {
-                        match update {
+                        match &update {
                             voice::Update::Ended(_) => {
                                 self.clear_screen_session(cx);
+                                self.clear_camera_session(cx);
                                 cx.notify();
                             }
                             voice::Update::MicrophoneError(_) => cx.notify(),
@@ -10705,7 +10708,7 @@ impl ShellState {
                         self.call_device_menu = None;
                     }
                 }
-            }
+            },
             Reply::Appearance {
                 origin,
                 action,
@@ -14243,7 +14246,9 @@ impl Render for ShellState {
             };
 
         let normal = !self.worker_stopped && self.profile_error.is_none();
-        let pane = if let Some(viewer) = self.render_screen_viewer(palette, window, cx) {
+        let pane = if let Some(viewer) = self.render_camera_viewer(palette, cx) {
+            viewer
+        } else if let Some(viewer) = self.render_screen_viewer(palette, window, cx) {
             viewer
         } else if normal && self.show_join {
             self.render_join_pane(cx).into_any_element()

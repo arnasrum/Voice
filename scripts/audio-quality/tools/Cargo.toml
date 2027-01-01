@@ -1,0 +1,25 @@
+[package]
+name = "voiceq-tools"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+deep-filter-rt = "0.2.1"
+ndarray = "0.17"
+opusic-sys = { version = "0.7.9", features = ["dred", "osce"] }
+serde_json = "1"
+
+[[bin]]
+name = "dfn3"
+path = "src/bin/dfn3.rs"
+
+[[bin]]
+name = "opus_loss"
+path = "src/bin/opus_loss.rs"
+
+[[bin]]
+name = "aec"
+path = "src/bin/aec.rs"

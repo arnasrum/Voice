@@ -1,4 +1,9 @@
+mod camera;
+mod e2ee;
 mod screen;
+mod sync;
+pub(crate) use camera::CameraView;
+pub(crate) use e2ee::E2eeView;
 pub(crate) use screen::ScreenView;
 
 use std::{
@@ -29,8 +34,8 @@ use tokio_tungstenite::{
 use url::Url;
 use uuid::Uuid;
 use voice_protocol::{
-    APP_VERSION, CLIENT_VERSION_HEADER, ErrorResponse, PROTOCOL_HEADER, PROTOCOL_VERSION,
-    ScreenCapabilities, VoiceEvent, VoiceRequest,
+    APP_VERSION, CAMERA_RTP_EXTENSION, CLIENT_VERSION_HEADER, CameraCapabilities, ErrorResponse,
+    PROTOCOL_HEADER, PROTOCOL_VERSION, ScreenCapabilities, VoiceEvent, VoiceRequest,
     media_stats::{LegStats, ListenerQuality, ReceiverReportBlock, audio_stats_enabled},
 };
 use webrtc::{
@@ -181,6 +186,21 @@ pub enum Command {
     StopScreenShare {
         id: Uuid,
     },
+    StartCamera {
+        id: Uuid,
+        device_id: Option<String>,
+        quality: crate::camera_capture::CameraQuality,
+    },
+    StopCamera {
+        id: Uuid,
+    },
+    WatchCamera {
+        id: Uuid,
+        camera_id: String,
+    },
+    StopWatchingCamera {
+        id: Uuid,
+    },
     Leave {
         id: Uuid,
     },
@@ -190,6 +210,8 @@ pub enum Update {
     Connected,
     MicrophoneError(Option<String>),
     Screen(watch::Receiver<ScreenView>),
+    Camera(watch::Receiver<CameraView>),
+    E2ee(watch::Receiver<E2eeView>),
     Ended(End),
 }
 
@@ -213,6 +235,7 @@ pub struct Session {
     deafened: watch::Sender<bool>,
     watching: watch::Sender<Option<Uuid>>,
     share_commands: mpsc::UnboundedSender<screen::ShareCommand>,
+    camera_commands: mpsc::UnboundedSender<camera::CameraCommand>,
     stop: Option<oneshot::Sender<()>>,
     updates: mpsc::UnboundedReceiver<Update>,
     task: JoinHandle<()>,
@@ -250,6 +273,7 @@ impl Session {
         let (speaking, speaking_changes) = watch::channel(false);
         let (watching, watch_requests) = watch::channel(None);
         let (share_commands, share_requests) = mpsc::unbounded_channel();
+        let (camera_commands, camera_requests) = mpsc::unbounded_channel();
         let (stop, stopping) = oneshot::channel();
         let (events, updates) = mpsc::unbounded_channel();
         let gain_origin = membership.origin.as_str().to_owned();
@@ -274,6 +298,7 @@ impl Session {
                 gain_origin,
                 watch_requests,
                 share_requests,
+                camera_requests,
                 stopping,
                 &events,
             )
@@ -286,6 +311,7 @@ impl Session {
             deafened,
             watching,
             share_commands,
+            camera_commands,
             stop: Some(stop),
             updates,
             task,
@@ -324,6 +350,26 @@ impl Session {
         let _ = self.share_commands.send(screen::ShareCommand::Stop);
     }
 
+    pub fn start_camera(
+        &self,
+        device_id: Option<String>,
+        quality: crate::camera_capture::CameraQuality,
+    ) {
+        let _ = self
+            .camera_commands
+            .send(camera::CameraCommand::Start { device_id, quality });
+    }
+
+    pub fn stop_camera(&self) {
+        let _ = self.camera_commands.send(camera::CameraCommand::Stop);
+    }
+
+    pub fn watch_camera(&self, camera: Option<Uuid>) {
+        let _ = self
+            .camera_commands
+            .send(camera::CameraCommand::Watch(camera));
+    }
+
     pub fn stop(&mut self) {
         drop(self.stop.take());
     }
@@ -353,6 +399,7 @@ async fn run(
     gain_origin: String,
     watch_requests: watch::Receiver<Option<Uuid>>,
     share_requests: mpsc::UnboundedReceiver<screen::ShareCommand>,
+    camera_requests: mpsc::UnboundedReceiver<camera::CameraCommand>,
     mut stop: oneshot::Receiver<()>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> End {
@@ -451,21 +498,72 @@ async fn run(
             publish_uplink = Some(transceiver);
         }
     }
+    let camera_supported = crate::camera_capture::supported();
+    let mut publish_camera_track = None;
+    let mut publish_camera_uplink = None;
+    if camera_supported {
+        let capability = RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_VP8.to_owned(),
+            clock_rate: 90_000,
+            rtcp_feedback: vec![
+                RTCPFeedback {
+                    typ: "nack".into(),
+                    parameter: String::new(),
+                },
+                RTCPFeedback {
+                    typ: "nack".into(),
+                    parameter: "pli".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let track = Arc::new(TrackLocalStaticRTP::new(
+            capability,
+            "camera".into(),
+            "voice".into(),
+        ));
+        if let Ok(transceiver) = peer
+            .add_transceiver_from_track(
+                track.clone(),
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendonly,
+                    send_encodings: vec![],
+                }),
+            )
+            .await
+        {
+            publish_camera_track = Some(track);
+            publish_camera_uplink = Some(transceiver);
+        }
+    }
     let (state_tx, states) = mpsc::unbounded_channel();
     peer.on_peer_connection_state_change(Box::new(move |state| {
         let _ = state_tx.send(state);
         Box::pin(async {})
     }));
+    let media_sync = Arc::new(sync::MediaSync::new());
+    let e2ee = e2ee::E2ee::new(member_id);
+    if let Some(e2ee) = &e2ee {
+        let _ = updates.send(Update::E2ee(e2ee.view()));
+    }
     let (track_tx, tracks) = mpsc::unbounded_channel();
     let (video_tx, video_tracks) = mpsc::channel(1);
+    let (camera_video_tx, camera_video_tracks) = mpsc::channel(1);
+    let track_sync = Arc::clone(&media_sync);
     peer.on_track(Box::new(move |track, receiver, _| {
+        let sync = Arc::clone(&track_sync);
         match track.kind() {
             RTPCodecType::Audio => {
                 let _ = track_tx.send(track);
-                tokio::spawn(drain_receiver_rtcp(receiver));
+                tokio::spawn(drain_receiver_rtcp(receiver, sync));
             }
             RTPCodecType::Video => {
-                let _ = video_tx.try_send((track, receiver));
+                if track.id() == "camera" {
+                    let _ = camera_video_tx.try_send((track, receiver.clone()));
+                } else {
+                    let _ = video_tx.try_send((track, receiver.clone()));
+                }
+                tokio::spawn(drain_receiver_rtcp(receiver, sync));
             }
             _ => {}
         }
@@ -479,6 +577,7 @@ async fn run(
                 Arc::clone(track),
                 transceiver.sender().await,
                 reference_tap.clone(),
+                e2ee.clone(),
             );
             if let (Some(audio_track), Some(audio_uplink)) =
                 (&publish_audio_track, &publish_audio_uplink)
@@ -500,6 +599,15 @@ async fn run(
     };
     let advertise_publish = publish_media.is_some();
     let advertise_audio = publish_audio_track.is_some();
+    let camera_publish_media = match (&publish_camera_track, &publish_camera_uplink) {
+        (Some(track), Some(transceiver)) => Some(Arc::new(camera::PublishMedia::new(
+            Arc::clone(track),
+            transceiver.sender().await,
+            e2ee.clone(),
+        ))),
+        _ => None,
+    };
+    let advertise_camera = camera_publish_media.is_some();
     let mut starting_audio = None;
     let mut active_audio = None;
     let (mut screen, video) = screen::session(
@@ -508,6 +616,16 @@ async fn run(
         member_id,
         publish_media,
         video_tracks,
+        Arc::clone(&media_sync),
+        e2ee.clone(),
+    );
+    let (mut camera, camera_video) = camera::session(
+        camera_requests,
+        member_id,
+        camera_publish_media,
+        camera_video_tracks,
+        Arc::clone(&media_sync),
+        e2ee.clone(),
     );
     let (input_error_tx, input_error) = watch::channel(None);
     let (listener_feedback_tx, listener_feedback) = mpsc::unbounded_channel();
@@ -530,6 +648,8 @@ async fn run(
             gain_origin,
             listener_feedback,
             reference_tap,
+            media_sync,
+            e2ee: e2ee.clone(),
         };
         tokio::select! {
             biased;
@@ -539,21 +659,27 @@ async fn run(
                 &peer,
                 &uplink,
                 publish_uplink.as_deref(),
+                publish_camera_uplink.as_deref(),
                 advertise_publish,
                 advertise_audio,
+                advertise_camera,
                 channel_id,
                 signaling_capture,
                 input_error,
                 speaking_changes,
                 &mut screen,
+                &mut camera,
+                e2ee,
                 updates,
                 &listener_feedback_tx,
             ) => end,
             end = media.run(updates, &mut starting_audio, &mut active_audio) => end,
             () = video.run(&peer) => unreachable!("screen reader runs until the voice session stops"),
+            () = camera_video.run(&peer) => unreachable!("camera reader runs until the voice session stops"),
         }
     };
     screen.clear();
+    camera.clear();
     if let Some(audio) = &active_audio {
         audio.stop();
     }
@@ -681,6 +807,7 @@ async fn new_peer() -> webrtc::error::Result<(RTCPeerConnection, Arc<TrackLocalS
         None,
     )?;
     screen::register(&mut engine)?;
+    camera::register(&mut engine)?;
     let mut settings = SettingEngine::default();
     settings.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
     settings.set_include_loopback_candidate(true);
@@ -700,18 +827,23 @@ async fn new_peer() -> webrtc::error::Result<(RTCPeerConnection, Arc<TrackLocalS
     Ok((peer, track))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn signaling(
     socket: &mut Socket,
     peer: &RTCPeerConnection,
     uplink: &RTCRtpTransceiver,
     publish: Option<&RTCRtpTransceiver>,
+    publish_camera: Option<&RTCRtpTransceiver>,
     advertise_publish: bool,
     advertise_audio: bool,
+    advertise_camera: bool,
     channel_id: String,
     mut capture: watch::Receiver<CaptureSetting>,
     mut input_error: watch::Receiver<Option<String>>,
     mut speaking: watch::Receiver<bool>,
     screen: &mut screen::Signaling,
+    camera: &mut camera::Signaling,
+    e2ee: Option<Arc<e2ee::E2ee>>,
     updates: &mpsc::UnboundedSender<Update>,
     listener_feedback: &mpsc::UnboundedSender<ListenerQuality>,
 ) -> End {
@@ -724,6 +856,11 @@ async fn signaling(
                 watch: true,
                 audio: advertise_audio,
             },
+            camera: CameraCapabilities {
+                publish: advertise_camera,
+                watch: true,
+            },
+            e2ee: e2ee.is_some(),
             audio_feedback: true,
             screen_feedback: advertise_publish,
         },
@@ -809,17 +946,29 @@ async fn signaling(
             Some(command) = screen.share_commands.recv() => screen.command(command),
             Some((id, error)) = screen.publish_finished.recv() => screen.publisher_finished(id, error),
             Some((target, error)) = screen.failures.recv() => screen.failed(target, error),
+            Some(command) = camera.commands.recv() => camera.command(command),
+            Some((id, error)) = camera.publish_finished.recv() => camera.publisher_finished(id, error),
+            Some((target, error)) = camera.failures.recv() => camera.failed(target, error),
             frame = socket.next() => {
                 idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
                 match frame {
                     Some(Ok(Message::Text(body))) => match serde_json::from_str(&body) {
                         Ok(VoiceEvent::Offer { sdp }) => {
-                            let (sdp, format) =
-                                match time::timeout(IO_TIMEOUT, answer(peer, uplink, publish, sdp)).await {
+                            if let Some(e2ee) = &e2ee {
+                                e2ee.on_offer_received();
+                            }
+                            let (sdp, format, camera_format) =
+                                match time::timeout(
+                                    IO_TIMEOUT,
+                                    answer(peer, uplink, publish, publish_camera, sdp),
+                                )
+                                .await
+                                {
                                     Ok(Ok(answer)) => answer,
                                     _ => return End::unavailable(RTC_SETUP),
                                 };
                             screen.set_format(format);
+                            camera.set_format(camera_format);
                             if let Err(end) = send(socket, VoiceRequest::Answer { sdp }).await {
                                 return end;
                             }
@@ -829,6 +978,51 @@ async fn signaling(
                         Ok(VoiceEvent::ScreenCapabilities { screen: caps }) => screen.enable(caps, updates),
                         Ok(VoiceEvent::ScreenState { share, watching }) => screen.state(share, watching),
                         Ok(VoiceEvent::ScreenError { message }) => screen.rejected(message),
+                        Ok(VoiceEvent::CameraCapabilities { camera: caps }) => {
+                            camera.enable(caps, updates)
+                        }
+                        Ok(VoiceEvent::CameraState { cameras, watching }) => {
+                            camera.state(cameras, watching)
+                        }
+                        Ok(VoiceEvent::CameraError { message }) => camera.rejected(message),
+                        Ok(VoiceEvent::E2eeCapabilities { supported }) => {
+                            if let Some(e2ee) = &e2ee {
+                                e2ee.on_capabilities(supported);
+                            }
+                        }
+                        Ok(VoiceEvent::E2eeRoster {
+                            version,
+                            members,
+                            leader,
+                        }) => {
+                            if let Some(e2ee) = &e2ee {
+                                e2ee.on_roster(version, members, leader);
+                            }
+                        }
+                        Ok(VoiceEvent::E2eeKeyPackage {
+                            version,
+                            member_id,
+                            package,
+                        }) => {
+                            if let Some(e2ee) = &e2ee {
+                                e2ee.on_key_package(version, &member_id, package);
+                            }
+                        }
+                        Ok(VoiceEvent::E2eeWelcome {
+                            version,
+                            from,
+                            members,
+                            welcome,
+                        }) => {
+                            if let Some(e2ee) = &e2ee {
+                                e2ee.on_welcome(version, &from, members, welcome);
+                            }
+                        }
+                        Ok(VoiceEvent::E2eeError { message }) => {
+                            if let Some(e2ee) = &e2ee {
+                                e2ee.on_error(message);
+                            }
+                        }
                         Ok(VoiceEvent::ListenerQuality { quality }) => {
                             let _ = listener_feedback.send(quality);
                         }
@@ -857,6 +1051,16 @@ async fn signaling(
         {
             return end;
         }
+        if let Some(request) = camera.next_request()
+            && let Err(end) = send(socket, request).await
+        {
+            return end;
+        }
+        if let Some(request) = e2ee.as_ref().and_then(|e2ee| e2ee.next_request())
+            && let Err(end) = send(socket, request).await
+        {
+            return end;
+        }
     }
 }
 
@@ -864,8 +1068,16 @@ async fn answer(
     peer: &RTCPeerConnection,
     uplink: &RTCRtpTransceiver,
     publish: Option<&RTCRtpTransceiver>,
+    publish_camera: Option<&RTCRtpTransceiver>,
     sdp: String,
-) -> Result<(String, Option<screen::PublishFormat>), ()> {
+) -> Result<
+    (
+        String,
+        Option<screen::PublishFormat>,
+        Option<screen::PublishFormat>,
+    ),
+    (),
+> {
     let offer = RTCSessionDescription::offer(sdp).map_err(|_| ())?;
     peer.set_remote_description(offer).await.map_err(|_| ())?;
     let answer = peer.create_answer(None).await.map_err(|_| ())?;
@@ -883,7 +1095,14 @@ async fn answer(
         let mid = transceiver.mid()?;
         screen::parse_publish_format(&local.sdp, &mid)
     });
-    Ok((local.sdp, format))
+    let camera_format = publish_camera.and_then(|transceiver| {
+        if transceiver.current_direction() != RTCRtpTransceiverDirection::Sendonly {
+            return None;
+        }
+        let mid = transceiver.mid()?;
+        screen::parse_publish_format_for(&local.sdp, &mid, CAMERA_RTP_EXTENSION)
+    });
+    Ok((local.sdp, format, camera_format))
 }
 
 async fn send(socket: &mut Socket, request: VoiceRequest) -> Result<(), End> {
@@ -915,6 +1134,8 @@ struct Media {
     gain_origin: String,
     listener_feedback: mpsc::UnboundedReceiver<ListenerQuality>,
     reference_tap: audio::ReferenceTap,
+    media_sync: Arc<sync::MediaSync>,
+    e2ee: Option<Arc<e2ee::E2ee>>,
 }
 
 impl Media {
@@ -941,6 +1162,8 @@ impl Media {
             gain_origin,
             mut listener_feedback,
             reference_tap,
+            media_sync,
+            e2ee,
         } = self;
         if !matches!(
             time::timeout(UDP_TIMEOUT, connected(&mut states)).await,
@@ -1000,8 +1223,9 @@ impl Media {
                     Some(quality) => listener_quality = quality,
                     None => listener_feedback_open = false,
                 },
-                _ = quality_control.tick() => {
-                    let (uplink_loss, uplink_jitter, uplink_rtt, uplink_reports) = {
+                 _ = quality_control.tick() => {
+                     media_sync.set_playback_delay(playback.target_delay());
+                     let (uplink_loss, uplink_jitter, uplink_rtt, uplink_reports) = {
                         let uplink = uplink_stats.lock().unwrap();
                         (
                             uplink.fraction_lost,
@@ -1061,9 +1285,14 @@ impl Media {
                     audio.set_deafened(*deafened.borrow_and_update());
                 }
                 _ = &mut rtcp, if rtcp_open => rtcp_open = false,
-                remote = tracks.recv() => if let Some(remote) = remote {
-                    listeners.spawn(play_track(remote, playback.clone()));
-                },
+                 remote = tracks.recv() => if let Some(remote) = remote {
+                     listeners.spawn(play_track(
+                         remote,
+                         playback.clone(),
+                         Arc::clone(&media_sync),
+                         e2ee.clone(),
+                     ));
+                 },
                 _ = listeners.join_next(), if !listeners.is_empty() => {},
                 packet = packets.recv() => {
                     let Some(packet) = packet else {
@@ -1073,8 +1302,15 @@ impl Media {
                         && input_error.borrow().is_none()
                         && can_send_capture(*capture.borrow(), packet.revision, packet.encoded_at.elapsed())
                     {
+                        let encoded = match &e2ee {
+                            Some(e2ee) => match e2ee.encrypt_audio(&packet.encoded) {
+                                Some(encoded) => encoded,
+                                None => continue,
+                            },
+                            None => packet.encoded,
+                        };
                         let sample = Sample {
-                            data: packet.encoded.into(),
+                            data: encoded.into(),
                             duration: PACKET_DURATION,
                             ..Default::default()
                         };
@@ -1283,27 +1519,69 @@ fn malformed_rtcp(error: &webrtc::Error) -> bool {
     }
 }
 
-async fn drain_receiver_rtcp(receiver: Arc<RTCRtpReceiver>) {
+async fn drain_receiver_rtcp(receiver: Arc<RTCRtpReceiver>, sync: Arc<sync::MediaSync>) {
+    let clock_rate = receiver
+        .get_parameters()
+        .await
+        .codecs
+        .first()
+        .map(|codec| codec.capability.clock_rate)
+        .unwrap_or(0);
     let mut buffer = [0; 1500];
     loop {
         match receiver.read(&mut buffer).await {
-            Ok(_) => {}
+            Ok((packets, _)) => {
+                for packet in packets {
+                    let Some(report) = packet
+                        .as_any()
+                        .downcast_ref::<webrtc::rtcp::sender_report::SenderReport>()
+                    else {
+                        continue;
+                    };
+                    let ntp_middle = (report.ntp_time >> 16) as u32;
+                    sync.observe_sender_report(
+                        report.ssrc,
+                        ntp_middle,
+                        report.rtp_time,
+                        clock_rate,
+                    );
+                }
+            }
             Err(error) if malformed_rtcp(&error) => continue,
             Err(_) => return,
         }
     }
 }
 
-async fn play_track(track: Arc<TrackRemote>, playback: audio::Playback) {
+async fn play_track(
+    track: Arc<TrackRemote>,
+    playback: audio::Playback,
+    sync: Arc<sync::MediaSync>,
+    e2ee: Option<Arc<e2ee::E2ee>>,
+) {
     let ssrc = track.ssrc();
     let member_id = track.id();
     let channels = if member_id == "screen-audio" { 2 } else { 1 };
     while let Ok((packet, _)) = track.read_rtp().await {
+        let payload = match &e2ee {
+            Some(e2ee) => match e2ee.decrypt_audio(&packet.payload) {
+                Some(payload) => payload,
+                None => continue,
+            },
+            None => packet.payload.to_vec(),
+        };
+        sync.observe_audio(
+            &member_id,
+            ssrc,
+            packet.header.timestamp,
+            SystemTime::now(),
+            std::time::Instant::now(),
+        );
         playback.push_with_channels(
             ssrc,
             &member_id,
             packet.header.sequence_number,
-            packet.payload.to_vec(),
+            payload,
             channels,
         );
     }

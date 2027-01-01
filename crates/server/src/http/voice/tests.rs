@@ -176,6 +176,8 @@ fn screen_opt_in_is_additive_to_the_legacy_join() {
     let new = VoiceRequest::Join {
         channel_id: "channel".into(),
         screen: WATCH,
+        camera: Default::default(),
+        e2ee: false,
         audio_feedback: true,
         screen_feedback: false,
     };
@@ -240,6 +242,8 @@ async fn socket(
         Some(screen) => serde_json::to_string(&VoiceRequest::Join {
             channel_id: channel.to_owned(),
             screen,
+            camera: Default::default(),
+            e2ee: false,
             audio_feedback: true,
             screen_feedback: false,
         })?,

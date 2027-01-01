@@ -1,0 +1,199 @@
+{
+  "kind": "netem-proxy-self-test",
+  "pass": true,
+  "scenarios": [
+    {
+      "checks": [
+        {
+          "check": "forward_drops==0",
+          "pass": true
+        }
+      ],
+      "elapsed_s": 0.175,
+      "first_round_trip_ms": 174.8,
+      "forward": {
+        "dropped_packets": 0,
+        "duplicated_packets": 0,
+        "forwarded_bytes": 60000,
+        "forwarded_packets": 60,
+        "max_delay_ms": 0.0,
+        "received_bytes": 60000,
+        "received_packets": 60,
+        "reordered_packets": 0,
+        "total_delay_ms": 0.0
+      },
+      "pass": true,
+      "profile": {},
+      "reverse": {
+        "dropped_packets": 0,
+        "duplicated_packets": 0,
+        "forwarded_bytes": 60000,
+        "forwarded_packets": 60,
+        "max_delay_ms": 0.0,
+        "received_bytes": 60000,
+        "received_packets": 60,
+        "reordered_packets": 0,
+        "total_delay_ms": 0.0
+      },
+      "scenario": "clean"
+    },
+    {
+      "checks": [
+        {
+          "check": "forward_drops==15",
+          "pass": true
+        }
+      ],
+      "elapsed_s": 0.678,
+      "first_round_trip_ms": 175.8,
+      "forward": {
+        "dropped_packets": 15,
+        "duplicated_packets": 0,
+        "forwarded_bytes": 45000,
+        "forwarded_packets": 45,
+        "max_delay_ms": 0.0,
+        "received_bytes": 60000,
+        "received_packets": 60,
+        "reordered_packets": 0,
+        "total_delay_ms": 0.0
+      },
+      "pass": true,
+      "profile": {
+        "loss_burst": 1,
+        "loss_every": 4
+      },
+      "reverse": {
+        "dropped_packets": 12,
+        "duplicated_packets": 0,
+        "forwarded_bytes": 33000,
+        "forwarded_packets": 33,
+        "max_delay_ms": 0.0,
+        "received_bytes": 45000,
+        "received_packets": 45,
+        "reordered_packets": 0,
+        "total_delay_ms": 0.0
+      },
+      "scenario": "loss_every_4"
+    },
+    {
+      "checks": [
+        {
+          "check": "forward_drops==6",
+          "pass": true
+        }
+      ],
+      "elapsed_s": 0.674,
+      "first_round_trip_ms": 173.5,
+      "forward": {
+        "dropped_packets": 6,
+        "duplicated_packets": 0,
+        "forwarded_bytes": 54000,
+        "forwarded_packets": 54,
+        "max_delay_ms": 0.0,
+        "received_bytes": 60000,
+        "received_packets": 60,
+        "reordered_packets": 0,
+        "total_delay_ms": 0.0
+      },
+      "pass": true,
+      "profile": {
+        "loss_burst_gap": 30,
+        "loss_burst_size": 3
+      },
+      "reverse": {
+        "dropped_packets": 6,
+        "duplicated_packets": 0,
+        "forwarded_bytes": 48000,
+        "forwarded_packets": 48,
+        "max_delay_ms": 0.0,
+        "received_bytes": 54000,
+        "received_packets": 54,
+        "reordered_packets": 0,
+        "total_delay_ms": 0.0
+      },
+      "scenario": "burst3of30"
+    },
+    {
+      "checks": [
+        {
+          "check": "forward_drops==0",
+          "pass": true
+        },
+        {
+          "check": "round_trip~=40ms",
+          "pass": true
+        }
+      ],
+      "elapsed_s": 0.053,
+      "first_round_trip_ms": 53.2,
+      "forward": {
+        "dropped_packets": 0,
+        "duplicated_packets": 0,
+        "forwarded_bytes": 1000,
+        "forwarded_packets": 1,
+        "max_delay_ms": 20.0,
+        "received_bytes": 1000,
+        "received_packets": 1,
+        "reordered_packets": 0,
+        "total_delay_ms": 20.0
+      },
+      "pass": true,
+      "profile": {
+        "rtt_ms": 40
+      },
+      "reverse": {
+        "dropped_packets": 0,
+        "duplicated_packets": 0,
+        "forwarded_bytes": 1000,
+        "forwarded_packets": 1,
+        "max_delay_ms": 20.0,
+        "received_bytes": 1000,
+        "received_packets": 1,
+        "reordered_packets": 0,
+        "total_delay_ms": 20.0
+      },
+      "scenario": "rtt40"
+    },
+    {
+      "checks": [
+        {
+          "check": "forward_drops==0",
+          "pass": true
+        },
+        {
+          "check": "received_span>=0.8s",
+          "pass": true
+        }
+      ],
+      "elapsed_s": 1.02,
+      "first_round_trip_ms": 178.0,
+      "forward": {
+        "dropped_packets": 0,
+        "duplicated_packets": 0,
+        "forwarded_bytes": 60000,
+        "forwarded_packets": 60,
+        "max_delay_ms": 804.858,
+        "received_bytes": 60000,
+        "received_packets": 60,
+        "reordered_packets": 0,
+        "total_delay_ms": 24415.133
+      },
+      "pass": true,
+      "profile": {
+        "bandwidth_kbps": 500
+      },
+      "reverse": {
+        "dropped_packets": 0,
+        "duplicated_packets": 0,
+        "forwarded_bytes": 60000,
+        "forwarded_packets": 60,
+        "max_delay_ms": 32.356,
+        "received_bytes": 60000,
+        "received_packets": 60,
+        "reordered_packets": 0,
+        "total_delay_ms": 1658.963
+      },
+      "scenario": "cap500k"
+    }
+  ]
+}

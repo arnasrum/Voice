@@ -1,0 +1,81 @@
+{
+  "audio_events_s": [
+    2.000021,
+    7.000021,
+    12.000021,
+    17.000021,
+    22.000021,
+    27.000021
+  ],
+  "detector": {
+    "audio": {
+      "floor": 0.0,
+      "peak": 28000.0,
+      "threshold": 4200.0
+    },
+    "video": {
+      "enter": 102.0,
+      "luma_high": 255.0,
+      "luma_low": 0.0
+    }
+  },
+  "equation": "offset_ms_i = 1000 * (t_audio_i - t_video_i); drift_ms_per_min = 60 * slope(offset_ms_i vs t_video_i) [t in seconds]",
+  "offset": {
+    "drift_ms_per_min": 0.0,
+    "max_ms": 0.02,
+    "mean_ms": 0.02,
+    "median_ms": 0.02,
+    "min_ms": 0.02,
+    "offsets_ms": [
+      0.02,
+      0.02,
+      0.02,
+      0.02,
+      0.02,
+      0.02
+    ],
+    "pairs": 6,
+    "regression_intercept_ms": 0.02,
+    "residual_std_ms": 0.0,
+    "span_s": 25.0,
+    "std_ms": 0.0
+  },
+  "pairs": [
+    {
+      "audio_time_s": 2.000021,
+      "video_time_s": 2.0
+    },
+    {
+      "audio_time_s": 7.000021,
+      "video_time_s": 7.0
+    },
+    {
+      "audio_time_s": 12.000021,
+      "video_time_s": 12.0
+    },
+    {
+      "audio_time_s": 17.000021,
+      "video_time_s": 17.0
+    },
+    {
+      "audio_time_s": 22.000021,
+      "video_time_s": 22.0
+    },
+    {
+      "audio_time_s": 27.000021,
+      "video_time_s": 27.0
+    }
+  ],
+  "sign_convention": "positive offset means audio is later than video",
+  "unmatched_audio_events": 0,
+  "video_events_s": [
+    2.0,
+    7.0,
+    12.0,
+    17.0,
+    22.0,
+    27.0
+  ],
+  "video_fps": 30.0,
+  "video_frames": 900
+}

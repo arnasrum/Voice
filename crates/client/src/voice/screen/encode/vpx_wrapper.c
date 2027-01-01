@@ -28,6 +28,7 @@ static void codec_error(char *err, size_t cap, vpx_codec_ctx_t *codec, const cha
 }
 
 void *voice_vpx_create(int width, int height, int bitrate_kbps, int clock_rate,
+                       int screen_content, int max_keyframe_interval,
                        char *err, size_t err_cap) {
     if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0 || clock_rate <= 0
         || bitrate_kbps <= 0) {
@@ -64,7 +65,7 @@ void *voice_vpx_create(int width, int height, int bitrate_kbps, int clock_rate,
     cfg->rc_buf_sz = 1000;
     cfg->kf_mode = VPX_KF_AUTO;
     cfg->kf_min_dist = 0;
-    cfg->kf_max_dist = 150;
+    cfg->kf_max_dist = max_keyframe_interval > 0 ? (unsigned int)max_keyframe_interval : 150;
 
     if (vpx_codec_enc_init(&enc->codec, vpx_codec_vp8_cx(), cfg, 0) != VPX_CODEC_OK) {
         codec_error(err, err_cap, &enc->codec, "could not start the VP8 encoder");
@@ -75,12 +76,15 @@ void *voice_vpx_create(int width, int height, int bitrate_kbps, int clock_rate,
     vpx_codec_control(&enc->codec, VP8E_SET_MAX_INTRA_BITRATE_PCT, 300);
     vpx_codec_control(&enc->codec, VP8E_SET_STATIC_THRESHOLD, 0);
 #ifdef VPX_CTRL_VP8E_SET_SCREEN_CONTENT_MODE
-    if (vpx_codec_control(&enc->codec, VP8E_SET_SCREEN_CONTENT_MODE, 1) != VPX_CODEC_OK) {
+    if (screen_content != 0
+        && vpx_codec_control(&enc->codec, VP8E_SET_SCREEN_CONTENT_MODE, 1) != VPX_CODEC_OK) {
         codec_error(err, err_cap, &enc->codec, "could not enable screen content mode");
         vpx_codec_destroy(&enc->codec);
         free(enc);
         return NULL;
     }
+#else
+    (void)screen_content;
 #endif
     return enc;
 }

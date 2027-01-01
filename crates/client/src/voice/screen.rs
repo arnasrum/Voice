@@ -1,8 +1,8 @@
 mod audio;
-mod encode;
+pub(crate) mod encode;
 mod media;
 mod publish;
-mod rate;
+pub(crate) mod rate;
 
 use std::sync::Arc;
 
@@ -26,6 +26,7 @@ use crate::screen_capture::{ScreenQuality, ScreenSource};
 use super::Update;
 use media::Incoming;
 pub(super) use media::Video;
+pub(super) use media::{Frame as VideoFrame, FrameBudget as VideoBudget, Frames as VideoFrames};
 pub(super) use publish::{PublishFormat, PublishMedia};
 
 #[derive(Clone, Default)]
@@ -149,6 +150,8 @@ pub(super) fn session(
     member_id: Option<Uuid>,
     publish_media: Option<Arc<PublishMedia>>,
     tracks: mpsc::Receiver<Incoming>,
+    sync: Arc<super::sync::MediaSync>,
+    e2ee: Option<Arc<super::e2ee::E2ee>>,
 ) -> (Signaling, Video) {
     let (view, _) = watch::channel(ScreenView::default());
     let (target, selection) = watch::channel(None);
@@ -189,6 +192,8 @@ pub(super) fn session(
             selection,
             view,
             failed,
+            sync,
+            cipher: e2ee.map(|e2ee| e2ee as Arc<dyn super::e2ee::FrameCipher>),
         },
     )
 }
@@ -568,6 +573,14 @@ impl Signaling {
 /// Reads the negotiated VP8 payload type and share-ID extension from the
 /// send-only video section of our answer SDP.
 pub(super) fn parse_publish_format(sdp: &str, mid: &str) -> Option<PublishFormat> {
+    parse_publish_format_for(sdp, mid, SCREEN_SHARE_RTP_EXTENSION)
+}
+
+pub(super) fn parse_publish_format_for(
+    sdp: &str,
+    mid: &str,
+    extension_uri: &str,
+) -> Option<PublishFormat> {
     struct Section {
         media: String,
         formats: Vec<String>,
@@ -604,7 +617,7 @@ pub(super) fn parse_publish_format(sdp: &str, mid: &str) -> Option<PublishFormat
                 .and_then(|id| id.split('/').next())
                 .and_then(|id| id.parse::<u8>().ok());
             if let (Some(id), Some(uri)) = (id, parts.next())
-                && uri == SCREEN_SHARE_RTP_EXTENSION
+                && uri == extension_uri
             {
                 if let Some(section) = sections.last_mut() {
                     if section.extension.is_none() {
@@ -783,6 +796,8 @@ mod tests {
             selection,
             view,
             failed,
+            sync: Arc::new(super::super::sync::MediaSync::new()),
+            cipher: None,
         };
         Harness {
             signaling,
@@ -842,6 +857,8 @@ mod tests {
         let empty = serde_json::to_value(VoiceRequest::Join {
             channel_id: "c".into(),
             screen: ScreenCapabilities::default(),
+            camera: Default::default(),
+            e2ee: false,
             audio_feedback: false,
             screen_feedback: false,
         })
@@ -1305,6 +1322,7 @@ a=rtpmap:98 VP8/90000\r\n";
             {
                 Some(Update::Connected) => connected = true,
                 Some(Update::Screen(receiver)) => screen = Some(receiver),
+                Some(Update::Camera(_)) | Some(Update::E2ee(_)) => {}
                 Some(Update::MicrophoneError(_)) => {}
                 Some(Update::Ended(_)) => panic!("voice session ended during setup"),
                 None => panic!("updates channel closed"),
@@ -1336,6 +1354,7 @@ a=rtpmap:98 VP8/90000\r\n";
                 Some(Update::Screen(_)) => {
                     panic!("legacy server unexpectedly emitted screen capabilities")
                 }
+                Some(Update::Camera(_)) | Some(Update::E2ee(_)) => {}
                 Some(Update::MicrophoneError(_)) => {}
                 Some(Update::Ended(_)) => panic!("legacy audio session ended during setup"),
                 None => panic!("updates channel closed"),
@@ -1349,6 +1368,7 @@ a=rtpmap:98 VP8/90000\r\n";
         match quiet {
             Err(_) => {}
             Ok(Some(Update::Connected | Update::MicrophoneError(_))) => {}
+            Ok(Some(Update::Camera(_) | Update::E2ee(_))) => {}
             Ok(Some(Update::Screen(_))) => {
                 panic!("legacy server unexpectedly enabled screen sharing")
             }
@@ -1638,6 +1658,7 @@ a=rtpmap:98 VP8/90000\r\n";
             {
                 Some(Update::Connected) => connected = true,
                 Some(Update::Screen(receiver)) => screen = Some(receiver),
+                Some(Update::Camera(_)) | Some(Update::E2ee(_)) => {}
                 Some(Update::MicrophoneError(_)) => {}
                 Some(Update::Ended(_)) => panic!("session ended before screen capabilities"),
                 None => panic!("updates channel closed"),

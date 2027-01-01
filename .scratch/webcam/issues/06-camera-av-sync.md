@@ -1,6 +1,6 @@
 # 06: Camera audio-video sync
 
-Status: ready-for-agent
+Status: ready-for-human
 Blocked by: 01, 05
 Spec: [Webcam video](../spec.md)
 
@@ -19,6 +19,10 @@ independently and the viewer does not align the streams.
 - [ ] Share the implementation with screen-share ticket
   [11](../../screen-share/issues/11-audio-video-sync.md); do not build two
   timing mechanisms.
+
+## Comments
+
+- **2027-01-01 — implemented, live measurement pending.** Camera viewing uses the shared `voice/sync.rs` RTCP Sender Report scheduler against the camera owner's voice audio playback delay (same mechanism as screen-share ticket 11). Unit tests cover the clock math; no 10-minute glass-to-glass measurement was run.
 
 ## Notes
 

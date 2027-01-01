@@ -13,6 +13,7 @@ pub(in crate::http::voice) struct Share {
     pub(in crate::http::voice) audio_packets: broadcast::Sender<Packet>,
     pub(in crate::http::voice) keyframe: Notify,
     pub(in crate::http::voice) audio: AtomicBool,
+    pub(in crate::http::voice) e2ee: bool,
     viewers: Mutex<HashMap<Uuid, ViewerQuality>>,
     pub(in crate::http::voice) quality: watch::Sender<ListenerQuality>,
     changes: watch::Sender<()>,
@@ -97,6 +98,44 @@ impl Share {
     }
 }
 
+impl VideoStream for Share {
+    fn id(&self) -> Uuid {
+        self.id
+    }
+
+    fn stopped(&self) -> &CancellationToken {
+        &self.stopped
+    }
+
+    fn stop(&self) {
+        Share::stop(self);
+    }
+
+    fn packets(&self) -> &broadcast::Sender<Packet> {
+        &self.packets
+    }
+
+    fn audio_packets(&self) -> Option<&broadcast::Sender<Packet>> {
+        Some(&self.audio_packets)
+    }
+
+    fn e2ee(&self) -> bool {
+        self.e2ee
+    }
+
+    fn keyframe(&self) -> &Notify {
+        &self.keyframe
+    }
+
+    fn update_viewer_quality(&self, viewer: Uuid, fraction_lost: u8, jitter: u32) {
+        Share::update_viewer_quality(self, viewer, fraction_lost, jitter);
+    }
+
+    fn remove_viewer_quality(&self, viewer: Uuid) {
+        Share::remove_viewer_quality(self, viewer);
+    }
+}
+
 const NOT_ACTIVE: &str = "Join voice before sharing or watching a screen.";
 const NO_SHARE: &str = "That screen share is no longer available.";
 
@@ -111,6 +150,15 @@ impl Participation<'_> {
             return Err(NOT_ACTIVE);
         }
         let room = registry.rooms.get_mut(&self.room).ok_or(NOT_ACTIVE)?;
+        if self
+            .source
+            .camera
+            .borrow()
+            .as_ref()
+            .is_some_and(|camera| !camera.stopped.is_cancelled())
+        {
+            return Err("Stop your camera before sharing your screen.");
+        }
         if let Some(active) = room.active_share() {
             return if active.owner == self.member_id {
                 Ok(())
@@ -126,6 +174,7 @@ impl Participation<'_> {
             audio_packets: broadcast::channel(32).0,
             keyframe: Notify::new(),
             audio: AtomicBool::new(self.source.screen_audio.load(Ordering::Acquire)),
+            e2ee: self.source.e2ee.load(Ordering::Acquire),
             viewers: Mutex::new(HashMap::new()),
             quality: watch::channel(ListenerQuality::default()).0,
             changes: room.screen_changes.clone(),
@@ -186,7 +235,7 @@ impl Participation<'_> {
 }
 
 impl Room {
-    fn active_share(&self) -> Option<&Arc<Share>> {
+    pub(super) fn active_share(&self) -> Option<&Arc<Share>> {
         self.share
             .as_ref()
             .filter(|share| !share.stopped.is_cancelled())

@@ -519,6 +519,7 @@ struct Shared {
     uplink_jitter: AtomicU32,
     uplink_rtt_ms: AtomicU32,
     uplink_reports: AtomicU64,
+    playback_target_ms: AtomicU32,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -556,6 +557,7 @@ impl Session {
             uplink_jitter: AtomicU32::new(0),
             uplink_rtt_ms: AtomicU32::new(u32::MAX),
             uplink_reports: AtomicU64::new(0),
+            playback_target_ms: AtomicU32::new(40),
         });
         let output_label = match &devices.output {
             DeviceChoice::SystemDefault => "default audio output".to_owned(),
@@ -713,6 +715,11 @@ impl Playback {
         if let Some(shared) = self.shared.upgrade() {
             shared.inbox.lock().unwrap().remove(stream);
         }
+    }
+
+    pub(crate) fn target_delay(&self) -> Duration {
+        let shared = self.shared.upgrade().expect("playback session is alive");
+        Duration::from_millis(u64::from(shared.playback_target_ms.load(Ordering::Relaxed)))
     }
 
     pub(crate) fn stats(&self) -> Option<AudioStats> {
@@ -952,6 +959,9 @@ fn playback_loop(
         shared
             .output_underruns
             .store(feeder.underruns(), Ordering::Relaxed);
+        shared
+            .playback_target_ms
+            .store(mixer.max_target_delay_ms(), Ordering::Relaxed);
         thread::park_timeout(PLAYBACK_INTERVAL);
     }
     Ok(())
@@ -1281,6 +1291,7 @@ mod tests {
             uplink_jitter: AtomicU32::new(0),
             uplink_rtt_ms: AtomicU32::new(u32::MAX),
             uplink_reports: AtomicU64::new(0),
+            playback_target_ms: AtomicU32::new(40),
         });
         let session = Session {
             shared: Arc::clone(&shared),
@@ -1373,6 +1384,7 @@ mod tests {
             uplink_jitter: AtomicU32::new(0),
             uplink_rtt_ms: AtomicU32::new(u32::MAX),
             uplink_reports: AtomicU64::new(0),
+            playback_target_ms: AtomicU32::new(40),
         });
         let (feeder, mut consumer) = test_feeder(super::OPUS_RATE, 24_000, 480);
         let (tx, _rx) = ready_channel::sync_channel(4);
@@ -1432,6 +1444,7 @@ mod tests {
             uplink_jitter: AtomicU32::new(0),
             uplink_rtt_ms: AtomicU32::new(u32::MAX),
             uplink_reports: AtomicU64::new(0),
+            playback_target_ms: AtomicU32::new(40),
         });
         let mut encoder = voice_encoder().expect("encoder");
         {
@@ -1528,6 +1541,7 @@ mod tests {
             uplink_jitter: AtomicU32::new(0),
             uplink_rtt_ms: AtomicU32::new(u32::MAX),
             uplink_reports: AtomicU64::new(0),
+            playback_target_ms: AtomicU32::new(40),
         });
         let playback = Playback {
             shared: Arc::downgrade(&shared),
@@ -1557,6 +1571,7 @@ mod tests {
             uplink_jitter: AtomicU32::new(0),
             uplink_rtt_ms: AtomicU32::new(u32::MAX),
             uplink_reports: AtomicU64::new(0),
+            playback_target_ms: AtomicU32::new(40),
         };
         assert!(!output_is_deafened(&shared));
         shared.deafened.store(true, Ordering::Release);

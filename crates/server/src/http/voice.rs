@@ -1,3 +1,4 @@
+mod camera;
 mod media;
 mod room;
 mod screen;
@@ -38,8 +39,9 @@ use webrtc::peer_connection::{
 
 use super::{ApiError, AppState, MediaSettings, bearer_digest};
 use crate::store::{Store, VoiceAccess};
+use camera::CameraSession;
 use media::{ForwardTracks, Media, Peer, Uplink};
-use room::{Participation, Rooms, Source};
+use room::{E2eeRelay, Participation, Rooms, Source};
 use screen::{ScreenSession, ScreenState};
 
 const MAX_SIGNAL_BYTES: usize = 1024 * 1024;
@@ -82,15 +84,33 @@ impl Writer<'_> {
     }
 }
 
+enum Rejection {
+    Screen(&'static str),
+    Camera(&'static str),
+    E2ee(&'static str),
+}
+
 struct ScreenRejections {
-    reports: mpsc::Sender<&'static str>,
+    reports: mpsc::Sender<Rejection>,
     overload: Notify,
 }
 
 impl ScreenRejections {
     fn record(&self, message: &'static str) {
+        self.send_rejection(Rejection::Screen(message));
+    }
+
+    fn record_camera(&self, message: &'static str) {
+        self.send_rejection(Rejection::Camera(message));
+    }
+
+    fn record_e2ee(&self, message: &'static str) {
+        self.send_rejection(Rejection::E2ee(message));
+    }
+
+    fn send_rejection(&self, rejection: Rejection) {
         if matches!(
-            self.reports.try_send(message),
+            self.reports.try_send(rejection),
             Err(mpsc::error::TrySendError::Full(_))
         ) {
             self.overload.notify_one();
@@ -99,20 +119,27 @@ impl ScreenRejections {
 
     async fn send(
         &self,
-        mut reports: mpsc::Receiver<&'static str>,
+        mut reports: mpsc::Receiver<Rejection>,
         output: &Writer<'_>,
     ) -> Result<()> {
         loop {
-            let message = tokio::select! {
+            let rejection = tokio::select! {
                 message = reports.recv() => message.ok_or(End::Closed)?,
-                _ = self.overload.notified() => "Too many pending screen sharing requests.",
+                _ = self.overload.notified() => Rejection::Screen("Too many pending video requests."),
             };
             // Video rejections must not block reading SDP answers or end healthy audio.
-            let _ = output
-                .event(VoiceEvent::ScreenError {
+            let event = match rejection {
+                Rejection::Screen(message) => VoiceEvent::ScreenError {
                     message: message.into(),
-                })
-                .await;
+                },
+                Rejection::Camera(message) => VoiceEvent::CameraError {
+                    message: message.into(),
+                },
+                Rejection::E2ee(message) => VoiceEvent::E2eeError {
+                    message: message.into(),
+                },
+            };
+            let _ = output.event(event).await;
         }
     }
 }
@@ -266,16 +293,27 @@ async fn serve_session(
     let first = time::timeout(JOIN_TIMEOUT, read_request(input))
         .await
         .map_err(|_| End::Message("Join a voice channel to start a voice session."))??;
-    let (channel_id, screen_requested, audio_feedback, screen_feedback) = match first {
+    let (
+        channel_id,
+        screen_requested,
+        camera_requested,
+        e2ee_requested,
+        audio_feedback,
+        screen_feedback,
+    ) = match first {
         VoiceRequest::Join {
             channel_id,
             screen,
+            camera,
+            e2ee,
             audio_feedback,
             screen_feedback,
         } => (
             Uuid::parse_str(&channel_id)
                 .map_err(|_| End::Message("The voice channel ID is invalid."))?,
             screen,
+            camera,
+            e2ee,
             audio_feedback,
             screen_feedback,
         ),
@@ -311,14 +349,23 @@ async fn serve_session(
         Ok(participation) => participation,
         Err(access) => return Err(rejected_channel(access)),
     };
+    participation
+        .enable_e2ee(e2ee_requested)
+        .map_err(End::Message)?;
     let (uplink, media) = time::timeout(
         SDP_TIMEOUT,
-        peer.uplink(Arc::clone(&participation.source), screen_requested),
+        peer.uplink(
+            Arc::clone(&participation.source),
+            screen_requested,
+            camera_requested,
+        ),
     )
     .await
     .map_err(|_| End::Message(UNAVAILABLE))?
     .map_err(|_| End::Message(UNAVAILABLE))?;
-    let screen = (!screen_requested.is_empty()).then(|| ScreenSession::new(media));
+    let media = Arc::new(media);
+    let screen = (!screen_requested.is_empty()).then(|| ScreenSession::new(Arc::clone(&media)));
+    let camera = (!camera_requested.is_empty()).then(|| CameraSession::new(media));
     let awaiting_answer = AtomicBool::new(false);
     let (answer_tx, answer_rx) = mpsc::channel(1);
     let (rejections, reports) = mpsc::channel(16);
@@ -352,9 +399,9 @@ async fn serve_session(
                 "This membership joined another voice session."
             },
         )),
-        request = read_answers(input, answer_tx, &awaiting_answer, &participation, screen.as_ref(), &rejections) => request,
+        request = read_answers(input, answer_tx, &awaiting_answer, &participation, screen.as_ref(), camera.as_ref(), &rejections) => request,
         media = monitor_media(uplink, &participation) => media,
-        result = signaling.run(&peer, &participation, screen.as_ref(), audio_feedback, screen_feedback) => result,
+        result = signaling.run(&peer, &participation, screen.as_ref(), camera.as_ref(), audio_feedback, screen_feedback) => result,
         result = rejections.send(reports, &output) => result,
     }
 }
@@ -518,6 +565,7 @@ async fn read_answers(
     awaiting_answer: &AtomicBool,
     participation: &Participation<'_>,
     screen: Option<&ScreenSession>,
+    camera: Option<&CameraSession>,
     rejections: &ScreenRejections,
 ) -> Result<()> {
     loop {
@@ -541,6 +589,31 @@ async fn read_answers(
                     rejections.record(message);
                 }
             }
+            request @ (VoiceRequest::StartCamera
+            | VoiceRequest::StopCamera { .. }
+            | VoiceRequest::WatchCamera { .. }
+            | VoiceRequest::UnwatchCamera { .. }) => {
+                if let Err(message) = camera
+                    .ok_or("This voice session did not opt into camera video.")
+                    .and_then(|camera| camera.handle(participation, request))
+                {
+                    rejections.record_camera(message);
+                }
+            }
+            VoiceRequest::E2eeKeyPackage { version, package } => {
+                if let Err(message) = participation.relay_key_package(version, package) {
+                    rejections.record_e2ee(message);
+                }
+            }
+            VoiceRequest::E2eeWelcome {
+                version,
+                members,
+                welcome,
+            } => {
+                if let Err(message) = participation.relay_welcome(version, members, welcome) {
+                    rejections.record_e2ee(message);
+                }
+            }
             _ => return Err(End::Message(INVALID_SIGNAL)),
         }
     }
@@ -558,9 +631,16 @@ impl Signaling<'_, '_> {
         peer: &Peer,
         participation: &Participation<'_>,
         screen: Option<&ScreenSession>,
+        camera: Option<&CameraSession>,
         audio_feedback: bool,
         screen_feedback: bool,
     ) -> Result<()> {
+        let e2ee = participation.e2ee_active();
+        if e2ee {
+            self.output
+                .event(VoiceEvent::E2eeCapabilities { supported: true })
+                .await?;
+        }
         // Audio sources are announced only once ICE and DTLS have connected.
         self.exchange_offer(peer).await?;
         participation.source.ready.cancelled().await;
@@ -580,6 +660,25 @@ impl Signaling<'_, '_> {
             self.update_screen(screen, participation, &mut last_screen)
                 .await?;
         }
+        let mut last_camera = None;
+        let camera_state = if let Some(camera) = camera {
+            let caps = camera.negotiate().await;
+            self.output
+                .event(VoiceEvent::CameraCapabilities { camera: caps })
+                .await?;
+            !caps.is_empty()
+        } else {
+            false
+        };
+        if let Some(camera) = camera.filter(|_| camera_state) {
+            self.update_camera(camera, participation, &mut last_camera)
+                .await?;
+        }
+        let mut last_e2ee = None;
+        if e2ee {
+            self.update_e2ee(participation, &mut last_e2ee).await?;
+        }
+        let mut e2ee_events = participation.e2ee_events();
         let mut tracks = ForwardTracks::new(participation.id());
         let mut feedback = participation.source.quality.subscribe();
         let mut quality_events =
@@ -597,6 +696,13 @@ impl Signaling<'_, '_> {
             tracks.sync_feedback();
             if changed {
                 self.exchange_offer(peer).await?;
+            }
+            if let Some(camera) = camera.filter(|_| camera_state) {
+                self.update_camera(camera, participation, &mut last_camera)
+                    .await?;
+            }
+            if e2ee {
+                self.update_e2ee(participation, &mut last_e2ee).await?;
             }
             loop {
                 tokio::select! {
@@ -626,6 +732,31 @@ impl Signaling<'_, '_> {
                     _ = async { screen.unwrap().changed.notified().await }, if screen_state => {
                         self.update_screen(screen.unwrap(), participation, &mut last_screen).await?;
                     }
+                    _ = async { camera.unwrap().changed.notified().await }, if camera_state => {
+                        self.update_camera(camera.unwrap(), participation, &mut last_camera).await?;
+                    }
+                    event = e2ee_events.recv(), if e2ee => {
+                        let event = match event {
+                            Ok(E2eeRelay::KeyPackage { version, member_id, package }) => {
+                                VoiceEvent::E2eeKeyPackage {
+                                    version,
+                                    member_id: member_id.to_string(),
+                                    package,
+                                }
+                            }
+                            Ok(E2eeRelay::Welcome { version, from, members, welcome }) => {
+                                VoiceEvent::E2eeWelcome {
+                                    version,
+                                    from: from.to_string(),
+                                    members,
+                                    welcome,
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => return Err(End::Closed),
+                        };
+                        self.output.event(event).await?;
+                    }
                 }
             }
         }
@@ -643,6 +774,43 @@ impl Signaling<'_, '_> {
             *last = Some(state);
             self.output
                 .event(VoiceEvent::ScreenState { share, watching })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn update_e2ee(
+        &mut self,
+        participation: &Participation<'_>,
+        last: &mut Option<u64>,
+    ) -> Result<()> {
+        if let Some((version, members, leader, _)) = participation.e2ee_roster()
+            && *last != Some(version)
+        {
+            *last = Some(version);
+            self.output
+                .event(VoiceEvent::E2eeRoster {
+                    version,
+                    members,
+                    leader: leader.map(|id| id.to_string()),
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn update_camera(
+        &mut self,
+        camera: &CameraSession,
+        participation: &Participation<'_>,
+        last: &mut Option<(Vec<voice_protocol::CameraInfo>, Option<String>)>,
+    ) -> Result<()> {
+        let state = camera.state(participation);
+        if last.as_ref() != Some(&state) {
+            let (cameras, watching) = state.clone();
+            *last = Some(state);
+            self.output
+                .event(VoiceEvent::CameraState { cameras, watching })
                 .await?;
         }
         Ok(())

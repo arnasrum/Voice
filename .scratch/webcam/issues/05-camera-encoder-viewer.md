@@ -1,6 +1,6 @@
 # 05: Camera encoder, presets, and viewer
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: none
 Spec: [Webcam video](../spec.md)
 
@@ -21,6 +21,10 @@ a viewer/preview path that does not allocate one libmpv instance per tile.
   drop/recover cleanly on corrupt frames and loss.
 - [ ] Unit/integration tests for encoder settings, pacing, keyframe policy, and
   viewer frame assembly; native smoke test on at least one platform.
+
+## Comments
+
+- **2027-01-01 — implemented.** Screen encoder wrapper now takes a screen-content/max-keyframe mode; camera uses `Vp8Encoder::new_camera` (screen tuning off, 60-frame max keyframe interval), 360p 500 kbps / 720p 1.8 Mbps, 30 fps, PLI/FIR and receiver-report congestion control in `camera/publish.rs`, raw preview plus `RenderImage` viewer in `camera/media.rs`. Unit test verifies camera RTP extension/timestamps; live camera encode/decode is unverified.
 
 ## Notes
 

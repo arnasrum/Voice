@@ -1,6 +1,8 @@
 # Media end-to-end encryption
 
-**Status:** needs-info — product decision required before implementation.
+**Status:** implemented (2027-01-01) — product decision: calls and shared video
+are end-to-end encrypted; the host forwards encrypted media and can read
+participants and traffic metadata, not encoded audio or video.
 
 The current voice and screen-share media path is hop-by-hop WebRTC/SRTP: the
 host terminates encryption on the server and can read every audio and video
@@ -35,3 +37,38 @@ keep hop-by-hop)? Do not half-implement.
 - Home-grown group ratchets; use MLS + SFrame libraries.
 - Encrypting the media transport itself or hiding who is in the call/traffic
   pattern from the host.
+
+## Implementation (2027-01-01)
+
+- `crates/client/src/voice/e2ee.rs`: OpenMLS group state + `sframe` AES-128-GCM
+  frame encryption. A deterministic call leader creates a fresh MLS group for
+  each roster version from the other members' fresh KeyPackages; the host only
+  validates and relays opaque KeyPackages/Welcomes (`room/e2ee.rs`,
+  `VoiceRequest::E2ee*`/`VoiceEvent::E2ee*`).
+- Voice Opus frames, screen-audio Opus frames, and encoded VP8 screen/camera
+  frames are SFrame-encrypted before RTP packetization and decrypted after
+  depacketization, before Opus decode or VP8 keyframe/decoder parsing. The RTP
+  relay keeps sequence/timestamp/NACK/TWCC/PLI behavior; for encrypted video it
+  skips payload keyframe inspection and lets viewers wait for a keyframe after
+  decryption. Old-epoch decryption keys are retained for 10 s; send keys are
+  retired immediately on every roster change.
+- A server that does not send `e2ee_capabilities` before the SDP offer is
+  treated as legacy: the client falls back to hop-by-hop media and shows
+  “This server does not support end-to-end encryption.” Mixed encrypted and
+  legacy participants in one call are rejected by the server.
+- Tests cover 3-member handshake and cross-member SFrame decrypt, removal
+  rekeying with immediate send-key retirement and retained in-flight decode,
+  single-member encryption, legacy fallback, encrypted video frame assembly,
+  and server roster/relay validation.
+
+### Known limits
+
+- KeyPackages are authenticated only by the MLS credential carrying the
+  server-issued membership UUID; there is no independent account signing key.
+  A malicious *active* host that forges the roster can add an identity to the
+  group. This protects against a passive host and accidental plaintext, not an
+  actively subverting host.
+- Two real clients through a self-hosted server and measured SFrame overhead /
+  epoch-transition latency remain unverified here; unit/in-process tests only.
+- Media E2EE covers call audio and screen/camera video frames. Text, files,
+  screen source titles, and traffic metadata remain outside its scope.

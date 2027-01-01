@@ -195,6 +195,17 @@ impl Mixer {
         }
     }
 
+    pub(super) fn max_target_delay_ms(&self) -> u32 {
+        self.sources
+            .values()
+            .map(|source| source.target_delay)
+            .max()
+            .unwrap_or(MIN_TARGET_DELAY)
+            .as_millis()
+            .try_into()
+            .unwrap_or(u32::MAX)
+    }
+
     pub(super) fn receive(&mut self, inbox: &mut Inbox) {
         self.sources.retain(|id, source| {
             inbox
@@ -743,7 +754,7 @@ impl Source {
                 if self.dred_for != Some(first) {
                     self.dred_for = Some(first);
                     self.dred_available = decoder
-                        .parse_dred(&front.opus, offset.min(OPUS_RATE as i32), OPUS_RATE as i32)
+                        .parse_dred(&front.opus, (104 * FRAME_SAMPLES) as i32, OPUS_RATE as i32)
                         .unwrap_or(0);
                 }
                 if self.dred_available >= offset
@@ -2011,6 +2022,60 @@ mod tests {
             assert_eq!(
                 source.stats.fec_recoveries, 0,
                 "loss profiles should use DRED, not LBRR FEC, for {profile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dred_recovers_an_isolated_single_frame_gap() {
+        use super::super::{
+            EMERGENCY_ENCODER_PROFILE, PROTECTED_ENCODER_PROFILE, configure_encoder, voice_encoder,
+        };
+
+        for profile in [PROTECTED_ENCODER_PROFILE, EMERGENCY_ENCODER_PROFILE] {
+            let mut encoder = voice_encoder().expect("encoder");
+            configure_encoder(&mut encoder, profile).expect("DRED profile");
+            let mut packets = Vec::new();
+            for frame in 0..20 {
+                let mut pcm = [0.0_f32; FRAME_SAMPLES];
+                for (index, sample) in pcm.iter_mut().enumerate() {
+                    let t = (frame * FRAME_SAMPLES + index) as f32 / OPUS_RATE as f32;
+                    *sample = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.4;
+                }
+                let mut packet = [0_u8; 1500];
+                let len = encoder.encode_float(&pcm, &mut packet).expect("encode");
+                packets.push(packet[..len].to_vec());
+            }
+            let base = Instant::now();
+            let mut source = Source::new(1, "ann".to_owned(), 1);
+            for (index, packet) in packets.into_iter().enumerate() {
+                let sequence = (index + 1) as u16;
+                if sequence == 8 {
+                    continue;
+                }
+                source.push(Packet {
+                    sequence,
+                    opus: packet,
+                    received: base + Duration::from_millis(u64::from(sequence) * 20),
+                });
+            }
+            let mut pcm = [0.0_f32; FRAME_SAMPLES];
+            for step in 1..=12_u16 {
+                let at = base + Duration::from_millis(u64::from(step) * 20);
+                assert!(
+                    source.decode(at, &mut pcm).expect("decode"),
+                    "decode step {step} failed for {profile:?}"
+                );
+            }
+            assert_eq!(
+                source.stats.dred_recoveries, 1,
+                "isolated loss should use DRED for {profile:?}, stats: {:?}",
+                source.stats
+            );
+            assert_eq!(
+                source.stats.plc_concealments, 0,
+                "isolated DRED recovery should not need PLC for {profile:?}, stats: {:?}",
+                source.stats
             );
         }
     }

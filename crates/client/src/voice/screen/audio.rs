@@ -153,6 +153,7 @@ pub(super) async fn publish(
     sender: Arc<RTCRtpSender>,
     mut stop: watch::Receiver<bool>,
     reference: ReferenceTap,
+    e2ee: Option<Arc<crate::voice::e2ee::E2ee>>,
 ) {
     loop {
         if *stop.borrow() {
@@ -187,6 +188,13 @@ pub(super) async fn publish(
             return;
         };
         for packet in framer.push(&audio) {
+            let packet = match &e2ee {
+                Some(e2ee) => match e2ee.encrypt_audio(&packet) {
+                    Some(packet) => packet,
+                    None => continue,
+                },
+                None => packet,
+            };
             let sample = Sample {
                 data: packet.into(),
                 duration: Duration::from_millis(20),

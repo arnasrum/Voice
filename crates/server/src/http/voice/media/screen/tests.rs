@@ -55,8 +55,8 @@ fn congested_video_feedback_pauses_only_that_viewer() {
     publisher.activate();
     publisher.start_share().unwrap();
     let share = publisher.source.screen.borrow().clone().unwrap();
-    let slow = Watch::new(Arc::clone(&share), 1);
-    let healthy = Watch::new(share, 1);
+    let slow = Watch::new(Arc::clone(&share) as Arc<dyn VideoStream>, 1);
+    let healthy = Watch::new(share as Arc<dyn VideoStream>, 1);
     let now = Instant::now();
     let mut feedback = ViewerFeedback::default();
     let report = |ssrc, sequence| -> [Box<dyn RtcpPacket + Send + Sync>; 1] {
@@ -86,9 +86,12 @@ fn congested_video_feedback_pauses_only_that_viewer() {
     feedback.observe(&slow, Some(9), &report(9, 14), resume);
     assert_eq!(*slow.pause_video.borrow(), Some(resume));
 
-    publisher.stop_share(slow.share.id).unwrap();
+    publisher.stop_share(slow.stream.id()).unwrap();
     publisher.start_share().unwrap();
-    let next = Watch::new(publisher.source.screen.borrow().clone().unwrap(), 1);
+    let next = Watch::new(
+        publisher.source.screen.borrow().clone().unwrap() as Arc<dyn VideoStream>,
+        1,
+    );
     feedback.observe(&next, Some(9), &report(9, 15), resume);
     assert_eq!(*next.pause_video.borrow(), None);
     feedback.observe(&next, Some(9), &report(9, 16), resume);
@@ -155,6 +158,7 @@ async fn rejecting_publish_mline_keeps_watch_and_audio() -> anyhow::Result<()> {
                 watch: true,
                 audio: false,
             },
+            voice_protocol::CameraCapabilities::default(),
         )
         .await?;
     let mut audio = member.source.packets.subscribe();
@@ -341,6 +345,7 @@ async fn screen_audio_publish_reaches_watchers() -> anyhow::Result<()> {
                 watch: true,
                 audio: true,
             },
+            voice_protocol::CameraCapabilities::default(),
         )
         .await?;
     publisher.activate();

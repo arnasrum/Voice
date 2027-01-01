@@ -2423,6 +2423,39 @@ impl State {
                     voice.session.stop_screen_share();
                 }
             }
+            voice::Command::StartCamera {
+                id,
+                device_id,
+                quality,
+            } => {
+                if let Some(voice) = self.voice.as_ref().filter(|voice| {
+                    voice.origin == origin && voice.session.id == id && !voice.session.is_stopping()
+                }) {
+                    voice.session.start_camera(device_id, quality);
+                }
+            }
+            voice::Command::StopCamera { id } => {
+                if let Some(voice) = self.voice.as_ref().filter(|voice| {
+                    voice.origin == origin && voice.session.id == id && !voice.session.is_stopping()
+                }) {
+                    voice.session.stop_camera();
+                }
+            }
+            voice::Command::WatchCamera { id, camera_id } => {
+                if let Some(voice) = self.voice.as_ref().filter(|voice| {
+                    voice.origin == origin && voice.session.id == id && !voice.session.is_stopping()
+                }) && let Ok(camera_id) = Uuid::parse_str(&camera_id)
+                {
+                    voice.session.watch_camera(Some(camera_id));
+                }
+            }
+            voice::Command::StopWatchingCamera { id } => {
+                if let Some(voice) = self.voice.as_ref().filter(|voice| {
+                    voice.origin == origin && voice.session.id == id && !voice.session.is_stopping()
+                }) {
+                    voice.session.watch_camera(None);
+                }
+            }
             voice::Command::Leave { id } => {
                 if let Some(voice) = self
                     .voice
@@ -2439,7 +2472,9 @@ impl State {
         match update {
             voice::Update::Connected
             | voice::Update::MicrophoneError(_)
-            | voice::Update::Screen(_) => {
+            | voice::Update::Screen(_)
+            | voice::Update::Camera(_)
+            | voice::Update::E2ee(_) => {
                 let voice = self.voice.as_ref().expect("voice session sent an update");
                 if !voice.session.is_stopping() {
                     self.reply(Reply::Voice {

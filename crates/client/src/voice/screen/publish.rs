@@ -65,6 +65,7 @@ pub(crate) struct PublishMedia {
     pub(super) sender: Arc<RTCRtpSender>,
     pub(super) audio: Option<PublishAudio>,
     pub(super) reference: ReferenceTap,
+    pub(super) e2ee: Option<Arc<crate::voice::e2ee::E2ee>>,
 }
 
 impl PublishMedia {
@@ -72,12 +73,14 @@ impl PublishMedia {
         track: Arc<TrackLocalStaticRTP>,
         sender: Arc<RTCRtpSender>,
         reference: ReferenceTap,
+        e2ee: Option<Arc<crate::voice::e2ee::E2ee>>,
     ) -> Self {
         Self {
             track,
             sender,
             audio: None,
             reference,
+            e2ee,
         }
     }
 
@@ -216,8 +219,9 @@ async fn run(
             let sender = Arc::clone(&audio.sender);
             let audio_stop = stop.clone();
             let reference = media.reference.clone();
+            let e2ee = media.e2ee.clone();
             Some(tokio::spawn(async move {
-                super::audio::publish(input, track, sender, audio_stop, reference).await;
+                super::audio::publish(input, track, sender, audio_stop, reference, e2ee).await;
             }))
         }
         _ => None,
@@ -369,11 +373,20 @@ async fn publish_loop(
                 _ = wait_stop(stop) => return None,
                 result = encode => result,
             };
-            let encoded = match result {
+            let mut encoded = match result {
                 Ok(Ok(encoded)) => encoded,
                 Ok(Err(error)) => return Some(error),
                 Err(_) => return Some("Could not encode the screen share.".into()),
             };
+            if let Some(e2ee) = &media.e2ee {
+                match e2ee.encrypt_frame(&encoded) {
+                    Some(encrypted) => encoded = Bytes::from(encrypted),
+                    None => {
+                        force_keyframe = force;
+                        continue;
+                    }
+                }
+            }
             dirty = false;
             if encoded.is_empty() {
                 // A skipped duplicate must not suppress PLI or a static share's keepalive.

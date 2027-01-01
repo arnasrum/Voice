@@ -1,0 +1,1987 @@
+{
+  "environment": {
+    "captured_at": "2027-01-01T17:52:46.566833+00:00",
+    "color": "fixtures are I420 BT.601 studio range (Y4M C420jpeg) matching client scalar BGRA->I420 conversion; encoded WebM carries no color tags",
+    "cpu": "Apple M5",
+    "encoder_config": {
+      "av1": "SVT-AV1 4.3 libsvtav1, preset 8 or 12, rc=2 (CBR), pred-struct=1 (low delay), scm=3, IntraBC on, keyint 150, lp=1",
+      "vp8": "mirrors crates/client/src/voice/screen/encode/vpx_wrapper.c: realtime, cpu-used 8, 1 thread, lag 0, CBR, gop 150, max intra 300%, static thresh 0, buffer 1s",
+      "vp9": "libvpx-vp9 realtime cpu-used 8, 1 thread, lag 0, CBR, gop 150, tune-content default/screen"
+    },
+    "ffmpeg": "ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffmpeg_build": "ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers\nbuilt with Apple clang version 21.0.0 (clang-2100.4.1.1)\nconfiguration: --prefix=/opt/homebrew/Cellar/ffmpeg/9.1_1 --enable-shared --enable-pthreads --enable-version3 --cc=clang --host-cflags= --host-ldflags= --enable-ffplay --enable-gpl --enable-libsvtav1 --enable-libopus --enable-libx264 --enable-libmp3lame --enable-libdav1d --enable-libvmaf --enable-libvpx --enable-libx265 --enable-openssl --disable-vulkan --enable-videotoolbox --enable-audiotoolbox --disable-libxcb --disable-xlib --enable-neon\nlibavutil      61. 19.100 / 61. 19.100\nlibavcodec     63. 24.100 / 63. 24.100\nlibavformat    63. 16.100 / 63. 16.100",
+    "libvpx": "libvpx 1.17.0",
+    "machine": "arm64",
+    "numpy": "2.0.2",
+    "pillow": "11.3.0",
+    "platform": "macOS-27.3.1-arm64-arm-64bit",
+    "python": "3.9.6",
+    "svt_av1": "svt-av1 4.3.0",
+    "tesseract": "tesseract 5.5.6",
+    "vmaf_v1_model": "/opt/homebrew/Cellar/libvmaf/3.2.1/share/libvmaf/model/vmaf_v1.0.16/vmaf_v1.0.16_5d0h.json"
+  },
+  "generated_at": "2027-01-01T17:52:46.745062+00:00",
+  "kind": "offline-rtp-recovery-model",
+  "model_parameters": {
+    "freeze_definition": "sum of inter-display gaps beyond one frame interval; freeze_ms_per_s normalizes over clip duration",
+    "keyframe_coalesce_ms": 500.0,
+    "nack_cache_packets": 128,
+    "nack_reorder_window_ms": 120.0,
+    "strategy_keyframe_only": "pre-ticket-09 behavior: any missing frame packet forces PLI/keyframe recovery",
+    "strategy_nack_reorder_120ms": "ticket-09 behavior: NACK cache + 120 ms reorder window, then PLI/keyframe"
+  },
+  "note": "MODELED from real encoded VP8 frame sizes and deterministic profiles; NOT a live client measurement. Live lossy-network matrix (client recovery, audio health, bitrate/fps reaction) still needs a live/loopback client.",
+  "profiles": {
+    "burst3of30": {
+      "keyframe_only": {
+        "affected_frames": 31,
+        "decoded_frames": 49,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 67364,
+        "extra_keyframe_egress_fraction": 0.1284,
+        "forced_keyframes": 11,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 200.0,
+            "pli_attempts": 7,
+            "recovery_frame": 16,
+            "stall_ms": 233.3,
+            "start_frame": 10
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 412.3,
+            "pli_attempts": 13,
+            "recovery_frame": 31,
+            "stall_ms": 445.7,
+            "start_frame": 19
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 454.3,
+            "pli_attempts": 15,
+            "recovery_frame": 46,
+            "stall_ms": 487.7,
+            "start_frame": 32
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 300.0,
+            "pli_attempts": 10,
+            "recovery_frame": 61,
+            "stall_ms": 333.3,
+            "start_frame": 52
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 466.7,
+            "pli_attempts": 15,
+            "recovery_frame": 76,
+            "stall_ms": 500.0,
+            "start_frame": 62
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 400.0,
+            "pli_attempts": 13,
+            "recovery_frame": 91,
+            "stall_ms": 433.3,
+            "start_frame": 79
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 266.7,
+            "pli_attempts": 9,
+            "recovery_frame": 106,
+            "stall_ms": 300.0,
+            "start_frame": 98
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 866.7,
+            "pli_attempts": 27,
+            "recovery_frame": 136,
+            "stall_ms": 900.0,
+            "start_frame": 110
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": false,
+            "freeze_ms": 304.0,
+            "pli_attempts": 10,
+            "recovery_frame": 150,
+            "stall_ms": 337.3,
+            "start_frame": 141
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 496.0,
+            "pli_attempts": 16,
+            "recovery_frame": 166,
+            "stall_ms": 529.3,
+            "start_frame": 151
+          }
+        ],
+        "freeze_fraction": 0.6944,
+        "freeze_ms_per_s": 694.4,
+        "freeze_ms_total": 4166.7,
+        "keyframe_rate_per_min": 130.0,
+        "keyframe_requests": 13,
+        "keyframe_requests_per_s": 2.17,
+        "max_freeze_ms": 866.7,
+        "packets": 584,
+        "profile": {
+          "loss_burst_gap": 30,
+          "loss_burst_size": 3
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 142,
+        "viewer_pli_per_s": 23.67
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 30,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 9.8,
+            "recovery_frame": 25,
+            "stall_ms": 43.1,
+            "start_frame": 24
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 24.7,
+            "recovery_frame": 28,
+            "stall_ms": 58.1,
+            "start_frame": 27
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 87.1,
+            "recovery_frame": 151,
+            "stall_ms": 120.4,
+            "start_frame": 150
+          }
+        ],
+        "freeze_fraction": 0.0203,
+        "freeze_ms_per_s": 20.3,
+        "freeze_ms_total": 121.6,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 87.1,
+        "packets": 552,
+        "profile": {
+          "loss_burst_gap": 30,
+          "loss_burst_size": 3
+        },
+        "recovered_frame_fraction": 1.0,
+        "recovered_frames": 30,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    },
+    "clean": {
+      "keyframe_only": {
+        "affected_frames": 0,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 9.8,
+            "recovery_frame": 25,
+            "stall_ms": 43.1,
+            "start_frame": 24
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 24.7,
+            "recovery_frame": 28,
+            "stall_ms": 58.1,
+            "start_frame": 27
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 87.1,
+            "recovery_frame": 151,
+            "stall_ms": 120.4,
+            "start_frame": 150
+          }
+        ],
+        "freeze_fraction": 0.0203,
+        "freeze_ms_per_s": 20.3,
+        "freeze_ms_total": 121.6,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 87.1,
+        "packets": 552,
+        "profile": {},
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 0,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 9.8,
+            "recovery_frame": 25,
+            "stall_ms": 43.1,
+            "start_frame": 24
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 24.7,
+            "recovery_frame": 28,
+            "stall_ms": 58.1,
+            "start_frame": 27
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 87.1,
+            "recovery_frame": 151,
+            "stall_ms": 120.4,
+            "start_frame": 150
+          }
+        ],
+        "freeze_fraction": 0.0203,
+        "freeze_ms_per_s": 20.3,
+        "freeze_ms_total": 121.6,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 87.1,
+        "packets": 552,
+        "profile": {},
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    },
+    "loss1": {
+      "keyframe_only": {
+        "affected_frames": 8,
+        "decoded_frames": 154,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 42868,
+        "extra_keyframe_egress_fraction": 0.0817,
+        "forced_keyframes": 7,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 37.4,
+            "pli_attempts": 2,
+            "recovery_frame": 12,
+            "stall_ms": 70.7,
+            "start_frame": 11
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 5.7,
+            "recovery_frame": 25,
+            "stall_ms": 39.1,
+            "start_frame": 24
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 24.7,
+            "recovery_frame": 28,
+            "stall_ms": 58.1,
+            "start_frame": 27
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 2.9,
+            "pli_attempts": 2,
+            "recovery_frame": 46,
+            "stall_ms": 36.2,
+            "start_frame": 45
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 33.3,
+            "pli_attempts": 2,
+            "recovery_frame": 73,
+            "stall_ms": 66.7,
+            "start_frame": 72
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 533.3,
+            "pli_attempts": 17,
+            "recovery_frame": 108,
+            "stall_ms": 566.7,
+            "start_frame": 92
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 33.3,
+            "pli_attempts": 2,
+            "recovery_frame": 124,
+            "stall_ms": 66.7,
+            "start_frame": 123
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 33.3,
+            "pli_attempts": 2,
+            "recovery_frame": 141,
+            "stall_ms": 66.7,
+            "start_frame": 140
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": false,
+            "freeze_ms": 170.7,
+            "pli_attempts": 6,
+            "recovery_frame": 150,
+            "stall_ms": 204.0,
+            "start_frame": 145
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 113.6,
+            "recovery_frame": 151,
+            "stall_ms": 146.9,
+            "start_frame": 150
+          }
+        ],
+        "freeze_fraction": 0.1647,
+        "freeze_ms_per_s": 164.7,
+        "freeze_ms_total": 988.3,
+        "keyframe_rate_per_min": 90.0,
+        "keyframe_requests": 8,
+        "keyframe_requests_per_s": 1.33,
+        "max_freeze_ms": 533.3,
+        "packets": 573,
+        "profile": {
+          "loss_pct": 1.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 33,
+        "viewer_pli_per_s": 5.5
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 8,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 9.8,
+            "recovery_frame": 25,
+            "stall_ms": 43.1,
+            "start_frame": 24
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 24.7,
+            "recovery_frame": 28,
+            "stall_ms": 58.1,
+            "start_frame": 27
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 87.1,
+            "recovery_frame": 151,
+            "stall_ms": 120.4,
+            "start_frame": 150
+          }
+        ],
+        "freeze_fraction": 0.0203,
+        "freeze_ms_per_s": 20.3,
+        "freeze_ms_total": 121.6,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 87.1,
+        "packets": 552,
+        "profile": {
+          "loss_pct": 1.0
+        },
+        "recovered_frame_fraction": 1.0,
+        "recovered_frames": 8,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    },
+    "loss10": {
+      "keyframe_only": {
+        "affected_frames": 60,
+        "decoded_frames": 37,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 73488,
+        "extra_keyframe_egress_fraction": 0.14,
+        "forced_keyframes": 12,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 1037.4,
+            "pli_attempts": 32,
+            "recovery_frame": 33,
+            "stall_ms": 1070.7,
+            "start_frame": 2
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 766.7,
+            "pli_attempts": 24,
+            "recovery_frame": 63,
+            "stall_ms": 800.0,
+            "start_frame": 40
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 833.3,
+            "pli_attempts": 26,
+            "recovery_frame": 93,
+            "stall_ms": 866.7,
+            "start_frame": 68
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 800.0,
+            "pli_attempts": 25,
+            "recovery_frame": 123,
+            "stall_ms": 833.3,
+            "start_frame": 99
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 266.7,
+            "pli_attempts": 9,
+            "recovery_frame": 138,
+            "stall_ms": 300.0,
+            "start_frame": 130
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 564.9,
+            "pli_attempts": 15,
+            "recovery_frame": 153,
+            "stall_ms": 598.3,
+            "start_frame": 139
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 301.7,
+            "pli_attempts": 13,
+            "recovery_frame": 168,
+            "stall_ms": 335.1,
+            "start_frame": 156
+          }
+        ],
+        "freeze_fraction": 0.7618,
+        "freeze_ms_per_s": 761.8,
+        "freeze_ms_total": 4570.7,
+        "keyframe_rate_per_min": 140.0,
+        "keyframe_requests": 13,
+        "keyframe_requests_per_s": 2.17,
+        "max_freeze_ms": 1037.4,
+        "packets": 593,
+        "profile": {
+          "loss_pct": 10.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 150,
+        "viewer_pli_per_s": 25.0
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 56,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 9.8,
+            "recovery_frame": 25,
+            "stall_ms": 43.1,
+            "start_frame": 24
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 24.7,
+            "recovery_frame": 28,
+            "stall_ms": 58.1,
+            "start_frame": 27
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 87.1,
+            "recovery_frame": 151,
+            "stall_ms": 120.4,
+            "start_frame": 150
+          }
+        ],
+        "freeze_fraction": 0.0203,
+        "freeze_ms_per_s": 20.3,
+        "freeze_ms_total": 121.6,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 87.1,
+        "packets": 552,
+        "profile": {
+          "loss_pct": 10.0
+        },
+        "recovered_frame_fraction": 1.0,
+        "recovered_frames": 56,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    },
+    "loss3": {
+      "keyframe_only": {
+        "affected_frames": 21,
+        "decoded_frames": 68,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 67364,
+        "extra_keyframe_egress_fraction": 0.1284,
+        "forced_keyframes": 11,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 37.4,
+            "pli_attempts": 2,
+            "recovery_frame": 12,
+            "stall_ms": 70.7,
+            "start_frame": 11
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 266.7,
+            "pli_attempts": 9,
+            "recovery_frame": 27,
+            "stall_ms": 300.0,
+            "start_frame": 19
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 32.6,
+            "recovery_frame": 28,
+            "stall_ms": 65.9,
+            "start_frame": 27
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 900.8,
+            "pli_attempts": 29,
+            "recovery_frame": 57,
+            "stall_ms": 934.1,
+            "start_frame": 29
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 66.7,
+            "pli_attempts": 3,
+            "recovery_frame": 72,
+            "stall_ms": 100.0,
+            "start_frame": 70
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 66.7,
+            "pli_attempts": 3,
+            "recovery_frame": 87,
+            "stall_ms": 100.0,
+            "start_frame": 85
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 466.7,
+            "pli_attempts": 15,
+            "recovery_frame": 102,
+            "stall_ms": 500.0,
+            "start_frame": 88
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 1039.4,
+            "pli_attempts": 32,
+            "recovery_frame": 151,
+            "stall_ms": 1072.7,
+            "start_frame": 120
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 427.3,
+            "pli_attempts": 14,
+            "recovery_frame": 166,
+            "stall_ms": 460.6,
+            "start_frame": 153
+          }
+        ],
+        "freeze_fraction": 0.5507,
+        "freeze_ms_per_s": 550.7,
+        "freeze_ms_total": 3304.1,
+        "keyframe_rate_per_min": 130.0,
+        "keyframe_requests": 12,
+        "keyframe_requests_per_s": 2.0,
+        "max_freeze_ms": 1039.4,
+        "packets": 566,
+        "profile": {
+          "loss_pct": 3.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 120,
+        "viewer_pli_per_s": 20.0
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 20,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 9.8,
+            "recovery_frame": 25,
+            "stall_ms": 43.1,
+            "start_frame": 24
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 24.7,
+            "recovery_frame": 28,
+            "stall_ms": 58.1,
+            "start_frame": 27
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 87.1,
+            "recovery_frame": 151,
+            "stall_ms": 120.4,
+            "start_frame": 150
+          }
+        ],
+        "freeze_fraction": 0.0203,
+        "freeze_ms_per_s": 20.3,
+        "freeze_ms_total": 121.6,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 87.1,
+        "packets": 552,
+        "profile": {
+          "loss_pct": 3.0
+        },
+        "recovered_frame_fraction": 1.0,
+        "recovered_frames": 20,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    },
+    "loss3_jitter30": {
+      "keyframe_only": {
+        "affected_frames": 21,
+        "decoded_frames": 68,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 67364,
+        "extra_keyframe_egress_fraction": 0.1284,
+        "forced_keyframes": 11,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 40.0,
+            "pli_attempts": 2,
+            "recovery_frame": 12,
+            "stall_ms": 73.4,
+            "start_frame": 11
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 256.8,
+            "pli_attempts": 9,
+            "recovery_frame": 27,
+            "stall_ms": 290.1,
+            "start_frame": 19
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 32.1,
+            "recovery_frame": 28,
+            "stall_ms": 65.4,
+            "start_frame": 27
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 905.9,
+            "pli_attempts": 29,
+            "recovery_frame": 57,
+            "stall_ms": 939.2,
+            "start_frame": 29
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 72.8,
+            "pli_attempts": 3,
+            "recovery_frame": 72,
+            "stall_ms": 106.2,
+            "start_frame": 70
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 46.2,
+            "pli_attempts": 3,
+            "recovery_frame": 87,
+            "stall_ms": 79.6,
+            "start_frame": 85
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 481.6,
+            "pli_attempts": 15,
+            "recovery_frame": 102,
+            "stall_ms": 515.0,
+            "start_frame": 88
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 1042.5,
+            "pli_attempts": 32,
+            "recovery_frame": 151,
+            "stall_ms": 1075.8,
+            "start_frame": 120
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 431.9,
+            "pli_attempts": 14,
+            "recovery_frame": 166,
+            "stall_ms": 465.2,
+            "start_frame": 153
+          }
+        ],
+        "freeze_fraction": 0.5517,
+        "freeze_ms_per_s": 551.7,
+        "freeze_ms_total": 3309.9,
+        "keyframe_rate_per_min": 130.0,
+        "keyframe_requests": 12,
+        "keyframe_requests_per_s": 2.0,
+        "max_freeze_ms": 1042.5,
+        "packets": 566,
+        "profile": {
+          "jitter_ms": 30.0,
+          "loss_pct": 3.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 120,
+        "viewer_pli_per_s": 20.0
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 20,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 13.7,
+            "recovery_frame": 25,
+            "stall_ms": 47.0,
+            "start_frame": 24
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 5.3,
+            "recovery_frame": 28,
+            "stall_ms": 38.7,
+            "start_frame": 27
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 1.4,
+            "recovery_frame": 29,
+            "stall_ms": 34.8,
+            "start_frame": 28
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 99.0,
+            "recovery_frame": 151,
+            "stall_ms": 132.4,
+            "start_frame": 150
+          }
+        ],
+        "freeze_fraction": 0.0199,
+        "freeze_ms_per_s": 19.9,
+        "freeze_ms_total": 119.5,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 99.0,
+        "packets": 552,
+        "profile": {
+          "jitter_ms": 30.0,
+          "loss_pct": 3.0
+        },
+        "recovered_frame_fraction": 1.0,
+        "recovered_frames": 20,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    },
+    "loss3_rtt100": {
+      "keyframe_only": {
+        "affected_frames": 20,
+        "decoded_frames": 93,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 61240,
+        "extra_keyframe_egress_fraction": 0.1167,
+        "forced_keyframes": 10,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 170.7,
+            "pli_attempts": 6,
+            "recovery_frame": 16,
+            "stall_ms": 204.1,
+            "start_frame": 11
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 412.3,
+            "pli_attempts": 13,
+            "recovery_frame": 31,
+            "stall_ms": 445.7,
+            "start_frame": 19
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 154.3,
+            "pli_attempts": 6,
+            "recovery_frame": 49,
+            "stall_ms": 187.7,
+            "start_frame": 44
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 266.7,
+            "pli_attempts": 9,
+            "recovery_frame": 64,
+            "stall_ms": 300.0,
+            "start_frame": 56
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 300.0,
+            "pli_attempts": 10,
+            "recovery_frame": 79,
+            "stall_ms": 333.3,
+            "start_frame": 70
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 266.7,
+            "pli_attempts": 9,
+            "recovery_frame": 94,
+            "stall_ms": 300.0,
+            "start_frame": 86
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 166.7,
+            "pli_attempts": 6,
+            "recovery_frame": 127,
+            "stall_ms": 200.0,
+            "start_frame": 122
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 733.3,
+            "pli_attempts": 23,
+            "recovery_frame": 161,
+            "stall_ms": 766.7,
+            "start_frame": 139
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 433.3,
+            "pli_attempts": 14,
+            "recovery_frame": 176,
+            "stall_ms": 466.7,
+            "start_frame": 163
+          }
+        ],
+        "freeze_fraction": 0.484,
+        "freeze_ms_per_s": 484.0,
+        "freeze_ms_total": 2904.1,
+        "keyframe_rate_per_min": 120.0,
+        "keyframe_requests": 10,
+        "keyframe_requests_per_s": 1.67,
+        "max_freeze_ms": 733.3,
+        "packets": 580,
+        "profile": {
+          "loss_pct": 3.0,
+          "rtt_ms": 100.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 96,
+        "viewer_pli_per_s": 16.0
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 20,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 81.9,
+            "recovery_frame": 11,
+            "stall_ms": 115.3,
+            "start_frame": 10
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 26.6,
+            "recovery_frame": 25,
+            "stall_ms": 59.9,
+            "start_frame": 24
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 79.0,
+            "recovery_frame": 151,
+            "stall_ms": 112.3,
+            "start_frame": 150
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 12.7,
+            "recovery_frame": 152,
+            "stall_ms": 46.0,
+            "start_frame": 151
+          }
+        ],
+        "freeze_fraction": 0.0334,
+        "freeze_ms_per_s": 33.4,
+        "freeze_ms_total": 200.1,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 81.9,
+        "packets": 552,
+        "profile": {
+          "loss_pct": 3.0,
+          "rtt_ms": 100.0
+        },
+        "recovered_frame_fraction": 1.0,
+        "recovered_frames": 20,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    },
+    "loss3_rtt150": {
+      "keyframe_only": {
+        "affected_frames": 21,
+        "decoded_frames": 72,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 61240,
+        "extra_keyframe_egress_fraction": 0.1167,
+        "forced_keyframes": 10,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 804.1,
+            "pli_attempts": 25,
+            "recovery_frame": 35,
+            "stall_ms": 837.4,
+            "start_frame": 11
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 266.7,
+            "pli_attempts": 9,
+            "recovery_frame": 51,
+            "stall_ms": 300.0,
+            "start_frame": 43
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 366.7,
+            "pli_attempts": 12,
+            "recovery_frame": 66,
+            "stall_ms": 400.0,
+            "start_frame": 55
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 366.7,
+            "pli_attempts": 12,
+            "recovery_frame": 81,
+            "stall_ms": 400.0,
+            "start_frame": 70
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 366.7,
+            "pli_attempts": 12,
+            "recovery_frame": 96,
+            "stall_ms": 400.0,
+            "start_frame": 85
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 266.7,
+            "pli_attempts": 9,
+            "recovery_frame": 129,
+            "stall_ms": 300.0,
+            "start_frame": 121
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 266.7,
+            "pli_attempts": 9,
+            "recovery_frame": 146,
+            "stall_ms": 300.0,
+            "start_frame": 138
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 433.3,
+            "pli_attempts": 14,
+            "recovery_frame": 161,
+            "stall_ms": 466.7,
+            "start_frame": 148
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 466.7,
+            "pli_attempts": 15,
+            "recovery_frame": 176,
+            "stall_ms": 500.0,
+            "start_frame": 162
+          }
+        ],
+        "freeze_fraction": 0.6007,
+        "freeze_ms_per_s": 600.7,
+        "freeze_ms_total": 3604.1,
+        "keyframe_rate_per_min": 120.0,
+        "keyframe_requests": 10,
+        "keyframe_requests_per_s": 1.67,
+        "max_freeze_ms": 804.1,
+        "packets": 583,
+        "profile": {
+          "loss_pct": 3.0,
+          "rtt_ms": 150.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 117,
+        "viewer_pli_per_s": 19.5
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 20,
+        "decoded_frames": 46,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 55116,
+        "extra_keyframe_egress_fraction": 0.105,
+        "forced_keyframes": 9,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 370.7,
+            "pli_attempts": 12,
+            "recovery_frame": 22,
+            "stall_ms": 404.1,
+            "start_frame": 11
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 400.0,
+            "pli_attempts": 13,
+            "recovery_frame": 37,
+            "stall_ms": 433.3,
+            "start_frame": 25
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 366.7,
+            "pli_attempts": 12,
+            "recovery_frame": 55,
+            "stall_ms": 400.0,
+            "start_frame": 44
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 1600.0,
+            "pli_attempts": 49,
+            "recovery_frame": 104,
+            "stall_ms": 1633.3,
+            "start_frame": 56
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 366.7,
+            "pli_attempts": 12,
+            "recovery_frame": 133,
+            "stall_ms": 400.0,
+            "start_frame": 122
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": false,
+            "freeze_ms": 406.1,
+            "pli_attempts": 13,
+            "recovery_frame": 150,
+            "stall_ms": 439.4,
+            "start_frame": 138
+          }
+        ],
+        "freeze_fraction": 0.585,
+        "freeze_ms_per_s": 585.0,
+        "freeze_ms_total": 3510.1,
+        "keyframe_rate_per_min": 110.0,
+        "keyframe_requests": 10,
+        "keyframe_requests_per_s": 1.67,
+        "max_freeze_ms": 1600.0,
+        "packets": 580,
+        "profile": {
+          "loss_pct": 3.0,
+          "rtt_ms": 150.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 140,
+        "viewer_pli_per_s": 23.33
+      }
+    },
+    "loss3_rtt50": {
+      "keyframe_only": {
+        "affected_frames": 20,
+        "decoded_frames": 81,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 67364,
+        "extra_keyframe_egress_fraction": 0.1284,
+        "forced_keyframes": 11,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 104.1,
+            "pli_attempts": 4,
+            "recovery_frame": 14,
+            "stall_ms": 137.4,
+            "start_frame": 11
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 833.3,
+            "pli_attempts": 26,
+            "recovery_frame": 44,
+            "stall_ms": 866.7,
+            "start_frame": 19
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 133.3,
+            "pli_attempts": 5,
+            "recovery_frame": 59,
+            "stall_ms": 166.7,
+            "start_frame": 55
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 133.3,
+            "pli_attempts": 5,
+            "recovery_frame": 74,
+            "stall_ms": 166.7,
+            "start_frame": 70
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 633.3,
+            "pli_attempts": 20,
+            "recovery_frame": 104,
+            "stall_ms": 666.7,
+            "start_frame": 85
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 600.0,
+            "pli_attempts": 19,
+            "recovery_frame": 138,
+            "stall_ms": 633.3,
+            "start_frame": 120
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 866.7,
+            "pli_attempts": 27,
+            "recovery_frame": 168,
+            "stall_ms": 900.0,
+            "start_frame": 142
+          }
+        ],
+        "freeze_fraction": 0.5507,
+        "freeze_ms_per_s": 550.7,
+        "freeze_ms_total": 3304.1,
+        "keyframe_rate_per_min": 130.0,
+        "keyframe_requests": 11,
+        "keyframe_requests_per_s": 1.83,
+        "max_freeze_ms": 866.7,
+        "packets": 587,
+        "profile": {
+          "loss_pct": 3.0,
+          "rtt_ms": 50.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 106,
+        "viewer_pli_per_s": 17.67
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 20,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 31.9,
+            "recovery_frame": 11,
+            "stall_ms": 65.3,
+            "start_frame": 10
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 26.6,
+            "recovery_frame": 25,
+            "stall_ms": 59.9,
+            "start_frame": 24
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 79.0,
+            "recovery_frame": 151,
+            "stall_ms": 112.3,
+            "start_frame": 150
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 12.7,
+            "recovery_frame": 152,
+            "stall_ms": 46.0,
+            "start_frame": 151
+          }
+        ],
+        "freeze_fraction": 0.025,
+        "freeze_ms_per_s": 25.0,
+        "freeze_ms_total": 150.1,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 79.0,
+        "packets": 552,
+        "profile": {
+          "loss_pct": 3.0,
+          "rtt_ms": 50.0
+        },
+        "recovered_frame_fraction": 1.0,
+        "recovered_frames": 20,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    },
+    "loss5": {
+      "keyframe_only": {
+        "affected_frames": 37,
+        "decoded_frames": 51,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 73488,
+        "extra_keyframe_egress_fraction": 0.14,
+        "forced_keyframes": 12,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 37.4,
+            "pli_attempts": 2,
+            "recovery_frame": 6,
+            "stall_ms": 70.7,
+            "start_frame": 5
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 366.7,
+            "pli_attempts": 12,
+            "recovery_frame": 21,
+            "stall_ms": 400.0,
+            "start_frame": 10
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 400.0,
+            "pli_attempts": 13,
+            "recovery_frame": 36,
+            "stall_ms": 433.3,
+            "start_frame": 24
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 300.0,
+            "pli_attempts": 10,
+            "recovery_frame": 51,
+            "stall_ms": 333.3,
+            "start_frame": 42
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 466.7,
+            "pli_attempts": 15,
+            "recovery_frame": 66,
+            "stall_ms": 500.0,
+            "start_frame": 52
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 400.0,
+            "pli_attempts": 13,
+            "recovery_frame": 81,
+            "stall_ms": 433.3,
+            "start_frame": 69
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 400.0,
+            "pli_attempts": 13,
+            "recovery_frame": 96,
+            "stall_ms": 433.3,
+            "start_frame": 84
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 400.0,
+            "pli_attempts": 13,
+            "recovery_frame": 111,
+            "stall_ms": 433.3,
+            "start_frame": 99
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 266.7,
+            "pli_attempts": 9,
+            "recovery_frame": 126,
+            "stall_ms": 300.0,
+            "start_frame": 118
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": false,
+            "freeze_ms": 504.0,
+            "pli_attempts": 16,
+            "recovery_frame": 150,
+            "stall_ms": 537.3,
+            "start_frame": 135
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 224.5,
+            "pli_attempts": 6,
+            "recovery_frame": 156,
+            "stall_ms": 257.9,
+            "start_frame": 151
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 371.5,
+            "pli_attempts": 14,
+            "recovery_frame": 171,
+            "stall_ms": 404.8,
+            "start_frame": 158
+          }
+        ],
+        "freeze_fraction": 0.6896,
+        "freeze_ms_per_s": 689.6,
+        "freeze_ms_total": 4137.4,
+        "keyframe_rate_per_min": 140.0,
+        "keyframe_requests": 13,
+        "keyframe_requests_per_s": 2.17,
+        "max_freeze_ms": 504.0,
+        "packets": 591,
+        "profile": {
+          "loss_pct": 5.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 141,
+        "viewer_pli_per_s": 23.5
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 35,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 9.8,
+            "recovery_frame": 25,
+            "stall_ms": 43.1,
+            "start_frame": 24
+          },
+          {
+            "cause": "pacing-or-jitter",
+            "freeze_ms": 24.7,
+            "recovery_frame": 28,
+            "stall_ms": 58.1,
+            "start_frame": 27
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 87.1,
+            "recovery_frame": 151,
+            "stall_ms": 120.4,
+            "start_frame": 150
+          }
+        ],
+        "freeze_fraction": 0.0203,
+        "freeze_ms_per_s": 20.3,
+        "freeze_ms_total": 121.6,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 87.1,
+        "packets": 552,
+        "profile": {
+          "loss_pct": 5.0
+        },
+        "recovered_frame_fraction": 1.0,
+        "recovered_frames": 35,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    },
+    "loss5_rtt100": {
+      "keyframe_only": {
+        "affected_frames": 37,
+        "decoded_frames": 40,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 67364,
+        "extra_keyframe_egress_fraction": 0.1284,
+        "forced_keyframes": 11,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 737.4,
+            "pli_attempts": 23,
+            "recovery_frame": 27,
+            "stall_ms": 770.7,
+            "start_frame": 5
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 1000.0,
+            "pli_attempts": 31,
+            "recovery_frame": 58,
+            "stall_ms": 1033.3,
+            "start_frame": 28
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 200.0,
+            "pli_attempts": 7,
+            "recovery_frame": 76,
+            "stall_ms": 233.3,
+            "start_frame": 70
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 400.0,
+            "pli_attempts": 13,
+            "recovery_frame": 91,
+            "stall_ms": 433.3,
+            "start_frame": 79
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 433.3,
+            "pli_attempts": 14,
+            "recovery_frame": 106,
+            "stall_ms": 466.7,
+            "start_frame": 93
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 900.0,
+            "pli_attempts": 28,
+            "recovery_frame": 137,
+            "stall_ms": 933.3,
+            "start_frame": 110
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 866.7,
+            "pli_attempts": 27,
+            "recovery_frame": 168,
+            "stall_ms": 900.0,
+            "start_frame": 142
+          }
+        ],
+        "freeze_fraction": 0.7562,
+        "freeze_ms_per_s": 756.2,
+        "freeze_ms_total": 4537.4,
+        "keyframe_rate_per_min": 130.0,
+        "keyframe_requests": 12,
+        "keyframe_requests_per_s": 2.0,
+        "max_freeze_ms": 1000.0,
+        "packets": 589,
+        "profile": {
+          "loss_pct": 5.0,
+          "rtt_ms": 100.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 147,
+        "viewer_pli_per_s": 24.5
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 35,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 75.3,
+            "recovery_frame": 5,
+            "stall_ms": 108.6,
+            "start_frame": 4
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 6.6,
+            "recovery_frame": 11,
+            "stall_ms": 40.0,
+            "start_frame": 10
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 10.0,
+            "recovery_frame": 12,
+            "stall_ms": 43.3,
+            "start_frame": 11
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 16.6,
+            "recovery_frame": 25,
+            "stall_ms": 49.9,
+            "start_frame": 24
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 79.0,
+            "recovery_frame": 151,
+            "stall_ms": 112.3,
+            "start_frame": 150
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 12.7,
+            "recovery_frame": 152,
+            "stall_ms": 46.0,
+            "start_frame": 151
+          }
+        ],
+        "freeze_fraction": 0.0334,
+        "freeze_ms_per_s": 33.4,
+        "freeze_ms_total": 200.1,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 79.0,
+        "packets": 552,
+        "profile": {
+          "loss_pct": 5.0,
+          "rtt_ms": 100.0
+        },
+        "recovered_frame_fraction": 1.0,
+        "recovered_frames": 35,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    },
+    "loss5_rtt50": {
+      "keyframe_only": {
+        "affected_frames": 37,
+        "decoded_frames": 30,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 73488,
+        "extra_keyframe_egress_fraction": 0.14,
+        "forced_keyframes": 12,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 104.1,
+            "pli_attempts": 4,
+            "recovery_frame": 8,
+            "stall_ms": 137.4,
+            "start_frame": 5
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 433.3,
+            "pli_attempts": 14,
+            "recovery_frame": 23,
+            "stall_ms": 466.7,
+            "start_frame": 10
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 466.7,
+            "pli_attempts": 15,
+            "recovery_frame": 38,
+            "stall_ms": 500.0,
+            "start_frame": 24
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 866.7,
+            "pli_attempts": 27,
+            "recovery_frame": 68,
+            "stall_ms": 900.0,
+            "start_frame": 42
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 466.7,
+            "pli_attempts": 15,
+            "recovery_frame": 83,
+            "stall_ms": 500.0,
+            "start_frame": 69
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 466.7,
+            "pli_attempts": 15,
+            "recovery_frame": 98,
+            "stall_ms": 500.0,
+            "start_frame": 84
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 466.7,
+            "pli_attempts": 15,
+            "recovery_frame": 113,
+            "stall_ms": 500.0,
+            "start_frame": 99
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 333.3,
+            "pli_attempts": 11,
+            "recovery_frame": 128,
+            "stall_ms": 366.7,
+            "start_frame": 118
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": false,
+            "freeze_ms": 504.0,
+            "pli_attempts": 16,
+            "recovery_frame": 150,
+            "stall_ms": 537.3,
+            "start_frame": 135
+          },
+          {
+            "cause": "keyframe-fallback",
+            "forced_keyframe": true,
+            "freeze_ms": 762.7,
+            "pli_attempts": 24,
+            "recovery_frame": 174,
+            "stall_ms": 796.0,
+            "start_frame": 151
+          }
+        ],
+        "freeze_fraction": 0.8118,
+        "freeze_ms_per_s": 811.8,
+        "freeze_ms_total": 4870.7,
+        "keyframe_rate_per_min": 140.0,
+        "keyframe_requests": 13,
+        "keyframe_requests_per_s": 2.17,
+        "max_freeze_ms": 866.7,
+        "packets": 589,
+        "profile": {
+          "loss_pct": 5.0,
+          "rtt_ms": 50.0
+        },
+        "recovered_frame_fraction": 0.0,
+        "recovered_frames": 0,
+        "strategy": "keyframe_only",
+        "viewer_pli_attempts": 160,
+        "viewer_pli_per_s": 26.67
+      },
+      "nack_reorder_120ms": {
+        "affected_frames": 35,
+        "decoded_frames": 180,
+        "duration_s": 6.0,
+        "extra_keyframe_bytes": 0,
+        "extra_keyframe_egress_fraction": 0.0,
+        "forced_keyframes": 0,
+        "frames": 180,
+        "freeze_events": [
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 25.3,
+            "recovery_frame": 5,
+            "stall_ms": 58.6,
+            "start_frame": 4
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 6.6,
+            "recovery_frame": 11,
+            "stall_ms": 40.0,
+            "start_frame": 10
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 10.0,
+            "recovery_frame": 12,
+            "stall_ms": 43.3,
+            "start_frame": 11
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 16.6,
+            "recovery_frame": 25,
+            "stall_ms": 49.9,
+            "start_frame": 24
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 79.0,
+            "recovery_frame": 151,
+            "stall_ms": 112.3,
+            "start_frame": 150
+          },
+          {
+            "cause": "retransmit-delay",
+            "freeze_ms": 12.7,
+            "recovery_frame": 152,
+            "stall_ms": 46.0,
+            "start_frame": 151
+          }
+        ],
+        "freeze_fraction": 0.025,
+        "freeze_ms_per_s": 25.0,
+        "freeze_ms_total": 150.1,
+        "keyframe_rate_per_min": 20.0,
+        "keyframe_requests": 0,
+        "keyframe_requests_per_s": 0.0,
+        "max_freeze_ms": 79.0,
+        "packets": 552,
+        "profile": {
+          "loss_pct": 5.0,
+          "rtt_ms": 50.0
+        },
+        "recovered_frame_fraction": 1.0,
+        "recovered_frames": 35,
+        "strategy": "nack_reorder_120ms",
+        "viewer_pli_attempts": 0,
+        "viewer_pli_per_s": 0.0
+      }
+    }
+  },
+  "schema": 1,
+  "stream": {
+    "encoded_bytes": 524760,
+    "encoded_kbps": 699.7,
+    "fixture": "video",
+    "fps": 30,
+    "frames": 180,
+    "height": 720,
+    "keyframe_bytes_model": 6124,
+    "observed_keyframes": 2,
+    "packetization": {
+      "payload_per_packet": 1150,
+      "rtp_header_bytes": 12
+    },
+    "seconds": 6.0,
+    "target_kbps": 1400,
+    "variant": "vp8_screen1",
+    "width": 1280
+  }
+}

@@ -12,7 +12,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use voice_protocol::{SCREEN_SHARE_RTP_EXTENSION, ScreenCapabilities};
+use voice_protocol::{
+    CAMERA_RTP_EXTENSION, CameraCapabilities, SCREEN_SHARE_RTP_EXTENSION, ScreenCapabilities,
+};
 use webrtc::{
     api::{
         API, APIBuilder,
@@ -92,6 +94,13 @@ impl Media {
         codecs.register_header_extension(
             RTCRtpHeaderExtensionCapability {
                 uri: SCREEN_SHARE_RTP_EXTENSION.into(),
+            },
+            RTPCodecType::Video,
+            None,
+        )?;
+        codecs.register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: CAMERA_RTP_EXTENSION.into(),
             },
             RTPCodecType::Video,
             None,
@@ -185,6 +194,7 @@ impl Peer {
         &self,
         source: Arc<Source>,
         caps: ScreenCapabilities,
+        camera_caps: CameraCapabilities,
     ) -> webrtc::error::Result<(Uplink, ScreenMedia)> {
         let uplink = self
             .0
@@ -196,8 +206,8 @@ impl Peer {
         let receiver = uplink.receiver().await;
         tokio::spawn(audio_stats::drain_receiver_rtcp(receiver));
         let uplink = Arc::downgrade(&uplink);
-        let (screen, mut screen_input, mut screen_audio_input) =
-            ScreenMedia::new(&self.0, &source, caps).await?;
+        let (screen, mut screen_input, mut camera_input, mut screen_audio_input) =
+            ScreenMedia::new(&self.0, &source, caps, camera_caps).await?;
         let (notify, state) = watch::channel(self.0.connection_state());
         self.0
             .on_peer_connection_state_change(Box::new(move |state| {
@@ -222,6 +232,12 @@ impl Peer {
                 .as_ref()
                 .is_some_and(|(video, _)| video.as_ptr() == Arc::as_ptr(&transceiver))
                 && let Some((_, incoming)) = screen_input.take()
+            {
+                let _ = incoming.try_send(track);
+            } else if camera_input
+                .as_ref()
+                .is_some_and(|(video, _)| video.as_ptr() == Arc::as_ptr(&transceiver))
+                && let Some((_, incoming)) = camera_input.take()
             {
                 let _ = incoming.try_send(track);
             } else if screen_audio_input

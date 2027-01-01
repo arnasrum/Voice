@@ -54,6 +54,11 @@ pub(crate) struct Call {
     pub(crate) microphone_error: Option<String>,
     pub(crate) screen: voice::ScreenView,
     pub(crate) screen_task: Option<gpui::Task<()>>,
+    pub(crate) camera: voice::CameraView,
+    pub(crate) camera_task: Option<gpui::Task<()>>,
+    pub(crate) camera_quality: crate::camera_capture::CameraQuality,
+    pub(crate) e2ee: voice::E2eeView,
+    pub(crate) e2ee_task: Option<gpui::Task<()>>,
 }
 
 impl Call {
@@ -135,6 +140,11 @@ impl VoiceBar {
             deafened: false,
             screen: voice::ScreenView::default(),
             screen_task: None,
+            camera: voice::CameraView::default(),
+            camera_task: None,
+            camera_quality: crate::camera_capture::CameraQuality::default(),
+            e2ee: voice::E2eeView::default(),
+            e2ee_task: None,
         });
         self.notice = None;
         Command::Voice(
@@ -264,7 +274,7 @@ impl VoiceBar {
                 call.microphone_error = error;
                 None
             }
-            voice::Update::Screen(_) => None,
+            voice::Update::Screen(_) | voice::Update::Camera(_) | voice::Update::E2ee(_) => None,
             voice::Update::Ended(end) => {
                 self.notice = self.active.take().map(|call| VoiceNotice {
                     origin: call.origin,

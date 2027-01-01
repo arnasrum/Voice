@@ -699,6 +699,8 @@ pub struct VoiceParticipant {
     pub speaking: bool,
     #[serde(default)]
     pub sharing_screen: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub camera: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -733,6 +735,36 @@ pub struct ScreenShare {
     pub audio: bool,
 }
 
+/// Camera video carries the 16 network-order bytes of its camera-session UUID
+/// in this RTP header extension.
+pub const CAMERA_RTP_EXTENSION: &str = "urn:voice:camera-id";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraCapabilities {
+    pub publish: bool,
+    pub watch: bool,
+}
+
+impl CameraCapabilities {
+    pub fn is_empty(&self) -> bool {
+        !self.publish && !self.watch
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraInfo {
+    pub id: String,
+    pub member_id: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E2eeMember {
+    pub member_id: String,
+    pub display_name: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum VoiceRequest {
@@ -740,6 +772,10 @@ pub enum VoiceRequest {
         channel_id: String,
         #[serde(default, skip_serializing_if = "ScreenCapabilities::is_empty")]
         screen: ScreenCapabilities,
+        #[serde(default, skip_serializing_if = "CameraCapabilities::is_empty")]
+        camera: CameraCapabilities,
+        #[serde(default, skip_serializing_if = "is_false")]
+        e2ee: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         audio_feedback: bool,
         #[serde(default, skip_serializing_if = "is_false")]
@@ -764,6 +800,25 @@ pub enum VoiceRequest {
     UnwatchScreenShare {
         share_id: String,
     },
+    StartCamera,
+    StopCamera {
+        camera_id: String,
+    },
+    WatchCamera {
+        camera_id: String,
+    },
+    UnwatchCamera {
+        camera_id: String,
+    },
+    E2eeKeyPackage {
+        version: u64,
+        package: Vec<u8>,
+    },
+    E2eeWelcome {
+        version: u64,
+        members: Vec<String>,
+        welcome: Vec<u8>,
+    },
     Leave,
 }
 
@@ -781,6 +836,38 @@ pub enum VoiceEvent {
         watching: Option<String>,
     },
     ScreenError {
+        message: String,
+    },
+    CameraCapabilities {
+        camera: CameraCapabilities,
+    },
+    CameraState {
+        cameras: Vec<CameraInfo>,
+        watching: Option<String>,
+    },
+    CameraError {
+        message: String,
+    },
+    E2eeCapabilities {
+        supported: bool,
+    },
+    E2eeRoster {
+        version: u64,
+        members: Vec<E2eeMember>,
+        leader: Option<String>,
+    },
+    E2eeKeyPackage {
+        version: u64,
+        member_id: String,
+        package: Vec<u8>,
+    },
+    E2eeWelcome {
+        version: u64,
+        from: String,
+        members: Vec<String>,
+        welcome: Vec<u8>,
+    },
+    E2eeError {
         message: String,
     },
     ListenerQuality {

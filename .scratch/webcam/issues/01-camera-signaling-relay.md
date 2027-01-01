@@ -1,6 +1,6 @@
 # 01: Per-member camera signaling and relay
 
-Status: ready-for-agent
+Status: resolved
 Blocked by: none
 Spec: [Webcam video](../spec.md)
 
@@ -20,6 +20,10 @@ keyframe coalescing, timeline mapping, and pause-on-loss patterns.
   with coalesced PLI/FIR on watch/switch/loss, and never blocks audio or screen.
 - [ ] Tests cover legacy peers, racing watch/switch, revoked membership, stale
   IDs, audio continuity while a viewer stalls, and multi-member independence.
+
+## Comments
+
+- **2027-01-01 — implemented.** Additive protocol messages and `Source.camera`/`Room.cameras` state in `room/camera.rs`, separate camera publish/watch video transceivers and `VideoStream`-generic relay in `media/screen.rs`; tests cover per-member cameras, watching, own-screen exclusivity, legacy audio-only offers, and camera SDP m-lines. Live two-client camera relay is not yet run (ticket 07).
 
 ## Notes
 

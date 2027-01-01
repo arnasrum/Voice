@@ -5,6 +5,7 @@ mod api;
 mod app_icon;
 mod audio;
 mod call;
+mod camera_capture;
 mod creds;
 mod gpui_shell;
 mod media;

@@ -847,6 +847,7 @@ fn rendered_voice_participants_show_state_and_volume_entry(cx: &mut gpui::TestAp
                     muted: false,
                     speaking: true,
                     sharing_screen: true,
+                    camera: false,
                 },
                 VoiceParticipant {
                     member_id: "carol".into(),
@@ -854,6 +855,7 @@ fn rendered_voice_participants_show_state_and_volume_entry(cx: &mut gpui::TestAp
                     muted: true,
                     speaking: false,
                     sharing_screen: false,
+                    camera: false,
                 },
             ],
         )]));

@@ -1,6 +1,7 @@
 # Webcam video in voice channels
 
-Status: spec only — no camera path exists in the client or server today.
+**Status:** v0 implemented (2027-01-01); native camera hardware verification on
+macOS/Windows/Linux and Linux XDG camera-portal support remain open.
 
 ## Outcome
 
@@ -55,6 +56,42 @@ spotlight/small-pane; measure before claiming group support.
 5. [Camera encoder and viewer](issues/05-camera-encoder-viewer.md)
 6. [Camera audio-video sync](issues/06-camera-av-sync.md)
 7. [Camera release verification](issues/07-camera-release-verification.md)
+
+## Implementation (2027-01-01)
+
+- Protocol: optional `Join.camera` capability, `StartCamera`/`StopCamera`/
+  `WatchCamera`/`UnwatchCamera`, `CameraCapabilities`/`CameraState`/`CameraError`,
+  `CameraInfo`, `CAMERA_RTP_EXTENSION`, and presence `camera`. All fields are
+  additive/optional on the wire; absent capability is audio-only.
+- Server: per-member `CameraShare` in the room (`room/camera.rs`), separate
+  camera publish/watch video transceivers in `media/screen.rs` (reusing the
+  stream relay, VE reorder/NACK, PLI, viewer pause, and E2EE bypass), and
+  camera/screen exclusivity for one member. Presence and room tests cover
+  per-member cameras, watching, and screen conflict.
+- Client: `camera.rs` signaling/view model, `camera/publish.rs` (VP8 camera mode,
+  no screen tuning, 30 fps, 360p 500 kbps / 720p 1.8 Mbps, 2 s max keyframe
+  interval, PLI/FIR, receiver-report congestion control, preview, E2EE frames),
+  `camera/media.rs` (VP8 depacketize/reorder/NACK/PLI/decode, A/V sync via
+  `MediaSync`), UI start/stop + quality toggle + watch buttons and preview/view
+  pane in the voice bar.
+- Capture: `camera_capture.rs` via nokhwa (`AVFoundation` on macOS, Media
+  Foundation on Windows, V4L2 on Linux), with macOS camera authorization request
+  and `NSCameraUsageDescription`; 640×360 or 1280×720 presets, BGRA scaling,
+  bounded frame queue, explicit device identity, and no silent fallback.
+- Sync: camera video is scheduled against the publisher's voice audio through
+  the shared RTCP Sender-Report clock in `voice/sync.rs`.
+- Tests run: full client suite (464 passed, 4 ignored), full server suite (122
+  passed, 1 ignored), including camera room/signaling and SDP offer tests.
+
+### Known limits
+
+- Linux capture uses V4L2 only; the XDG camera portal/PipeWire path is not
+  implemented. Windows/Linux code has not been native-compiled or hardware
+  tested in this environment; only macOS arm64 was built.
+- Camera hardware permission/device/hot-plug behavior, physical frame quality,
+  Windows and Linux runtime capture, and two-client live camera relay remain
+  unverified.
+- v0 shows preview when publishing and watches one camera at a time.
 
 ## Research
 

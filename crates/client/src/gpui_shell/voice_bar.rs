@@ -133,7 +133,27 @@ impl ShellState {
                                 .text_color(col(status_color))
                                 .child(status),
                         )
-                        .child(div().min_w_0().truncate().child(format!("· {mic_state}"))),
+                        .child(div().min_w_0().truncate().child(format!("· {mic_state}")))
+                        .when(call.e2ee.encrypted || call.e2ee.error.is_some(), |row| {
+                            let text = call
+                                .e2ee
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "End-to-end encrypted".to_owned());
+                            row.child(
+                                div()
+                                    .id("voice-e2ee-status")
+                                    .debug_selector(|| "voice-e2ee-status".into())
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(col(if call.e2ee.encrypted {
+                                        call_palette.success()
+                                    } else {
+                                        call_palette.danger()
+                                    }))
+                                    .child(format!("· {text}")),
+                            )
+                        }),
                 );
             let mute_label = if microphone == Microphone::Muted {
                 "Unmute microphone"
@@ -332,6 +352,50 @@ impl ShellState {
                 }
                 share_options_button = Some(options);
             }
+            let camera_stops = call.camera.publishing || call.camera.starting;
+            let camera_enabled = call.connected && !call.camera.starting;
+            let mut camera_button = None;
+            let mut camera_quality_button = None;
+            if call.camera.can_publish && !camera_stops {
+                let label = call.camera_quality.label().to_owned();
+                let mut button = ui::button(
+                    call_palette,
+                    "voice-camera-quality-btn",
+                    label,
+                    ui::ButtonKind::Secondary,
+                )
+                .h(px(34.0))
+                .px_2()
+                .text_xs();
+                if call.connected {
+                    button = button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_camera_quality(call_id, cx);
+                    }));
+                }
+                camera_quality_button = Some(button);
+            }
+            if call.camera.can_publish {
+                let label = if camera_stops {
+                    "Stop camera"
+                } else {
+                    "Start camera"
+                };
+                let mut button = ui::button(
+                    call_palette,
+                    "voice-camera-btn",
+                    label.to_owned(),
+                    ui::ButtonKind::Secondary,
+                )
+                .h(px(34.0))
+                .px_2()
+                .text_xs();
+                if camera_enabled {
+                    button = button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_camera(call_id, cx);
+                    }));
+                }
+                camera_button = Some(button);
+            }
             let mut actions = div()
                 .flex()
                 .flex_none()
@@ -368,6 +432,12 @@ impl ShellState {
                     group = group.child(options);
                 }
                 actions = actions.child(group);
+            }
+            if let Some(button) = camera_button {
+                actions = actions.child(button);
+            }
+            if let Some(button) = camera_quality_button {
+                actions = actions.child(button);
             }
             actions = actions.child(leave_button);
             bar = bar.child(
@@ -452,6 +522,81 @@ impl ShellState {
                             )
                         }),
                 );
+            }
+            if call.camera.starting {
+                bar = bar.child(
+                    div()
+                        .id("voice-camera-starting")
+                        .debug_selector(|| "voice-camera-starting".into())
+                        .text_sm()
+                        .text_color(col(call_palette.muted()))
+                        .child("Starting camera…"),
+                );
+            }
+            if call.camera.publishing {
+                bar = bar.child(
+                    div()
+                        .id("voice-camera-publishing")
+                        .debug_selector(|| "voice-camera-publishing".into())
+                        .text_sm()
+                        .child("Your camera is on"),
+                );
+            }
+            if let Some(error) = &call.camera.error {
+                bar = bar.child(
+                    div()
+                        .id("voice-camera-error")
+                        .debug_selector(|| "voice-camera-error".into())
+                        .text_sm()
+                        .text_color(col(call_palette.danger()))
+                        .child(error.clone()),
+                );
+            }
+            let own_member = call.member_id.map(|id| id.to_string());
+            let cameras: Vec<voice_protocol::CameraInfo> = call
+                .camera
+                .cameras
+                .iter()
+                .filter(|camera| Some(camera.member_id.as_str()) != own_member.as_deref())
+                .cloned()
+                .collect();
+            if !cameras.is_empty() {
+                let mut row = div()
+                    .id("voice-cameras")
+                    .debug_selector(|| "voice-cameras".into())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2();
+                let call_id = call.id;
+                for camera in cameras {
+                    let watching = call.camera.watching.as_deref() == Some(camera.id.as_str());
+                    let label = if watching {
+                        format!("Stop watching {}'s camera", camera.display_name)
+                    } else {
+                        format!("Watch {}'s camera", camera.display_name)
+                    };
+                    let camera_id = camera.id.clone();
+                    let button = ui::button(
+                        call_palette,
+                        "voice-watch-camera",
+                        label,
+                        ui::ButtonKind::Secondary,
+                    )
+                    .h(px(28.0))
+                    .px_2()
+                    .text_xs()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = if watching {
+                            None
+                        } else {
+                            Some(camera_id.clone())
+                        };
+                        this.watch_camera(call_id, next, cx);
+                    }));
+                    row = row.child(button);
+                }
+                bar = bar.child(row);
             }
             if let Some(picker) = self
                 .screen_picker

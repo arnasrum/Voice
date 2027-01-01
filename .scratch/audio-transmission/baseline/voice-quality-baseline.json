@@ -1,0 +1,2253 @@
+{
+  "schema_version": 1,
+  "generated_at": "2027-01-01T18:01:01+00:00",
+  "environment": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit",
+    "cpu": "Apple M5",
+    "macos": "27.3.1",
+    "python": "3.9.6",
+    "numpy": "2.0.2",
+    "scipy": "1.13.1",
+    "onnxruntime": "1.19.2",
+    "librosa": "0.11.0",
+    "speechmos": "0.0.1.1",
+    "pesq": "0.0.4",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22) (Homebrew)"
+  },
+  "fixtures": {
+    "clean_a.wav": {
+      "source": "macOS say -v Samantha, 48 kHz mono s16, trimmed to 4.0 s in harness",
+      "sha256": "64c202546d02da73c78d949c25a6d4dd3516d0245990ecd6ebd9e38d4e6a8423",
+      "bytes": 411656
+    },
+    "clean_b.wav": {
+      "source": "macOS say -v Daniel, 48 kHz mono s16, trimmed to 4.0 s in harness",
+      "sha256": "97b903a742cced963c298380380eabf3a6996562ec2012d087705cb7ff929e16",
+      "bytes": 439220
+    },
+    "clean_c.wav": {
+      "source": "macOS say -v Karen, 48 kHz mono s16, trimmed to 4.0 s in harness",
+      "sha256": "28cf9923bce3819cfe08ccd9266dee8fa135c062739ac581d804019a775566e7",
+      "bytes": 400114
+    }
+  },
+  "fixture_bytes_total": 1250990,
+  "conditions": {
+    "clean": {
+      "reference_fixture": "clean_a.wav",
+      "noise": "none",
+      "snr_db": null
+    },
+    "fan": {
+      "reference_fixture": "clean_b.wav",
+      "noise": "synthetic fan (2nd-order low-pass 1.4 kHz + 60/120 Hz hum)",
+      "snr_db": 5.0
+    },
+    "keyboard": {
+      "reference_fixture": "clean_c.wav",
+      "noise": "synthetic keyboard clicks (1.2-5 kHz decaying bursts, 4-10/s) + room floor",
+      "snr_db": 12.0
+    },
+    "babble": {
+      "reference_fixture": "clean_a.wav",
+      "noise": "synthetic multi-talker babble from clean_b/clean_c shifted/reversed",
+      "snr_db": 5.0
+    },
+    "quiet_speech": {
+      "reference_fixture": "clean_b.wav",
+      "noise": "fan at 5 dB SNR over speech scaled to -30 dBFS peak",
+      "snr_db": 5.0,
+      "note": "PESQ/SI-SDR use the unscaled clean_b reference; input peak is ~-30 dBFS"
+    },
+    "double_talk": {
+      "reference_fixture": "clean_a.wav",
+      "noise": "near clean_a + 300 ms delayed -4 dB clean_b + fan at 8 dB SNR",
+      "snr_db": 8.0,
+      "note": "reference is the near-end speaker clean_a"
+    }
+  },
+  "ui_fixture_summary": "3 TTS WAVs (1.25 MB) + 6 deterministic noise conditions and 2 AEC scenarios generated at run time (seed 20270101)",
+  "denoisers": {
+    "models": {
+      "dfn3": {
+        "label": "DeepFilterNet3 (deep-filter-rt 0.2.1)",
+        "delay": {
+          "measured_delay_samples": 1440,
+          "measured_delay_ms": 30.0,
+          "backend": "deep-filter-rt 0.2.1 (tract, embedded DeepFilterNet3)",
+          "model_delay_samples": 1440,
+          "model_delay_ms": 30.0,
+          "window_samples": 960,
+          "hop_samples": 480,
+          "source": "DfTract::delay()",
+          "delay_detail": "window 960 / hop 480 samples"
+        },
+        "packaging": {
+          "weights_sha256": "embedded in deep-filter-rt 0.2.1 crate",
+          "weights_bytes": null,
+          "weights_mb": 2.8,
+          "runtime_note": "tract embedded in deep-filter-rt 0.2.1; tool binary 40.8 MB (includes Rust runtime)",
+          "weights_note": "DeepFilterNet3 ONNX weights embedded in the existing client crate; no new runtime dependency"
+        },
+        "cpu": {
+          "hop_ms": 10.0,
+          "frames_measured": 2400,
+          "passes": 5,
+          "frame_ms_p50": 0.346,
+          "frame_ms_p95": 0.3595,
+          "frame_ms_p99": 0.3743,
+          "frame_ms_max": 0.6262,
+          "pass_rtf_p50": 0.03184,
+          "pass_rtf_p99": 0.03202,
+          "pass_rtf_max": 0.03203,
+          "realtime_1x_ok_p99": true,
+          "timing_scope": "DfTract::process (STFT/features/model/postfilter), Rust release"
+        }
+      },
+      "dpdfnet2": {
+        "label": "DPDFNet2 48 kHz HR (ONNX)",
+        "delay": {
+          "measured_delay_samples": 1920,
+          "measured_delay_ms": 40.0,
+          "backend": "onnxruntime CPU 1 thread, dpdfnet2_48khz_hr.onnx",
+          "window_samples": 960,
+          "hop_samples": 480,
+          "declared_first_output_ms": 20.0,
+          "source": "causal STFT window/hop plus measured streaming offset",
+          "delay_detail": "window 960 / hop 480 samples"
+        },
+        "packaging": {
+          "weights_sha256": "7f0575a5cec0ba4ffd8f8bd657e06d007e4ccdd955d76faab922b9d3291dc14b",
+          "weights_bytes": 10493337,
+          "weights_mb": 10.49,
+          "runtime_note": "onnxruntime 1.19.2 CPU wheel (capi 58.5 MB)"
+        },
+        "cpu": {
+          "hop_ms": 10.0,
+          "frames_measured": 2400,
+          "passes": 5,
+          "frame_ms_p50": 1.8119,
+          "frame_ms_p95": 1.893,
+          "frame_ms_p99": 1.9981,
+          "frame_ms_max": 4.1133,
+          "pass_rtf_p50": 0.18181,
+          "pass_rtf_p99": 0.18288,
+          "pass_rtf_max": 0.18289,
+          "realtime_1x_ok_p99": true,
+          "session_run_ms_p50": 1.7705,
+          "session_run_ms_p99": 1.9308,
+          "timing_scope": "Python wrapper (STFT/ISTFT + ONNX session.run, 1 CPU thread); session_run_ms excludes numpy STFT/ISTFT"
+        }
+      },
+      "gigaedge": {
+        "label": "GigaEdge Enhance quality48 (ONNX)",
+        "delay": {
+          "measured_delay_samples": 768,
+          "measured_delay_ms": 16.0,
+          "backend": "onnxruntime CPU 1 thread, gigaedge_quality48.onnx",
+          "window_samples": 1536,
+          "hop_samples": 768,
+          "declared_output_delay_ms": 16.0,
+          "source": "quality48 config 32 ms window / 16 ms hop; measured streaming offset",
+          "delay_detail": "window 1536 / hop 768 samples"
+        },
+        "packaging": {
+          "weights_sha256": "ff227f44600ca71fb54b4902c5ebe698ce812a110c2d4b400f96d959a69dde85",
+          "weights_bytes": 9068327,
+          "weights_mb": 9.07,
+          "runtime_note": "onnxruntime 1.19.2 CPU wheel (capi 58.5 MB)"
+        },
+        "cpu": {
+          "hop_ms": 16.0,
+          "frames_measured": 1500,
+          "passes": 5,
+          "frame_ms_p50": 1.0124,
+          "frame_ms_p95": 1.0429,
+          "frame_ms_p99": 1.0995,
+          "frame_ms_max": 1.233,
+          "pass_rtf_p50": 0.06335,
+          "pass_rtf_p99": 0.06359,
+          "pass_rtf_max": 0.0636,
+          "realtime_1x_ok_p99": true,
+          "session_run_ms_p50": 0.9481,
+          "session_run_ms_p99": 1.0086,
+          "timing_scope": "Python wrapper (STFT/ISTFT + ONNX session.run, 1 CPU thread); session_run_ms excludes numpy STFT/ISTFT"
+        }
+      }
+    },
+    "fixtures": {
+      "clean": {
+        "reference_fixture": "clean_a.wav",
+        "noise": "none",
+        "snr_db": null,
+        "metrics": {
+          "none": {
+            "dnsmos": {
+              "p808_mos": 3.7691,
+              "ovrl_mos": 3.1012,
+              "sig_mos": 3.4966,
+              "bak_mos": 3.848
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 4.6439,
+            "si_sdr_db": 60.0,
+            "rms": 0.171896,
+            "peak": 0.779205,
+            "clipped_16k": false
+          },
+          "dfn3": {
+            "dnsmos": {
+              "p808_mos": 3.8279,
+              "ovrl_mos": 3.0707,
+              "sig_mos": 3.4799,
+              "bak_mos": 3.8181
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 3.8696,
+            "si_sdr_db": 32.7028,
+            "rms": 0.1718,
+            "peak": 0.779205,
+            "clipped_16k": false
+          },
+          "dpdfnet2": {
+            "dnsmos": {
+              "p808_mos": 3.7912,
+              "ovrl_mos": 3.071,
+              "sig_mos": 3.4836,
+              "bak_mos": 3.8251
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 4.5651,
+            "si_sdr_db": 33.4154,
+            "rms": 0.169236,
+            "peak": 0.774545,
+            "clipped_16k": false
+          },
+          "gigaedge": {
+            "dnsmos": {
+              "p808_mos": 3.4572,
+              "ovrl_mos": 2.0692,
+              "sig_mos": 2.3913,
+              "bak_mos": 3.6129
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 2.078,
+            "si_sdr_db": 12.5082,
+            "rms": 0.132255,
+            "peak": 0.746981,
+            "clipped_16k": false
+          }
+        }
+      },
+      "fan": {
+        "reference_fixture": "clean_b.wav",
+        "noise": "synthetic fan (2nd-order low-pass 1.4 kHz + 60/120 Hz hum)",
+        "snr_db": 5.0,
+        "metrics": {
+          "none": {
+            "dnsmos": {
+              "p808_mos": 2.2804,
+              "ovrl_mos": 1.909,
+              "sig_mos": 3.2555,
+              "bak_mos": 1.8188
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.0782,
+            "si_sdr_db": 4.9415,
+            "rms": 0.142579,
+            "peak": 0.906749,
+            "clipped_16k": false
+          },
+          "dfn3": {
+            "dnsmos": {
+              "p808_mos": 3.5309,
+              "ovrl_mos": 2.7375,
+              "sig_mos": 3.1394,
+              "bak_mos": 3.736
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 2.2369,
+            "si_sdr_db": 11.3773,
+            "rms": 0.112714,
+            "peak": 0.751894,
+            "clipped_16k": false
+          },
+          "dpdfnet2": {
+            "dnsmos": {
+              "p808_mos": 3.4826,
+              "ovrl_mos": 2.9175,
+              "sig_mos": 3.4199,
+              "bak_mos": 3.6681
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 2.2584,
+            "si_sdr_db": 11.8093,
+            "rms": 0.120163,
+            "peak": 0.785178,
+            "clipped_16k": false
+          },
+          "gigaedge": {
+            "dnsmos": {
+              "p808_mos": 3.071,
+              "ovrl_mos": 2.0379,
+              "sig_mos": 2.6148,
+              "bak_mos": 3.1087
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.7609,
+            "si_sdr_db": 9.1913,
+            "rms": 0.090859,
+            "peak": 0.6829,
+            "clipped_16k": false
+          }
+        }
+      },
+      "keyboard": {
+        "reference_fixture": "clean_c.wav",
+        "noise": "synthetic keyboard clicks (1.2-5 kHz decaying bursts, 4-10/s) + room floor",
+        "snr_db": 12.0,
+        "metrics": {
+          "none": {
+            "dnsmos": {
+              "p808_mos": 2.7472,
+              "ovrl_mos": 2.2143,
+              "sig_mos": 3.3244,
+              "bak_mos": 2.1861
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.1279,
+            "si_sdr_db": 12.0057,
+            "rms": 0.168509,
+            "peak": 1.312998,
+            "clipped_16k": true
+          },
+          "dfn3": {
+            "dnsmos": {
+              "p808_mos": 3.2508,
+              "ovrl_mos": 1.553,
+              "sig_mos": 2.9293,
+              "bak_mos": 1.6891
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.5498,
+            "si_sdr_db": 3.6701,
+            "rms": 0.084875,
+            "peak": 0.899263,
+            "clipped_16k": false
+          },
+          "dpdfnet2": {
+            "dnsmos": {
+              "p808_mos": 3.5093,
+              "ovrl_mos": 2.99,
+              "sig_mos": 3.5015,
+              "bak_mos": 3.6691
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 3.8859,
+            "si_sdr_db": 24.3497,
+            "rms": 0.162467,
+            "peak": 0.706247,
+            "clipped_16k": false
+          },
+          "gigaedge": {
+            "dnsmos": {
+              "p808_mos": 3.0393,
+              "ovrl_mos": 1.7454,
+              "sig_mos": 2.5332,
+              "bak_mos": 2.4453
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.5741,
+            "si_sdr_db": 12.0897,
+            "rms": 0.125561,
+            "peak": 0.708658,
+            "clipped_16k": false
+          }
+        }
+      },
+      "babble": {
+        "reference_fixture": "clean_a.wav",
+        "noise": "synthetic multi-talker babble from clean_b/clean_c shifted/reversed",
+        "snr_db": 5.0,
+        "metrics": {
+          "none": {
+            "dnsmos": {
+              "p808_mos": 3.0094,
+              "ovrl_mos": 1.691,
+              "sig_mos": 2.5899,
+              "bak_mos": 2.1777
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.0756,
+            "si_sdr_db": 5.0921,
+            "rms": 0.198775,
+            "peak": 1.103582,
+            "clipped_16k": true
+          },
+          "dfn3": {
+            "dnsmos": {
+              "p808_mos": 3.608,
+              "ovrl_mos": 2.3999,
+              "sig_mos": 2.8963,
+              "bak_mos": 3.4001
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.6469,
+            "si_sdr_db": 5.1491,
+            "rms": 0.114073,
+            "peak": 0.722172,
+            "clipped_16k": false
+          },
+          "dpdfnet2": {
+            "dnsmos": {
+              "p808_mos": 3.6685,
+              "ovrl_mos": 3.0182,
+              "sig_mos": 3.4689,
+              "bak_mos": 3.7567
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.9664,
+            "si_sdr_db": 11.323,
+            "rms": 0.152009,
+            "peak": 0.768045,
+            "clipped_16k": false
+          },
+          "gigaedge": {
+            "dnsmos": {
+              "p808_mos": 3.2924,
+              "ovrl_mos": 1.6898,
+              "sig_mos": 2.4793,
+              "bak_mos": 2.5571
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.3779,
+            "si_sdr_db": 8.7365,
+            "rms": 0.1241,
+            "peak": 0.724596,
+            "clipped_16k": false
+          }
+        }
+      },
+      "quiet_speech": {
+        "reference_fixture": "clean_b.wav",
+        "noise": "fan at 5 dB SNR over speech scaled to -30 dBFS peak",
+        "snr_db": 5.0,
+        "metrics": {
+          "none": {
+            "dnsmos": {
+              "p808_mos": 2.2778,
+              "ovrl_mos": 1.9266,
+              "sig_mos": 2.4719,
+              "bak_mos": 2.339
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.0785,
+            "si_sdr_db": 4.9704,
+            "rms": 0.005339,
+            "peak": 0.032288,
+            "clipped_16k": false
+          },
+          "dfn3": {
+            "dnsmos": {
+              "p808_mos": 3.3338,
+              "ovrl_mos": 2.3812,
+              "sig_mos": 2.7541,
+              "bak_mos": 3.8897
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.4444,
+            "si_sdr_db": 4.5012,
+            "rms": 0.003544,
+            "peak": 0.027103,
+            "clipped_16k": false
+          },
+          "dpdfnet2": {
+            "dnsmos": {
+              "p808_mos": 3.3861,
+              "ovrl_mos": 2.7568,
+              "sig_mos": 3.1442,
+              "bak_mos": 3.9253
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 2.361,
+            "si_sdr_db": 11.5651,
+            "rms": 0.004523,
+            "peak": 0.027921,
+            "clipped_16k": false
+          },
+          "gigaedge": {
+            "dnsmos": {
+              "p808_mos": 3.0013,
+              "ovrl_mos": 2.1973,
+              "sig_mos": 2.6469,
+              "bak_mos": 3.7862
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.7382,
+            "si_sdr_db": 8.8475,
+            "rms": 0.003374,
+            "peak": 0.025887,
+            "clipped_16k": false
+          }
+        },
+        "note": "PESQ/SI-SDR use the unscaled clean_b reference; input peak is ~-30 dBFS"
+      },
+      "double_talk": {
+        "reference_fixture": "clean_a.wav",
+        "noise": "near clean_a + 300 ms delayed -4 dB clean_b + fan at 8 dB SNR",
+        "snr_db": 8.0,
+        "metrics": {
+          "none": {
+            "dnsmos": {
+              "p808_mos": 2.5166,
+              "ovrl_mos": 1.6352,
+              "sig_mos": 3.0798,
+              "bak_mos": 1.5539
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.0435,
+            "si_sdr_db": 4.1416,
+            "rms": 0.201925,
+            "peak": 1.098337,
+            "clipped_16k": true
+          },
+          "dfn3": {
+            "dnsmos": {
+              "p808_mos": 3.5078,
+              "ovrl_mos": 2.6691,
+              "sig_mos": 3.0304,
+              "bak_mos": 3.6946
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.3243,
+            "si_sdr_db": 9.9966,
+            "rms": 0.145697,
+            "peak": 0.73605,
+            "clipped_16k": false
+          },
+          "dpdfnet2": {
+            "dnsmos": {
+              "p808_mos": 3.4917,
+              "ovrl_mos": 2.8589,
+              "sig_mos": 3.4036,
+              "bak_mos": 3.6017
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.3513,
+            "si_sdr_db": 9.3329,
+            "rms": 0.143664,
+            "peak": 0.747441,
+            "clipped_16k": false
+          },
+          "gigaedge": {
+            "dnsmos": {
+              "p808_mos": 2.9741,
+              "ovrl_mos": 1.7802,
+              "sig_mos": 2.2346,
+              "bak_mos": 3.1014
+            },
+            "plcmos_v2": null,
+            "pesq_wb": 1.2783,
+            "si_sdr_db": 8.5628,
+            "rms": 0.122133,
+            "peak": 0.761354,
+            "clipped_16k": false
+          }
+        },
+        "note": "reference is the near-end speaker clean_a"
+      }
+    },
+    "delay_calibration_lags_samples": {
+      "dfn3": 1440,
+      "dpdfnet2": 1920,
+      "gigaedge": 768
+    },
+    "warmup_prefix_ms": 480.0,
+    "segment_ms": 4000.0
+  },
+  "opus_loss": {
+    "fixture": "clean_a.wav",
+    "frames": 200,
+    "frame_ms": 20,
+    "codec_lag_samples_measured": 308,
+    "encoder_lookahead_ms": 6.5,
+    "modes": [
+      {
+        "mode": "plc",
+        "bitrate": 32000,
+        "loss_perc": 10,
+        "complexity": 6,
+        "inband_fec": 0,
+        "dred_frames": 0,
+        "description": "32 kbps, 10% loss hint, FEC off, DRED off; neural PLC fallback"
+      },
+      {
+        "mode": "fec",
+        "bitrate": 32000,
+        "loss_perc": 10,
+        "complexity": 6,
+        "inband_fec": 1,
+        "dred_frames": 0,
+        "description": "production default: 32 kbps, 10% loss hint, LBRR FEC on, DRED off"
+      },
+      {
+        "mode": "dred10",
+        "bitrate": 24000,
+        "loss_perc": 25,
+        "complexity": 6,
+        "inband_fec": 0,
+        "dred_frames": 10,
+        "description": "production protected: 24 kbps, 25% loss hint, DRED 10 frames"
+      },
+      {
+        "mode": "dred5",
+        "bitrate": 22000,
+        "loss_perc": 40,
+        "complexity": 6,
+        "inband_fec": 0,
+        "dred_frames": 5,
+        "description": "production emergency: 22 kbps, 40% loss hint, DRED 5 frames"
+      }
+    ],
+    "patterns": [
+      {
+        "name": "clean",
+        "desired_loss_rate": 0.0
+      },
+      {
+        "name": "random_10",
+        "desired_loss_rate": 0.1
+      },
+      {
+        "name": "random_20",
+        "desired_loss_rate": 0.2
+      },
+      {
+        "name": "random_40",
+        "desired_loss_rate": 0.4
+      },
+      {
+        "name": "burst3_every20",
+        "desired_loss_rate": 0.15
+      },
+      {
+        "name": "burst5_every25",
+        "desired_loss_rate": 0.2
+      }
+    ],
+    "max_payload_bytes": 109,
+    "observations": [
+      "Before the playback.rs fix, parse_dred max_samples=offset (960 at gap=1) made libopus 1.6.x report 720 available DRED samples (<960), so isolated gaps fell back to PLC (dred10 random_10 recovered 0/20; max_samples=48000 probe recovered 3/3 isolated losses and reported 4560).",
+      "Current playback.rs parses the full 104-frame DRED window (104*FRAME_SAMPLES) and has a single-frame DRED regression test added with the fix; this tool mirrors the fix and the post-fix baseline rows show isolated and multi-frame gaps recovering via DRED.",
+      "FEC (production default profile) recovers isolated gaps with LBRR; DRED recovery counts include gap=1 and multi-frame gaps after the fix."
+    ],
+    "total_runs": 24,
+    "total_lost_packets": 764,
+    "runs": [
+      {
+        "mode": "plc",
+        "mode_description": "32 kbps, 10% loss hint, FEC off, DRED off; neural PLC fallback",
+        "pattern": "clean",
+        "desired_loss_rate": 0.0,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 10,
+          "lost": 0,
+          "max_payload_bytes": 109,
+          "mean_payload_bytes": 84.095,
+          "plc_concealments": 0,
+          "total_payload_bytes": 16819
+        },
+        "dnsmos": {
+          "p808_mos": 3.9276,
+          "ovrl_mos": 3.1026,
+          "sig_mos": 3.4934,
+          "bak_mos": 3.8934
+        },
+        "plcmos_v2": 4.8013,
+        "pesq_wb": 4.3271,
+        "si_sdr_db": 10.7384,
+        "rms": 0.186556,
+        "peak": 0.87376,
+        "clipped_16k": false
+      },
+      {
+        "mode": "plc",
+        "mode_description": "32 kbps, 10% loss hint, FEC off, DRED off; neural PLC fallback",
+        "pattern": "random_10",
+        "desired_loss_rate": 0.1,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 10,
+          "lost": 20,
+          "max_payload_bytes": 109,
+          "mean_payload_bytes": 84.095,
+          "plc_concealments": 20,
+          "total_payload_bytes": 16819
+        },
+        "dnsmos": {
+          "p808_mos": 3.9125,
+          "ovrl_mos": 2.9719,
+          "sig_mos": 3.369,
+          "bak_mos": 3.8613
+        },
+        "plcmos_v2": 4.7664,
+        "pesq_wb": 1.8178,
+        "si_sdr_db": 5.9338,
+        "rms": 0.170745,
+        "peak": 0.843872,
+        "clipped_16k": false
+      },
+      {
+        "mode": "plc",
+        "mode_description": "32 kbps, 10% loss hint, FEC off, DRED off; neural PLC fallback",
+        "pattern": "random_20",
+        "desired_loss_rate": 0.2,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 10,
+          "lost": 37,
+          "max_payload_bytes": 109,
+          "mean_payload_bytes": 84.095,
+          "plc_concealments": 37,
+          "total_payload_bytes": 16819
+        },
+        "dnsmos": {
+          "p808_mos": 3.7764,
+          "ovrl_mos": 2.9232,
+          "sig_mos": 3.3877,
+          "bak_mos": 3.7586
+        },
+        "plcmos_v2": 4.3196,
+        "pesq_wb": 1.6738,
+        "si_sdr_db": 5.33,
+        "rms": 0.172508,
+        "peak": 0.857483,
+        "clipped_16k": false
+      },
+      {
+        "mode": "plc",
+        "mode_description": "32 kbps, 10% loss hint, FEC off, DRED off; neural PLC fallback",
+        "pattern": "random_40",
+        "desired_loss_rate": 0.4,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 10,
+          "lost": 64,
+          "max_payload_bytes": 109,
+          "mean_payload_bytes": 84.095,
+          "plc_concealments": 64,
+          "total_payload_bytes": 16819
+        },
+        "dnsmos": {
+          "p808_mos": 3.6009,
+          "ovrl_mos": 2.6854,
+          "sig_mos": 3.3522,
+          "bak_mos": 3.2963
+        },
+        "plcmos_v2": 3.0675,
+        "pesq_wb": 1.1869,
+        "si_sdr_db": 1.6342,
+        "rms": 0.149217,
+        "peak": 0.860107,
+        "clipped_16k": false
+      },
+      {
+        "mode": "plc",
+        "mode_description": "32 kbps, 10% loss hint, FEC off, DRED off; neural PLC fallback",
+        "pattern": "burst3_every20",
+        "desired_loss_rate": 0.15,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 10,
+          "lost": 30,
+          "max_payload_bytes": 109,
+          "mean_payload_bytes": 84.095,
+          "plc_concealments": 30,
+          "total_payload_bytes": 16819
+        },
+        "dnsmos": {
+          "p808_mos": 3.8314,
+          "ovrl_mos": 2.9474,
+          "sig_mos": 3.3557,
+          "bak_mos": 3.8476
+        },
+        "plcmos_v2": 4.569,
+        "pesq_wb": 1.3645,
+        "si_sdr_db": 4.5323,
+        "rms": 0.172987,
+        "peak": 0.876202,
+        "clipped_16k": false
+      },
+      {
+        "mode": "plc",
+        "mode_description": "32 kbps, 10% loss hint, FEC off, DRED off; neural PLC fallback",
+        "pattern": "burst5_every25",
+        "desired_loss_rate": 0.2,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 10,
+          "lost": 40,
+          "max_payload_bytes": 109,
+          "mean_payload_bytes": 84.095,
+          "plc_concealments": 40,
+          "total_payload_bytes": 16819
+        },
+        "dnsmos": {
+          "p808_mos": 3.7273,
+          "ovrl_mos": 2.996,
+          "sig_mos": 3.3966,
+          "bak_mos": 3.8714
+        },
+        "plcmos_v2": 4.2931,
+        "pesq_wb": 1.2108,
+        "si_sdr_db": 1.4283,
+        "rms": 0.162667,
+        "peak": 0.880596,
+        "clipped_16k": false
+      },
+      {
+        "mode": "fec",
+        "mode_description": "production default: 32 kbps, 10% loss hint, LBRR FEC on, DRED off",
+        "pattern": "clean",
+        "desired_loss_rate": 0.0,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": true,
+          "loss_perc": 10,
+          "lost": 0,
+          "max_payload_bytes": 106,
+          "mean_payload_bytes": 83.695,
+          "plc_concealments": 0,
+          "total_payload_bytes": 16739
+        },
+        "dnsmos": {
+          "p808_mos": 3.899,
+          "ovrl_mos": 3.0404,
+          "sig_mos": 3.4592,
+          "bak_mos": 3.8154
+        },
+        "plcmos_v2": 4.8017,
+        "pesq_wb": 4.305,
+        "si_sdr_db": 10.631,
+        "rms": 0.185859,
+        "peak": 0.892552,
+        "clipped_16k": false
+      },
+      {
+        "mode": "fec",
+        "mode_description": "production default: 32 kbps, 10% loss hint, LBRR FEC on, DRED off",
+        "pattern": "random_10",
+        "desired_loss_rate": 0.1,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 20,
+          "frames": 200,
+          "inband_fec": true,
+          "loss_perc": 10,
+          "lost": 20,
+          "max_payload_bytes": 106,
+          "mean_payload_bytes": 83.695,
+          "plc_concealments": 0,
+          "total_payload_bytes": 16739
+        },
+        "dnsmos": {
+          "p808_mos": 3.8819,
+          "ovrl_mos": 3.0961,
+          "sig_mos": 3.4901,
+          "bak_mos": 3.8726
+        },
+        "plcmos_v2": 4.8008,
+        "pesq_wb": 4.172,
+        "si_sdr_db": 10.4306,
+        "rms": 0.182944,
+        "peak": 0.895207,
+        "clipped_16k": false
+      },
+      {
+        "mode": "fec",
+        "mode_description": "production default: 32 kbps, 10% loss hint, LBRR FEC on, DRED off",
+        "pattern": "random_20",
+        "desired_loss_rate": 0.2,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 29,
+          "frames": 200,
+          "inband_fec": true,
+          "loss_perc": 10,
+          "lost": 37,
+          "max_payload_bytes": 106,
+          "mean_payload_bytes": 83.695,
+          "plc_concealments": 8,
+          "total_payload_bytes": 16739
+        },
+        "dnsmos": {
+          "p808_mos": 3.8194,
+          "ovrl_mos": 3.0893,
+          "sig_mos": 3.4879,
+          "bak_mos": 3.8723
+        },
+        "plcmos_v2": 4.7752,
+        "pesq_wb": 2.8849,
+        "si_sdr_db": 8.4366,
+        "rms": 0.181858,
+        "peak": 0.918217,
+        "clipped_16k": false
+      },
+      {
+        "mode": "fec",
+        "mode_description": "production default: 32 kbps, 10% loss hint, LBRR FEC on, DRED off",
+        "pattern": "random_40",
+        "desired_loss_rate": 0.4,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 40,
+          "frames": 200,
+          "inband_fec": true,
+          "loss_perc": 10,
+          "lost": 64,
+          "max_payload_bytes": 106,
+          "mean_payload_bytes": 83.695,
+          "plc_concealments": 24,
+          "total_payload_bytes": 16739
+        },
+        "dnsmos": {
+          "p808_mos": 3.8081,
+          "ovrl_mos": 2.9689,
+          "sig_mos": 3.406,
+          "bak_mos": 3.7536
+        },
+        "plcmos_v2": 4.672,
+        "pesq_wb": 1.6604,
+        "si_sdr_db": 4.5673,
+        "rms": 0.169417,
+        "peak": 0.859724,
+        "clipped_16k": false
+      },
+      {
+        "mode": "fec",
+        "mode_description": "production default: 32 kbps, 10% loss hint, LBRR FEC on, DRED off",
+        "pattern": "burst3_every20",
+        "desired_loss_rate": 0.15,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 10,
+          "frames": 200,
+          "inband_fec": true,
+          "loss_perc": 10,
+          "lost": 30,
+          "max_payload_bytes": 106,
+          "mean_payload_bytes": 83.695,
+          "plc_concealments": 20,
+          "total_payload_bytes": 16739
+        },
+        "dnsmos": {
+          "p808_mos": 3.8201,
+          "ovrl_mos": 3.035,
+          "sig_mos": 3.4466,
+          "bak_mos": 3.8557
+        },
+        "plcmos_v2": 4.6558,
+        "pesq_wb": 1.7227,
+        "si_sdr_db": 6.1187,
+        "rms": 0.175411,
+        "peak": 0.897129,
+        "clipped_16k": false
+      },
+      {
+        "mode": "fec",
+        "mode_description": "production default: 32 kbps, 10% loss hint, LBRR FEC on, DRED off",
+        "pattern": "burst5_every25",
+        "desired_loss_rate": 0.2,
+        "stats": {
+          "bitrate": 32000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 0,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 7,
+          "frames": 200,
+          "inband_fec": true,
+          "loss_perc": 10,
+          "lost": 40,
+          "max_payload_bytes": 106,
+          "mean_payload_bytes": 83.695,
+          "plc_concealments": 33,
+          "total_payload_bytes": 16739
+        },
+        "dnsmos": {
+          "p808_mos": 3.5139,
+          "ovrl_mos": 2.8791,
+          "sig_mos": 3.3195,
+          "bak_mos": 3.7256
+        },
+        "plcmos_v2": 4.2848,
+        "pesq_wb": 1.2487,
+        "si_sdr_db": 1.9608,
+        "rms": 0.171558,
+        "peak": 0.999969,
+        "clipped_16k": true
+      },
+      {
+        "mode": "dred10",
+        "mode_description": "production protected: 24 kbps, 25% loss hint, DRED 10 frames",
+        "pattern": "clean",
+        "desired_loss_rate": 0.0,
+        "stats": {
+          "bitrate": 24000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 10,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 25,
+          "lost": 0,
+          "max_payload_bytes": 81,
+          "mean_payload_bytes": 65.94,
+          "plc_concealments": 0,
+          "total_payload_bytes": 13188
+        },
+        "dnsmos": {
+          "p808_mos": 3.9316,
+          "ovrl_mos": 3.1053,
+          "sig_mos": 3.4894,
+          "bak_mos": 3.9102
+        },
+        "plcmos_v2": 4.7931,
+        "pesq_wb": 4.0492,
+        "si_sdr_db": 10.6032,
+        "rms": 0.18618,
+        "peak": 0.898529,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred10",
+        "mode_description": "production protected: 24 kbps, 25% loss hint, DRED 10 frames",
+        "pattern": "random_10",
+        "desired_loss_rate": 0.1,
+        "stats": {
+          "bitrate": 24000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 10,
+          "dred_recoveries": 19,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 25,
+          "lost": 20,
+          "max_payload_bytes": 81,
+          "mean_payload_bytes": 65.94,
+          "plc_concealments": 1,
+          "total_payload_bytes": 13188
+        },
+        "dnsmos": {
+          "p808_mos": 3.8854,
+          "ovrl_mos": 3.0435,
+          "sig_mos": 3.3879,
+          "bak_mos": 3.956
+        },
+        "plcmos_v2": 4.7812,
+        "pesq_wb": 2.5729,
+        "si_sdr_db": 5.8149,
+        "rms": 0.17459,
+        "peak": 0.86264,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred10",
+        "mode_description": "production protected: 24 kbps, 25% loss hint, DRED 10 frames",
+        "pattern": "random_20",
+        "desired_loss_rate": 0.2,
+        "stats": {
+          "bitrate": 24000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 10,
+          "dred_recoveries": 34,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 25,
+          "lost": 37,
+          "max_payload_bytes": 81,
+          "mean_payload_bytes": 65.94,
+          "plc_concealments": 3,
+          "total_payload_bytes": 13188
+        },
+        "dnsmos": {
+          "p808_mos": 3.7986,
+          "ovrl_mos": 2.95,
+          "sig_mos": 3.4148,
+          "bak_mos": 3.7542
+        },
+        "plcmos_v2": 4.455,
+        "pesq_wb": 2.189,
+        "si_sdr_db": 3.6379,
+        "rms": 0.173704,
+        "peak": 0.858063,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred10",
+        "mode_description": "production protected: 24 kbps, 25% loss hint, DRED 10 frames",
+        "pattern": "random_40",
+        "desired_loss_rate": 0.4,
+        "stats": {
+          "bitrate": 24000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 10,
+          "dred_recoveries": 62,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 25,
+          "lost": 64,
+          "max_payload_bytes": 81,
+          "mean_payload_bytes": 65.94,
+          "plc_concealments": 2,
+          "total_payload_bytes": 13188
+        },
+        "dnsmos": {
+          "p808_mos": 3.7153,
+          "ovrl_mos": 2.9163,
+          "sig_mos": 3.3723,
+          "bak_mos": 3.7378
+        },
+        "plcmos_v2": 4.5499,
+        "pesq_wb": 1.9389,
+        "si_sdr_db": 0.8584,
+        "rms": 0.16763,
+        "peak": 0.842773,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred10",
+        "mode_description": "production protected: 24 kbps, 25% loss hint, DRED 10 frames",
+        "pattern": "burst3_every20",
+        "desired_loss_rate": 0.15,
+        "stats": {
+          "bitrate": 24000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 10,
+          "dred_recoveries": 30,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 25,
+          "lost": 30,
+          "max_payload_bytes": 81,
+          "mean_payload_bytes": 65.94,
+          "plc_concealments": 0,
+          "total_payload_bytes": 13188
+        },
+        "dnsmos": {
+          "p808_mos": 3.8972,
+          "ovrl_mos": 3.1074,
+          "sig_mos": 3.4566,
+          "bak_mos": 3.9803
+        },
+        "plcmos_v2": 4.7449,
+        "pesq_wb": 2.7298,
+        "si_sdr_db": 5.2018,
+        "rms": 0.17778,
+        "peak": 0.895447,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred10",
+        "mode_description": "production protected: 24 kbps, 25% loss hint, DRED 10 frames",
+        "pattern": "burst5_every25",
+        "desired_loss_rate": 0.2,
+        "stats": {
+          "bitrate": 24000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 10,
+          "dred_recoveries": 33,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 25,
+          "lost": 40,
+          "max_payload_bytes": 81,
+          "mean_payload_bytes": 65.94,
+          "plc_concealments": 7,
+          "total_payload_bytes": 13188
+        },
+        "dnsmos": {
+          "p808_mos": 3.8361,
+          "ovrl_mos": 3.0924,
+          "sig_mos": 3.4602,
+          "bak_mos": 3.9119
+        },
+        "plcmos_v2": 4.6717,
+        "pesq_wb": 1.8002,
+        "si_sdr_db": 1.324,
+        "rms": 0.176327,
+        "peak": 0.893494,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred5",
+        "mode_description": "production emergency: 22 kbps, 40% loss hint, DRED 5 frames",
+        "pattern": "clean",
+        "desired_loss_rate": 0.0,
+        "stats": {
+          "bitrate": 22000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 5,
+          "dred_recoveries": 0,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 40,
+          "lost": 0,
+          "max_payload_bytes": 77,
+          "mean_payload_bytes": 61.22,
+          "plc_concealments": 0,
+          "total_payload_bytes": 12244
+        },
+        "dnsmos": {
+          "p808_mos": 3.854,
+          "ovrl_mos": 3.1683,
+          "sig_mos": 3.518,
+          "bak_mos": 3.9747
+        },
+        "plcmos_v2": 4.8084,
+        "pesq_wb": 3.9887,
+        "si_sdr_db": 10.1953,
+        "rms": 0.185833,
+        "peak": 0.893127,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred5",
+        "mode_description": "production emergency: 22 kbps, 40% loss hint, DRED 5 frames",
+        "pattern": "random_10",
+        "desired_loss_rate": 0.1,
+        "stats": {
+          "bitrate": 22000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 5,
+          "dred_recoveries": 18,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 40,
+          "lost": 20,
+          "max_payload_bytes": 77,
+          "mean_payload_bytes": 61.22,
+          "plc_concealments": 2,
+          "total_payload_bytes": 12244
+        },
+        "dnsmos": {
+          "p808_mos": 3.8578,
+          "ovrl_mos": 3.0887,
+          "sig_mos": 3.4435,
+          "bak_mos": 3.9558
+        },
+        "plcmos_v2": 4.7883,
+        "pesq_wb": 2.5396,
+        "si_sdr_db": 5.6733,
+        "rms": 0.174462,
+        "peak": 0.865326,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred5",
+        "mode_description": "production emergency: 22 kbps, 40% loss hint, DRED 5 frames",
+        "pattern": "random_20",
+        "desired_loss_rate": 0.2,
+        "stats": {
+          "bitrate": 22000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 5,
+          "dred_recoveries": 34,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 40,
+          "lost": 37,
+          "max_payload_bytes": 77,
+          "mean_payload_bytes": 61.22,
+          "plc_concealments": 3,
+          "total_payload_bytes": 12244
+        },
+        "dnsmos": {
+          "p808_mos": 3.7855,
+          "ovrl_mos": 2.9767,
+          "sig_mos": 3.4068,
+          "bak_mos": 3.8016
+        },
+        "plcmos_v2": 4.4185,
+        "pesq_wb": 2.1423,
+        "si_sdr_db": 3.3666,
+        "rms": 0.172115,
+        "peak": 0.835571,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred5",
+        "mode_description": "production emergency: 22 kbps, 40% loss hint, DRED 5 frames",
+        "pattern": "random_40",
+        "desired_loss_rate": 0.4,
+        "stats": {
+          "bitrate": 22000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 5,
+          "dred_recoveries": 53,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 40,
+          "lost": 64,
+          "max_payload_bytes": 77,
+          "mean_payload_bytes": 61.22,
+          "plc_concealments": 11,
+          "total_payload_bytes": 12244
+        },
+        "dnsmos": {
+          "p808_mos": 3.6509,
+          "ovrl_mos": 2.943,
+          "sig_mos": 3.3908,
+          "bak_mos": 3.7336
+        },
+        "plcmos_v2": 4.2312,
+        "pesq_wb": 1.5925,
+        "si_sdr_db": 1.0262,
+        "rms": 0.163263,
+        "peak": 0.843414,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred5",
+        "mode_description": "production emergency: 22 kbps, 40% loss hint, DRED 5 frames",
+        "pattern": "burst3_every20",
+        "desired_loss_rate": 0.15,
+        "stats": {
+          "bitrate": 22000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 5,
+          "dred_recoveries": 20,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 40,
+          "lost": 30,
+          "max_payload_bytes": 77,
+          "mean_payload_bytes": 61.22,
+          "plc_concealments": 10,
+          "total_payload_bytes": 12244
+        },
+        "dnsmos": {
+          "p808_mos": 3.8163,
+          "ovrl_mos": 3.1183,
+          "sig_mos": 3.4712,
+          "bak_mos": 3.9777
+        },
+        "plcmos_v2": 4.6271,
+        "pesq_wb": 1.8265,
+        "si_sdr_db": 4.6263,
+        "rms": 0.176065,
+        "peak": 0.886902,
+        "clipped_16k": false
+      },
+      {
+        "mode": "dred5",
+        "mode_description": "production emergency: 22 kbps, 40% loss hint, DRED 5 frames",
+        "pattern": "burst5_every25",
+        "desired_loss_rate": 0.2,
+        "stats": {
+          "bitrate": 22000,
+          "complexity": 6,
+          "decode_failures": 0,
+          "dred_frames": 5,
+          "dred_recoveries": 15,
+          "encoder_lookahead_ms": 6.5,
+          "encoder_lookahead_samples": 312,
+          "fec_recoveries": 0,
+          "frames": 200,
+          "inband_fec": false,
+          "loss_perc": 40,
+          "lost": 40,
+          "max_payload_bytes": 77,
+          "mean_payload_bytes": 61.22,
+          "plc_concealments": 25,
+          "total_payload_bytes": 12244
+        },
+        "dnsmos": {
+          "p808_mos": 3.67,
+          "ovrl_mos": 3.0219,
+          "sig_mos": 3.3957,
+          "bak_mos": 3.8743
+        },
+        "plcmos_v2": 4.4974,
+        "pesq_wb": 1.2678,
+        "si_sdr_db": 0.1944,
+        "rms": 0.168478,
+        "peak": 0.891296,
+        "clipped_16k": false
+      }
+    ]
+  },
+  "aec": {
+    "description": "Production NLMS AEC from crates/client/src/audio/aec.rs, no AGC/HPF. AECMOS 48 kHz model with matching talk_type; double-talk PESQ/SI-SDR reference is near clean_a. Room impulse response is a direct path plus five sparse early reflections inside the NLMS 40 ms tail.",
+    "scenarios": {
+      "far_only": {
+        "no_aec": {
+          "aecmos": {
+            "echo_mos": 1.2135,
+            "deg_mos": 4.9999,
+            "talk_type": "st",
+            "model_name": "aecmos_48kHz"
+          },
+          "rms_in": 0.062468,
+          "rms_out": 0.062468,
+          "echo_reduction_db": 0.0,
+          "dnsmos": {
+            "p808_mos": 3.5275,
+            "ovrl_mos": 2.5255,
+            "sig_mos": 3.4271,
+            "bak_mos": 2.8994
+          },
+          "pesq_wb": null,
+          "si_sdr_db": null
+        },
+        "aec": {
+          "aecmos": {
+            "echo_mos": 2.6132,
+            "deg_mos": 4.9998,
+            "talk_type": "st",
+            "model_name": "aecmos_48kHz"
+          },
+          "rms_in": 0.062468,
+          "rms_out": 0.008813,
+          "echo_reduction_db": 17.011,
+          "dnsmos": {
+            "p808_mos": 2.6455,
+            "ovrl_mos": 1.4611,
+            "sig_mos": 1.9468,
+            "bak_mos": 2.4059
+          },
+          "pesq_wb": null,
+          "si_sdr_db": null
+        },
+        "aec+dfn3": {
+          "aecmos": {
+            "echo_mos": 2.1059,
+            "deg_mos": 5.0,
+            "talk_type": "st",
+            "model_name": "aecmos_48kHz"
+          },
+          "rms_in": 0.062468,
+          "rms_out": 0.00375,
+          "echo_reduction_db": 24.432,
+          "dnsmos": {
+            "p808_mos": 3.3578,
+            "ovrl_mos": 1.7767,
+            "sig_mos": 2.0096,
+            "bak_mos": 3.8359
+          },
+          "pesq_wb": null,
+          "si_sdr_db": null
+        },
+        "aec+dpdfnet2": {
+          "aecmos": {
+            "echo_mos": 2.1359,
+            "deg_mos": 5.0,
+            "talk_type": "st",
+            "model_name": "aecmos_48kHz"
+          },
+          "rms_in": 0.062468,
+          "rms_out": 0.004896,
+          "echo_reduction_db": 22.117,
+          "dnsmos": {
+            "p808_mos": 2.807,
+            "ovrl_mos": 1.7941,
+            "sig_mos": 1.9947,
+            "bak_mos": 3.8101
+          },
+          "pesq_wb": null,
+          "si_sdr_db": null
+        },
+        "aec+gigaedge": {
+          "aecmos": {
+            "echo_mos": 2.5972,
+            "deg_mos": 4.9999,
+            "talk_type": "st",
+            "model_name": "aecmos_48kHz"
+          },
+          "rms_in": 0.062468,
+          "rms_out": 0.006196,
+          "echo_reduction_db": 20.071,
+          "dnsmos": {
+            "p808_mos": 2.7726,
+            "ovrl_mos": 1.473,
+            "sig_mos": 1.7751,
+            "bak_mos": 3.3324
+          },
+          "pesq_wb": null,
+          "si_sdr_db": null
+        }
+      },
+      "double_talk": {
+        "no_aec": {
+          "aecmos": {
+            "echo_mos": 1.4633,
+            "deg_mos": 4.3788,
+            "talk_type": "dt",
+            "model_name": "aecmos_48kHz"
+          },
+          "rms_in": 0.18355,
+          "rms_out": 0.18355,
+          "echo_reduction_db": 0.0,
+          "dnsmos": {
+            "p808_mos": 3.2725,
+            "ovrl_mos": 1.9839,
+            "sig_mos": 3.0307,
+            "bak_mos": 2.4502
+          },
+          "pesq_wb": 1.1289,
+          "si_sdr_db": 8.828
+        },
+        "aec": {
+          "aecmos": {
+            "echo_mos": 1.7316,
+            "deg_mos": 4.1513,
+            "talk_type": "dt",
+            "model_name": "aecmos_48kHz"
+          },
+          "rms_in": 0.18355,
+          "rms_out": 0.176602,
+          "echo_reduction_db": 0.335,
+          "dnsmos": {
+            "p808_mos": 3.0463,
+            "ovrl_mos": 1.9701,
+            "sig_mos": 3.0529,
+            "bak_mos": 2.2856
+          },
+          "pesq_wb": 1.1264,
+          "si_sdr_db": 8.2447
+        },
+        "aec+dfn3": {
+          "aecmos": {
+            "echo_mos": 4.0659,
+            "deg_mos": 4.3736,
+            "talk_type": "dt",
+            "model_name": "aecmos_48kHz"
+          },
+          "rms_in": 0.18355,
+          "rms_out": 0.126211,
+          "echo_reduction_db": 3.253,
+          "dnsmos": {
+            "p808_mos": 3.6311,
+            "ovrl_mos": 2.1362,
+            "sig_mos": 2.524,
+            "bak_mos": 3.3311
+          },
+          "pesq_wb": 1.57,
+          "si_sdr_db": 6.5157
+        },
+        "aec+dpdfnet2": {
+          "aecmos": {
+            "echo_mos": 4.403,
+            "deg_mos": 4.4015,
+            "talk_type": "dt",
+            "model_name": "aecmos_48kHz"
+          },
+          "rms_in": 0.18355,
+          "rms_out": 0.159713,
+          "echo_reduction_db": 1.208,
+          "dnsmos": {
+            "p808_mos": 3.708,
+            "ovrl_mos": 3.0046,
+            "sig_mos": 3.3597,
+            "bak_mos": 3.9227
+          },
+          "pesq_wb": 1.9066,
+          "si_sdr_db": 12.4035
+        },
+        "aec+gigaedge": {
+          "aecmos": {
+            "echo_mos": 2.2288,
+            "deg_mos": 3.5112,
+            "talk_type": "dt",
+            "model_name": "aecmos_48kHz"
+          },
+          "rms_in": 0.18355,
+          "rms_out": 0.124576,
+          "echo_reduction_db": 3.366,
+          "dnsmos": {
+            "p808_mos": 3.1193,
+            "ovrl_mos": 1.6544,
+            "sig_mos": 2.1224,
+            "bak_mos": 3.0466
+          },
+          "pesq_wb": 1.3764,
+          "si_sdr_db": 8.9304
+        }
+      }
+    }
+  },
+  "delay_budget": {
+    "assumptions": {
+      "capture_device_buffer_ms": 10.0,
+      "capture_resampler_ms_48k": 0.0,
+      "capture_resampler_ms_other": 0.5,
+      "capture_frame_assembly_ms": 20.0,
+      "encode_lookahead_ms": 6.5,
+      "output_feeder_cushion_ms": 20.0,
+      "output_callback_period_ms": 10.0,
+      "output_device_hardware_ms": 10.0,
+      "suppression_off_lookahead_ms": 0.0,
+      "suppression_enabled_lookahead_ms": 30.0,
+      "notes": "Device callback period, hardware capture/playback latency, and output cushion are assumptions, not measurements. Capture frame assembly is one 20 ms Opus frame. The selected profile latency is treated as the sender-to-receiver one-way network latency including relay."
+    },
+    "encode_lookahead_measurement_source": "libopus OPUS_GET_LOOKAHEAD (opus_loss tool)",
+    "profiles": [
+      {
+        "profile": {
+          "name": "lan_baseline",
+          "source": "existing_harness_profile",
+          "latency_ms": 12,
+          "seed": 0
+        },
+        "frames": 500,
+        "received_played": 470,
+        "plc_frames": 0,
+        "duplicates_dropped": 0,
+        "late_packets_dropped": 0,
+        "first_played_ms": 40.0,
+        "fixed_stages_ms": {
+          "capture_device_buffer_ms": 10.0,
+          "capture_resampler_ms": 0.0,
+          "capture_frame_assembly_ms": 20.0,
+          "suppression_lookahead_off_ms": 0.0,
+          "suppression_lookahead_enabled_ms": 30.0,
+          "encode_lookahead_ms": 6.5,
+          "output_feeder_cushion_ms": 20.0,
+          "output_callback_period_ms": 10.0,
+          "output_device_hardware_ms": 10.0
+        },
+        "network_ms": {
+          "p50_ms": 12.0,
+          "p95_ms": 12.0
+        },
+        "jitter_buffer_ms": {
+          "p50_ms": 28.0,
+          "p95_ms": 28.0
+        },
+        "total_ms": {
+          "suppression_off": {
+            "p50_ms": 116.5,
+            "p95_ms": 116.5,
+            "min_ms": 116.5,
+            "max_ms": 116.5
+          },
+          "suppression_enabled": {
+            "p50_ms": 146.5,
+            "p95_ms": 146.5,
+            "min_ms": 146.5,
+            "max_ms": 146.5
+          }
+        },
+        "g114": {
+          "transparent_target_ms": 150,
+          "planning_limit_ms": 400,
+          "p50_exceeds_transparent": false,
+          "p95_exceeds_transparent": false,
+          "p95_exceeds_planning": false
+        }
+      },
+      {
+        "profile": {
+          "name": "wan_latency_80",
+          "source": "existing_harness_profile",
+          "latency_ms": 80,
+          "seed": 0
+        },
+        "frames": 500,
+        "received_played": 470,
+        "plc_frames": 0,
+        "duplicates_dropped": 0,
+        "late_packets_dropped": 0,
+        "first_played_ms": 100.0,
+        "fixed_stages_ms": {
+          "capture_device_buffer_ms": 10.0,
+          "capture_resampler_ms": 0.0,
+          "capture_frame_assembly_ms": 20.0,
+          "suppression_lookahead_off_ms": 0.0,
+          "suppression_lookahead_enabled_ms": 30.0,
+          "encode_lookahead_ms": 6.5,
+          "output_feeder_cushion_ms": 20.0,
+          "output_callback_period_ms": 10.0,
+          "output_device_hardware_ms": 10.0
+        },
+        "network_ms": {
+          "p50_ms": 80.0,
+          "p95_ms": 80.0
+        },
+        "jitter_buffer_ms": {
+          "p50_ms": 20.0,
+          "p95_ms": 20.0
+        },
+        "total_ms": {
+          "suppression_off": {
+            "p50_ms": 176.5,
+            "p95_ms": 176.5,
+            "min_ms": 176.5,
+            "max_ms": 176.5
+          },
+          "suppression_enabled": {
+            "p50_ms": 206.5,
+            "p95_ms": 206.5,
+            "min_ms": 206.5,
+            "max_ms": 206.5
+          }
+        },
+        "g114": {
+          "transparent_target_ms": 150,
+          "planning_limit_ms": 400,
+          "p50_exceeds_transparent": true,
+          "p95_exceeds_transparent": true,
+          "p95_exceeds_planning": false
+        }
+      },
+      {
+        "profile": {
+          "name": "jitter_reorder_duplicates",
+          "source": "existing_harness_profile",
+          "latency_ms": 15,
+          "jitter_ms": 12,
+          "reorder_every": 11,
+          "reorder_delay_ms": 25,
+          "duplicate_every": 13,
+          "duplicate_delay_ms": 25,
+          "seed": 42
+        },
+        "frames": 500,
+        "received_played": 470,
+        "plc_frames": 0,
+        "duplicates_dropped": 38,
+        "late_packets_dropped": 0,
+        "first_played_ms": 60.0,
+        "fixed_stages_ms": {
+          "capture_device_buffer_ms": 10.0,
+          "capture_resampler_ms": 0.0,
+          "capture_frame_assembly_ms": 20.0,
+          "suppression_lookahead_off_ms": 0.0,
+          "suppression_lookahead_enabled_ms": 30.0,
+          "encode_lookahead_ms": 6.5,
+          "output_feeder_cushion_ms": 20.0,
+          "output_callback_period_ms": 10.0,
+          "output_device_hardware_ms": 10.0
+        },
+        "network_ms": {
+          "p50_ms": 21.9318435,
+          "p95_ms": 46.58776889999999
+        },
+        "jitter_buffer_ms": {
+          "p50_ms": 73.36386343016056,
+          "p95_ms": 83.63207529763471
+        },
+        "total_ms": {
+          "suppression_off": {
+            "p50_ms": 176.5208333333333,
+            "p95_ms": 176.52084832100385,
+            "min_ms": 136.52095785617416,
+            "max_ms": 176.5209353939504
+          },
+          "suppression_enabled": {
+            "p50_ms": 206.5208333333333,
+            "p95_ms": 206.52084832100385,
+            "min_ms": 166.52095785617416,
+            "max_ms": 206.5209353939504
+          }
+        },
+        "g114": {
+          "transparent_target_ms": 150,
+          "planning_limit_ms": 400,
+          "p50_exceeds_transparent": true,
+          "p95_exceeds_transparent": true,
+          "p95_exceeds_planning": false
+        }
+      },
+      {
+        "profile": {
+          "name": "loss_single",
+          "source": "existing_harness_profile",
+          "latency_ms": 12,
+          "loss_every": 15,
+          "loss_offset": 14,
+          "loss_burst": 1,
+          "seed": 0
+        },
+        "frames": 500,
+        "received_played": 438,
+        "plc_frames": 33,
+        "duplicates_dropped": 0,
+        "late_packets_dropped": 0,
+        "first_played_ms": 40.0,
+        "fixed_stages_ms": {
+          "capture_device_buffer_ms": 10.0,
+          "capture_resampler_ms": 0.0,
+          "capture_frame_assembly_ms": 20.0,
+          "suppression_lookahead_off_ms": 0.0,
+          "suppression_lookahead_enabled_ms": 30.0,
+          "encode_lookahead_ms": 6.5,
+          "output_feeder_cushion_ms": 20.0,
+          "output_callback_period_ms": 10.0,
+          "output_device_hardware_ms": 10.0
+        },
+        "network_ms": {
+          "p50_ms": 12.0,
+          "p95_ms": 12.0
+        },
+        "jitter_buffer_ms": {
+          "p50_ms": 28.02084526080762,
+          "p95_ms": 28.020855788310996
+        },
+        "total_ms": {
+          "suppression_off": {
+            "p50_ms": 116.52084526080762,
+            "p95_ms": 116.520855788311,
+            "min_ms": 116.52083836532461,
+            "max_ms": 116.5208557883143
+          },
+          "suppression_enabled": {
+            "p50_ms": 146.52084526080762,
+            "p95_ms": 146.520855788311,
+            "min_ms": 146.5208383653246,
+            "max_ms": 146.5208557883143
+          }
+        },
+        "g114": {
+          "transparent_target_ms": 150,
+          "planning_limit_ms": 400,
+          "p50_exceeds_transparent": false,
+          "p95_exceeds_transparent": false,
+          "p95_exceeds_planning": false
+        }
+      },
+      {
+        "profile": {
+          "name": "loss_burst",
+          "source": "existing_harness_profile",
+          "latency_ms": 12,
+          "loss_every": 40,
+          "loss_offset": 20,
+          "loss_burst": 3,
+          "seed": 0
+        },
+        "frames": 500,
+        "received_played": 437,
+        "plc_frames": 36,
+        "duplicates_dropped": 0,
+        "late_packets_dropped": 0,
+        "first_played_ms": 40.0,
+        "fixed_stages_ms": {
+          "capture_device_buffer_ms": 10.0,
+          "capture_resampler_ms": 0.0,
+          "capture_frame_assembly_ms": 20.0,
+          "suppression_lookahead_off_ms": 0.0,
+          "suppression_lookahead_enabled_ms": 30.0,
+          "encode_lookahead_ms": 6.5,
+          "output_feeder_cushion_ms": 20.0,
+          "output_callback_period_ms": 10.0,
+          "output_device_hardware_ms": 10.0
+        },
+        "network_ms": {
+          "p50_ms": 12.0,
+          "p95_ms": 12.0
+        },
+        "jitter_buffer_ms": {
+          "p50_ms": 28.02084375521099,
+          "p95_ms": 28.020886713000436
+        },
+        "total_ms": {
+          "suppression_off": {
+            "p50_ms": 116.52084375521099,
+            "p95_ms": 116.52088671300044,
+            "min_ms": 116.52083333333303,
+            "max_ms": 116.52089783554766
+          },
+          "suppression_enabled": {
+            "p50_ms": 146.520843755211,
+            "p95_ms": 146.52088671300044,
+            "min_ms": 146.52083333333303,
+            "max_ms": 146.52089783554766
+          }
+        },
+        "g114": {
+          "transparent_target_ms": 150,
+          "planning_limit_ms": 400,
+          "p50_exceeds_transparent": false,
+          "p95_exceeds_transparent": false,
+          "p95_exceeds_planning": false
+        }
+      },
+      {
+        "profile": {
+          "name": "bandwidth_cap",
+          "source": "existing_harness_profile",
+          "latency_ms": 10,
+          "bandwidth_bps": 53240,
+          "seed": 0
+        },
+        "frames": 500,
+        "received_played": 470,
+        "plc_frames": 0,
+        "duplicates_dropped": 0,
+        "late_packets_dropped": 0,
+        "first_played_ms": 60.0,
+        "fixed_stages_ms": {
+          "capture_device_buffer_ms": 10.0,
+          "capture_resampler_ms": 0.0,
+          "capture_frame_assembly_ms": 20.0,
+          "suppression_lookahead_off_ms": 0.0,
+          "suppression_lookahead_enabled_ms": 30.0,
+          "encode_lookahead_ms": 6.5,
+          "output_feeder_cushion_ms": 20.0,
+          "output_callback_period_ms": 10.0,
+          "output_device_hardware_ms": 10.0
+        },
+        "network_ms": {
+          "p50_ms": 28.181818,
+          "p95_ms": 28.181818
+        },
+        "jitter_buffer_ms": {
+          "p50_ms": 31.81818199999998,
+          "p95_ms": 31.81818200000089
+        },
+        "total_ms": {
+          "suppression_off": {
+            "p50_ms": 136.49999999999997,
+            "p95_ms": 136.50000000000088,
+            "min_ms": 136.49999999999997,
+            "max_ms": 136.50000000000088
+          },
+          "suppression_enabled": {
+            "p50_ms": 166.49999999999997,
+            "p95_ms": 166.50000000000088,
+            "min_ms": 166.49999999999997,
+            "max_ms": 166.50000000000088
+          }
+        },
+        "g114": {
+          "transparent_target_ms": 150,
+          "planning_limit_ms": 400,
+          "p50_exceeds_transparent": true,
+          "p95_exceeds_transparent": true,
+          "p95_exceeds_planning": false
+        }
+      },
+      {
+        "profile": {
+          "name": "stress_jitter_40ms",
+          "source": "derived_stress_profile",
+          "latency_ms": 20,
+          "jitter_ms": 40,
+          "seed": 7
+        },
+        "frames": 500,
+        "received_played": 470,
+        "plc_frames": 0,
+        "duplicates_dropped": 0,
+        "late_packets_dropped": 0,
+        "first_played_ms": 60.0,
+        "fixed_stages_ms": {
+          "capture_device_buffer_ms": 10.0,
+          "capture_resampler_ms": 0.0,
+          "capture_frame_assembly_ms": 20.0,
+          "suppression_lookahead_off_ms": 0.0,
+          "suppression_lookahead_enabled_ms": 30.0,
+          "encode_lookahead_ms": 6.5,
+          "output_feeder_cushion_ms": 20.0,
+          "output_callback_period_ms": 10.0,
+          "output_device_hardware_ms": 10.0
+        },
+        "network_ms": {
+          "p50_ms": 38.5926245,
+          "p95_ms": 57.97328425
+        },
+        "jitter_buffer_ms": {
+          "p50_ms": 89.95771115001298,
+          "p95_ms": 117.23785113941278
+        },
+        "total_ms": {
+          "suppression_off": {
+            "p50_ms": 216.52083333333331,
+            "p95_ms": 216.52090424747644,
+            "min_ms": 136.52259579265112,
+            "max_ms": 216.52096782117255
+          },
+          "suppression_enabled": {
+            "p50_ms": 246.52083333333331,
+            "p95_ms": 246.52090424747644,
+            "min_ms": 166.52259579265112,
+            "max_ms": 246.52096782117255
+          }
+        },
+        "g114": {
+          "transparent_target_ms": 150,
+          "planning_limit_ms": 400,
+          "p50_exceeds_transparent": true,
+          "p95_exceeds_transparent": true,
+          "p95_exceeds_planning": false
+        }
+      },
+      {
+        "profile": {
+          "name": "stress_latency_250_jitter_40ms",
+          "source": "derived_stress_profile",
+          "latency_ms": 250,
+          "jitter_ms": 40,
+          "seed": 7
+        },
+        "frames": 500,
+        "received_played": 470,
+        "plc_frames": 0,
+        "duplicates_dropped": 0,
+        "late_packets_dropped": 0,
+        "first_played_ms": 300.0,
+        "fixed_stages_ms": {
+          "capture_device_buffer_ms": 10.0,
+          "capture_resampler_ms": 0.0,
+          "capture_frame_assembly_ms": 20.0,
+          "suppression_lookahead_off_ms": 0.0,
+          "suppression_lookahead_enabled_ms": 30.0,
+          "encode_lookahead_ms": 6.5,
+          "output_feeder_cushion_ms": 20.0,
+          "output_callback_period_ms": 10.0,
+          "output_device_hardware_ms": 10.0
+        },
+        "network_ms": {
+          "p50_ms": 268.5926245,
+          "p95_ms": 287.97328425
+        },
+        "jitter_buffer_ms": {
+          "p50_ms": 91.85986450892551,
+          "p95_ms": 121.32998677190898
+        },
+        "total_ms": {
+          "suppression_off": {
+            "p50_ms": 436.52087956500543,
+            "p95_ms": 456.5208583762623,
+            "min_ms": 376.5222502698356,
+            "max_ms": 456.5209216676791
+          },
+          "suppression_enabled": {
+            "p50_ms": 466.52087956500543,
+            "p95_ms": 486.5208583762623,
+            "min_ms": 406.5222502698356,
+            "max_ms": 486.5209216676791
+          }
+        },
+        "g114": {
+          "transparent_target_ms": 150,
+          "planning_limit_ms": 400,
+          "p50_exceeds_transparent": true,
+          "p95_exceeds_transparent": true,
+          "p95_exceeds_planning": true
+        }
+      }
+    ]
+  },
+  "gate_evaluation": {
+    "dpdfnet2": {
+      "p808_mean": 3.5549,
+      "p808_delta": 0.045,
+      "ovrl_mean": 2.9354,
+      "ovrl_delta": 0.4668,
+      "pesq_mean": 2.7314,
+      "pesq_delta": 0.7194,
+      "sisdr_mean": 16.9659,
+      "sisdr_delta": 5.7331,
+      "delay_ms": 40.0,
+      "delay_ok_30ms": false,
+      "clear_perceptual_win_rule": "mean P.808 +0.05, PESQ-WB +0.05, SI-SDR +0.25 dB over DFN3 on all 6 conditions",
+      "recommendation": "reject for 30 ms path (delay exceeds spec); optional maximum-quality mode only"
+    },
+    "gigaedge": {
+      "p808_mean": 3.1392,
+      "p808_delta": -0.3707,
+      "ovrl_mean": 1.92,
+      "ovrl_delta": -0.5486,
+      "pesq_mean": 1.6346,
+      "pesq_delta": -0.3774,
+      "sisdr_mean": 9.9893,
+      "sisdr_delta": -1.2435,
+      "delay_ms": 16.0,
+      "delay_ok_30ms": true,
+      "clear_perceptual_win_rule": "mean P.808 +0.05, PESQ-WB +0.05, SI-SDR +0.25 dB over DFN3 on all 6 conditions",
+      "recommendation": "reject (no clear perceptual win over DFN3)"
+    }
+  },
+  "thresholds": {
+    "metric_regression": {
+      "plcmos": 0.15,
+      "dnsmos_p808": 0.15,
+      "dnsmos_ovrl": 0.15,
+      "pesq_wb": 0.1,
+      "si_sdr_db": 0.5,
+      "aecmos_echo": 0.15,
+      "aecmos_deg": 0.15
+    },
+    "delay_budget": {
+      "g114_transparent_ms": 150,
+      "g114_planning_ms": 400,
+      "lan_baseline_p95_budget_ms": 150,
+      "max_p95_regression_ms": 5.0,
+      "note": "high-jitter profiles report G.114 exceedance; they are not failures"
+    },
+    "denoiser_adoption": {
+      "max_lookahead_ms": 30,
+      "rule": "adopt replacement only with clear perceptual win and <=30 ms delay, otherwise keep RNNoise/DFN3 unchanged",
+      "subjective_anchor_required": [
+        "ITU-T P.800 DMOS",
+        "ITU-T P.808 crowdsourced MOS",
+        "ITU-T P.835 SIG/BAK/OVRL",
+        "MUSHRA for codec/denoiser comparisons"
+      ]
+    }
+  },
+  "sample_counts": {
+    "denoisers": "6 conditions x 4 variants (input/DFN3/DPDFNet2/GigaEdge) = 24 scored outputs (192000 samples each); CPU timing 5 passes x 480 10 ms frames on 4.8 s fan audio",
+    "opus_loss": "24 runs x 200 packets = 4800 packet slots, 764 lost packets, 1 fixture",
+    "aec": "2 scenarios x 5 variants = 10 AECMOS scores (192000 samples each)",
+    "delay_budget": "8 profiles x 500 frames"
+  },
+  "subjective_anchor": [
+    "ITU-T P.800 DMOS",
+    "ITU-T P.808 crowdsourced MOS",
+    "ITU-T P.835 SIG/BAK/OVRL",
+    "MUSHRA for codec/denoiser comparisons"
+  ],
+  "limitations": [
+    "Fixtures are macOS TTS and synthetic noise, not real recorded calls.",
+    "x86_64 CPU/RTF and real device output latency are not measured on this Apple Silicon host.",
+    "GigaEdge ONNX was run through a Python/onnxruntime reproduction of the C++ reference, not the C++ SDK.",
+    "NISQA/SIGMOS were not run (separate torch-heavy stack); AECMOS echo/deg need real recordings for final judgement.",
+    "PLCMOS uses one fixed numpy rater seed per call; DNSMOS uses 16 kHz downsampled 9.01 s windows."
+  ]
+}

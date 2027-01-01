@@ -8,12 +8,12 @@ use crate::screen_capture::ScreenQuality;
 const MIN_VIDEO_KBPS: u32 = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Rate {
-    pub(super) kbps: u32,
-    pub(super) fps: u32,
+pub(crate) struct Rate {
+    pub(crate) kbps: u32,
+    pub(crate) fps: u32,
 }
 
-pub(super) struct CongestionControl {
+pub(crate) struct CongestionControl {
     ceiling: Rate,
     kbps: u32,
     last_sequence: Option<u32>,
@@ -22,10 +22,11 @@ pub(super) struct CongestionControl {
 
 impl CongestionControl {
     pub(super) fn new(quality: ScreenQuality) -> Self {
-        let ceiling = Rate {
-            kbps: quality.bitrate_kbps(),
-            fps: quality.fps(),
-        };
+        Self::with_limit(quality.bitrate_kbps(), quality.fps())
+    }
+
+    pub(crate) fn with_limit(kbps: u32, fps: u32) -> Self {
+        let ceiling = Rate { kbps, fps };
         Self {
             ceiling,
             kbps: ceiling.kbps,
@@ -34,14 +35,14 @@ impl CongestionControl {
         }
     }
 
-    pub(super) fn rate(&self) -> Rate {
+    pub(crate) fn rate(&self) -> Rate {
         Rate {
             kbps: self.kbps,
             fps: (self.ceiling.fps * self.kbps / self.ceiling.kbps).max(5),
         }
     }
 
-    pub(super) fn observe(&mut self, ssrc: u32, report: &ReceptionReport) {
+    pub(crate) fn observe(&mut self, ssrc: u32, report: &ReceptionReport) {
         let sequence = report.last_sequence_number;
         if report.ssrc != ssrc
             || self.last_sequence.is_some_and(|last| {
@@ -56,7 +57,7 @@ impl CongestionControl {
     }
 
     /// Worst viewer loss fraction (units of 1/256) aggregated by the relay.
-    pub(super) fn observe_viewer(&mut self, fraction_lost: u8) {
+    pub(crate) fn observe_viewer(&mut self, fraction_lost: u8) {
         self.adjust(fraction_lost);
     }
 
@@ -88,14 +89,14 @@ const BYTE_CREDIT: u64 = 8_000_000;
 // Only about two MTU-sized packets may go out together, even after an idle share.
 const BURST_CREDIT: u64 = 2600 * BYTE_CREDIT;
 
-pub(super) struct Pacer {
+pub(crate) struct Pacer {
     budget: u64,
     last: Instant,
     kbps: u32,
 }
 
 impl Pacer {
-    pub(super) fn new(now: Instant, kbps: u32) -> Self {
+    pub(crate) fn new(now: Instant, kbps: u32) -> Self {
         Self {
             budget: BURST_CREDIT,
             last: now,
@@ -104,7 +105,7 @@ impl Pacer {
     }
 
     /// Returns when to retry, or charges the packet to the current budget.
-    pub(super) fn reserve(&mut self, bytes: usize, now: Instant, kbps: u32) -> Option<Instant> {
+    pub(crate) fn reserve(&mut self, bytes: usize, now: Instant, kbps: u32) -> Option<Instant> {
         let cost = bytes as u64 * BYTE_CREDIT;
         debug_assert!(cost <= BURST_CREDIT);
         self.budget = (u128::from(self.budget)

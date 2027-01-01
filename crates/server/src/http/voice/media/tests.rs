@@ -102,7 +102,11 @@ async fn existing_voice_offer_stays_audio_only() -> anyhow::Result<()> {
     let rooms = Rooms::new(broadcast::channel(1).0);
     let member = rooms.join(Uuid::new_v4(), "Sharer".into(), (Uuid::new_v4(), 1));
     let (_uplink, _screen) = peer
-        .uplink(member.source.clone(), ScreenCapabilities::default())
+        .uplink(
+            member.source.clone(),
+            ScreenCapabilities::default(),
+            voice_protocol::CameraCapabilities::default(),
+        )
         .await?;
 
     let sdp = timeout(Duration::from_secs(5), peer.offer()).await??;
@@ -356,7 +360,11 @@ async fn audio_relay_preserves_rtp_for_two_listeners_and_source_replacement() ->
 
     let sender_server = media.peer().await?;
     let _sender_uplink = sender_server
-        .uplink(Arc::clone(&sender.source), ScreenCapabilities::default())
+        .uplink(
+            Arc::clone(&sender.source),
+            ScreenCapabilities::default(),
+            voice_protocol::CameraCapabilities::default(),
+        )
         .await?
         .0;
     let sender_client = audio_client().await?;
@@ -618,5 +626,51 @@ async fn explicitly_negotiated_vp8_carries_encoded_rtp() -> anyhow::Result<()> {
     .await;
     result.context("VP8 loopback exchange timed out")??;
     closed.context("Closing VP8 loopback peers timed out")??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn camera_capabilities_add_publish_and_watch_m_lines() -> anyhow::Result<()> {
+    let media = loopback_media().await?;
+    let peer = media.peer().await?;
+    let rooms = Rooms::new(broadcast::channel(1).0);
+    let member = rooms.join(Uuid::new_v4(), "Camera".into(), (Uuid::new_v4(), 1));
+    let (_uplink, _screen) = peer
+        .uplink(
+            member.source.clone(),
+            ScreenCapabilities::default(),
+            voice_protocol::CameraCapabilities {
+                publish: true,
+                watch: true,
+            },
+        )
+        .await?;
+    let sdp = timeout(Duration::from_secs(5), peer.offer()).await??;
+    let video_lines: Vec<_> = sdp
+        .lines()
+        .filter(|line| line.starts_with("m=video "))
+        .collect();
+    assert_eq!(
+        video_lines.len(),
+        2,
+        "publish and watch video m-lines: {sdp}"
+    );
+    assert!(sdp.lines().any(|line| line == "a=rtpmap:96 VP8/90000"));
+    assert!(
+        sdp.lines()
+            .any(|line| { line.starts_with("a=extmap:") && line.contains("urn:voice:camera-id") })
+    );
+    // The old audio-only capability still yields an audio-only offer.
+    let peer_audio = media.peer().await?;
+    let member_audio = rooms.join(Uuid::new_v4(), "Audio".into(), (Uuid::new_v4(), 1));
+    let _ = peer_audio
+        .uplink(
+            member_audio.source.clone(),
+            ScreenCapabilities::default(),
+            voice_protocol::CameraCapabilities::default(),
+        )
+        .await?;
+    let audio_sdp = timeout(Duration::from_secs(5), peer_audio.offer()).await??;
+    assert!(!audio_sdp.lines().any(|line| line.starts_with("m=video ")));
     Ok(())
 }

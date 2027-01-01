@@ -83,6 +83,7 @@ fn renaming_rewrites_cached_authors_only_for_that_member() {
                 muted: false,
                 speaking: false,
                 sharing_screen: false,
+                camera: false,
             },
             VoiceParticipant {
                 member_id: "bob".into(),
@@ -90,6 +91,7 @@ fn renaming_rewrites_cached_authors_only_for_that_member() {
                 muted: false,
                 speaking: false,
                 sharing_screen: false,
+                camera: false,
             },
         ],
     )]));
@@ -183,6 +185,7 @@ fn display_name_reply_updates_state_and_errors_keep_input(cx: &mut gpui::TestApp
                 muted: false,
                 speaking: false,
                 sharing_screen: false,
+                camera: false,
             }],
         )]));
         let home = Home {
