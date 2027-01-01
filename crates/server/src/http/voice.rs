@@ -646,6 +646,7 @@ impl Signaling<'_, '_> {
         participation.source.ready.cancelled().await;
         let mut changes = participation.changes.clone();
         let mut screen_changes = participation.screen_changes.clone();
+        let mut camera_changes = participation.camera_changes.clone();
         let mut last_screen = None;
         let screen_state = if let Some(screen) = screen {
             let caps = screen.negotiate().await;
@@ -689,6 +690,7 @@ impl Signaling<'_, '_> {
         ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             changes.borrow_and_update();
+            camera_changes.borrow_and_update();
             let changed = time::timeout(SDP_TIMEOUT, tracks.update(peer, participation))
                 .await
                 .map_err(|_| End::Message(LOST_MEDIA))?
@@ -728,6 +730,9 @@ impl Signaling<'_, '_> {
                     }
                     _ = screen_changes.changed(), if screen_state => {
                         self.update_screen(screen.unwrap(), participation, &mut last_screen).await?;
+                    }
+                    _ = camera_changes.changed(), if camera_state => {
+                        self.update_camera(camera.unwrap(), participation, &mut last_camera).await?;
                     }
                     _ = async { screen.unwrap().changed.notified().await }, if screen_state => {
                         self.update_screen(screen.unwrap(), participation, &mut last_screen).await?;

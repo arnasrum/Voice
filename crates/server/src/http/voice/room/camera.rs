@@ -15,6 +15,7 @@ pub(in crate::http::voice) struct CameraShare {
     pub(in crate::http::voice) e2ee: bool,
     viewers: Mutex<HashMap<Uuid, ViewerQuality>>,
     pub(in crate::http::voice) quality: watch::Sender<ListenerQuality>,
+    changes: watch::Sender<()>,
     presence: broadcast::Sender<()>,
 }
 
@@ -43,6 +44,7 @@ impl CameraShare {
         let was_active = !self.stopped.is_cancelled();
         self.stopped.cancel();
         if was_active {
+            self.changes.send_replace(());
             publish(&self.presence);
         }
     }
@@ -152,10 +154,12 @@ impl Participation<'_> {
             e2ee: self.source.e2ee.load(Ordering::Acquire),
             viewers: Mutex::new(HashMap::new()),
             quality: watch::channel(ListenerQuality::default()).0,
+            changes: room.camera_changes.clone(),
             presence: self.rooms.presence.clone(),
         });
         self.source.camera.send_replace(Some(Arc::clone(&camera)));
         room.cameras.insert(self.member_id, camera);
+        room.camera_changes.send_replace(());
         publish(&self.rooms.presence);
         Ok(())
     }

@@ -28,6 +28,12 @@ frames?
 
 ## Comments
 
+- **2027-01-01 — third pass:** Added an MLS-epoch verification code
+  (`E2eeView.verification`, 48-bit `XXXX-XXXX-XXXX`) displayed in the voice bar
+  and derived identically for every group member; tests assert all 3 members
+  share the code and that rekeying changes it. This gives users an
+  out-of-band way to detect a host injecting/replacing a roster member; the
+  default still requires the comparison to be done.
 - **2027-01-01 — second pass:** Added SFrame overhead and removal-rekey tests
   in `voice/e2ee.rs` (7 E2EE client tests pass, including duplicate
   roster/key-package idempotence): overhead 17 B/frame (21.2% at 80 B);

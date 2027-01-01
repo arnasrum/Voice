@@ -10,9 +10,9 @@ delivery with capture timestamps, hot-plug, and privacy-setting errors.
 
 - [ ] Enable the required `windows` crate Media Foundation features; build and
   test the shipped Windows x64 package.
-- [ ] Map `E_ACCESSDENIED` / privacy denials to a clear message pointing to
+- [x] Map `E_ACCESSDENIED` / privacy denials to a clear message pointing to
   Settings → Privacy → Camera; cancelled or unavailable capture sends no frames.
-- [ ] Support format negotiation, device removal/replug, and prompt release on
+- [x] Support format negotiation, device removal/replug, and prompt release on
   stop; no silent fallback to another device or capture API.
 - [ ] Verify natively on Windows x64: permission denied, no device, hot-plug,
   camera-in-use error, and phone-link/Continuity-style non-USB devices.

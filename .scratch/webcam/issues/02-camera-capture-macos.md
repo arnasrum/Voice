@@ -12,10 +12,10 @@ metadata, hot-plug, and clean stop.
 - [ ] `Info.plist` includes `NSCameraUsageDescription` and the shipped app
   carries the camera entitlement; denied/restricted/unknown permission is
   explained and sends no frames.
-- [ ] Enumerate and select camera devices; choose a format matching the encode
+- [x] Enumerate and select camera devices; choose a format matching the encode
   target; deliver BGRA/I420 frames with capture timestamps; handle device
   removal, app backgrounding, and another app owning the camera.
-- [ ] Never silently switch devices or auto-start capture; stop releases the
+- [x] Never silently switch devices or auto-start capture; stop releases the
   device and camera indicator promptly.
 - [ ] Native verification on Apple Silicon covering grant/deny, no camera,
   hot-plug, format negotiation, and rotation with an external/Continuity camera.

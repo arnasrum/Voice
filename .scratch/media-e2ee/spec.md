@@ -52,6 +52,10 @@ keep hop-by-hop)? Do not half-implement.
   skips payload keyframe inspection and lets viewers wait for a keyframe after
   decryption. Old-epoch decryption keys are retained for 10 s; send keys are
   retired immediately on every roster change.
+- Each MLS epoch derives a shared 48-bit verification code
+  (`XXXX-XXXX-XXXX`) shown in the voice bar; all members of the group see the
+  same code and it changes on every rekey. Comparing it out-of-band catches a
+  host that injects or replaces a member.
 - A server that does not send `e2ee_capabilities` before the SDP offer is
   treated as legacy: the client falls back to hop-by-hop media and shows
   “This server does not support end-to-end encryption.” Mixed encrypted and
@@ -67,7 +71,9 @@ keep hop-by-hop)? Do not half-implement.
 - KeyPackages are authenticated only by the MLS credential carrying the
   server-issued membership UUID; there is no independent account signing key.
   A malicious *active* host that forges the roster can add an identity to the
-  group. This protects against a passive host and accidental plaintext, not an
+  group. The shared epoch verification code displayed in the voice bar lets
+  users detect this if they compare it out-of-band; without that comparison,
+  protection is against a passive host and accidental plaintext, not an
   actively subverting host.
 - Measured in-process: SFrame overhead is a constant **17 bytes** per frame
   regardless of payload size — 21.2% at an 80-byte Opus frame (32 kbps/20 ms),

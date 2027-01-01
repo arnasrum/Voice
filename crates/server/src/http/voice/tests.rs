@@ -23,8 +23,9 @@ use tokio_tungstenite::{
     tungstenite::{Message as WsMessage, client::IntoClientRequest, http::header},
 };
 use voice_protocol::{
-    APP_VERSION, CLIENT_VERSION_HEADER, ChannelKind, PROTOCOL_HEADER, PROTOCOL_VERSION,
-    SCREEN_SHARE_RTP_EXTENSION, ScreenCapabilities, ScreenShare,
+    APP_VERSION, CAMERA_RTP_EXTENSION, CLIENT_VERSION_HEADER, CameraCapabilities, CameraInfo,
+    ChannelKind, PROTOCOL_HEADER, PROTOCOL_VERSION, SCREEN_SHARE_RTP_EXTENSION, ScreenCapabilities,
+    ScreenShare,
 };
 use webrtc::{
     api::{
@@ -78,6 +79,10 @@ const BOTH: ScreenCapabilities = ScreenCapabilities {
     publish: true,
     watch: true,
     audio: false,
+};
+const CAMERA: CameraCapabilities = CameraCapabilities {
+    publish: true,
+    watch: true,
 };
 const OPUS: &[u8] = &[0xf8, 0xff, 0xfe]; // Opus comfort noise.
 // VP8 RTP start descriptor followed by an encoded 16×16 black keyframe.
@@ -223,7 +228,15 @@ async fn socket(
     channel: &str,
     screen: Option<ScreenCapabilities>,
 ) -> Result<Socket> {
-    socket_with(addr, member, channel, screen, false).await
+    socket_with(
+        addr,
+        member,
+        channel,
+        screen,
+        CameraCapabilities::default(),
+        false,
+    )
+    .await
 }
 
 async fn socket_with(
@@ -231,6 +244,7 @@ async fn socket_with(
     member: &Member,
     channel: &str,
     screen: Option<ScreenCapabilities>,
+    camera: CameraCapabilities,
     e2ee: bool,
 ) -> Result<Socket> {
     let mut request = format!("ws://{addr}/v1/voice").into_client_request()?;
@@ -248,25 +262,18 @@ async fn socket_with(
         APP_VERSION.parse()?,
     );
     let mut socket = time::timeout(WAIT, connect_async(request)).await??.0;
-    let join = match screen {
-        Some(screen) => serde_json::to_string(&VoiceRequest::Join {
+    let join = if screen.is_none() && camera.is_empty() && !e2ee {
+        // Deliberately use the pre-screen wire format, not the current serializer.
+        serde_json::json!({"type": "join", "channel_id": channel}).to_string()
+    } else {
+        serde_json::to_string(&VoiceRequest::Join {
             channel_id: channel.to_owned(),
-            screen,
-            camera: Default::default(),
+            screen: screen.unwrap_or_default(),
+            camera,
             e2ee,
             audio_feedback: true,
             screen_feedback: false,
-        })?,
-        None if e2ee => serde_json::to_string(&VoiceRequest::Join {
-            channel_id: channel.to_owned(),
-            screen: Default::default(),
-            camera: Default::default(),
-            e2ee: true,
-            audio_feedback: true,
-            screen_feedback: false,
-        })?,
-        // Deliberately use the pre-screen wire format, not the current serializer.
-        None => serde_json::json!({"type": "join", "channel_id": channel}).to_string(),
+        })?
     };
     socket.send(WsMessage::Text(join.into())).await?;
     Ok(socket)
@@ -292,11 +299,11 @@ async fn event(socket: &mut Socket) -> Result<Option<VoiceEvent>> {
     Ok(None)
 }
 
-fn extension_id(sdp: &str) -> Option<u8> {
+fn extension_id(sdp: &str, uri: &str) -> Option<u8> {
     sdp.lines()
         .filter_map(|line| line.strip_prefix("a=extmap:"))
         .filter_map(|line| line.split_once(' '))
-        .find(|(_, uri)| *uri == SCREEN_SHARE_RTP_EXTENSION)
+        .find(|(_, value)| *value == uri)
         .and_then(|(id, _)| id.split('/').next()?.parse().ok())
 }
 
@@ -305,11 +312,12 @@ async fn answer(
     socket: &mut Socket,
     offer: String,
     screen: bool,
-) -> Result<Option<u8>> {
+    camera: bool,
+) -> Result<(Option<u8>, Option<u8>)> {
     assert!(offer.lines().any(|line| line.starts_with("m=audio ")));
     assert_eq!(
         offer.lines().any(|line| line.starts_with("m=video ")),
-        screen
+        screen || camera
     );
     peer.set_remote_description(RTCSessionDescription::offer(offer)?)
         .await?;
@@ -318,14 +326,20 @@ async fn answer(
         .await?;
     gathered.recv().await;
     let local = peer.local_description().await.context("no local answer")?;
-    let extension = extension_id(&local.sdp);
+    let screen_extension = extension_id(&local.sdp, SCREEN_SHARE_RTP_EXTENSION);
+    let camera_extension = extension_id(&local.sdp, CAMERA_RTP_EXTENSION);
     assert_eq!(
-        extension.is_some(),
+        screen_extension.is_some(),
         screen,
         "screen RTP extension in answer"
     );
+    assert_eq!(
+        camera_extension.is_some(),
+        camera,
+        "camera RTP extension in answer"
+    );
     send(socket, &VoiceRequest::Answer { sdp: local.sdp }).await?;
-    Ok(extension)
+    Ok((screen_extension, camera_extension))
 }
 
 struct Client {
@@ -339,8 +353,13 @@ struct Client {
     screen_sender: Option<Arc<RTCRtpSender>>,
     video: mpsc::Receiver<Packet>,
     screen_extension: Option<u8>,
+    camera_track: Option<Arc<TrackLocalStaticRTP>>,
+    camera_video: mpsc::Receiver<Packet>,
+    camera_extension: Option<u8>,
     sequence: u16,
     timestamp: u32,
+    camera_sequence: u16,
+    camera_timestamp: u32,
 }
 
 impl Client {
@@ -350,9 +369,31 @@ impl Client {
         channel: &str,
         screen: Option<ScreenCapabilities>,
     ) -> Result<Self> {
-        time::timeout(WAIT, Self::connect(addr, member, channel, screen, false))
-            .await
-            .context("join voice timed out")?
+        Self::join_with_camera(addr, member, channel, screen, CameraCapabilities::default()).await
+    }
+
+    async fn join_camera(
+        addr: SocketAddr,
+        member: &Member,
+        channel: &str,
+        camera: CameraCapabilities,
+    ) -> Result<Self> {
+        Self::join_with_camera(addr, member, channel, None, camera).await
+    }
+
+    async fn join_with_camera(
+        addr: SocketAddr,
+        member: &Member,
+        channel: &str,
+        screen: Option<ScreenCapabilities>,
+        camera: CameraCapabilities,
+    ) -> Result<Self> {
+        time::timeout(
+            WAIT,
+            Self::connect(addr, member, channel, screen, camera, false),
+        )
+        .await
+        .context("join voice timed out")?
     }
 
     async fn join_e2ee(
@@ -361,9 +402,19 @@ impl Client {
         channel: &str,
         screen: Option<ScreenCapabilities>,
     ) -> Result<Self> {
-        time::timeout(WAIT, Self::connect(addr, member, channel, screen, true))
-            .await
-            .context("join voice timed out")?
+        time::timeout(
+            WAIT,
+            Self::connect(
+                addr,
+                member,
+                channel,
+                screen,
+                CameraCapabilities::default(),
+                true,
+            ),
+        )
+        .await
+        .context("join voice timed out")?
     }
 
     async fn connect(
@@ -371,10 +422,12 @@ impl Client {
         member: &Member,
         channel: &str,
         screen: Option<ScreenCapabilities>,
+        camera: CameraCapabilities,
         e2ee: bool,
     ) -> Result<Self> {
         let caps = screen.unwrap_or_default();
         let enabled = caps.publish || caps.watch;
+        let camera_enabled = !camera.is_empty();
         let opus = RTCRtpCodecCapability {
             mime_type: MIME_TYPE_OPUS.into(),
             clock_rate: 48_000,
@@ -405,13 +458,24 @@ impl Client {
                 kind,
             )?;
         }
-        codecs.register_header_extension(
-            RTCRtpHeaderExtensionCapability {
-                uri: SCREEN_SHARE_RTP_EXTENSION.into(),
-            },
-            RTPCodecType::Video,
-            None,
-        )?;
+        if enabled {
+            codecs.register_header_extension(
+                RTCRtpHeaderExtensionCapability {
+                    uri: SCREEN_SHARE_RTP_EXTENSION.into(),
+                },
+                RTPCodecType::Video,
+                None,
+            )?;
+        }
+        if camera_enabled {
+            codecs.register_header_extension(
+                RTCRtpHeaderExtensionCapability {
+                    uri: CAMERA_RTP_EXTENSION.into(),
+                },
+                RTPCodecType::Video,
+                None,
+            )?;
+        }
         let mut ice = SettingEngine::default();
         ice.set_include_loopback_candidate(true);
         ice.set_ip_filter(Box::new(|ip| ip.is_loopback()));
@@ -432,9 +496,16 @@ impl Client {
         ));
         let screen_track = caps.publish.then(|| {
             Arc::new(TrackLocalStaticRTP::new(
+                vp8.clone(),
+                "screen".into(),
+                "screen".into(),
+            ))
+        });
+        let camera_track = (camera_enabled && camera.publish).then(|| {
+            Arc::new(TrackLocalStaticRTP::new(
                 vp8,
-                "screen".into(),
-                "screen".into(),
+                "camera".into(),
+                "camera".into(),
             ))
         });
         let (state, mut states) = watch::channel(peer.connection_state());
@@ -445,9 +516,11 @@ impl Client {
         let (audio_tx, audio) = mpsc::channel(64);
         // Let a test stall this peer's RTP reader by leaving one video packet unread.
         let (video_tx, video) = mpsc::channel(1);
+        let (camera_tx, camera_video) = mpsc::channel(64);
         peer.on_track(Box::new(move |track, _, _| {
             let audio = audio_tx.clone();
             let video = video_tx.clone();
+            let camera_video = camera_tx.clone();
             // WebRTC serializes callbacks; one receive loop must not block the next track.
             tokio::spawn(async move {
                 let id = track.id();
@@ -457,7 +530,12 @@ impl Client {
                             let _ = audio.try_send((id.clone(), packet.payload));
                         }
                         RTPCodecType::Video => {
-                            if video.send(packet).await.is_err() {
+                            let queue = if id.as_str() == "camera" {
+                                &camera_video
+                            } else {
+                                &video
+                            };
+                            if queue.send(packet).await.is_err() {
                                 break;
                             }
                         }
@@ -473,7 +551,10 @@ impl Client {
         } else {
             None
         };
-        let mut socket = socket_with(addr, member, channel, screen, e2ee).await?;
+        if let Some(track) = &camera_track {
+            add_send_track(&peer, track.clone()).await?;
+        }
+        let mut socket = socket_with(addr, member, channel, screen, camera, e2ee).await?;
         let mut e2ee_offered = false;
         let sdp = loop {
             match event(&mut socket).await? {
@@ -488,7 +569,8 @@ impl Client {
                 other => anyhow::bail!("expected initial voice offer, got {other:?}"),
             }
         };
-        let screen_extension = answer(&peer, &mut socket, sdp, enabled).await?;
+        let (screen_extension, camera_extension) =
+            answer(&peer, &mut socket, sdp, enabled, camera_enabled).await?;
         send(&mut socket, &VoiceRequest::SetMuted { muted: false }).await?;
         let (requests, mut pending) = mpsc::unbounded_channel();
         let (events, received) = mpsc::unbounded_channel();
@@ -502,7 +584,10 @@ impl Client {
                     },
                     incoming = event(&mut socket) => match incoming? {
                         Some(VoiceEvent::Offer { sdp }) => {
-                            assert_eq!(answer(&rtc, &mut socket, sdp, enabled).await?, screen_extension);
+                            assert_eq!(
+                                answer(&rtc, &mut socket, sdp, enabled, camera_enabled).await?,
+                                (screen_extension, camera_extension)
+                            );
                         }
                         Some(incoming) => { let _ = events.send(incoming); }
                         None => break,
@@ -522,8 +607,13 @@ impl Client {
             screen_sender,
             video,
             screen_extension,
+            camera_track,
+            camera_video,
+            camera_extension,
             sequence: 0,
             timestamp: 0,
+            camera_sequence: 0,
+            camera_timestamp: 0,
         };
         states
             .wait_for(|state| *state == ConnectionState::Connected)
@@ -533,6 +623,14 @@ impl Client {
                 .event_matching(|e| matches!(e, VoiceEvent::ScreenCapabilities { .. }))
                 .await?;
             assert!(matches!(event, VoiceEvent::ScreenCapabilities { screen } if screen == caps));
+        }
+        if camera_enabled {
+            let event = client
+                .event_matching(|e| matches!(e, VoiceEvent::CameraCapabilities { .. }))
+                .await?;
+            assert!(
+                matches!(event, VoiceEvent::CameraCapabilities { camera: caps } if caps == camera)
+            );
         }
         Ok(client)
     }
@@ -607,6 +705,32 @@ impl Client {
         }
     }
 
+    async fn camera_state(
+        &mut self,
+        mut predicate: impl FnMut(&[CameraInfo], &Option<String>) -> bool,
+    ) -> Result<(Vec<CameraInfo>, Option<String>)> {
+        let event = self
+            .event_matching(|event| match event {
+                VoiceEvent::CameraState { cameras, watching } => predicate(cameras, watching),
+                _ => false,
+            })
+            .await?;
+        match event {
+            VoiceEvent::CameraState { cameras, watching } => Ok((cameras, watching)),
+            _ => unreachable!(),
+        }
+    }
+
+    async fn camera_error(&mut self) -> Result<String> {
+        match self
+            .event_matching(|e| matches!(e, VoiceEvent::CameraError { .. }))
+            .await?
+        {
+            VoiceEvent::CameraError { message } => Ok(message),
+            _ => unreachable!(),
+        }
+    }
+
     async fn ended(&mut self, reason: &str) -> Result<()> {
         let event = self
             .event_matching(|e| matches!(e, VoiceEvent::Ended { .. }))
@@ -666,6 +790,35 @@ impl Client {
                 .await?;
         }
         self.timestamp = self.timestamp.wrapping_add(6000);
+        Ok(())
+    }
+
+    async fn camera_packet(&mut self, id: &str, payload: Bytes, marker: bool) -> Result<()> {
+        let mut header = Header {
+            version: 2,
+            sequence_number: self.camera_sequence,
+            timestamp: self.camera_timestamp,
+            marker,
+            ..Default::default()
+        };
+        header.set_extension(
+            self.camera_extension
+                .context("no negotiated camera sender extension")?,
+            Bytes::copy_from_slice(Uuid::parse_str(id)?.as_bytes()),
+        )?;
+        self.camera_track
+            .as_ref()
+            .context("not a camera publisher")?
+            .write_rtp(&Packet { header, payload })
+            .await?;
+        self.camera_sequence = self.camera_sequence.wrapping_add(1);
+        Ok(())
+    }
+
+    async fn camera_frame(&mut self, id: &str) -> Result<()> {
+        self.camera_packet(id, Bytes::from_static(KEYFRAME), true)
+            .await?;
+        self.camera_timestamp = self.camera_timestamp.wrapping_add(6000);
         Ok(())
     }
 }
@@ -778,6 +931,45 @@ async fn video_blocked(from: &mut Client, id: &str, to: &mut Client) -> Result<(
                 .await
                 .is_err(),
             "unsubscribed or stale RTP leaked to peer"
+        );
+    }
+    Ok(())
+}
+
+async fn camera_flows(from: &mut Client, id: &str, to: &mut Client) -> Result<()> {
+    let packet = time::timeout(WAIT, async {
+        let mut pace = time::interval(Duration::from_millis(20));
+        loop {
+            tokio::select! {
+                packet = to.camera_video.recv() => return packet.context("camera receiver dropped"),
+                _ = pace.tick() => from.camera_frame(id).await?,
+            }
+        }
+    })
+    .await
+    .context("no forwarded camera VP8")??;
+    assert_eq!(packet.payload.as_ref(), KEYFRAME);
+    assert!(packet.header.marker);
+    let ext = to
+        .camera_extension
+        .context("no negotiated camera receiver extension")?;
+    assert_eq!(
+        packet.header.get_extension(ext).as_deref(),
+        Some(Uuid::parse_str(id)?.as_bytes().as_slice())
+    );
+    Ok(())
+}
+
+async fn camera_blocked(from: &mut Client, id: &str, to: &mut Client) -> Result<()> {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while to.camera_video.try_recv().is_ok() {}
+    for _ in 0..3 {
+        from.camera_frame(id).await?;
+        assert!(
+            time::timeout(Duration::from_millis(75), to.camera_video.recv())
+                .await
+                .is_err(),
+            "unsubscribed or stale camera RTP leaked to peer"
         );
     }
     Ok(())
@@ -1074,6 +1266,181 @@ async fn screen_relay_authenticates_arbitrates_and_revokes_media() -> Result<()>
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn camera_relay_publishes_watches_and_stops_without_audio_loss() -> Result<()> {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return Ok(());
+    };
+    let store = Store::connect(&url)
+        .await
+        .context("connect to test DATABASE_URL")?;
+    let (presence, _) = broadcast::channel(64);
+    let state = Arc::new(AppState {
+        store,
+        server_name: "camera relay test".into(),
+        text: TextState::new(None, presence.clone()),
+        voice: Some(test_voice_state(presence).await),
+        attachments: RwLock::new(AttachmentLimits::default()),
+        previews: PreviewConfig::disabled(),
+        hash_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        dummy_hash: String::new(),
+    });
+    let app = Router::new()
+        .route("/v1/voice", get(upgrade))
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(async move { axum::serve(listener, app).await });
+    let store = &state.store;
+    let room = store
+        .create_channel(&format!("camera {}", Uuid::new_v4()), ChannelKind::Voice)
+        .await?
+        .id;
+    let publisher_member = member(store, "cam-pub").await?;
+    let watcher_member = member(store, "cam-watch").await?;
+    let mut publisher =
+        Client::join_with_camera(addr, &publisher_member, &room, Some(BOTH), CAMERA).await?;
+    let mut watcher = Client::join_camera(addr, &watcher_member, &room, CAMERA).await?;
+
+    audio_flows(&publisher, &publisher_member, &mut watcher).await?;
+
+    // Camera and screen publishing are mutually exclusive for the same member.
+    publisher.request(VoiceRequest::StartCamera)?;
+    let (cameras, _) = watcher
+        .camera_state(|cameras, watching| {
+            cameras.len() == 1
+                && cameras[0].member_id == publisher_member.id.as_str()
+                && watching.is_none()
+        })
+        .await?;
+    let first_camera = cameras[0].clone();
+    assert_eq!(first_camera.display_name, publisher_member.name);
+    publisher.request(VoiceRequest::StartScreenShare)?;
+    assert!(
+        publisher
+            .rejected()
+            .await?
+            .to_lowercase()
+            .contains("stop your camera")
+    );
+    publisher.request(VoiceRequest::StopCamera {
+        camera_id: first_camera.id.clone(),
+    })?;
+    watcher
+        .camera_state(|cameras, watching| cameras.is_empty() && watching.is_none())
+        .await?;
+    publisher.request(VoiceRequest::StartScreenShare)?;
+    let screen = publisher.share().await?;
+    publisher.request(VoiceRequest::StartCamera)?;
+    assert!(
+        publisher
+            .camera_error()
+            .await?
+            .to_lowercase()
+            .contains("stop sharing your screen")
+    );
+    publisher.request(VoiceRequest::StopScreenShare {
+        share_id: screen.id,
+    })?;
+    publisher.cleared().await?;
+
+    publisher.request(VoiceRequest::StartCamera)?;
+    let (cameras, _) = watcher
+        .camera_state(|cameras, watching| {
+            cameras.len() == 1
+                && cameras[0].member_id == publisher_member.id.as_str()
+                && watching.is_none()
+        })
+        .await?;
+    let camera = cameras[0].clone();
+    assert_ne!(camera.id, first_camera.id);
+    watcher.request(VoiceRequest::WatchCamera {
+        camera_id: camera.id.clone(),
+    })?;
+    watcher
+        .camera_state(|cameras, watching| {
+            cameras.len() == 1
+                && cameras[0].id == camera.id
+                && watching.as_deref() == Some(camera.id.as_str())
+        })
+        .await?;
+    camera_flows(&mut publisher, &camera.id, &mut watcher).await?;
+    audio_flows(&publisher, &publisher_member, &mut watcher).await?;
+
+    watcher.request(VoiceRequest::UnwatchCamera {
+        camera_id: camera.id.clone(),
+    })?;
+    watcher
+        .camera_state(|cameras, watching| {
+            cameras.len() == 1 && cameras[0].id == camera.id && watching.is_none()
+        })
+        .await?;
+    camera_blocked(&mut publisher, &camera.id, &mut watcher).await?;
+    watcher.request(VoiceRequest::UnwatchCamera {
+        camera_id: camera.id.clone(),
+    })?;
+    assert!(
+        watcher
+            .camera_error()
+            .await?
+            .to_lowercase()
+            .contains("not watching")
+    );
+
+    watcher.request(VoiceRequest::WatchCamera {
+        camera_id: camera.id.clone(),
+    })?;
+    watcher
+        .camera_state(|cameras, watching| {
+            cameras.len() == 1
+                && cameras[0].id == camera.id
+                && watching.as_deref() == Some(camera.id.as_str())
+        })
+        .await?;
+    camera_flows(&mut publisher, &camera.id, &mut watcher).await?;
+    publisher.request(VoiceRequest::StopCamera {
+        camera_id: camera.id.clone(),
+    })?;
+    watcher
+        .camera_state(|cameras, watching| cameras.is_empty() && watching.is_none())
+        .await?;
+    camera_blocked(&mut publisher, &camera.id, &mut watcher).await?;
+    audio_flows(&publisher, &publisher_member, &mut watcher).await?;
+
+    publisher.request(VoiceRequest::StartCamera)?;
+    let (cameras, _) = watcher
+        .camera_state(|cameras, _| {
+            cameras.len() == 1 && cameras[0].member_id == publisher_member.id.as_str()
+        })
+        .await?;
+    let restarted = cameras[0].clone();
+    assert_ne!(restarted.id, camera.id);
+    watcher.request(VoiceRequest::WatchCamera {
+        camera_id: restarted.id.clone(),
+    })?;
+    watcher
+        .camera_state(|cameras, watching| {
+            cameras.len() == 1
+                && cameras[0].id == restarted.id
+                && watching.as_deref() == Some(restarted.id.as_str())
+        })
+        .await?;
+    camera_flows(&mut publisher, &restarted.id, &mut watcher).await?;
+    publisher.request(VoiceRequest::Leave)?;
+    watcher
+        .camera_state(|cameras, watching| cameras.is_empty() && watching.is_none())
+        .await?;
+    assert!(
+        !watcher.signaling.is_finished(),
+        "publisher leave ended the watcher's voice session"
+    );
+
+    drop((publisher, watcher));
+    server.abort_all();
     Ok(())
 }
 

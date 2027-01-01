@@ -43,6 +43,7 @@ struct Room {
     archived: CancellationToken,
     changes: watch::Sender<()>,
     screen_changes: watch::Sender<()>,
+    camera_changes: watch::Sender<()>,
     share: Option<Arc<Share>>,
     cameras: HashMap<Uuid, Arc<CameraShare>>,
     e2ee: broadcast::Sender<E2eeRelay>,
@@ -175,6 +176,7 @@ pub(super) struct Participation<'a> {
     pub(super) archived: CancellationToken,
     pub(super) changes: watch::Receiver<()>,
     pub(super) screen_changes: watch::Receiver<()>,
+    pub(super) camera_changes: watch::Receiver<()>,
     pub(super) e2ee_events: broadcast::Receiver<E2eeRelay>,
 }
 
@@ -273,6 +275,7 @@ impl Rooms {
             archived: CancellationToken::new(),
             changes: watch::channel(()).0,
             screen_changes: watch::channel(()).0,
+            camera_changes: watch::channel(()).0,
             share: None,
             cameras: HashMap::new(),
             e2ee: broadcast::channel(64).0,
@@ -306,6 +309,7 @@ impl Rooms {
             archived: current.archived.clone(),
             changes: current.changes.subscribe(),
             screen_changes: current.screen_changes.subscribe(),
+            camera_changes: current.camera_changes.subscribe(),
             e2ee_events: current.e2ee.subscribe(),
         };
         if changed {

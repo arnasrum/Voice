@@ -24,6 +24,7 @@ keyframe coalescing, timeline mapping, and pause-on-loss patterns.
 ## Comments
 
 - **2027-01-01 — implemented.** Additive protocol messages and `Source.camera`/`Room.cameras` state in `room/camera.rs`, separate camera publish/watch video transceivers and `VideoStream`-generic relay in `media/screen.rs`; tests cover per-member cameras, watching, own-screen exclusivity, stop/restart stale camera IDs, leave/revoke/archive cancellation without stopping other members, legacy audio-only offers, and camera SDP m-lines. The shared screen relay test also exercises viewer stalls with audio flowing; camera live two-client publish/watch is not yet run (ticket 07).
+- **2027-01-01 — live server relay covered.** `http::voice::tests::camera_relay_publishes_watches_and_stops_without_audio_loss` runs two real WebSocket/WebRTC clients through camera opt-in, Start/Watch/Unwatch/StopCamera, CameraCapabilities/CameraState/CameraError, screen/camera exclusivity, VP8 keyframe relay with `CAMERA_RTP_EXTENSION` carrying the camera UUID, and camera stop/leave clearing watcher state while audio keeps flowing. Also fixed missing room-wide camera change notification so non-publisher `CameraState` updates on start/stop. Still native-runtime-only (ticket 07): OS camera capture/permissions, hot-plug/busy/portal handling, packaged codecs, Windows/Linux builds, multi-camera load, and lip-sync measurements.
 
 ## Notes
 

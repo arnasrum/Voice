@@ -135,11 +135,12 @@ impl ShellState {
                         )
                         .child(div().min_w_0().truncate().child(format!("· {mic_state}")))
                         .when(call.e2ee.encrypted || call.e2ee.error.is_some(), |row| {
-                            let text = call
-                                .e2ee
-                                .error
-                                .clone()
-                                .unwrap_or_else(|| "End-to-end encrypted".to_owned());
+                            let text = call.e2ee.error.clone().unwrap_or_else(|| {
+                                match &call.e2ee.verification {
+                                    Some(code) => format!("End-to-end encrypted · verify {code}"),
+                                    None => "End-to-end encrypted".to_owned(),
+                                }
+                            });
                             row.child(
                                 div()
                                     .id("voice-e2ee-status")

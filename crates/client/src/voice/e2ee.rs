@@ -45,6 +45,9 @@ pub(crate) trait FrameCipher: Send + Sync {
 pub(crate) struct E2eeView {
     pub(crate) encrypted: bool,
     pub(crate) error: Option<String>,
+    /// Shared across all members of the current MLS epoch; compare
+    /// out-of-band to detect a host injecting/replacing a member.
+    pub(crate) verification: Option<String>,
 }
 
 type KeyStore = HashMap<u64, DecryptionKey>;
@@ -53,6 +56,7 @@ struct GroupKeys {
     encrypt: EncryptionKey,
     counter: MonotonicCounter,
     decrypt: KeyStore,
+    verification: String,
 }
 
 #[derive(Clone)]
@@ -367,11 +371,17 @@ impl E2ee {
 
     fn publish_view(&self) {
         let inner = self.inner.lock().unwrap();
+        let encrypted =
+            !inner.legacy_server && inner.server_supported == Some(true) && inner.group.is_some();
+        let verification = if encrypted {
+            inner.group.as_ref().map(|group| group.verification.clone())
+        } else {
+            None
+        };
         let view = E2eeView {
-            encrypted: !inner.legacy_server
-                && inner.server_supported == Some(true)
-                && inner.group.is_some(),
+            encrypted,
             error: inner.error.clone(),
+            verification,
         };
         self.view.send_replace(view);
     }
@@ -452,12 +462,13 @@ impl E2ee {
             )
         };
         check_members(&group, &roster.member_ids)?;
-        let keys = derive_keys(&group, &inner.provider)?;
+        let (encrypt, decrypt, verification) = derive_keys(&group, &inner.provider)?;
         let version = roster.version;
         if let Some(old) = inner.group.replace(GroupKeys {
-            encrypt: keys.0,
+            encrypt,
             counter: MonotonicCounter::default(),
-            decrypt: keys.1,
+            decrypt,
+            verification,
         }) {
             inner.old_keys.push((Instant::now(), old.decrypt));
         }
@@ -491,11 +502,12 @@ impl E2ee {
             .into_group(&inner.provider)
             .map_err(|error| format!("Could not join the encryption group: {error}"))?;
         check_members(&group, &roster.member_ids)?;
-        let (encrypt, decrypt) = derive_keys(&group, &inner.provider)?;
+        let (encrypt, decrypt, verification) = derive_keys(&group, &inner.provider)?;
         Ok(GroupKeys {
             encrypt,
             counter: MonotonicCounter::default(),
             decrypt,
+            verification,
         })
     }
 }
@@ -556,7 +568,7 @@ impl MlsExporter for GroupExporter<'_> {
 fn derive_keys(
     group: &MlsGroup,
     provider: &OpenMlsRustCrypto,
-) -> Result<(EncryptionKey, KeyStore), String> {
+) -> Result<(EncryptionKey, KeyStore, String), String> {
     let exporter = GroupExporter { group, provider };
     let epoch = group.epoch().as_u64();
     let own_leaf = group.own_leaf_index();
@@ -576,7 +588,14 @@ fn derive_keys(
         }
     }
     let encrypt = encrypt.ok_or("The encryption group did not contain this member.")?;
-    Ok((encrypt, decrypt))
+    let code = exporter
+        .export_secret("voice e2ee verification code", &[], 6)
+        .map_err(|error| format!("Could not derive the encryption verification code: {error}"))?;
+    let verification = format!(
+        "{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}",
+        code[0], code[1], code[2], code[3], code[4], code[5]
+    );
+    Ok((encrypt, decrypt, verification))
 }
 
 #[cfg(test)]
@@ -673,6 +692,23 @@ mod tests {
                 client.view().borrow().error
             );
         }
+        let codes: Vec<String> = clients
+            .iter()
+            .map(|client| {
+                client
+                    .view()
+                    .borrow()
+                    .verification
+                    .clone()
+                    .expect("verification code")
+            })
+            .collect();
+        assert!(
+            codes
+                .iter()
+                .all(|code| code.len() == 14 && code == &codes[0]),
+            "verification codes differ: {codes:?}"
+        );
         let payload = b"opus frame payload";
         let encrypted = clients[0].encrypt_audio(payload).expect("encrypt");
         assert_ne!(encrypted.as_slice(), payload.as_slice());
@@ -699,6 +735,10 @@ mod tests {
         let remaining = [ids[0], ids[1]];
         let leader = remaining.iter().min().copied().unwrap();
         let roster = members(&remaining);
+        let old_codes: Vec<Option<String>> = clients
+            .iter()
+            .map(|client| client.view().borrow().verification.clone())
+            .collect();
         for index in 0..2 {
             clients[index].on_roster(3, roster.clone(), Some(leader.to_string()));
         }
@@ -706,6 +746,13 @@ mod tests {
         assert!(clients[0].encrypt_audio(b"gap").is_none());
         deliver(&clients[..2], leader);
         assert!(clients[0].is_encrypted() && clients[1].is_encrypted());
+        let new_codes: Vec<Option<String>> = clients[..2]
+            .iter()
+            .map(|client| client.view().borrow().verification.clone())
+            .collect();
+        assert!(new_codes[0].is_some());
+        assert_eq!(new_codes[0], new_codes[1]);
+        assert_ne!(new_codes[0], old_codes[0], "rekey must change the code");
         let fresh = clients[0].encrypt_audio(b"after").expect("fresh encrypt");
         assert_eq!(
             clients[1].decrypt_audio(&fresh).as_deref(),
