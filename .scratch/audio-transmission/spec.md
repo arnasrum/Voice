@@ -61,6 +61,8 @@ Voice calls are intelligible on stable LANs but degrade under realistic network 
 - [10: Add a deterministic audio impairment harness](issues/10-impairment-harness.md)
 - [11: Adapt Opus bitrate and FEC to measured loss](issues/11-adaptive-bitrate-fec.md)
 - [12: Improve echo cancellation residual quality](issues/12-echo-cancellation-quality.md)
+- [13: Add objective voice quality and mouth-to-ear delay gates](issues/13-objective-quality-and-delay-budget.md)
+- [14: Evaluate 2026 open denoisers against DeepFilterNet3](issues/14-denoiser-evaluation.md)
 
 ## Comments
 

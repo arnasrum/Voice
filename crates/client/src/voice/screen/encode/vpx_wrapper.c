@@ -74,8 +74,13 @@ void *voice_vpx_create(int width, int height, int bitrate_kbps, int clock_rate,
     vpx_codec_control(&enc->codec, VP8E_SET_CPUUSED, 8);
     vpx_codec_control(&enc->codec, VP8E_SET_MAX_INTRA_BITRATE_PCT, 300);
     vpx_codec_control(&enc->codec, VP8E_SET_STATIC_THRESHOLD, 0);
-#ifdef VP8E_SET_SCREEN_CONTENT_MODE
-    vpx_codec_control(&enc->codec, VP8E_SET_SCREEN_CONTENT_MODE, 1);
+#ifdef VPX_CTRL_VP8E_SET_SCREEN_CONTENT_MODE
+    if (vpx_codec_control(&enc->codec, VP8E_SET_SCREEN_CONTENT_MODE, 1) != VPX_CODEC_OK) {
+        codec_error(err, err_cap, &enc->codec, "could not enable screen content mode");
+        vpx_codec_destroy(&enc->codec);
+        free(enc);
+        return NULL;
+    }
 #endif
     return enc;
 }

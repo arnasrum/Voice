@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod impairment;
 pub mod media_stats;
+pub mod reorder;
 
 /// Release version baked into both binaries, overridable for build-then-tag releases.
 pub const APP_VERSION: &str = match option_env!("VOICE_APP_VERSION") {
@@ -741,6 +742,8 @@ pub enum VoiceRequest {
         screen: ScreenCapabilities,
         #[serde(default, skip_serializing_if = "is_false")]
         audio_feedback: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        screen_feedback: bool,
     },
     Answer {
         sdp: String,
@@ -781,6 +784,10 @@ pub enum VoiceEvent {
         message: String,
     },
     ListenerQuality {
+        quality: media_stats::ListenerQuality,
+    },
+    /// Worst screen viewer's receiver-report quality for the member's own share.
+    ScreenQuality {
         quality: media_stats::ListenerQuality,
     },
     Ended {

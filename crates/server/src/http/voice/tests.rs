@@ -177,6 +177,7 @@ fn screen_opt_in_is_additive_to_the_legacy_join() {
         channel_id: "channel".into(),
         screen: WATCH,
         audio_feedback: true,
+        screen_feedback: false,
     };
     let LegacyRequest::Join { channel_id } =
         serde_json::from_value(serde_json::to_value(new).unwrap()).unwrap();
@@ -240,6 +241,7 @@ async fn socket(
             channel_id: channel.to_owned(),
             screen,
             audio_feedback: true,
+            screen_feedback: false,
         })?,
         // Deliberately use the pre-screen wire format, not the current serializer.
         None => serde_json::json!({"type": "join", "channel_id": channel}).to_string(),

@@ -1,0 +1,27 @@
+# 02: macOS camera capture
+
+Status: ready-for-agent
+Blocked by: 01, 05
+Spec: [Webcam video](../spec.md)
+
+**What to build:** A native AVFoundation camera backend behind a camera capture
+seam parallel to `crates/client/src/screen_capture.rs`: device enumeration,
+permission request, format selection, frame delivery, rotation/mirroring
+metadata, hot-plug, and clean stop.
+
+- [ ] `Info.plist` includes `NSCameraUsageDescription` and the shipped app
+  carries the camera entitlement; denied/restricted/unknown permission is
+  explained and sends no frames.
+- [ ] Enumerate and select camera devices; choose a format matching the encode
+  target; deliver BGRA/I420 frames with capture timestamps; handle device
+  removal, app backgrounding, and another app owning the camera.
+- [ ] Never silently switch devices or auto-start capture; stop releases the
+  device and camera indicator promptly.
+- [ ] Native verification on Apple Silicon covering grant/deny, no camera,
+  hot-plug, format negotiation, and rotation with an external/Continuity camera.
+
+## Notes
+
+- AVFoundation APIs and permission requirements:
+  `../streaming-research/webcam.md` section 2.1.
+- Existing reference seam: `crates/client/src/screen_capture/macos.rs`.

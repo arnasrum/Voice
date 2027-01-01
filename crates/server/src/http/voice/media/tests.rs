@@ -561,6 +561,7 @@ async fn explicitly_negotiated_vp8_carries_encoded_rtp() -> anyhow::Result<()> {
 
         let sdp = server.offer().await?;
         assert!(sdp.lines().any(|line| line == "a=rtpmap:96 VP8/90000"));
+        assert!(sdp.lines().any(|line| line == "a=rtcp-fb:96 nack"));
         assert!(sdp.lines().any(|line| line == "a=rtcp-fb:96 nack pli"));
         client
             .set_remote_description(RTCSessionDescription::offer(sdp)?)

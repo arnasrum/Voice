@@ -420,10 +420,16 @@ async fn run(
         let capability = RTCRtpCodecCapability {
             mime_type: MIME_TYPE_VP8.to_owned(),
             clock_rate: 90_000,
-            rtcp_feedback: vec![RTCPFeedback {
-                typ: "nack".into(),
-                parameter: "pli".into(),
-            }],
+            rtcp_feedback: vec![
+                RTCPFeedback {
+                    typ: "nack".into(),
+                    parameter: String::new(),
+                },
+                RTCPFeedback {
+                    typ: "nack".into(),
+                    parameter: "pli".into(),
+                },
+            ],
             ..Default::default()
         };
         let track = Arc::new(TrackLocalStaticRTP::new(
@@ -719,6 +725,7 @@ async fn signaling(
                 audio: advertise_audio,
             },
             audio_feedback: true,
+            screen_feedback: advertise_publish,
         },
     )
     .await
@@ -824,6 +831,9 @@ async fn signaling(
                         Ok(VoiceEvent::ScreenError { message }) => screen.rejected(message),
                         Ok(VoiceEvent::ListenerQuality { quality }) => {
                             let _ = listener_feedback.send(quality);
+                        }
+                        Ok(VoiceEvent::ScreenQuality { quality }) => {
+                            screen.viewer_quality(quality.fraction_lost);
                         }
                         Err(_) => return End::unavailable(SIGNAL_UNEXPECTED),
                     },

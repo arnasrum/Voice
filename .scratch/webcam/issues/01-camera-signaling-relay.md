@@ -1,0 +1,29 @@
+# 01: Per-member camera signaling and relay
+
+Status: ready-for-agent
+Blocked by: none
+Spec: [Webcam video](../spec.md)
+
+**What to build:** Extend voice signaling and the room model from one screen
+share per channel to N independent per-member cameras with per-viewer watch.
+The server only forwards encoded VP8 payloads using the existing bounded queue,
+keyframe coalescing, timeline mapping, and pause-on-loss patterns.
+
+- [ ] Capability-gated protocol: camera publish/watch opt-in on Join, server
+  confirmation, camera state/watch events, start/stop/watch/unwatch with a
+  camera-session ID in RTP (analogous to `SCREEN_SHARE_RTP_EXTENSION`); old
+  clients/servers stay audio-only with no unknown events.
+- [ ] Room holds per-member camera state; stale session IDs are rejected;
+  leave/revocation/channel archive/stop cancels forwarding immediately and never
+  resumes.
+- [ ] Relay bounds ingress bytes/pps and per-viewer queues, requests keyframes
+  with coalesced PLI/FIR on watch/switch/loss, and never blocks audio or screen.
+- [ ] Tests cover legacy peers, racing watch/switch, revoked membership, stale
+  IDs, audio continuity while a viewer stalls, and multi-member independence.
+
+## Notes
+
+- Patterns to reuse: `.scratch/screen-share/issues/02-room-relay.md`,
+  `crates/server/src/http/voice/media/screen.rs`,
+  `crates/server/src/http/voice/room/screen.rs`.
+- Do not reuse the screen-share singleton or two-second static keepalive.

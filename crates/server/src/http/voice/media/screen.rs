@@ -9,6 +9,7 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
+use uuid::Uuid;
 use webrtc::{
     rtcp::{
         packet::Packet as RtcpPacket,
@@ -38,6 +39,7 @@ use super::{
     TrackRemote, VP8_PAYLOAD_TYPE, opus, transceiver_init, vp8,
 };
 use crate::http::voice::room::Share;
+use voice_protocol::reorder::{Pushed, Reorder, VIDEO_REORDER_CAPACITY, VIDEO_REORDER_DELAY};
 
 const PLI_INTERVAL: Duration = Duration::from_millis(500);
 const VIEWER_PAUSE: Duration = Duration::from_secs(2);
@@ -74,6 +76,7 @@ struct Negotiated {
 }
 
 struct Watch {
+    id: Uuid,
     share: Arc<Share>,
     extension: u8,
     stopped: CancellationToken,
@@ -84,12 +87,19 @@ struct Watch {
 impl Watch {
     fn new(share: Arc<Share>, extension: u8) -> Self {
         Self {
+            id: Uuid::new_v4(),
             share,
             extension,
             stopped: CancellationToken::new(),
             loss: Notify::new(),
             pause_video: watch::channel(None).0,
         }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.share.remove_viewer_quality(self.id);
     }
 }
 
@@ -723,6 +733,7 @@ async fn feedback(watches: watch::Receiver<Option<Arc<Watch>>>, sender: &RTCRtpS
 #[derive(Default)]
 struct ViewerFeedback {
     last_sequence: Option<u32>,
+    quality_sequence: Option<u32>,
     share_id: Option<uuid::Uuid>,
     lossy: bool,
 }
@@ -738,6 +749,7 @@ impl ViewerFeedback {
         if self.share_id != Some(watch.share.id) {
             self.share_id = Some(watch.share.id);
             self.lossy = false;
+            self.quality_sequence = None;
         }
         let paused = watch.pause_video.borrow().is_some_and(|until| until > now);
         let mut keyframe = false;
@@ -746,14 +758,31 @@ impl ViewerFeedback {
             keyframe |= packet.is::<PictureLossIndication>() || packet.is::<FullIntraRequest>();
             if let Some(ssrc) = ssrc
                 && let Some(report) = packet.downcast_ref::<ReceiverReport>()
-                && report
+            {
+                for block in &report.reports {
+                    if block.ssrc == ssrc
+                        && self.quality_sequence.is_none_or(|last| {
+                            let distance = block.last_sequence_number.wrapping_sub(last);
+                            distance != 0 && distance < 0x8000_0000
+                        })
+                    {
+                        self.quality_sequence = Some(block.last_sequence_number);
+                        watch.share.update_viewer_quality(
+                            watch.id,
+                            block.fraction_lost,
+                            block.jitter,
+                        );
+                    }
+                }
+                if report
                     .reports
                     .iter()
                     .any(|block| self.congested(ssrc, block, paused))
-            {
-                // This downlink's video is expendable; its audio and other viewers are not.
-                watch.pause_video.send_replace(Some(now + VIEWER_PAUSE));
-                return;
+                {
+                    // This downlink's video is expendable; its audio and other viewers are not.
+                    watch.pause_video.send_replace(Some(now + VIEWER_PAUSE));
+                    return;
+                }
             }
         }
         if keyframe && !paused {
@@ -810,6 +839,7 @@ async fn forward(
 async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut Timeline) {
     let mut incoming = watch.share.packets.subscribe();
     let mut gate = FrameGate::default();
+    let mut reorder = Reorder::new(VIDEO_REORDER_DELAY, VIDEO_REORDER_CAPACITY);
     let mut origin = None;
     let mut outgoing = Packet {
         header: Header {
@@ -835,7 +865,7 @@ async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut 
     let mut pauses = watch.pause_video.subscribe();
     let mut last_pause = None;
     let mut request_keyframe = true;
-    loop {
+    'relay: loop {
         let pause = *pauses.borrow_and_update();
         if let Some(until) = pause
             && pause != last_pause
@@ -845,23 +875,41 @@ async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut 
             // Discard dependent frames queued during the pause, rather than sending a catch-up burst.
             incoming = watch.share.packets.subscribe();
             gate.lagged();
+            reorder.reset();
             request_keyframe = true;
             continue;
         }
         if std::mem::take(&mut request_keyframe) {
             watch.share.keyframe.notify_one();
         }
-        let packet = tokio::select! {
+        let wait = reorder.deadline();
+        let ready = tokio::select! {
             biased;
-            _ = pauses.changed() => continue,
+            _ = pauses.changed() => { reorder.reset(); continue; }
             _ = watch.loss.notified() => {
+                reorder.reset();
                 gate.recover();
                 watch.share.keyframe.notify_one();
                 continue;
             }
+            _ = async {
+                match wait {
+                    Some(deadline) => sleep_until(tokio::time::Instant::from_std(deadline)).await,
+                    None => std::future::pending().await,
+                }
+            }, if wait.is_some() => {
+                reorder.expire(std::time::Instant::now()).unwrap_or_default()
+            },
             result = incoming.recv() => match result {
-                Ok(packet) => packet,
+                Ok(packet) => {
+                    let sequence = packet.header.sequence_number;
+                    match reorder.push(sequence, packet, std::time::Instant::now()) {
+                        Pushed::Ready(packets) => packets,
+                        Pushed::Buffered | Pushed::Duplicate => continue,
+                    }
+                }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    reorder.reset();
                     gate.lagged();
                     watch.share.keyframe.notify_one();
                     continue;
@@ -869,42 +917,46 @@ async fn relay_watch(watch: &Watch, track: &TrackLocalStaticRTP, timeline: &mut 
                 Err(broadcast::error::RecvError::Closed) => return,
             },
         };
-        let (forward, lost) = gate.accept(&packet);
-        if lost {
-            watch.share.keyframe.notify_one();
-        }
-        if !forward {
-            continue;
-        }
-        let stamp = packet.header.timestamp;
-        let (input, output) = *origin.get_or_insert_with(|| {
-            // Leave a frame interval when a new source takes over the negotiated SSRC.
-            (
-                stamp,
-                timeline
-                    .timestamp
-                    .map_or(stamp, |last| last.wrapping_add(6000)),
-            )
-        });
-        let timestamp = output.wrapping_add(stamp.wrapping_sub(input));
-        outgoing.header.sequence_number = timeline.sequence;
-        outgoing.header.timestamp = timestamp;
-        outgoing.header.marker = packet.header.marker;
-        outgoing.payload = packet.payload;
-        // Never reuse a sequence number if cancellation races a datagram write.
-        if watch.stopped.is_cancelled() || watch.share.stopped.is_cancelled() {
-            return;
-        }
-        timeline.sequence = timeline.sequence.wrapping_add(1);
-        timeline.timestamp = Some(timestamp);
-        let written = tokio::select! {
-            biased;
-            _ = pauses.changed() => continue,
-            written = timeout(WRITE_TIMEOUT, track.write_rtp(&outgoing)) => written,
-        };
-        if !matches!(written, Ok(Ok(n)) if n > 0) {
-            gate.recover();
-            watch.share.keyframe.notify_one();
+        for packet in ready {
+            let (forward, lost) = gate.accept(&packet);
+            if lost {
+                watch.share.keyframe.notify_one();
+            }
+            if !forward {
+                continue;
+            }
+            let stamp = packet.header.timestamp;
+            let (input, output) = *origin.get_or_insert_with(|| {
+                // Leave a frame interval when a new source takes over the negotiated SSRC.
+                (
+                    stamp,
+                    timeline
+                        .timestamp
+                        .map_or(stamp, |last| last.wrapping_add(6000)),
+                )
+            });
+            let timestamp = output.wrapping_add(stamp.wrapping_sub(input));
+            outgoing.header.sequence_number = timeline.sequence;
+            outgoing.header.timestamp = timestamp;
+            outgoing.header.marker = packet.header.marker;
+            outgoing.payload = packet.payload;
+            // Never reuse a sequence number if cancellation races a datagram write.
+            if watch.stopped.is_cancelled() || watch.share.stopped.is_cancelled() {
+                return;
+            }
+            timeline.sequence = timeline.sequence.wrapping_add(1);
+            timeline.timestamp = Some(timestamp);
+            let written = tokio::select! {
+                biased;
+                _ = pauses.changed() => { reorder.reset(); continue 'relay; }
+                written = timeout(WRITE_TIMEOUT, track.write_rtp(&outgoing)) => written,
+            };
+            if !matches!(written, Ok(Ok(n)) if n > 0) {
+                gate.recover();
+                reorder.reset();
+                watch.share.keyframe.notify_one();
+                continue 'relay;
+            }
         }
     }
 }

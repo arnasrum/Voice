@@ -4,7 +4,7 @@ Research date: 2026-12-29. Scope: microphone capture path — device-rate conver
 noise suppression, VAD/AGC/HPF, playback limiter. Sources are primary (WebRTC source/docs,
 papers, official repos, crate metadata); repo paths are under `crates/client/src/audio/`.
 
-## Implementation status (2026-12-30)
+## Implementation status (2027-01-01)
 
 `53104ec` implemented the capture-side P1 additions identified here:
 
@@ -14,6 +14,8 @@ papers, official repos, crate metadata); repo paths are under `crates/client/src
 - **Playback drift — implemented.** See `transport.md`; ±2% linear interpolation was replaced by band-limited resampling.
 
 Still open from this review: real speaker-to-mic hardware loopback QA on macOS/Linux, release CPU/RTF measurements (including DFN3's 30 vs 40 ms latency question and the added stereo loopback AEC load), and the AEC3 replacement decision if residual echo is audible. VAD remains RMS; upgrade only if it starts driving gain/gating/DTX.
+
+**Follow-up (2027-01-01):** DFN3 is no longer the newest open denoiser — DPDFNet and GigaEdge Enhance are 2025/2026 candidates to benchmark against it, Chrome ships a proprietary neural residual-echo estimator, and LocalVQE is an open 16 kHz option; see [the 2027-01-01 follow-up](../streaming-research/voice.md) for sources and gates. Nothing was replaced here.
 
 Sections 1–3 below are the original 2026-12-29 findings; the "Current recommendations" section is authoritative.
 
@@ -25,7 +27,8 @@ Sections 1–3 below are the original 2026-12-29 findings; the "Current recommen
   (`nnnoiseless` 0.5.2, BSD-3, 10 ms, 1-frame delay; `denoise.rs:131-136`) and DeepFilterNet3
   Enhanced (`deep-filter-rt` 0.2.1, 30 ms declared; `denoise.rs:12-13, 89-100`). Open
   WebRTC's NS is still classical spectral/Wiener at 6/12/18/21 dB (`ns/ns_config.h`); DFN3
-  remains the newest official model (v0.5.6, 2023-08-31).
+  was the newest official model at review time (v0.5.6, 2023-08-31; open alternatives are
+  evaluated in the 2027-01-01 follow-up).
 - **AEC is the weak link — a validation problem before an algorithm problem.** Scalar NLMS
   (`aec.rs:6-13, 19-51`) covers ~43 ms after a cached 0–0.5 s delay and passes simulated
   tests, but has no real speaker-to-mic validation or release CPU benchmark (issue 12).

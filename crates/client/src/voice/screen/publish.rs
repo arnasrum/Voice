@@ -112,6 +112,7 @@ impl super::PublisherBackend for Backend {
         format: PublishFormat,
         share: Uuid,
         target: ShareTarget,
+        viewer_loss: watch::Receiver<u8>,
         finished: mpsc::UnboundedSender<(Uuid, Option<String>)>,
     ) -> Box<dyn super::PublisherControl> {
         Box::new(start(
@@ -119,6 +120,7 @@ impl super::PublisherBackend for Backend {
             format,
             share,
             target,
+            viewer_loss,
             finished,
         ))
     }
@@ -151,11 +153,12 @@ pub(super) fn start(
     format: PublishFormat,
     share: Uuid,
     target: ShareTarget,
+    viewer_loss: watch::Receiver<u8>,
     finished: mpsc::UnboundedSender<(Uuid, Option<String>)>,
 ) -> Publisher {
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(async move {
-        let reason = run(media, format, share, target, stop_rx).await;
+        let reason = run(media, format, share, target, viewer_loss, stop_rx).await;
         let _ = finished.send((share, reason));
     });
     Publisher { stop: stop_tx }
@@ -177,9 +180,13 @@ async fn run(
     format: PublishFormat,
     share: Uuid,
     target: ShareTarget,
+    mut viewer_loss: watch::Receiver<u8>,
     mut stop: watch::Receiver<bool>,
 ) -> Option<String> {
     let mut congestion = CongestionControl::new(target.quality);
+    if *viewer_loss.borrow_and_update() != 0 {
+        congestion.observe_viewer(*viewer_loss.borrow());
+    }
     let (rates, mut rate) = watch::channel(congestion.rate());
     let source = target.source;
     tokio::select! {
@@ -237,17 +244,31 @@ async fn run(
                 .encodings
                 .first()
                 .map(|encoding| encoding.ssrc);
-            while let Ok((packets, _)) = sender.read_rtcp().await {
-                for packet in packets {
-                    let packet = packet.as_any();
-                    if packet.is::<PictureLossIndication>() || packet.is::<FullIntraRequest>() {
-                        pli.notify_one();
+            let mut viewer_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = viewer_loss.changed(), if viewer_open => {
+                        if changed.is_err() {
+                            viewer_open = false;
+                        } else {
+                            congestion.observe_viewer(*viewer_loss.borrow_and_update());
+                        }
                     }
-                    if let Some(ssrc) = ssrc
-                        && let Some(report) = packet.downcast_ref::<ReceiverReport>()
-                    {
-                        for block in &report.reports {
-                            congestion.observe(ssrc, block);
+                    result = sender.read_rtcp() => {
+                        let Ok((packets, _)) = result else { break };
+                        for packet in packets {
+                            let packet = packet.as_any();
+                            if packet.is::<PictureLossIndication>() || packet.is::<FullIntraRequest>() {
+                                pli.notify_one();
+                            }
+                            if let Some(ssrc) = ssrc
+                                && let Some(report) = packet.downcast_ref::<ReceiverReport>()
+                            {
+                                for block in &report.reports {
+                                    congestion.observe(ssrc, block);
+                                }
+                            }
                         }
                     }
                 }

@@ -30,7 +30,7 @@ use tokio::{
     time::{self, Instant, MissedTickBehavior},
 };
 use uuid::Uuid;
-use voice_protocol::{VoiceEvent, VoiceRequest};
+use voice_protocol::{VoiceEvent, VoiceRequest, media_stats::ListenerQuality};
 use webrtc::peer_connection::{
     peer_connection_state::RTCPeerConnectionState as ConnectionState,
     sdp::session_description::RTCSessionDescription,
@@ -39,7 +39,7 @@ use webrtc::peer_connection::{
 use super::{ApiError, AppState, MediaSettings, bearer_digest};
 use crate::store::{Store, VoiceAccess};
 use media::{ForwardTracks, Media, Peer, Uplink};
-use room::{Participation, Rooms};
+use room::{Participation, Rooms, Source};
 use screen::{ScreenSession, ScreenState};
 
 const MAX_SIGNAL_BYTES: usize = 1024 * 1024;
@@ -266,16 +266,18 @@ async fn serve_session(
     let first = time::timeout(JOIN_TIMEOUT, read_request(input))
         .await
         .map_err(|_| End::Message("Join a voice channel to start a voice session."))??;
-    let (channel_id, screen_requested, audio_feedback) = match first {
+    let (channel_id, screen_requested, audio_feedback, screen_feedback) = match first {
         VoiceRequest::Join {
             channel_id,
             screen,
             audio_feedback,
+            screen_feedback,
         } => (
             Uuid::parse_str(&channel_id)
                 .map_err(|_| End::Message("The voice channel ID is invalid."))?,
             screen,
             audio_feedback,
+            screen_feedback,
         ),
         VoiceRequest::Leave => return Ok(()),
         _ => {
@@ -352,7 +354,7 @@ async fn serve_session(
         )),
         request = read_answers(input, answer_tx, &awaiting_answer, &participation, screen.as_ref(), &rejections) => request,
         media = monitor_media(uplink, &participation) => media,
-        result = signaling.run(&peer, &participation, screen.as_ref(), audio_feedback) => result,
+        result = signaling.run(&peer, &participation, screen.as_ref(), audio_feedback, screen_feedback) => result,
         result = rejections.send(reports, &output) => result,
     }
 }
@@ -557,6 +559,7 @@ impl Signaling<'_, '_> {
         participation: &Participation<'_>,
         screen: Option<&ScreenSession>,
         audio_feedback: bool,
+        screen_feedback: bool,
     ) -> Result<()> {
         // Audio sources are announced only once ICE and DTLS have connected.
         self.exchange_offer(peer).await?;
@@ -579,6 +582,8 @@ impl Signaling<'_, '_> {
         }
         let mut tracks = ForwardTracks::new(participation.id());
         let mut feedback = participation.source.quality.subscribe();
+        let mut quality_events =
+            screen_feedback.then(|| screen_quality(Arc::clone(&participation.source)));
         let mut feedback_tick = time::interval(FEEDBACK_INTERVAL);
         feedback_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut ping = time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
@@ -605,6 +610,15 @@ impl Signaling<'_, '_> {
                         changed.map_err(|_| End::Closed)?;
                         let quality = *feedback.borrow_and_update();
                         self.output.event(VoiceEvent::ListenerQuality { quality }).await?;
+                    }
+                    quality = async {
+                        match quality_events.as_mut() {
+                            Some(events) => events.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if screen_feedback => {
+                        let Some(quality) = quality else { continue };
+                        self.output.event(VoiceEvent::ScreenQuality { quality }).await?;
                     }
                     _ = screen_changes.changed(), if screen_state => {
                         self.update_screen(screen.unwrap(), participation, &mut last_screen).await?;
@@ -652,6 +666,57 @@ impl Signaling<'_, '_> {
             .map_err(|_| End::Message(INVALID_ANSWER))?
             .map_err(|_| End::Message(INVALID_ANSWER))
     }
+}
+
+/// Forwards the worst viewer's quality for the member's own share while it is active.
+fn screen_quality(source: Arc<Source>) -> mpsc::Receiver<ListenerQuality> {
+    let (tx, rx) = mpsc::channel(4);
+    tokio::spawn(async move {
+        let mut own_share = source.screen.subscribe();
+        loop {
+            let share = own_share
+                .borrow_and_update()
+                .clone()
+                .filter(|share| !share.stopped.is_cancelled() && share.owner == source.member_id);
+            let Some(share) = share else {
+                tokio::select! {
+                    biased;
+                    _ = source.stopped.cancelled() => return,
+                    _ = tx.closed() => return,
+                    changed = own_share.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            };
+            let mut quality = share.quality.subscribe();
+            loop {
+                let next = *quality.borrow_and_update();
+                if tx.send(next).await.is_err() {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = source.stopped.cancelled() => return,
+                    _ = tx.closed() => return,
+                    changed = own_share.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    changed = quality.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    rx
 }
 
 async fn write_event(output: &mut Output, event: VoiceEvent) -> Result<()> {

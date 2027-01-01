@@ -52,9 +52,17 @@ impl CongestionControl {
             return;
         }
         self.last_sequence = Some(sequence);
+        self.adjust(report.fraction_lost);
+    }
 
+    /// Worst viewer loss fraction (units of 1/256) aggregated by the relay.
+    pub(super) fn observe_viewer(&mut self, fraction_lost: u8) {
+        self.adjust(fraction_lost);
+    }
+
+    fn adjust(&mut self, loss: u8) {
         // RTCP encodes the interval loss fraction in units of 1/256.
-        match report.fraction_lost {
+        match loss {
             loss @ 13.. => {
                 self.clean = 0;
                 let reduced = if loss >= 32 {
@@ -157,6 +165,27 @@ mod tests {
         }
         assert_eq!(controller.rate().kbps, MIN_VIDEO_KBPS);
         assert_eq!(controller.rate().fps, 5);
+    }
+
+    #[test]
+    fn viewer_loss_lowers_video_bitrate_and_clean_reports_recover() {
+        let mut controller =
+            CongestionControl::new(ScreenQuality::default().with_fps(ScreenFps::Fps30));
+        let initial = controller.rate().kbps;
+        controller.observe_viewer(0);
+        controller.observe_viewer(1);
+        controller.observe_viewer(2);
+        assert_eq!(controller.rate().kbps, initial);
+        controller.observe_viewer(40);
+        assert_eq!(controller.rate().kbps, initial / 2);
+        let lowered = controller.rate().kbps;
+        controller.observe_viewer(20);
+        assert!(controller.rate().kbps < lowered);
+        for _ in 0..9 {
+            controller.observe_viewer(0);
+        }
+        assert!(controller.rate().kbps > lowered);
+        assert!(controller.rate().kbps <= initial);
     }
 
     #[test]

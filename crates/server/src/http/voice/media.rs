@@ -103,8 +103,7 @@ impl Media {
             RTPCodecType::Audio,
             None,
         )?;
-        // Audio-only NACK/RTX (same-SSRC retransmission) and TWCC. Video has
-        // only PLI feedback, so its stopped-share packets are never cached.
+        // Same-SSRC NACK retransmission and TWCC for both audio and video.
         let interceptors = audio_interceptors();
         let socket = UdpSocket::bind(settings.listen)
             .await
@@ -599,10 +598,16 @@ fn vp8() -> RTCRtpCodecCapability {
     RTCRtpCodecCapability {
         mime_type: MIME_TYPE_VP8.into(),
         clock_rate: 90_000,
-        rtcp_feedback: vec![RTCPFeedback {
-            typ: "nack".into(),
-            parameter: "pli".into(),
-        }],
+        rtcp_feedback: vec![
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: String::new(),
+            },
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: "pli".into(),
+            },
+        ],
         ..Default::default()
     }
 }

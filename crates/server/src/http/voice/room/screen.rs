@@ -1,20 +1,42 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
-use voice_protocol::ScreenShare;
+use voice_protocol::{ScreenShare, media_stats::ListenerQuality};
 use webrtc::rtp::packet::Packet;
 
 use super::*;
 
 pub(in crate::http::voice) struct Share {
     pub(in crate::http::voice) id: Uuid,
-    pub(super) owner: Uuid,
+    pub(in crate::http::voice) owner: Uuid,
     pub(in crate::http::voice) stopped: CancellationToken,
     pub(in crate::http::voice) packets: broadcast::Sender<Packet>,
     pub(in crate::http::voice) audio_packets: broadcast::Sender<Packet>,
     pub(in crate::http::voice) keyframe: Notify,
     pub(in crate::http::voice) audio: AtomicBool,
+    viewers: Mutex<HashMap<Uuid, ViewerQuality>>,
+    pub(in crate::http::voice) quality: watch::Sender<ListenerQuality>,
     changes: watch::Sender<()>,
     presence: broadcast::Sender<()>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewerQuality {
+    reports: u64,
+    fraction_lost: u8,
+    jitter: u32,
+}
+
+fn aggregate_viewer_quality(viewers: &HashMap<Uuid, ViewerQuality>) -> ListenerQuality {
+    let mut quality = ListenerQuality {
+        listeners: viewers.len() as u32,
+        ..Default::default()
+    };
+    for viewer in viewers.values() {
+        quality.reports = quality.reports.saturating_add(viewer.reports);
+        quality.fraction_lost = quality.fraction_lost.max(viewer.fraction_lost);
+        quality.jitter = quality.jitter.max(viewer.jitter);
+    }
+    quality
 }
 
 impl Share {
@@ -24,6 +46,53 @@ impl Share {
         self.changes.send_replace(());
         if was_active {
             publish(&self.presence);
+        }
+    }
+
+    pub(in crate::http::voice) fn update_viewer_quality(
+        &self,
+        viewer: Uuid,
+        fraction_lost: u8,
+        jitter: u32,
+    ) {
+        let next = {
+            let mut viewers = self.viewers.lock().unwrap();
+            let entry = viewers.entry(viewer).or_insert(ViewerQuality {
+                reports: 0,
+                fraction_lost,
+                jitter,
+            });
+            entry.reports = entry.reports.saturating_add(1);
+            entry.fraction_lost = fraction_lost;
+            entry.jitter = jitter;
+            aggregate_viewer_quality(&viewers)
+        };
+        self.quality.send_if_modified(|current| {
+            if *current == next {
+                false
+            } else {
+                *current = next;
+                true
+            }
+        });
+    }
+
+    pub(in crate::http::voice) fn remove_viewer_quality(&self, viewer: Uuid) {
+        let next = {
+            let mut viewers = self.viewers.lock().unwrap();
+            viewers
+                .remove(&viewer)
+                .map(|_| aggregate_viewer_quality(&viewers))
+        };
+        if let Some(next) = next {
+            self.quality.send_if_modified(|current| {
+                if *current == next {
+                    false
+                } else {
+                    *current = next;
+                    true
+                }
+            });
         }
     }
 }
@@ -57,6 +126,8 @@ impl Participation<'_> {
             audio_packets: broadcast::channel(32).0,
             keyframe: Notify::new(),
             audio: AtomicBool::new(self.source.screen_audio.load(Ordering::Acquire)),
+            viewers: Mutex::new(HashMap::new()),
+            quality: watch::channel(ListenerQuality::default()).0,
             changes: room.screen_changes.clone(),
             presence: self.rooms.presence.clone(),
         });
@@ -125,6 +196,34 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_quality_tracks_the_worst_viewer_and_forgets_removed_viewers() {
+        let rooms = Rooms::new(broadcast::channel(4).0);
+        let owner = rooms.join(Uuid::new_v4(), "Sharer".into(), (Uuid::new_v4(), 1));
+        let viewer = rooms.join(Uuid::new_v4(), "Viewer".into(), (Uuid::new_v4(), 1));
+        owner.activate();
+        viewer.activate();
+        owner.start_share().unwrap();
+        let share = owner.source.screen.borrow().clone().unwrap();
+        assert_eq!(*share.quality.borrow(), ListenerQuality::default());
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        share.update_viewer_quality(first, 10, 40);
+        share.update_viewer_quality(second, 60, 20);
+        let quality = *share.quality.borrow();
+        assert_eq!(quality.listeners, 2);
+        assert_eq!(quality.reports, 2);
+        assert_eq!(quality.fraction_lost, 60);
+        assert_eq!(quality.jitter, 40);
+        share.remove_viewer_quality(second);
+        let quality = *share.quality.borrow();
+        assert_eq!(quality.listeners, 1);
+        assert_eq!(quality.fraction_lost, 10);
+        assert_eq!(quality.jitter, 40);
+        share.remove_viewer_quality(first);
+        assert_eq!(*share.quality.borrow(), ListenerQuality::default());
+    }
 
     #[test]
     fn a_share_belongs_to_the_connected_session_and_channel_revision() {

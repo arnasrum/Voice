@@ -65,6 +65,7 @@ pub(super) trait PublisherBackend: Send + Sync {
         format: PublishFormat,
         share: Uuid,
         target: ShareTarget,
+        viewer_loss: watch::Receiver<u8>,
         finished: mpsc::UnboundedSender<(Uuid, Option<String>)>,
     ) -> Box<dyn PublisherControl>;
 }
@@ -91,6 +92,7 @@ pub(super) struct Signaling {
     finished: mpsc::UnboundedSender<(Uuid, Option<String>)>,
     view: watch::Sender<ScreenView>,
     target: watch::Sender<Option<Target>>,
+    viewer_loss: watch::Sender<u8>,
     backend: Option<Arc<dyn PublisherBackend>>,
     enabled: bool,
     capabilities: ScreenCapabilities,
@@ -115,10 +117,16 @@ pub(super) fn register(engine: &mut MediaEngine) -> webrtc::error::Result<()> {
             capability: RTCRtpCodecCapability {
                 mime_type: MIME_TYPE_VP8.into(),
                 clock_rate: 90_000,
-                rtcp_feedback: vec![RTCPFeedback {
-                    typ: "nack".into(),
-                    parameter: "pli".into(),
-                }],
+                rtcp_feedback: vec![
+                    RTCPFeedback {
+                        typ: "nack".into(),
+                        parameter: String::new(),
+                    },
+                    RTCPFeedback {
+                        typ: "nack".into(),
+                        parameter: "pli".into(),
+                    },
+                ],
                 ..Default::default()
             },
             payload_type: 96,
@@ -146,6 +154,7 @@ pub(super) fn session(
     let (target, selection) = watch::channel(None);
     let (failed, failures) = mpsc::channel(1);
     let (finished, publish_finished) = mpsc::unbounded_channel();
+    let (viewer_loss, _) = watch::channel(0);
     let backend: Option<Arc<dyn PublisherBackend>> = publish_media
         .map(|media| Arc::new(publish::Backend::new(media)) as Arc<dyn PublisherBackend>);
     (
@@ -157,6 +166,7 @@ pub(super) fn session(
             finished,
             view: view.clone(),
             target,
+            viewer_loss,
             backend,
             enabled: false,
             capabilities: ScreenCapabilities::default(),
@@ -187,6 +197,12 @@ impl Signaling {
     pub(super) fn set_format(&mut self, format: Option<PublishFormat>) {
         self.format = format;
         self.sync_view();
+    }
+
+    pub(super) fn viewer_quality(&mut self, fraction_lost: u8) {
+        if self.enabled {
+            self.viewer_loss.send_replace(fraction_lost);
+        }
     }
 
     fn can_publish(&self) -> bool {
@@ -477,7 +493,13 @@ impl Signaling {
             });
             return;
         };
-        self.publisher = Some(backend.start(format, share, target, self.finished.clone()));
+        self.publisher = Some(backend.start(
+            format,
+            share,
+            target,
+            self.viewer_loss.subscribe(),
+            self.finished.clone(),
+        ));
     }
 
     fn stop_publisher(&mut self) {
@@ -692,6 +714,7 @@ mod tests {
             _format: PublishFormat,
             share: Uuid,
             target: ShareTarget,
+            _viewer_loss: watch::Receiver<u8>,
             _finished: mpsc::UnboundedSender<(Uuid, Option<String>)>,
         ) -> Box<dyn PublisherControl> {
             self.starts.lock().unwrap().push((share, target));
@@ -737,6 +760,7 @@ mod tests {
             finished,
             view: view.clone(),
             target,
+            viewer_loss: watch::channel(0).0,
             backend,
             enabled: false,
             capabilities: ScreenCapabilities::default(),
@@ -819,9 +843,11 @@ mod tests {
             channel_id: "c".into(),
             screen: ScreenCapabilities::default(),
             audio_feedback: false,
+            screen_feedback: false,
         })
         .expect("serialize default");
         assert!(empty.get("screen").is_none());
+        assert!(empty.get("screen_feedback").is_none());
         assert!(ScreenCapabilities::default().is_empty());
     }
 
